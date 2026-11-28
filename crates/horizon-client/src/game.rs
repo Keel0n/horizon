@@ -6524,11 +6524,15 @@ impl Game<'_> {
         // A collect cannot reach a page that still has a live block, but its
         // on-demand commit can still run past the last live block. Return that
         // tail here, after the world's allocations have gone (#19332).
-        let trimmed = horizon_threads::trim_committed_tail();
-        log::info!(
-            "Horizon: returned {:.1} MB of committed page tails on quit-to-title",
-            trimmed as f64 / (1024.0 * 1024.0)
-        );
+        // safe under arbitrary concurrent allocation, so it is opt-in for now:
+        // HZ_TRIM_TAILS=1 on a measurement build only (#19332).
+        if std::env::var_os("HZ_TRIM_TAILS").is_some() {
+            let trimmed = horizon_threads::trim_committed_tail();
+            log::info!(
+                "Horizon: returned {:.1} MB of committed page tails on quit-to-title",
+                trimmed as f64 / (1024.0 * 1024.0)
+            );
+        }
         // Which threads answered this ask, and what the arenas hold right now: the line the
         // title's residual is read against (#19332).
         log::info!("{}", horizon_threads::release_summary());
