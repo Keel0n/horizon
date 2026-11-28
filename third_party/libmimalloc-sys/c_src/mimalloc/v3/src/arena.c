@@ -2292,6 +2292,28 @@ bool mi_heap_visit_abandoned_blocks(mi_heap_t* heap, bool visit_blocks, mi_block
   return _mi_heap_visit_blocks(heap, true, visit_blocks, visitor, arg);
 }
 
+/* -----------------------------------------------------------
+   Trim committed page tails (#19332).
+   ----------------------------------------------------------- */
+
+static bool mi_heap_trim_page_visitor(const mi_heap_t* heap, const mi_heap_area_t* area,
+                                      void* block, size_t block_size, void* arg) {
+  MI_UNUSED(heap); MI_UNUSED(block); MI_UNUSED(block_size);
+  if (block != NULL || area == NULL || area->reserved1 == NULL) return true;
+  size_t* reclaimed = (size_t*)arg;
+  *reclaimed += _mi_page_trim_committed((mi_page_t*)area->reserved1);
+  return true;
+}
+
+// Give back the unused committed tail of every page in `heap` (or just the
+// abandoned ones) without moving a live block. The visitor is the same one
+// mimalloc uses for its own heap walk, so it calls back once per page.
+mi_decl_export size_t mi_heap_trim_committed(mi_heap_t* heap, bool abandoned_only) {
+  size_t reclaimed = 0;
+  _mi_heap_visit_blocks(heap, abandoned_only, false, &mi_heap_trim_page_visitor, &reclaimed);
+  return reclaimed;
+}
+
 
 typedef struct mi_heap_delete_visit_info_s {
   mi_heap_t*  heap_target;

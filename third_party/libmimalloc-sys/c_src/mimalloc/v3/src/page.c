@@ -689,6 +689,75 @@ static bool mi_page_extend_free(mi_theap_t* theap, mi_page_t* page) {
   return true;
 }
 
+/* -----------------------------------------------------------
+   Trim the committed tail of a page that still has live blocks (#19332).
+   ----------------------------------------------------------- */
+
+// A medium page is at most 512 KiB; with the smallest practical block that is
+// under 65536 blocks. Larger pages are not committed on demand anyway.
+#define MI_TRIM_MAX_BLOCKS 65536
+
+// Give back the part of an on-demand committed page that no block uses, while
+// leaving every live block exactly where it is. `capacity` grows monotonically
+// in mimalloc, so after a peak many pages stay committed past their last live
+// block; freeing those blocks never lowers `slice_committed`. Returns the
+// number of bytes removed from the page's high-water mark.
+size_t _mi_page_trim_committed(mi_page_t* page) {
+  if (page == NULL || page->slice_committed == 0 || mi_page_is_huge(page)) return 0;
+  const size_t bsize = mi_page_block_size(page);
+  const size_t capacity = page->capacity;
+  if (bsize == 0 || capacity == 0 || capacity > MI_TRIM_MAX_BLOCKS) return 0;
+
+  // Move deferred frees into the one free list first. If another thread frees
+  // a block while we look, the count check below makes us leave the page alone.
+  _mi_page_free_collect(page, true);
+  if (page->used == 0 || page->used >= capacity) return 0;
+
+  uint64_t free_blocks[MI_TRIM_MAX_BLOCKS/64];
+  _mi_memzero_aligned(free_blocks, sizeof(free_blocks));
+  size_t free_count = 0;
+  for (mi_block_t* block = page->free; block != NULL; block = mi_block_next(page, block)) {
+    const size_t index = ((uint8_t*)block - page->page_start) / bsize;
+    if (index >= capacity) return 0;
+    free_blocks[index/64] |= (uint64_t)1 << (index%64);
+    free_count++;
+  }
+  if (free_count != capacity - page->used) return 0;
+
+  size_t last = capacity - 1;
+  while (last > 0 && (free_blocks[last/64] & ((uint64_t)1 << (last%64))) != 0) { last--; }
+  if ((free_blocks[last/64] & ((uint64_t)1 << (last%64))) != 0) return 0; // all free: a collect owns it
+  const size_t keep = last + 1;
+  if (keep >= capacity) return 0;
+
+  // Drop only the free blocks past the last live one. Re-thread the ones we
+  // keep; their order does not matter, and writing the links means they can no
+  // longer be treated as zero blocks.
+  mi_block_t* head = NULL;
+  for (size_t i = 0; i < keep; i++) {
+    if ((free_blocks[i/64] & ((uint64_t)1 << (i%64))) == 0) continue;
+    mi_block_t* block = mi_page_block_at(page, page->page_start, bsize, i);
+    mi_block_set_next(page, block, head);
+    head = block;
+  }
+  page->free = head;
+  page->free_is_zero = false;
+  page->capacity = (uint16_t)keep;
+
+  const size_t needed_commit = _mi_align_up(
+      mi_page_slice_offset_of(page, keep*bsize), MI_PAGE_MIN_COMMIT_SIZE);
+  if (needed_commit < page->slice_committed) {
+    const size_t cut = page->slice_committed - needed_commit;
+    // On-demand commits are raw OS commits, so a raw decommit is their mirror;
+    // the arena's commit bitmap only accounts for whole slices at page free.
+    if (!_mi_os_decommit(mi_page_slice_start(page) + needed_commit, cut)) {
+      return (capacity - keep) * bsize;  // high-water lowered even if the OS refused
+    }
+    page->slice_committed = needed_commit;
+  }
+  return (capacity - keep) * bsize;
+}
+
 // Initialize a fresh page (that is already partially initialized)
 mi_decl_nodiscard bool _mi_page_init(mi_theap_t* theap, mi_page_t* page) {
   mi_assert(page != NULL);

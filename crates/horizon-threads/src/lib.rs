@@ -875,6 +875,24 @@ pub fn release_free_memory() {
     release();
 }
 
+/// Give back the committed tail of pages that still hold live blocks (#19332).
+///
+/// mimalloc's collect only returns pages with no live block, and an on-demand
+/// page keeps its high-water commit after the upper blocks are freed. This
+/// visits every page under mimalloc's walk and drops only free blocks past the
+/// last live one, so no live allocation moves. Returns the bytes removed from
+/// the pages' high-water marks.
+pub fn trim_committed_tail() -> usize {
+    // SAFETY: the heap pointer is mimalloc's own main heap; the C walk takes the
+    // same locks as the statistics walk and only touches mimalloc's page data.
+    unsafe {
+        libmimalloc_sys::mi_heap_trim_committed(
+            heap_owner::mi_heap_main().cast::<libmimalloc_sys::mi_heap_t>(),
+            false,
+        )
+    }
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn release() {
     // SAFETY: returns free heap pages of every arena to the OS; no live
@@ -1308,6 +1326,39 @@ mod tests {
                 unsafe { libmimalloc_sys::mi_option_get(super::ALLOW_THP) },
                 0
             );
+        }
+    }
+    /// A page at high water gives back its tail without moving the live block.
+    #[test]
+    fn trimming_a_page_keeps_its_live_block() {
+        // SAFETY: one integer option, restored at the end of the test.
+        let option = unsafe { libmimalloc_sys::mi_option_get(super::PAGE_COMMIT_ON_DEMAND) };
+        unsafe { libmimalloc_sys::mi_option_set(super::PAGE_COMMIT_ON_DEMAND, 1) };
+        let heap = unsafe { libmimalloc_sys::mi_heap_new() };
+        let mut blocks = Vec::new();
+        for _ in 0..32 {
+            // SAFETY: each pointer came from mi_heap_malloc with 32768 bytes.
+            let p = unsafe { libmimalloc_sys::mi_heap_malloc(heap, 32768) };
+            assert!(!p.is_null());
+            unsafe { std::ptr::write_bytes(p.cast::<u8>(), 0x5a, 32768) };
+            blocks.push(p);
+        }
+        let kept = blocks.remove(0);
+        for p in blocks {
+            // SAFETY: each pointer is an allocated mimalloc block of 4096 bytes.
+            unsafe { libmimalloc_sys::mi_free(p) };
+        }
+        // SAFETY: the heap is mimalloc's, and the walk trims only unused tails.
+        let reclaimed = unsafe { libmimalloc_sys::mi_heap_trim_committed(heap, false) };
+        assert!(reclaimed > 0, "a page at high water has a returnable tail");
+        // SAFETY: the block is still allocated and was written above.
+        let bytes = unsafe { std::slice::from_raw_parts(kept.cast::<u8>(), 32768) };
+        assert!(bytes.iter().all(|&byte| byte == 0x5a));
+        // SAFETY: both pointers came from this heap with the size used above.
+        unsafe {
+            libmimalloc_sys::mi_free(kept);
+            libmimalloc_sys::mi_heap_delete(heap);
+            libmimalloc_sys::mi_option_set(super::PAGE_COMMIT_ON_DEMAND, option);
         }
     }
 }

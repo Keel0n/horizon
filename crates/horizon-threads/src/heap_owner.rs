@@ -192,14 +192,14 @@ static NAMED: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
 
 /// mimalloc's `mi_heap_t`, opaque here.
 #[repr(C)]
-struct Heap {
+pub(crate) struct Heap {
     _private: [u8; 0],
 }
 
 unsafe extern "C" {
     /// The main heap, which owns the process's pages. (v3's `mi_heap_get_backing` is gone;
     /// `mi_heap_main` is its successor in `mimalloc.h:239`.)
-    fn mi_heap_main() -> *mut Heap;
+    pub(crate) fn mi_heap_main() -> *mut Heap;
     /// Visit all areas and blocks in a heap, under the heap's locks.
     fn mi_heap_visit_blocks(
         heap: *mut Heap,

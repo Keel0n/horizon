@@ -1014,6 +1014,12 @@ extern "C" {
         arg: *mut c_void,
     ) -> bool;
 
+    /// Give back the committed tail of pages whose live blocks stay put.
+    ///
+    /// Returns the bytes removed from the pages' high-water marks. With
+    /// `abandoned_only`, visits only pages no thread's queue holds.
+    pub fn mi_heap_trim_committed(heap: *mut mi_heap_t, abandoned_only: bool) -> usize;
+
     #[cfg(feature = "arena")]
     /// Create a heap that only allocates in the specified arena
     pub fn mi_heap_new_in_arena(arena_id: mi_arena_id_t) -> *mut mi_heap_t;
