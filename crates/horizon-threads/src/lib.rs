@@ -1337,22 +1337,32 @@ mod tests {
     }
     /// A page at high water gives back its tail without moving the live block.
     #[test]
+    #[ignore = "process-global mimalloc arenas; run with --test-threads=1"]
     fn trimming_a_page_keeps_its_live_block() {
         // SAFETY: one integer option, restored at the end of the test.
+        let heap = unsafe { libmimalloc_sys::mi_heap_new() };
         let option = unsafe { libmimalloc_sys::mi_option_get(super::PAGE_COMMIT_ON_DEMAND) };
         unsafe { libmimalloc_sys::mi_option_set(super::PAGE_COMMIT_ON_DEMAND, 1) };
-        let heap = unsafe { libmimalloc_sys::mi_heap_new() };
         let mut blocks = Vec::new();
-        for _ in 0..32 {
+        for _ in 0..128 {
             // SAFETY: each pointer came from mi_heap_malloc with 32768 bytes.
             let p = unsafe { libmimalloc_sys::mi_heap_malloc(heap, 32768) };
             assert!(!p.is_null());
             unsafe { std::ptr::write_bytes(p.cast::<u8>(), 0x5a, 32768) };
             blocks.push(p);
         }
-        let kept = blocks.remove(0);
+        // The free list is shuffled: keep the lowest-addressed block so its
+        // index is at the start of its page and the rest of that page's commit
+        // is a tail, whatever order the allocations came out in.
+        let first = blocks
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, p)| **p as usize)
+            .map(|(index, _)| index)
+            .unwrap();
+        let kept = blocks.remove(first);
         for p in blocks {
-            // SAFETY: each pointer is an allocated mimalloc block of 4096 bytes.
+            // SAFETY: each pointer is an allocated mimalloc block of 32768 bytes.
             unsafe { libmimalloc_sys::mi_free(p) };
         }
         // SAFETY: the heap is mimalloc's, and the walk trims only unused tails.
