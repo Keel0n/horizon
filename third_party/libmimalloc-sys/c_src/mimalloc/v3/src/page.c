@@ -701,7 +701,7 @@ static bool mi_page_extend_free(mi_theap_t* theap, mi_page_t* page) {
 // leaving every live block exactly where it is. `capacity` grows monotonically
 // in mimalloc, so after a peak many pages stay committed past their last live
 // block; freeing those blocks never lowers `slice_committed`. Returns the
-// number of bytes removed from the page's high-water mark.
+// number of bytes actually decommitted.
 size_t _mi_page_trim_committed(mi_page_t* page) {
   if (page == NULL || page->slice_committed == 0 || mi_page_is_huge(page)) return 0;
   const size_t bsize = mi_page_block_size(page);
@@ -730,6 +730,16 @@ size_t _mi_page_trim_committed(mi_page_t* page) {
   const size_t keep = last + 1;
   if (keep >= capacity) return 0;
 
+  const size_t needed_commit = _mi_align_up(
+      mi_page_slice_offset_of(page, keep*bsize), MI_PAGE_MIN_COMMIT_SIZE);
+  const size_t cut = (needed_commit < page->slice_committed)
+                   ? page->slice_committed - needed_commit : 0;
+  if (cut > 0) {
+    // On-demand commits are raw OS commits, so a raw decommit is their mirror;
+    // the arena's commit bitmap only accounts for whole slices at page free.
+    if (!_mi_os_decommit(mi_page_slice_start(page) + needed_commit, cut)) return 0;
+  }
+
   // Drop only the free blocks past the last live one. Re-thread the ones we
   // keep; their order does not matter, and writing the links means they can no
   // longer be treated as zero blocks.
@@ -743,19 +753,8 @@ size_t _mi_page_trim_committed(mi_page_t* page) {
   page->free = head;
   page->free_is_zero = false;
   page->capacity = (uint16_t)keep;
-
-  const size_t needed_commit = _mi_align_up(
-      mi_page_slice_offset_of(page, keep*bsize), MI_PAGE_MIN_COMMIT_SIZE);
-  if (needed_commit < page->slice_committed) {
-    const size_t cut = page->slice_committed - needed_commit;
-    // On-demand commits are raw OS commits, so a raw decommit is their mirror;
-    // the arena's commit bitmap only accounts for whole slices at page free.
-    if (!_mi_os_decommit(mi_page_slice_start(page) + needed_commit, cut)) {
-      return (capacity - keep) * bsize;  // high-water lowered even if the OS refused
-    }
-    page->slice_committed = needed_commit;
-  }
-  return (capacity - keep) * bsize;
+  page->slice_committed -= cut;
+  return cut;
 }
 
 // Initialize a fresh page (that is already partially initialized)

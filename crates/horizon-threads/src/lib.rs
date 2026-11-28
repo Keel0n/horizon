@@ -719,6 +719,10 @@ static RELEASED_BY: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::n
 
 static RELEASE_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Serializes our process-wide allocator passes: a collect from one thread and
+/// the page-tail trim from another must not rewrite the same free lists.
+static ALLOCATOR_OPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// How often a pool thread with nothing to do looks at [`release_asked`].
 pub const RELEASE_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -863,6 +867,7 @@ pub fn release_summary() -> String {
 /// native libraries still use: glibc keeps freed pages in the arena of the
 /// thread that allocated them, and macOS in its zones until memory runs short.
 pub fn release_free_memory() {
+    let _ops = ALLOCATOR_OPS.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(test)]
     RELEASED_BY
         .lock()
@@ -880,11 +885,13 @@ pub fn release_free_memory() {
 /// mimalloc's collect only returns pages with no live block, and an on-demand
 /// page keeps its high-water commit after the upper blocks are freed. This
 /// visits every page under mimalloc's walk and drops only free blocks past the
-/// last live one, so no live allocation moves. Returns the bytes removed from
-/// the pages' high-water marks.
+/// last live one, so no live allocation moves. Returns the bytes actually
+/// decommitted from the OS. Callers reach this after the world's work has
+/// stopped; [`ALLOCATOR_OPS`] keeps it from overlapping a worker's collect.
 pub fn trim_committed_tail() -> usize {
-    // SAFETY: the heap pointer is mimalloc's own main heap; the C walk takes the
-    // same locks as the statistics walk and only touches mimalloc's page data.
+    let _ops = ALLOCATOR_OPS.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the heap pointer is mimalloc's own main heap; the C walk only
+    // touches mimalloc's page data, and no collect runs at the same time.
     unsafe {
         libmimalloc_sys::mi_heap_trim_committed(
             heap_owner::mi_heap_main().cast::<libmimalloc_sys::mi_heap_t>(),
