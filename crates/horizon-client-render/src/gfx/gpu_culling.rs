@@ -4095,4 +4095,32 @@ struct Quad {
             }
         }
     }
+
+    /// A world that left gives its memory back (#19332): `release` returns the buffers the
+    /// pass grew to the sizes `new` made, leaves the records, fades and per-frame lists
+    /// empty, and the pass takes a record again afterwards.
+    #[test]
+    fn a_world_that_left_gives_its_buffers_back() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        on_each_device(|device, _queue| {
+            let mut gpu = GpuCulling::new(device, None).expect("the pass");
+            let (sections, updates) = (gpu.sections.bytes, gpu.updates.bytes);
+            // A world's peak: buffers grown past the sizes they were made at.
+            assert_eq!(gpu.sections.reserve(device, sections * 8), Some(true));
+            assert_eq!(gpu.updates.reserve(device, updates * 8), Some(true));
+            let end = std::time::Instant::now();
+            gpu.records.insert(Record::new((1, 2, 3), 0, 0, 4, 0));
+            gpu.fades.push(end, (1, 2, 3));
+            gpu.pages.push((0, 0, 4));
+            gpu.words.extend([0, 4]);
+            gpu.release(device);
+            assert_eq!(gpu.sections.bytes, sections, "the sections' buffer's size");
+            assert_eq!(gpu.updates.bytes, updates, "the updates' buffer's size");
+            assert_eq!(gpu.records.ids(), 0, "no records");
+            assert!(gpu.fades.due.is_empty(), "no fades");
+            assert!(gpu.pages.is_empty() && gpu.words.is_empty(), "no per-frame lists");
+            // The next world's sections take ids from the start again.
+            assert_eq!(gpu.records.insert(Record::new((0, 0, 0), 0, 0, 4, 0)), 0);
+        });
+    }
 }
