@@ -6928,6 +6928,10 @@ impl Renderer {
         if let Some(gpu) = &mut self.gpu_culling {
             gpu.release(&self.device);
         }
+        // The staging buffers the world's load and meshing filled go now: `trim_idle` waits
+        // out a burst chunk `IDLE_OVERSIZED_FINISHES`, and the title writes little.
+        self.uploads.release_world();
+        self.section_uploads.release_world();
         // Far tiles' maps and sets kept the peak's room.
         self.lods.shrink_to_fit();
         self.lod_cutout.shrink_to_fit();
