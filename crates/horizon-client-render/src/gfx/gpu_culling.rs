@@ -4118,7 +4118,10 @@ struct Quad {
             assert_eq!(gpu.updates.bytes, updates, "the updates' buffer's size");
             assert_eq!(gpu.records.ids(), 0, "no records");
             assert!(gpu.fades.due.is_empty(), "no fades");
-            assert!(gpu.pages.is_empty() && gpu.words.is_empty(), "no per-frame lists");
+            assert!(
+                gpu.pages.is_empty() && gpu.words.is_empty(),
+                "no per-frame lists"
+            );
             // The next world's sections take ids from the start again.
             assert_eq!(gpu.records.insert(Record::new((0, 0, 0), 0, 0, 4, 0)), 0);
         });

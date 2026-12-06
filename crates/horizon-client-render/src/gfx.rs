@@ -6911,7 +6911,8 @@ impl Renderer {
         self.cloud_mesh.forget();
         let cloud_usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
         let cloud_size = 4 * std::mem::size_of::<Vertex>() as u64;
-        if let Some(buffer) = frame_targets::buffer(&self.device, "Cloud vertices", cloud_size, cloud_usage)
+        if let Some(buffer) =
+            frame_targets::buffer(&self.device, "Cloud vertices", cloud_size, cloud_usage)
         {
             self.cloud_buffer = buffer;
             self.cloud_capacity = 4;
@@ -6947,9 +6948,8 @@ impl Renderer {
     /// the buffer it had: the next frame grows it as before.
     fn reset_world_buffers(&mut self) {
         let instance_capacity = 4096;
-        let vertex_usage = wgpu::BufferUsages::VERTEX
-            | wgpu::BufferUsages::COPY_DST
-            | wgpu::BufferUsages::STORAGE;
+        let vertex_usage =
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE;
         if self.instance_capacity > instance_capacity
             && let Some(buffer) = frame_targets::buffer(
                 &self.device,
