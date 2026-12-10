@@ -18,10 +18,25 @@ pub mod item_damage;
 pub mod packet_source;
 pub mod parallel;
 pub mod powder_snow;
+pub mod stack_memo;
 #[cfg(test)]
 mod test_log;
 #[cfg(test)]
 mod test_resources;
+#[cfg(test)]
+mod test_cwd_isolation {
+    #[test]
+    fn test_binary_starts_in_isolated_game_dir() {
+        horizon_threads::test_game_dir::ensure_linked();
+        let isolated = horizon_threads::test_game_dir::isolated_dir()
+            .expect("test binary should start in a per-binary scratch game directory");
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_ne!(
+            std::fs::canonicalize(isolated).unwrap_or_else(|_| isolated.to_path_buf()),
+            std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_path_buf()),
+        );
+    }
+}
 pub use horizon_client_render::{
     assets, atlas_sources, audio, auth, autotune, ban_notice, bidi, biome, block_edit,
     block_entities, block_entity_anim, block_entity_render, block_sprites, block_states,
@@ -39,8 +54,9 @@ pub use horizon_client_render::{
     pvp_hud, random_source, report, resource_source, screen_draw, screen_effects, sculk,
     section_mask, server_terrain, settings, shader_options, shader_pack_list, signs, skins, social,
     sound_engine, sound_events, sound_preview, spans, split_layout, split_map, split_profiles,
-    sprites, streaming, structure_block, tab_list, terrain_model, test_block, test_instance_block,
-    testgen, title_edition, trims, ui, vault, weather, widgets, world, worldborder, zip,
+    sprites, spyglass_polar_look, streaming, structure_block, tab_list, terrain_model, test_block,
+    test_instance_block, testgen, title_edition, trims, ui, vault, weather, widgets, world,
+    worldborder, zip,
 };
 pub mod attack_strength;
 pub mod attribute_updates;

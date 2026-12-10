@@ -8,7 +8,7 @@ pub mod mixin;
 mod wasm;
 pub use jar::{
     JarConflict, JarInputsError, JarRef, JarRequirement, MissingJar, collect_jar_requirements,
-    missing_jars,
+    jar_requirements_for, missing_jars,
 };
 pub use wasm::{MAX_WASM, Wasm, WasmError, sha512_of};
 
@@ -40,6 +40,12 @@ pub const MAX_WASM_MEMORY_MIB: u32 = 4096;
 /// The largest manifest this build reads.
 /// Maximum manifest bytes accepted by package readers and developer tools.
 pub const MAX_MANIFEST: u64 = 32 << 20;
+
+/// The most source files (`Cargo.toml`, `Cargo.lock`, `build.rs`, `src/**`, the root notices) a
+/// package selects: as many as its content files, so a port laid out one file per class fits.
+pub const MAX_SOURCE_FILES: usize = crate::content::MAX_FILES;
+/// The most bytes those source files take, unpacked.
+pub const MAX_SOURCE_BYTES: u64 = 64 << 20;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -111,6 +117,23 @@ pub struct Manifest {
     /// Free-form values other mods read through `PackageInfo::property`.
     #[serde(default)]
     pub properties: std::collections::BTreeMap<String, Property>,
+    /// The Java mod a port was made from, so its licence travels with the port
+    /// (docs/modpacks.md, Licences). Recorded only: nothing checks it yet.
+    #[serde(default)]
+    pub ported_from: Option<PortedFrom>,
+}
+
+/// `ported_from = { id, version, license, url }`: the original mod as its own metadata names it.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PortedFrom {
+    /// The original's mod id (`fabric.mod.json` `id`, `mods.toml` `modId`).
+    pub id: String,
+    pub version: String,
+    /// An SPDX id or the original's own licence string.
+    pub license: String,
+    /// The original's page, such as its Modrinth or CurseForge project.
+    pub url: String,
 }
 
 /// Why a manifest that declares `[[inject]]` is refused.
@@ -253,6 +276,10 @@ pub struct Native {
     /// Whether the mod may regenerate the vanilla levels with `RuntimeLevels::reset_vanilla`; default off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub level_reset: bool,
+    /// Whether the mod may start HTTP GETs with `http_get`; default off. It is only half of the permission: the
+    /// server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also name each host, and by default none does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub http: bool,
 }
 
 /// One declared game internal, as listed in the pinned game's `internals.json`.
@@ -362,6 +389,11 @@ impl Internal {
 
 impl Manifest {
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_with(text, Rules::Current)
+    }
+
+    /// [`Self::parse`] under `under`.
+    pub fn parse_with(text: &str, under: Rules) -> Result<Self, String> {
         let both = || {
             format!(
                 "{MANIFEST}: a mod is [native] or [wasm], not both; only [native] tables \
@@ -481,6 +513,7 @@ impl Manifest {
                 .map(|n| n.mixin.as_slice())
                 .unwrap_or_default(),
             &m.id,
+            under,
         )
         .map_err(|e| format!("{MANIFEST}: {e}"))?;
         loops::Loop::check_all(
@@ -627,6 +660,23 @@ impl Manifest {
                 ));
             }
         }
+        if let Some(from) = &m.ported_from {
+            if [&from.id, &from.version, &from.license]
+                .iter()
+                .any(|text| text.trim().is_empty() || text.len() > 256)
+            {
+                return Err(format!(
+                    "{MANIFEST}: ported_from needs id, version and license, each at most 256 bytes"
+                ));
+            }
+            if from.url.len() > 2048
+                || !(from.url.starts_with("https://") || from.url.starts_with("http://"))
+            {
+                return Err(format!(
+                    "{MANIFEST}: ported_from url is an http(s) link of at most 2048 characters"
+                ));
+            }
+        }
         for (i, ns) in m.namespaces.iter().enumerate() {
             // Vanilla's namespace characters, at most as long as an id.
             let chars_ok = (1..=64).contains(&ns.len())
@@ -762,6 +812,19 @@ pub(crate) fn part_problem(part: &str) -> Option<&'static str> {
     }
 }
 
+/// Which of this program's rules a manifest is read under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rules {
+    /// A mod written, installed or staged for a new build: every rule.
+    Current,
+    /// A mod already compiled into a native build, read to identify it or to prepare that
+    /// build's launch. A build-input rule added after the build was made (an OVERWRITE mixin's
+    /// fingerprint pin, #20554) is not applied: the build passed its own launcher's rules, and
+    /// its program reads these packages again with its own as it starts
+    /// ([`crate::runtime::Runtime::load`]).
+    Built,
+}
+
 /// A mod as found on disk.
 pub struct Package {
     pub manifest: Manifest,
@@ -823,6 +886,11 @@ impl Package {
 
     /// Read a flat `.hmod` or project folder, without executing native code.
     pub fn read(path: &Path) -> Result<Self, String> {
+        Self::read_with(path, Rules::Current)
+    }
+
+    /// [`Self::read`] under `rules`.
+    pub fn read_with(path: &Path, rules: Rules) -> Result<Self, String> {
         let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         let mut icon = None;
         let mut has_cargo = false;
@@ -888,10 +956,12 @@ impl Package {
             return Err("archive I/O is unavailable on wasm32".into());
             #[cfg(not(target_arch = "wasm32"))]
             {
-                return Self::read_stream(std::fs::File::open(path).map_err(|e| e.to_string())?);
+                let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+                return Self::read_zip_with(&mut zip, rules);
             }
         };
-        let mut package = Self::from_parts(&toml, icon, has_cargo, has_source, has_wasm)?;
+        let mut package = Self::from_parts(&toml, rules, icon, has_cargo, has_source, has_wasm)?;
         match std::fs::File::open(path.join(crate::layouts::FILE)) {
             Ok(file) => {
                 check_folder_file(path, crate::layouts::FILE)?;
@@ -926,6 +996,15 @@ impl Package {
     /// Read and validate an archive, including all selected source and resource entries.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read_zip<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> Result<Self, String> {
+        Self::read_zip_with(zip, Rules::Current)
+    }
+
+    /// [`Self::read_zip`] under `rules`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_zip_with<R: Read + std::io::Seek>(
+        zip: &mut zip::ZipArchive<R>,
+        rules: Rules,
+    ) -> Result<Self, String> {
         let mut icon = None;
         let mut has_cargo = false;
         let mut has_source = false;
@@ -1006,7 +1085,7 @@ impl Package {
         if toml.len() as u64 > MAX_MANIFEST {
             return Err(format!("{MANIFEST}: over {} MiB", MAX_MANIFEST >> 20));
         }
-        let mut package = Self::from_parts(&toml, icon, has_cargo, has_source, has_wasm)?;
+        let mut package = Self::from_parts(&toml, rules, icon, has_cargo, has_source, has_wasm)?;
         if uses && package.manifest.native.is_none() && package.manifest.wasm.is_none() {
             return Err(format!("a content mod has no code, so no {USES_FILE}"));
         }
@@ -1065,7 +1144,7 @@ impl Package {
                     }
                 }
             }
-            if source_count > 511 || source_bytes > 64 << 20 {
+            if source_count > MAX_SOURCE_FILES || source_bytes > MAX_SOURCE_BYTES {
                 return Err("native package exceeds its entry or size limit".into());
             }
             if resource_count > crate::content::MAX_FILES
@@ -1079,12 +1158,13 @@ impl Package {
 
     fn from_parts(
         text: &str,
+        rules: Rules,
         icon: Option<crate::icon::Icon>,
         has_cargo: bool,
         has_source: bool,
         has_wasm: bool,
     ) -> Result<Self, String> {
-        let manifest = Manifest::parse(text)?;
+        let manifest = Manifest::parse_with(text, rules)?;
         let package = Package {
             manifest,
             icon,
@@ -1176,7 +1256,7 @@ impl Package {
                             .checked_add(size)
                             .ok_or("native package too large")?;
                         *source_count += 1;
-                        if *source_bytes > 64 << 20 || *source_count > 511 {
+                        if *source_bytes > MAX_SOURCE_BYTES || *source_count > MAX_SOURCE_FILES {
                             return Err("native package exceeds its entry or size limit".into());
                         }
                         files.insert(name, std::fs::read(path).map_err(|e| e.to_string())?);
@@ -1878,6 +1958,29 @@ capabilities = ["registries"]
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A port written one file per class keeps more than 511 source files, far under the byte cap.
+    #[test]
+    fn a_native_project_of_many_source_files_packs_and_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/classes")).unwrap();
+        let manifest = format!(
+            "{EXAMPLE}[native]\ngame = '26.3'\nhorizon = '{}'\nmixins = '{}'\n",
+            "a".repeat(40),
+            "b".repeat(40)
+        );
+        std::fs::write(root.join(MANIFEST), manifest).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = 'ruby'\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "mod classes;\n").unwrap();
+        for i in 0..700 {
+            std::fs::write(root.join(format!("src/classes/c{i}.rs")), "pub struct C;\n").unwrap();
+        }
+        let bytes = Package::pack_directory(root).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(Package::read_zip(&mut zip).unwrap().manifest.id, "ruby");
+        assert!(zip.by_name("src/classes/c699.rs").is_ok());
+    }
+
     #[test]
     fn package_kind_requires_matching_source_and_native_declaration() {
         let root =
@@ -1957,6 +2060,37 @@ issues = \"http://example.org/issues\"
             .unwrap_err();
             assert!(e.contains(field), "{e}");
         }
+    }
+
+    #[test]
+    fn a_port_records_the_mod_it_came_from() {
+        assert_eq!(Manifest::parse(EXAMPLE).unwrap().ported_from, None);
+        let port = |row: &str| Manifest::parse(&format!("{EXAMPLE}ported_from = {{ {row} }}\n"));
+        let m = port(
+            "id = \"totemcounter\", version = \"1.14.0+mc26.3-fabric\", license = \"MIT\", \
+             url = \"https://modrinth.com/mod/totemcounter\"",
+        )
+        .unwrap();
+        assert_eq!(
+            m.ported_from,
+            Some(PortedFrom {
+                id: "totemcounter".into(),
+                version: "1.14.0+mc26.3-fabric".into(),
+                license: "MIT".into(),
+                url: "https://modrinth.com/mod/totemcounter".into(),
+            })
+        );
+        let e = port("id = \"a\", version = \"1\", license = \" \", url = \"https://a.b\"")
+            .unwrap_err();
+        assert!(e.contains("ported_from needs"), "{e}");
+        let e = port("id = \"a\", version = \"1\", license = \"MIT\", url = \"file:///x\"")
+            .unwrap_err();
+        assert!(e.contains("ported_from url"), "{e}");
+        assert!(port("id = \"a\", version = \"1\", license = \"MIT\"").is_err());
+        assert!(
+            port("id = \"a\", version = \"1\", license = \"MIT\", url = \"https://a.b\", x = 1")
+                .is_err()
+        );
     }
 
     #[test]

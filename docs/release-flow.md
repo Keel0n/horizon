@@ -73,7 +73,8 @@ alone, with a warning. The check is still reported on the head.
 
 Failed harnesses' logs are uploaded as the `parity-logs` artifact.
 
-**Hosted parity.** A maintainer can also run harnesses on Blacksmith's runners, away from the Mac mini:
+**Hosted parity.** A push to main runs the full hosted selection on Blacksmith's runners, away from the Mac mini,
+at most every 3 hours, and a maintainer can run harnesses there too:
 `gh workflow run parity-hosted.yml --ref <branch> -f harnesses="..."`, or `-f base=<commit>` for what the branch's
 changes reach. The data comes encrypted from the maintainers' private `horizon-rust/vanilla-data`. The only thing
 that leaves the runner is the harness logs: the first-attempt and failure logs, holding compared values, log tails and
@@ -120,7 +121,8 @@ and ships releases). Branches don't have to be up to date with main: main's own 
 semantic conflict.
 
 **Who merges.** The Horizon Team (GitHub team `horizon-team`: kacpherek, levzzz5154, rdbtCVS, Online5277, dezer-x,
-NikitaMGrimm) and Ludovic. The orchestrator's agents prove only the risky pull requests (below), so a contributor's
+NikitaMGrimm) and Ludovic. A [merge reviewer](#merge-reviewers) merges by comment, inside the folders and until
+the day the council gave them. The orchestrator's agents prove only the risky pull requests (below), so a contributor's
 ordinary pull request doesn't wait for them.
 
 **An ordinary pull request merges on CI.** A Team member:
@@ -499,8 +501,8 @@ so a signed list can't be reused under another tag.
   nothing else. It is the only job that holds the private key, the `RELEASE_SIGNING_KEY` secret of the
   repository's `release` environment, which only real releases from main enter (`environment:` is empty in dry
   runs, which sign with a throwaway key). No code from the repository runs beside the key, so no pull request
-  can read it by changing what a build compiles; the key is in no file, no log and no password vault, and nobody
-  needs to read it.
+  can read it by changing what a build compiles; GitHub's key is in no file, no log and no password vault, and
+  nobody needs to read it (GitLab's has one backup copy with the owner: "Two keys since December 2026" below).
 - The publish job then checks the signature the way launchers do (`horizon-release-sign verify --publishing`,
   crates/horizon-release-sign), against the public keys built in from
   `crates/horizon-release-sign/release-keys.txt`. While that file lists no key, releases go out with SHA256SUMS
@@ -521,15 +523,33 @@ release and never changes again (`--check` says whether it is complete).
 with every key the environment holds, `RELEASE_SIGNING_KEY` and `RELEASE_SIGNING_KEY_NEXT`, and the two names take
 turns:
 
-1. `tools/ci/new_release_key.sh <the empty name>` makes the next key; add its public key to release-keys.txt
-   beside the old one. From then on every release is signed with both keys (one line each).
+1. `tools/ci/new_release_key.sh <the empty name>` makes the next key; add its public key to release-keys.txt,
+   to the roles' `releases` keys (a roles file the root signs: upload the lists re-signed for its epoch first and
+   the new `roles-<n>.json` last, then build it in as one more line of `BUILT_IN_CHAIN` in
+   `crates/horizon-release-sign/src/dist_store.rs`), to `packaging/server/releases-list-keys.txt` and to the installers' copies
+   (`packaging/server/install.sh`, `install.ps1`) beside the old one, then upload both scripts from main to
+   `dl.playhorizon.dev/install/`. From then on
+   every release is signed with both keys (one line each).
 2. Wait until launchers and servers built with both keys are in use (a few weeks: launchers update themselves).
-3. Delete the old key's secret (`gh secret delete <its name> --env release`) and its line in release-keys.txt.
+3. Delete the old key's secret (`gh secret delete <its name> --env release`) and its line in release-keys.txt,
+   releases-list-keys.txt and the installers, and upload the installers to `dl.playhorizon.dev/install/` again.
    The next rotation makes its new key under the name just freed.
 
-If the old key may have leaked, skip the wait: remove its public key from release-keys.txt at once and delete
-its secret. Launchers built before the new key cannot check releases signed only with it: they refuse to install
-them with a clear message, and players download the launcher again from the website once.
+If the old key may have leaked, skip the wait: stop publishing, remove its public key from release-keys.txt (and
+releases-list-keys.txt and the installers' copies) at once, upload the installers from main to
+`dl.playhorizon.dev/install/` (new installs fetch that copy first) and delete its secret. Removing a key from the source doesn't untrust it in
+binaries already installed, so ship new launchers, servers and installers through a channel players can check.
+Launchers built before the new key cannot check releases signed only with it: they refuse to install them with a
+clear message, and players download the launcher again from the website once.
+
+**Two keys since December 2026.** While GitHub hid the organisation, its `release` environment's key (the first
+in release-keys.txt) couldn't sign anything, so a second key was made for GitLab's `release` environment and
+added beside it. It stays with the owner alone until GitLab CI has the same protected signing job as GitHub's,
+then becomes the `RELEASE_SIGNING_KEY` variable of GitLab's `release` environment (the owner keeps one backup
+copy). Until GitHub's key can sign again, releases carry the GitLab key's signature alone: launchers and servers
+built before the second key refuse them. Moving those over takes one release signed with GitHub's key whose
+binaries list both keys, or a launcher installed again by hand. A release can carry both signatures without either
+key leaving its environment: each environment signs the same SHA256SUMS bytes, and the lines are joined.
 
 ### Starting one by hand
 
@@ -718,6 +738,11 @@ release.
   5 minutes, or the oldest 1 hour: a fix to installs or updates starts its release at most ~70 minutes after it
   merges, as the decision runs every 10 minutes, then builds and publishes), `release-now`, `skip-release` and
   `RELEASES_PAUSED`.
+- A fix merged through a security advisory's private fork has no pull request, so the decision doesn't count it.
+  Release it by hand: `gh workflow run launcher --ref main -f dry_run=false -f force=true`, but only after the
+  `checks` run on the fix's commit on `main` has passed. The dispatch releases the newest commit on `main` whose
+  `checks` passed, so one sent earlier ships a commit without the fix. Confirm the release's commit contains the
+  fix, then publish the advisory.
 - The tag is `launcher@X.Y.Z` on the release line (`launcher@0.2.0` first; the game and the launcher count their
   patches separately). Without `.github/release-line.txt`, `launcher-vX.Y.Z`: the patch after the last launcher tag,
   or the next minor (`X.Y+1.0`) when one of those pull requests is labelled `feature`. `launcher-v0.2.0` was taken
@@ -737,8 +762,8 @@ release.
   arguments it opens the per-user setup (`launcher/src/installer.rs`) instead of Home, and
   `horizon-launcher.exe uninstall` removes it again. Both files are in the release's signed `SHA256SUMS`.
 
-Making a launcher release GitHub's latest instead would break servers: every `horizon-server` already installed,
-`install.sh` and `install.ps1` ask for `releases/latest` and expect the game's archives there, and a server that
+Making a launcher release GitHub's latest instead would break servers: builds of `horizon-server` from before signed
+lists ask for `releases/latest` and expect the game's archives there. A server that
 can't update can't fetch the fix either. So the game release stays the latest, and it sends people to the launcher
 (#1647): its notes open with a "Want to play? Download the Horizon launcher" block (`PLAYERS` in
 `tools/release_train.py`: raw HTML, which GitHub shows and launchers' notes skip; the site's Releases page leaves
@@ -795,7 +820,7 @@ Online5277 since 2026-10-27, levzzz5154 since 2026-10-28) and for Ludovic, with 
   linking the comment that asked; a refusal answers too. Claims are their own workflow
   (`.github/workflows/claim-command.yml`, `tools/ci/claim_command.py`), open to everyone for their own claim.
 - **Refused.** Any label with `release` in its name (`release-now`, `release-blocker`, `skip-release`) and
-  `full-parity`; anything on Ludovic's own issues and pull requests; a merged pull request; a locked thread; more
+  `full-parity`, `run-parity`, and removing `needs-proof` (adding it is fine); anything on Ludovic's own issues and pull requests; a merged pull request; a locked thread; more
   than 60 actions per reviewer in 24 hours (counted from the workflow's own comments).
 - **Safety.** Same as `/nightly`: main's copy of the workflow runs, no pull request's code is checked out or run,
   the comment reaches the script as env vars, and the token has `issues` and `pull-requests` write only.
@@ -811,6 +836,75 @@ Online5277 since 2026-10-27, levzzz5154 since 2026-10-28) and for Ludovic, with 
   `tools/ci/nightly_set.py`); each holds these owner powers. A line in any other form, a bare login included, grants nothing.
   `python3 tools/ci/resolve_reviewer_ids.py` fills in IDs for new lines; `--check` reports a listed ID whose login
   changed (a rename to look at) or whose account is gone.
+
+### Merge reviewers
+
+A merge reviewer sends other people's pull requests to the merge queue with a comment, inside the folders a line of
+`.github/merge-reviewers.txt` names and until the day it names, with no repository role: no push, no labels, no
+workflow approval. It is how someone reviews and merges for a month before the Team decides about them.
+
+After approving the current head commit, put `/merge` on the first line of a comment on the pull request.
+
+```text
+/merge
+```
+
+- **The line.** `<numeric GitHub ID> <login> until <YYYY-MM-DD> </folder/> ...`, folders written from the root:
+  `/crates/horizon-world/` is that folder and all below it, `/tools/test_*_parity.py` those files (`*` stays inside
+  one name; no `**`). It works through that day (UTC) and then stops by itself. The day can be at most 31 days away: a later
+  one grants nothing until it is that close (and fails `tests/test_merge_command.py` in the pull request that writes
+  it), so staying a merge reviewer takes a new date every month. Changing the date extends it. Removing the line or
+  adding a `paused` line stops new requests once the change reaches main. The council reviews every change to the
+  file under `.github/`.
+- **Client scope.** CODEOWNERS currently covers zero files inside `crates/horizon-client/`. A crate-wide grant
+  includes the mod API, native hooks, networking, LAN, anticheat, agent control and HDR. For gameplay reviews,
+  start with `/crates/horizon-world/` and the needed client folders, such as `/crates/horizon-client/src/game/blocks/`,
+  `/crates/horizon-client/src/game/mobs/` and `/crates/horizon-client/src/game/items/`.
+- **What it takes.** The pull request is open, to main, not a draft, not the reviewer's own and holds no commit of
+  theirs, co-written ones included. Every path in the contributed diff and in the diff that GitHub's test merge
+  applies to current main must be in the reviewer's folders and clear of CODEOWNERS. Both names of a rename count.
+  This also covers edits that apply to a new path because main moved a file after the pull request branched.
+  `/merge` refuses if GitHub's test merge is missing or its parents differ from current main and the head being
+  reviewed. The reviewer's own approving review is on the head commit. Nobody's
+  change request is open, `verify` and every other check of the head passed, and it carries neither `needs-proof`
+  nor `release-now` (those stay the Team's, as in a Team member's probation). At most 60 merges per reviewer in 24
+  hours, a soft cap counted from the workflow's own answers.
+- **What happens.** The workflow answers with one comment, `🤖 Merge: added to the merge queue at <commit>, on behalf
+  of @login`, or with the reason it refused. After reading the quota, the workflow checks that main still matches
+  the checked-out policy and that the head and test merge are still the ones whose paths it checked. After looking
+  up GitHub Actions' `verify` on that exact head, it reads main's tip again and checks the live grants against the
+  current UTC date. GitHub pins the approved head when enqueueing. The queue can apply the change on top of
+  newer commits and earlier queue entries. The merge group's `verify` uses GitHub's queue entries to identify
+  each `/merge` squash commit, then checks the paths that commit actually applies to its parent. The workflow's
+  reply identifies the reviewer, PR head and queue entry. The queue check retries while the reply becomes visible.
+  If posting the reply fails after retries, the command reports the failure. GitHub's dequeue API targets the
+  pull request, so automatic cleanup could remove a maintainer's replacement entry. The required `verify`
+  check fails a group containing a delegated entry without its matching receipt. The grant must still be live
+  and cover the paths under the policy at the group's base and the commit's parent. A `needs-proof` or
+  `release-now` label on a delegated entry at verification time fails the group's `verify`. This includes labels
+  added after enqueue. A maintainer's
+  own queue entries keep their usual checks. The rules of
+  [Merging](#merging) still bind the reviewer: read the whole diff, wait for `parity` on gameplay code, and a "don't
+  merge" from anyone holds it. A fork's workflow runs and `run-parity` still take a Team member.
+- **Where.** `.github/workflows/merge-command.yml`, `tools/ci/merge_command.py`. Main's copy of the workflow runs,
+  on GitHub's own runner; no pull request's code is checked out or run, and the comment reaches the script as env
+  vars.
+- **Security boundary.** GitHub loads the `merge_group` workflow from the merge-group ref in this repository.
+  The verifier script comes from the group's base commit. For the rename race to bypass the workflow step itself,
+  a council-approved commit on `main` would have to rename a file covered by the grant directly onto
+  `.github/workflows/ci.yml` between enqueue and group build. Horizon accepts this GitHub Actions boundary.
+  An organization-level required workflow could move that check outside the group ref.
+- **Two tokens.** The workflow's own token reads and answers. A GitHub App's token enqueues the pull request. A pull
+  request queued by the workflow's own token gets no `merge_group` run, so `verify` would never start. The App
+  token is made only when the comment's author has a live line. Until the app exists, `/merge` answers that it
+  isn't switched on. An organisation owner sets it up once: a
+  GitHub App with **Contents** and **Pull requests** read and write and no webhook, installed on this repository
+  only; then an environment `merge-command`, deployable from `main` only, holding the app's client ID as the
+  variable `MERGE_APP_CLIENT_ID` and its private key as the secret `MERGE_APP_PRIVATE_KEY`. Once the workflow
+  reaches `main`, set the repository variable `MERGE_APP_BOT_ID` to the app bot's numeric account ID from
+  `gh api 'users/<app-slug>%5Bbot%5D' --jq .id`. `/merge` verifies the token's bot account before using it, and
+  `verify` uses that ID to identify the app's queue entries. With the ID unset, delegation checks are off and
+  other bots keep their usual checks. Let the app's entries leave the queue before removing or replacing the ID.
 
 ### Stale pull requests
 

@@ -101,7 +101,7 @@
 //! behaviours.use_without_item(&mut level, &mut ticks, state, block_hit, player_context);
 //! behaviours.player_destroy_block(&mut level, &mut ticks, pos, creative, correct_tool, None);
 //! // Falling-block entity landed:
-//! behaviours.falling_block_landed(&mut level, &mut ticks, landing_pos, carried_state, false);
+//! behaviours.falling_block_landed(&mut level, &mut ticks, landing_pos, carried_state, false, false);
 //! ```
 use crate::{
     dimension_type::DimensionFacts,
@@ -408,10 +408,10 @@ pub enum LevelEvent {
         state: BlockStateId,
         feature: Arc<str>,
     },
-    /// `TntBlock.prime`: spawn primed TNT pushed along `rot` (radians, drawn
-    /// from the level random by `new PrimedTnt`). The primed sound and game
-    /// event follow as their own events; the caller removes the block.
-    PrimeTnt { pos: BlockPos, rot: f64 },
+    /// `TntBlock.prime`: spawn primed TNT at `pos`. The push angle is drawn
+    /// by `new PrimedTnt` only on the successful path, so it belongs to the
+    /// client handler after the rule check, not here.
+    PrimeTnt { pos: BlockPos },
     /// Block-entity or entity side effects the caller implements: `"dispense"`
     /// (dispenser/dropper/crafter scheduled tick), `"brushable"` (a suspicious
     /// block's scheduled tick: `checkReset`), `"hatch"` (frogspawn
@@ -447,6 +447,24 @@ pub enum LevelEvent {
         pos: BlockPos,
         event: &'static str,
         state: Option<BlockStateId>,
+        /// Vanilla posts it with no source entity even while a player acts: a
+        /// neighbour or shape update (`NoteBlock.neighborChanged`'s
+        /// `playNote(null, …)`, `DoorBlock.neighborChanged`'s
+        /// `gameEvent(null, …)`), `onPlace`, `Level.destroyBlock` without an
+        /// entity, `TntBlock.prime` without one. The caller then names no
+        /// actor, so a shrieker or warden blames nobody. False: the method
+        /// that acts for the entity posts it (`LeverBlock.pull`'s
+        /// `gameEvent(player, …)`), and the caller names its actor.
+        sourceless: bool,
+    },
+    /// `Level.sendParticles` of one `TrailParticleOption` from the block's
+    /// centre (`Vec3.atCenterOf(pos)`) towards `target`, drawn for `duration`
+    /// ticks in `color` (RGB).
+    TrailParticle {
+        pos: BlockPos,
+        target: [f64; 3],
+        color: u32,
+        duration: i32,
     },
 }
 
@@ -559,6 +577,9 @@ pub trait LevelAccess: BlockEntityNeighbors {
         true
     }
     fn observe_sponge_absorb(&self, _pos: BlockPos) {}
+    /// A feature grew from `source` (a sapling or a fungus) and changed `placed`, in order. The
+    /// blocks are already in the world; nothing is answered. Asked only when the feature placed.
+    fn structure_grow(&self, _source: BlockPos, _placed: &[[i32; 3]]) {}
     fn allow_block_fade(&self, _pos: BlockPos, _from: BlockStateId, _to: BlockStateId) -> bool {
         true
     }
@@ -1336,6 +1357,10 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// still shut. None when no shulker box block entity lives there, or the
     /// level keeps none: vanilla then reads the box as closed, a full cube.
     fn shulker_is_closed(&self, _pos: BlockPos) -> Option<bool> {
+        None
+    }
+    /// The current lid progress used by the box's collision shape.
+    fn shulker_lid_progress(&self, _pos: BlockPos) -> Option<f32> {
         None
     }
     /// Load saved block-entity data into the block entity of the block just

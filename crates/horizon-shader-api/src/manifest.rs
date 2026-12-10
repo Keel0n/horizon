@@ -65,6 +65,27 @@ pub enum Fog {
     Pack,
 }
 
+/// `[frame] jitter`: whether Horizon moves the world's projection by TAA's sub-pixel offset
+/// every frame under the pack's own `[[post]]` chain, and says it in `frame.jitter`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Jitter {
+    /// `false` or absent: no offset while the pack's post chain draws the frame.
+    #[default]
+    Off,
+    /// `true`: the offset every frame.
+    On,
+    /// The id of an option: the offset while it is not 0 (a bool on, a number other than 0),
+    /// as the pack's temporal pass runs.
+    While(String),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawJitter {
+    On(bool),
+    While(String),
+}
+
 impl Primaries {
     /// `Frame.luminance`: the weights that give a colour's luminance in these primaries.
     pub const fn luminance(self) -> [f32; 3] {
@@ -74,10 +95,14 @@ impl Primaries {
         }
     }
 }
-/// Full-screen passes a pack may chain.
-pub const MAX_POST_PASSES: usize = 12;
-/// Options a pack may declare.
-pub const MAX_OPTIONS: usize = 64;
+/// Full-screen passes a pack may chain: room for a traced GI chain (bloom, AO, ReSTIR pick,
+/// neighbours, shade and filter, a temporal denoise, light probes, bounce, each with its kept
+/// copy), which takes about 32. Nothing bounds what they cost: `budget.gpu_ms` is metadata a
+/// pack declares, only its range is checked; the post target memory bounds their outputs.
+pub const MAX_POST_PASSES: usize = 40;
+/// Options a pack may declare: a ray-traced pack with pages for water, clouds, sky, lights and
+/// materials declares about 80.
+pub const MAX_OPTIONS: usize = 128;
 /// Settings pages a pack may declare, and the items one page may hold.
 pub const MAX_PAGES: usize = 32;
 pub const MAX_PAGE_ITEMS: usize = 64;
@@ -90,6 +115,11 @@ pub const MAX_TEXTURES: usize = 8;
 pub const MAX_TEXTURE_SIZE: u32 = 2048;
 /// `[[lights]]` entries a manifest may declare.
 pub const MAX_LIGHTS: usize = 256;
+/// `[[entity_materials]]` entries a manifest may declare.
+pub const MAX_ENTITY_MATERIALS: usize = 64;
+/// The highest `[[entity_materials]]` id: the 16 bits the entity entries keep it in (from bit 16
+/// of their flags, above the tier's 8).
+pub const MAX_ENTITY_MATERIAL_ID: u32 = 65535;
 /// `[[particle_lights]]` entries a manifest may declare.
 pub const MAX_PARTICLE_LIGHTS: usize = 32;
 /// Sprite tags a pack may declare: the bits of `MaterialInput.tags`.
@@ -128,8 +158,13 @@ pub struct Manifest {
     pub material_coverage: Coverage,
     /// `[entity] coverage`.
     pub entity_coverage: Coverage,
+    /// 0.2, `[entity] surface`: the entity stage gets `set_surface` and writes the post stage's
+    /// `scene_surface` where an entity shows, as the material stage does for solid terrain.
+    pub entity_surface: bool,
     /// `[frame] fog`.
     pub fog: Fog,
+    /// `[frame] jitter`.
+    pub jitter: Jitter,
     pub options: Vec<PackOption>,
     /// How the settings page lays the options out; the first page is the one it opens on.
     /// Empty: one page with every option.
@@ -146,6 +181,9 @@ pub struct Manifest {
     /// Particles that join the frame's coloured lights (`MaterialInput.colored_light`): the first
     /// entry naming a particle wins.
     pub particle_lights: Vec<ParticleLight>,
+    /// `EntityInput.entity_material` by the entity's type, block entity's block, or item id: the
+    /// first entry with a matching pattern wins (`entity_material`).
+    pub entity_materials: Vec<EntityMaterial>,
     pub budget: Budget,
     /// When the material stage's water mirror (`reflection`) is drawn.
     pub reflection: Option<Reflection>,
@@ -159,6 +197,8 @@ pub struct Manifest {
     /// 0.2: the motion guide the post stage's `motion_at` reads, if the pack asks for it;
     /// needs `[[post]]`.
     pub motion: Option<Motion>,
+    /// Whether post passes may read the color and depth before translucent terrain.
+    pub post_opaque: bool,
     /// 0.2: kept resources and compute passes.
     pub kept: crate::kept::Kept,
 }
@@ -324,6 +364,42 @@ pub struct ParticleLight {
     pub reach: f32,
 }
 
+/// `[[entity_materials]]`: `EntityInput.entity_material` is `id` on the entities of the types
+/// `entities` names, the block entities of the blocks `block_entities` names and the items
+/// `items` names.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EntityMaterial {
+    /// 1 to `MAX_ENTITY_MATERIAL_ID`: 0 is the id of what no entry names.
+    pub id: u32,
+    /// Entity types such as `minecraft:spider` (the namespace defaults to `minecraft`), each with
+    /// any number of `*` matching any run of characters.
+    #[serde(default)]
+    pub entities: Vec<String>,
+    /// Blocks such as `minecraft:chest` or `*_sign`, as `entities`.
+    #[serde(default)]
+    pub block_entities: Vec<String>,
+    /// Items such as `minecraft:diamond_sword` or `*_ingot`, as `entities`.
+    #[serde(default)]
+    pub items: Vec<String>,
+}
+
+/// The `id` of the first of `materials` naming `name` (`namespace:path`) as what `kind` draws,
+/// numbered as `EntityInput.kind`: an entity type (0), a block entity's block (1) or an item (2);
+/// 0 when none does, and for every other kind.
+pub fn entity_material(materials: &[EntityMaterial], name: &str, kind: u32) -> u32 {
+    let names = |m: &EntityMaterial| {
+        let patterns = match kind {
+            0 => &m.entities,
+            1 => &m.block_entities,
+            2 => &m.items,
+            _ => return false,
+        };
+        patterns.iter().any(|pattern| sprite_matches(pattern, name))
+    };
+    materials.iter().find(|m| names(m)).map_or(0, |m| m.id)
+}
+
 /// `[[lights]]`: the colour of the block light from some blocks, as the material stage reads
 /// it through `block_light_color`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -433,6 +509,10 @@ pub struct Stage {
     /// `Manifest::material_coverage` and `Manifest::entity_coverage`.
     #[serde(default)]
     pub coverage: Option<String>,
+    /// 0.2, the entity stage only: whether it gets `set_surface` and writes the post stage's
+    /// `scene_surface` where an entity shows (false when absent), `Manifest::entity_surface`.
+    #[serde(default)]
+    pub surface: Option<bool>,
     /// The sky stage only: whether Minecraft's clouds still draw (true when absent); false for
     /// a pack whose sky draws its own.
     #[serde(default)]
@@ -593,12 +673,16 @@ struct Raw {
     #[serde(default)]
     particle_lights: Vec<ParticleLight>,
     #[serde(default)]
+    entity_materials: Vec<EntityMaterial>,
+    #[serde(default)]
     budget: RawBudget,
     reflection: Option<Reflection>,
     shadow: Option<Shadow>,
     displacement: Option<RawDisplacement>,
     ray_tracing: Option<RayTracing>,
     motion: Option<Motion>,
+    #[serde(default)]
+    post_opaque: bool,
     kept: Option<crate::kept::RawKept>,
     #[serde(default)]
     resource: Vec<crate::kept::RawResource>,
@@ -629,6 +713,7 @@ struct RawFrame {
     blend: Option<String>,
     primaries: Option<String>,
     fog: Option<String>,
+    jitter: Option<RawJitter>,
 }
 
 #[derive(Default, Deserialize)]
@@ -821,6 +906,11 @@ impl Manifest {
             Some("pack") => Fog::Pack,
             Some(f) => return Err(err(format!("frame.fog {f:?}: engine or pack"))),
         };
+        let jitter = match raw.frame.as_ref().and_then(|f| f.jitter.as_ref()) {
+            None | Some(RawJitter::On(false)) => Jitter::Off,
+            Some(RawJitter::On(true)) => Jitter::On,
+            Some(RawJitter::While(id)) => Jitter::While(id.clone()),
+        };
         let id_ok = (1..=64).contains(&raw.id.len())
             && raw
                 .id
@@ -880,6 +970,20 @@ impl Manifest {
                 "`coverage` is a key of [material] and [entity] only".into()
             ));
         }
+        if raw
+            .sky
+            .iter()
+            .chain(&raw.material)
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.post)
+            .chain(&raw.tonemap)
+            .chain(&raw.before_world)
+            .any(|s| s.surface.is_some())
+        {
+            return Err(err("`surface` is a key of [entity] only".into()));
+        }
+        let entity_surface = raw.entity.as_ref().and_then(|s| s.surface) == Some(true);
         if raw
             .sky
             .iter()
@@ -954,6 +1058,9 @@ impl Manifest {
             ));
         }
         let passes = raw.post.iter().filter(|p| !p.compute).count();
+        if raw.post_opaque && passes == 0 {
+            return Err(err("post_opaque needs a raster [[post]] pass".into()));
+        }
         if passes > MAX_POST_PASSES {
             return Err(err(format!(
                 "{passes} post passes; a pack may chain {MAX_POST_PASSES}"
@@ -1187,6 +1294,31 @@ impl Manifest {
         {
             return Err(err("a [[lights]] entry needs blocks".into()));
         }
+        if !raw.entity_materials.is_empty() && raw.entity.is_none() {
+            return Err(err(
+                "no stage reads the entity materials: give it an [entity]".into(),
+            ));
+        }
+        if raw.entity_materials.len() > MAX_ENTITY_MATERIALS {
+            return Err(err(format!(
+                "{} [[entity_materials]]; a pack may declare {MAX_ENTITY_MATERIALS}",
+                raw.entity_materials.len()
+            )));
+        }
+        for m in &raw.entity_materials {
+            if !(1..=MAX_ENTITY_MATERIAL_ID).contains(&m.id) {
+                return Err(err(format!(
+                    "[[entity_materials]] id {} is not in 1..={MAX_ENTITY_MATERIAL_ID}",
+                    m.id
+                )));
+            }
+            let mut patterns = m.entities.iter().chain(&m.block_entities).chain(&m.items);
+            if patterns.clone().next().is_none() || patterns.any(String::is_empty) {
+                return Err(err(
+                    "an [[entity_materials]] entry needs entities, block_entities or items".into(),
+                ));
+            }
+        }
         let gpu_ms = match raw.budget.gpu_ms {
             Some(ms) if !(ms > 0.0 && ms <= f64::from(MAX_GPU_MS)) => {
                 return Err(err(format!(
@@ -1195,6 +1327,11 @@ impl Manifest {
             }
             ms => ms.map(|ms| ms as f32),
         };
+        if let Jitter::While(id) = &jitter
+            && !options.iter().any(|o| o.id == *id)
+        {
+            return Err(err(format!("frame.jitter: `{id}` is no option")));
+        }
         if let Some(r) = &raw.reflection {
             if raw.material.is_none() {
                 return Err(err("[reflection] needs [material]".into()));
@@ -1322,7 +1459,9 @@ impl Manifest {
             primaries,
             material_coverage,
             entity_coverage,
+            entity_surface,
             fog,
+            jitter,
             options,
             pages,
             tags: raw.tags,
@@ -1330,12 +1469,14 @@ impl Manifest {
             textures,
             lights: raw.lights,
             particle_lights: raw.particle_lights,
+            entity_materials: raw.entity_materials,
             budget: Budget { gpu_ms },
             reflection: raw.reflection,
             shadow: raw.shadow,
             displacement,
             ray_tracing: raw.ray_tracing,
             motion: raw.motion,
+            post_opaque: raw.post_opaque,
             kept,
         })
     }

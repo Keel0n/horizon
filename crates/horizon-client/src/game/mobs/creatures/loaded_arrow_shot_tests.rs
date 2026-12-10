@@ -1,3 +1,4 @@
+use crate::game::commands::Target;
 use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
 use horizon_client::{
     chunk::Chunk,
@@ -5,7 +6,6 @@ use horizon_client::{
     motion::PlayerMotion,
     projectiles::{Projectile, ProjectileKind},
 };
-use crate::game::commands::Target;
 use horizon_core::nbt::Tag;
 use horizon_core::{geometry::Vec3, position::ChunkPos, random::RandomSource};
 use std::sync::Arc;
@@ -66,9 +66,7 @@ fn with_game(test: impl FnOnce(&mut Game<'_>)) {
     game.player = Some(PlayerMotion::new(game.motion, Vec3::new(2.5, 200.0, 2.5)).unwrap());
     game.creative = true;
     assert!(game.run_command("fill 0 199 0 31 199 31 stone"));
-    assert!(
-        game.run_command("summon pig 13.5 200 2.5 {UUID:[I;114,0,0,99],NoAI:1b,NoGravity:1b}")
-    );
+    assert!(game.run_command("summon pig 13.5 200 2.5 {UUID:[I;114,0,0,99],NoAI:1b,NoGravity:1b}"));
     game.world.random.set_seed(114);
     test(&mut game);
 }
@@ -144,9 +142,9 @@ fn a_rocket_posts_its_shot_once_and_a_silent_one_launches_quietly() {
         assert!(game.run_command(
             "summon firework_rocket 6.5 201.5 10.5 {LifeTime:100,Silent:1b,NoGravity:1b}"
         ));
-        assert!(game.run_command(
-            "summon firework_rocket 9.5 201.5 10.5 {LifeTime:100,HasBeenShot:1b}"
-        ));
+        assert!(
+            game.run_command("summon firework_rocket 9.5 201.5 10.5 {LifeTime:100,HasBeenShot:1b}")
+        );
         assert!(
             game.rockets
                 .iter()
@@ -177,9 +175,7 @@ fn a_rocket_posts_its_shot_once_and_a_silent_one_launches_quietly() {
 fn a_landing_orb_posts_hit_ground_after_a_fall() {
     use horizon_client::entities::OrbMove;
     with_game(|game| {
-        assert!(
-            game.run_command("summon experience_orb 6.5 200 10.5 {Value:1,fall_distance:2d}")
-        );
+        assert!(game.run_command("summon experience_orb 6.5 200 10.5 {Value:1,fall_distance:2d}"));
         let i = game.orbs.len() - 1;
         let from = Vec3::new(6.5, 200.5, 10.5);
         let down = Vec3::new(0.0, -0.5, 0.0);
@@ -192,6 +188,7 @@ fn a_landing_orb_posts_hit_ground_after_a_fall() {
                 from,
                 moved: down,
                 in_water: false,
+                reset_fall: false,
             },
         );
         assert_eq!(game.orbs[i].fall_distance, 2.5);
@@ -203,6 +200,7 @@ fn a_landing_orb_posts_hit_ground_after_a_fall() {
                 from,
                 moved: down,
                 in_water: false,
+                reset_fall: false,
             },
         );
         assert_eq!(game.orbs[i].fall_distance, 0.0);
@@ -213,6 +211,7 @@ fn a_landing_orb_posts_hit_ground_after_a_fall() {
                 from,
                 moved: down,
                 in_water: true,
+                reset_fall: false,
             },
         );
         let events: Vec<_> = crate::game::sculk::TEST_POSTED_EVENTS.with(|v| {
@@ -224,6 +223,30 @@ fn a_landing_orb_posts_hit_ground_after_a_fall() {
         stop_events();
         assert_eq!(events.len(), 1);
         assert_eq!(game.orbs[i].fall_distance, 0.0);
+    });
+}
+/// `BubbleColumnBlock.entityInside` -> `Entity.onInsideBubbleColumn` resets the fall after
+/// the move counted it: an orb dropping from dry air into a column below a glass pane
+/// (not its surface) forgets its fall that tick.
+#[test]
+#[ignore = "daily"]
+fn an_orb_dropping_into_a_bubble_column_forgets_its_fall() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 6 199 10 soul_sand"));
+        assert!(game.run_command("setblock 6 200 10 bubble_column[drag=false]"));
+        assert!(game.run_command("setblock 6 201 10 glass_pane"));
+        game.orbs.clear();
+        assert!(game.run_command(
+            "summon experience_orb 6.15 201.05 10.15 {Value:1,fall_distance:2d,Motion:[0d,-0.07d,0d]}"
+        ));
+        game.tick_world(true).unwrap();
+        let orb = &game.orbs[0];
+        assert!(
+            orb.position.y < 201.0,
+            "into the column: {:?}",
+            orb.position
+        );
+        assert_eq!(orb.fall_distance, 0.0, "the column reset the fall");
     });
 }
 /// `Entity.checkFallDamage`: an orb landing after a fall runs the block's
@@ -253,6 +276,7 @@ fn a_landing_orb_runs_the_blocks_fall_on() {
                     from: Vec3::new(6.5, 201.5, 10.5),
                     moved: Vec3::new(0.0, -0.5, 0.0),
                     in_water: false,
+                    reset_fall: false,
                 },
             );
             assert_eq!(game.orbs[0].fall_distance, 0.0);
@@ -483,9 +507,9 @@ fn loaded_arrow_first_tick_dispatches_once_with_its_real_owner() {
             assert_eq!(first, expected, "actual first tick, input={flag:?}");
             assert!(game.run_command(&format!(
                 "kill {}",
-                horizon_protocol::crypto::uuid_string(
-                    horizon_client::lan::playerdata::ints_uuid([114, 0, 0, n])
-                )
+                horizon_protocol::crypto::uuid_string(horizon_client::lan::playerdata::ints_uuid(
+                    [114, 0, 0, n]
+                ))
             )));
         }
     });
@@ -835,5 +859,56 @@ fn a_bullet_a_mob_shot_saves_its_owner() {
             .find(|t| t.get("id") == Some(&Tag::String("minecraft:shulker_bullet".into())))
             .unwrap();
         assert_eq!(owner_of(tag), Some(ints([5, 6, 7, 8])));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn bounced_arrow_keeps_tick_order_without_refiring_projectile_launch() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct LaunchCounter(Arc<AtomicUsize>);
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for LaunchCounter {
+        fn projectile_launch(
+            &self,
+            _: &mut dyn mod_api::ServerHost,
+            _: &mut mod_api::ProjectileLaunchEvent<'_>,
+        ) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let launches = Arc::new(AtomicUsize::new(0));
+    let mods = vec![mod_api::ModEntry::new(
+        "launch_counter",
+        Box::new(LaunchCounter(launches.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            assert!(
+                game.run_command("summon arrow 6.5 201.5 10.5 {NoGravity:1b,Motion:[0d,0d,1d]}")
+            );
+            assert!(
+                game.run_command("summon arrow 8.5 201.5 10.5 {NoGravity:1b,Motion:[0d,0d,1d]}")
+            );
+            let ids: Vec<u32> = game.creatures.projectiles.iter().map(|p| p.id).collect();
+            assert_eq!(ids.len(), 2);
+            let (first_id, second_id) = (ids[0], ids[1]);
+            let before_bounce = launches.load(Ordering::Relaxed);
+
+            // Simulate the first arrow bouncing off an entity: it must stay ahead of the second
+            // projectile and must not fire `projectile_launch` again.
+            let first = game.creatures.projectiles.remove(0);
+            game.finish_arrow_hit(first, super::EntityHit::Deflected);
+
+            let after_ids: Vec<u32> = game.creatures.projectiles.iter().map(|p| p.id).collect();
+            assert_eq!(after_ids, vec![first_id, second_id]);
+            assert_eq!(launches.load(Ordering::Relaxed), before_bounce);
+        });
     });
 }

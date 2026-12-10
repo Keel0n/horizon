@@ -177,6 +177,8 @@ pub(super) struct ExplosionSource {
     pub(super) portal_proof: bool,
     /// The entity that exploded and its kind (`Explosion.getDirectSourceEntity`), when known.
     entity: Option<(u32, &'static str)>,
+    /// What the blast's `minecraft:explode` names as its source.
+    event: crate::game::sculk::BlastEventSource,
 }
 impl ExplosionSource {
     pub(super) fn with_silence(mut self, silent: bool) -> Self {
@@ -187,8 +189,22 @@ impl ExplosionSource {
         self.portal_proof = portal_proof;
         self
     }
+    /// `kind` is the exploding entity's type: a creeper's and a wither's
+    /// blast is heard from that mob, the others' from the entity.
     pub(super) fn with_entity(mut self, id: u32, kind: &'static str) -> Self {
         self.entity = Some((id, kind));
+        self.event.source = Some(match kind {
+            "minecraft:creeper" | "minecraft:wither" => {
+                horizon_client_core::who::EventSource::Mob(id)
+            }
+            _ => horizon_client_core::who::EventSource::Entity(id),
+        });
+        self
+    }
+    /// The source and projectile owner the blast's `minecraft:explode` names,
+    /// when `with_entity` does not tell them.
+    pub(super) fn with_event(mut self, event: crate::game::sculk::BlastEventSource) -> Self {
+        self.event = event;
         self
     }
 }
@@ -906,7 +922,14 @@ impl Game<'_> {
             center,
             [feet.x, feet.y + entity.explosion_eye_height(), feet.z],
         );
-        let power = (1.0 - dist) * f64::from(exposure);
+        // `(1.0 - knockbackResistance)`: a living entity's
+        // `EXPLOSION_KNOCKBACK_RESISTANCE` (Blast Protection) takes its share
+        // off the push; the calculator's multiplier comes on top in the walk.
+        // Read where the walk reaches it, as the gear was before its hurt.
+        let mut power = (1.0 - dist) * f64::from(exposure);
+        if power != 0.0 {
+            power *= 1.0 - entity.explosion_knockback_resistance(&self.attribute_reads());
+        }
         Some(Hit {
             dist,
             exposure,
@@ -1169,9 +1192,18 @@ impl Game<'_> {
                             from: Some(center),
                             attacker_species: cause,
                         };
-                        // `EXPLOSION_KNOCKBACK_RESISTANCE`, not `KNOCKBACK_RESISTANCE`:
-                        // its base is 0 for every mob type, so iron golems and
-                        // ravagers are pushed.
+                        // `DamageSource.isDirect`: a blast's direct entity is the
+                        // one that exploded, so only a mob's own blast (a creeper's,
+                        // a wither's) is its causing entity's direct hit; a primed
+                        // TNT's, a projectile's or a crystal's is not.
+                        let own_blast = self.combat.blast_owner.is_none()
+                            && self.combat.explosion_owner.is_none()
+                            && self.combat.explicit_explosion_cause.is_none();
+                        m.indirect_blast = source.attacker.is_some()
+                            && !(own_blast && source.attacker == exploding.map(Who::Mob));
+                        // The push resists `EXPLOSION_KNOCKBACK_RESISTANCE`
+                        // (`blast_hit`), not `KNOCKBACK_RESISTANCE`: its base is
+                        // 0 for every mob type, so iron golems and ravagers are pushed.
                         let victim = m.id;
                         let hurt = hurt_mob(
                             crate::game::entity::damage_level_of!(self, scoped),
@@ -1180,6 +1212,7 @@ impl Game<'_> {
                             cause,
                             (amount, source),
                         );
+                        self.mobs[i].indirect_blast = false;
                         if hurt {
                             if source.attacker == Some(Who::Player) {
                                 let guest = self.combat.blast_guest;
@@ -1670,9 +1703,8 @@ impl Game<'_> {
             }
             self.native_explosion_prime(center, radius);
         }
-        // Explosion.explode: the blast is heard.
-        let ctx = horizon_client::sculk::Context::default();
-        self.post_game_event("minecraft:explode", center, ctx);
+        // ServerExplosion.explode: the blast is heard from its source.
+        self.explode_event(center, source.event);
         let mut targets =
             self.exploded_positions(center, radius, resists, source.portal_proof, &start);
         // `shouldBlockExplode`: a calculator that explodes no blocks keeps none.
@@ -1870,7 +1902,7 @@ impl Game<'_> {
             }
         }
         if drops {
-            let dynamic = self.pending.dynamic(pos);
+            let dynamic = self.pending.dynamic(pos, &self.items().component_defaults);
             // LootContextParams.EXPLOSION_RADIUS under DESTROY_WITH_DECAY: the
             // tables' survives_explosion and explosion_decay draw from their
             // random sequence.
@@ -2649,7 +2681,13 @@ mod tests {
     #[test]
     fn a_mob_that_refuses_the_hit_is_still_pushed() {
         let mut test_level = horizon_client::health::TestLevel::new(0);
-        let level = &mut test_level.level();
+        // Vanilla's `#wither_friends` (`#undead`), for the wither below.
+        let mut items = horizon_client::items::Items::for_tests(Default::default());
+        std::sync::Arc::make_mut(&mut items.entity_type_tags).insert(
+            "minecraft:wither_friends".into(),
+            ["minecraft:skeleton".to_owned()].into(),
+        );
+        let level = &mut test_level.level_with(&items);
         use horizon_client::mobs::{Damage, DamageKind, Mob, Species};
         let hit = (10.0, Damage::of(DamageKind::Explosion));
         let push = Vec3::new(0.5, 0.25, -0.5);
@@ -3226,3 +3264,7 @@ mod explicit_source_tests {
 #[cfg(test)]
 #[path = "tests/explosion_mob_source_tests.rs"]
 mod explosion_mob_source_tests;
+
+#[cfg(test)]
+#[path = "tests/explosion_knockback_resistance_tests.rs"]
+mod explosion_knockback_resistance_tests;

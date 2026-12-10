@@ -269,7 +269,7 @@ fn is_game(program: &[u8]) -> bool {
 /// Installs `program` in `versions` as a copy of installed version `base` with it in place of
 /// `base`'s game, and returns its tag. Copied beside it and renamed when complete, as an
 /// install is: an interrupted import is never installed.
-fn install_in(
+pub(crate) fn install_in(
     versions: &Path,
     base: &str,
     program: &[u8],
@@ -311,6 +311,8 @@ fn install_in(
     let made = fs::create_dir_all(&partial)
         .map_err(|e| e.to_string())
         .and_then(|()| {
+            // The base whole: an install of the same tag meanwhile waits for the copy.
+            let _copying = crate::backend::version_lock_in(versions, base, false)?;
             native_mods::copy_base(&versions.join(base), &partial, Target::Client, false)
         })
         .and_then(|()| finish(&partial, &dir, program, &record).map_err(|e| e.to_string()));
@@ -353,7 +355,7 @@ fn finish(
 
 /// `step`, tried for a second: Windows refuses to rename or delete a folder while a scan still
 /// holds a file just written in it (`backend::remove` waits the same).
-fn retried(mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+pub(crate) fn retried(mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     let mut attempt = 1;
     loop {
         match step() {
@@ -389,7 +391,7 @@ mod tests {
         fs::read_dir(dir)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name() != ".importing")
+            .filter(|e| e.file_name() != ".importing" && e.file_name() != ".locks")
             .count()
     }
 

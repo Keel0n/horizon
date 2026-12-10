@@ -182,6 +182,8 @@ impl Game<'_> {
             Ok(v) => v,
             Err(e) => return json!({ "error": format!("the request is not JSON: {e}") }),
         };
+        // The record's stacks are built against this world's item prototypes.
+        let prototypes = self.items().component_defaults.clone();
         let Some(host) = self.lan.as_mut() else {
             return json!({ "error": "the server is not open to players" });
         };
@@ -204,6 +206,7 @@ impl Game<'_> {
         let result = horizon_client::lan::import::import_player(
             &mut host.hub,
             &self.motion.attributes,
+            &prototypes,
             uuid,
             &request,
         );
@@ -320,6 +323,14 @@ impl Game<'_> {
         host.hub.guests.insert(i, g);
         written?;
         let announced = host.hub.confirm_arrival(uuid, id)?;
+        if let Some(conn) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().find(|g| g.uuid == uuid))
+            .map(|g| g.conn)
+        {
+            self.send_held_initial_tree(conn);
+        }
         let directory = horizon_client::lan::playerdata::directory(&self.world_root);
         self.native_player_save_to_file(uuid, &name, &directory);
         self.arrival_placed(uuid, &name, announced);

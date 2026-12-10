@@ -710,14 +710,14 @@ impl Game<'_> {
         if desired.is_empty() && !self.bosses.sent.contains_key(&viewer.uuid) {
             return Vec::new();
         }
-        let full = viewer.local;
-        let dim = self.dim;
         let sent = self.bosses.sent.entry(viewer.uuid).or_default();
         let mut out = Vec::new();
         let event = |id, action| play::BossEvent { id, action };
-        sent.retain(|id, prev| {
-            let owned = full || prev.scope == Scope::Global || prev.scope == Scope::Level(dim);
-            let keep = !owned || desired.iter().any(|e| e.id == *id);
+        // Every offer in this Game's `sent` map was issued by this Game;
+        // `sent` survives a level swap, so a level-scoped bar whose level is
+        // no longer current must still be removed, not silently kept.
+        sent.retain(|id, _| {
+            let keep = desired.iter().any(|e| e.id == *id);
             if !keep {
                 out.push(event(*id, BossAction::Remove));
             }
@@ -816,6 +816,8 @@ struct Offer {
     darken: bool,
     music: bool,
     fog: bool,
+    /// Kept for the offer's recorded scope; removal no longer keys on it.
+    #[allow(dead_code)]
     scope: Scope,
 }
 
@@ -940,8 +942,7 @@ pub(super) mod audience_tests {
         use horizon_core::geometry::Vec3;
 
         super::super::native_entity_refs::tests::with_game(|game| {
-            game.player =
-                Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
             game.load_bossbars();
             assert!(!game.has_boss_bar_sources());
             assert!(game.bosses.sent.is_empty());
@@ -956,7 +957,12 @@ pub(super) mod audience_tests {
                 .push(ints);
             game.publish_boss_bars();
             assert!(!game.bosses.sent.is_empty());
-            assert!(!game.boss_overlay.bars(boss_overlay::now_millis()).is_empty());
+            assert!(
+                !game
+                    .boss_overlay
+                    .bars(boss_overlay::now_millis())
+                    .is_empty()
+            );
 
             game.bosses.remove_bar("test:skip_reset");
             game.publish_boss_bars();
@@ -965,7 +971,11 @@ pub(super) mod audience_tests {
                 game.bosses.sent.is_empty(),
                 "empty viewer maps must be pruned so publish_boss_bars can skip again"
             );
-            assert!(game.boss_overlay.bars(boss_overlay::now_millis()).is_empty());
+            assert!(
+                game.boss_overlay
+                    .bars(boss_overlay::now_millis())
+                    .is_empty()
+            );
         });
     }
 }

@@ -100,6 +100,10 @@ pub trait ChunkGenerator: Send + Sync + 'static {
     /// caches the workers share, which only spare work for chunks generated
     /// next to each other in a run. Results do not change.
     fn all_idle(&self) {}
+    /// Nobody is near the chunks generated so far (an empty server): drop the structure starts
+    /// kept for them, which later chunks next to them would otherwise read again. Their own
+    /// chunks saved them, and a start is read back from there when it is needed.
+    fn forget_kept_starts(&self) {}
     fn proto(&self, worker: &mut Self::Worker, x: i32, z: i32) -> Proto;
     fn decorates(&self) -> bool {
         false
@@ -279,6 +283,7 @@ struct MeshSettings {
     blend_radius: i32,
     smooth_lighting: bool,
     cutout_leaves: bool,
+    better_grass_mode: horizon_optifine::better_grass::Mode,
     opaque_ice: bool,
     translucent_layers: Arc<[bool]>,
     block_layers: Arc<crate::mesher::BlockLayerTable>,
@@ -384,6 +389,281 @@ impl MeshPool {
         self.bytes += bytes;
         self.meshes.push(mesh);
         None
+    }
+}
+
+/// Recycle a batch of spent section meshes under a single `MeshPool` lock,
+/// dropping any rejected or overflow meshes outside the mutex.
+fn free_meshes(pool: &Mutex<MeshPool>, meshes: Vec<((i32, i32, i32), SectionMesh)>) {
+    let mut iter = meshes.into_iter();
+    let mut rejected = Vec::new();
+    {
+        let mut guard = pool.lock().unwrap();
+        while guard.meshes.len() < MeshPool::COUNT && guard.bytes < MeshPool::BYTES {
+            let Some((_, mesh)) = iter.next() else {
+                break;
+            };
+            if let Some(mesh) = guard.put(mesh) {
+                rejected.push(mesh);
+            }
+        }
+    }
+    drop(rejected);
+    drop(iter);
+}
+
+#[inline]
+fn section_distance_sq(origin: ((i32, i32), i32), key: (i32, i32, i32)) -> u32 {
+    let ((cx, cz), cam_y) = origin;
+    let dx = u64::from(key.0.abs_diff(cx));
+    let dy = u64::from(key.1.abs_diff(cam_y));
+    let dz = u64::from(key.2.abs_diff(cz));
+    let dist_sq = dx
+        .saturating_mul(dx)
+        .saturating_add(dy.saturating_mul(dy))
+        .saturating_add(dz.saturating_mul(dz));
+    u32::try_from(dist_sq).unwrap_or(u32::MAX)
+}
+
+/// Estimated GPU upload size in bytes for a queued section mesh: uses the
+/// compact `packed` solid buffer (`24` bytes per record) when present,
+/// otherwise `solid` vertices, plus `translucent` vertices.
+pub fn upload_mesh_bytes(mesh: &SectionMesh) -> u64 {
+    let solid = if !mesh.packed.is_empty() {
+        (mesh.packed.len() as u64).saturating_mul(std::mem::size_of::<[u32; 6]>() as u64)
+    } else {
+        (mesh.solid.len() as u64)
+            .saturating_mul(std::mem::size_of::<crate::mesher::TerrainVertex>() as u64)
+    };
+    let translucent = (mesh.translucent.len() as u64)
+        .saturating_mul(std::mem::size_of::<crate::mesher::TerrainVertex>() as u64);
+    solid.saturating_add(translucent)
+}
+
+/// Section meshes queued for budgeted or frame-paced GPU upload, stored in a
+/// hash map for `O(1)` dedup and membership checks and prioritized nearest
+/// first via a compact 16-byte min-heap rebuilt only when `(centre, cam_y)`
+/// changes or tombstones exceed a bounded threshold.
+#[derive(Default)]
+pub struct PendingUploads {
+    meshes: FxHashMap<(i32, i32, i32), SectionMesh>,
+    heap: BinaryHeap<std::cmp::Reverse<(u32, (i32, i32, i32))>>,
+    origin: Option<((i32, i32), i32)>,
+    chunks_revision: u64,
+}
+
+impl PendingUploads {
+    /// Creates an empty upload queue.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of live section meshes currently waiting to upload.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.meshes.len()
+    }
+
+    /// Whether no live section meshes are waiting to upload.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.meshes.is_empty()
+    }
+
+    /// Whether `key` has a mesh waiting to upload (`O(1)`).
+    #[inline]
+    pub fn contains(&self, key: &(i32, i32, i32)) -> bool {
+        self.meshes.contains_key(key)
+    }
+
+    /// Discard all queued meshes and reset cached priority state.
+    pub fn clear(&mut self) {
+        self.meshes.clear();
+        self.heap.clear();
+        self.origin = None;
+        self.chunks_revision = 0;
+    }
+
+    /// Gives back the capacity the queue grew to at the peak view: a render distance that went
+    /// down leaves a map and a heap sized for the view that is no longer there (#19332).
+    pub fn shrink_to_fit(&mut self) {
+        self.meshes.shrink_to_fit();
+        self.heap.shrink_to_fit();
+    }
+
+    /// Drain all queued `(key, mesh)` pairs for off-thread disposal via
+    /// [`Streaming::free`], resetting cached priority state.
+    pub fn take_all(&mut self) -> Vec<((i32, i32, i32), SectionMesh)> {
+        self.heap.clear();
+        self.origin = None;
+        self.chunks_revision = 0;
+        self.meshes.drain().collect()
+    }
+
+    /// Remove any queued meshes for `keys`, pushing them into `spent` for
+    /// off-thread disposal. Tombstones are compacted once dead entries outgrow
+    /// live ones.
+    pub fn remove_keys(
+        &mut self,
+        keys: impl IntoIterator<Item = (i32, i32, i32)>,
+        spent: &mut Vec<((i32, i32, i32), SectionMesh)>,
+    ) {
+        if self.meshes.is_empty() {
+            return;
+        }
+        for key in keys {
+            if let Some(mesh) = self.meshes.remove(&key) {
+                spent.push((key, mesh));
+            }
+        }
+        self.maybe_compact_heap();
+    }
+
+    /// Prune queued sections belonging to any column in `unloaded`, pushing
+    /// their meshes into `spent`.
+    pub fn remove_columns(
+        &mut self,
+        unloaded: &FxHashSet<(i32, i32)>,
+        spent: &mut Vec<((i32, i32, i32), SectionMesh)>,
+    ) {
+        if self.meshes.is_empty() || unloaded.is_empty() {
+            return;
+        }
+        spent.extend(
+            self.meshes
+                .extract_if(|k, _| unloaded.contains(&(k.0, k.2))),
+        );
+        self.maybe_compact_heap();
+    }
+
+    /// Merge incoming `uploads` against `chunks` for `origin = (centre, cam_y)`,
+    /// using [`crate::chunk_map::ChunkMap::deltas_since`] to skip scanning
+    /// existing entries when no chunk columns were removed since the last frame.
+    pub fn push_batch_for_chunks(
+        &mut self,
+        uploads: Vec<((i32, i32, i32), SectionMesh)>,
+        chunks: &crate::chunk_map::ChunkMap,
+        origin: ((i32, i32), i32),
+        spent: &mut Vec<((i32, i32, i32), SectionMesh)>,
+    ) {
+        let rev = chunks.membership_revision();
+        let prune_existing = !self.meshes.is_empty()
+            && self.chunks_revision != rev
+            && chunks
+                .deltas_since(self.chunks_revision)
+                .is_none_or(|mut deltas| {
+                    deltas.any(|(_, delta)| matches!(delta, ChunkMembershipDelta::Removed(_)))
+                });
+        self.chunks_revision = rev;
+        self.push_batch(
+            uploads,
+            |k| chunks.contains_key(&(k.0, k.2)),
+            origin,
+            prune_existing,
+            spent,
+        );
+    }
+
+    /// Merge incoming `uploads` for `origin = (centre, cam_y)`.
+    ///
+    /// Incoming meshes whose chunk is not `loaded` are pushed into `spent`.
+    /// Existing queued meshes failing `loaded` are pruned into `spent` when
+    /// `prune_existing` is true or `origin` changed. A newer mesh for an
+    /// already-queued section replaces it and pushes the old mesh into `spent`.
+    /// The 16-byte min-heap is rebuilt in `O(N)` only when `origin` changed or
+    /// tombstones exceed the bounded compaction threshold.
+    pub fn push_batch(
+        &mut self,
+        uploads: Vec<((i32, i32, i32), SectionMesh)>,
+        mut loaded: impl FnMut(&(i32, i32, i32)) -> bool,
+        origin: ((i32, i32), i32),
+        prune_existing: bool,
+        spent: &mut Vec<((i32, i32, i32), SectionMesh)>,
+    ) {
+        let origin_changed = self.origin != Some(origin);
+        if (prune_existing || origin_changed) && !self.meshes.is_empty() {
+            spent.extend(self.meshes.extract_if(|k, _| !loaded(k)));
+        }
+        if origin_changed {
+            for (key, mesh) in uploads {
+                if loaded(&key) {
+                    if let Some(old) = self.meshes.insert(key, mesh) {
+                        spent.push((key, old));
+                    }
+                } else {
+                    spent.push((key, mesh));
+                }
+            }
+            self.rebuild_heap(origin);
+        } else {
+            for (key, mesh) in uploads {
+                if loaded(&key) {
+                    if let Some(old) = self.meshes.insert(key, mesh) {
+                        spent.push((key, old));
+                    } else {
+                        self.heap
+                            .push(std::cmp::Reverse((section_distance_sq(origin, key), key)));
+                    }
+                } else {
+                    spent.push((key, mesh));
+                }
+            }
+            self.maybe_compact_heap();
+        }
+    }
+
+    /// Return the nearest live queued section and its mesh without removing it,
+    /// discarding any stale tombstones at the top of the heap.
+    pub fn peek_nearest(&mut self) -> Option<((i32, i32, i32), &SectionMesh)> {
+        while let Some(&std::cmp::Reverse((_, key))) = self.heap.peek() {
+            if self.meshes.contains_key(&key) {
+                return self.meshes.get(&key).map(|mesh| (key, mesh));
+            }
+            self.heap.pop();
+        }
+        None
+    }
+
+    /// Remove and return the nearest live queued section and its mesh,
+    /// discarding any stale tombstones encountered along the way.
+    pub fn pop_nearest(&mut self) -> Option<((i32, i32, i32), SectionMesh)> {
+        while let Some(std::cmp::Reverse((_, key))) = self.heap.pop() {
+            if let Some(mesh) = self.meshes.remove(&key) {
+                if self.meshes.is_empty() {
+                    self.heap.clear();
+                }
+                return Some((key, mesh));
+            }
+        }
+        None
+    }
+
+    fn rebuild_heap(&mut self, origin: ((i32, i32), i32)) {
+        self.origin = Some(origin);
+        let mut entries = std::mem::take(&mut self.heap).into_vec();
+        entries.clear();
+        if entries.capacity() > 4096 && entries.capacity() > self.meshes.len().saturating_mul(4) {
+            entries.shrink_to(self.meshes.len().max(256));
+        }
+        entries.reserve(self.meshes.len());
+        entries.extend(
+            self.meshes
+                .keys()
+                .map(|&key| std::cmp::Reverse((section_distance_sq(origin, key), key))),
+        );
+        self.heap = BinaryHeap::from(entries);
+    }
+
+    fn maybe_compact_heap(&mut self) {
+        if self.meshes.is_empty() {
+            self.heap.clear();
+            return;
+        }
+        if self.heap.len() > self.meshes.len().saturating_mul(2).saturating_add(64)
+            && let Some(origin) = self.origin
+        {
+            self.rebuild_heap(origin);
+        }
     }
 }
 
@@ -590,11 +870,17 @@ pub struct Streaming {
     proto_bytes: Arc<dyn Fn(&Proto) -> ([usize; 6], [usize; 16]) + Send + Sync>,
     /// `ChunkGenerator::cache_census`.
     caches: Arc<dyn Fn() -> Vec<(&'static str, usize, Option<usize>)> + Send + Sync>,
+    /// `ChunkGenerator::forget_kept_starts`.
+    forget_starts: Arc<dyn Fn() + Send + Sync>,
     /// This streamer's place in the shared pool (`horizon_threads::jobs`);
     /// dropping it waits for its running jobs.
     jobs: Registration,
     /// The workers its in-flight work is sized for.
     workers: usize,
+    /// When the last update scheduled jobs: the next one keeps as many
+    /// update periods' worth in flight as passed since (`in_flight_scale`).
+    /// `None` before the first update and while paused.
+    scheduled_at: Option<std::time::Instant>,
     order: u64,
     /// Ticks since the columns and protos that fell out of range were swept.
     scan_age: u8,
@@ -656,6 +942,8 @@ pub struct Streaming {
     gone_scratch: Vec<(i32, i32)>,
     mesh_candidates_scratch: Vec<(i64, i32, i32, SectionMask)>,
     mesh_columns_scratch: Vec<((i32, i32), SectionMask)>,
+    /// The mesh jobs an update makes, queued together (`submit_mesh_candidates`).
+    mesh_jobs_scratch: Vec<Queued>,
     sequence: u64,
     pub center: (i32, i32),
     /// The view distance around `center`; below 0, no area there (a dedicated
@@ -697,6 +985,8 @@ pub struct Streaming {
     /// The `ao` and `cutoutLeaves` options.
     pub smooth_lighting: bool,
     pub cutout_leaves: bool,
+    /// Optional resource-pack smoothing of exposed terrain block sides.
+    pub better_grass_mode: horizon_optifine::better_grass::Mode,
     /// Draw regular ice opaque in the solid pass (`Mesher::opaque_ice`).
     pub opaque_ice: bool,
     /// Sprite layers a shader pack draws in the translucent pass (`[[materials]]
@@ -1154,10 +1444,7 @@ impl<G: ChunkGenerator> Jobs<G> {
                 Done::LightView(x, z, proto, view)
             }
             Job::Free(meshes) => {
-                for (_, mesh) in meshes {
-                    let rejected = shared.meshes.lock().unwrap().put(mesh);
-                    drop(rejected);
-                }
+                free_meshes(&shared.meshes, meshes);
                 return None;
             }
             Job::Light(x, z, region, seq, sky) => {
@@ -1201,6 +1488,7 @@ mod forced_cover;
 mod forced_ring;
 pub mod immediate_mesh;
 mod mesh_job;
+mod regenerate;
 mod relight_now;
 mod viewed_meshing;
 use bounded::nearest_first;
@@ -1250,13 +1538,19 @@ impl Streaming {
             let generator = generator.clone();
             Arc::new(move || generator.cache_census())
         };
+        let forget_starts = {
+            let generator = generator.clone();
+            Arc::new(move || generator.forget_kept_starts())
+        };
         Self {
             shared,
             non_air_sections,
             proto_bytes,
             caches,
+            forget_starts,
             jobs,
             workers,
+            scheduled_at: None,
             order: 0,
             scan_age: 0,
             scan_area: ((i32::MIN, i32::MIN), i32::MIN),
@@ -1292,6 +1586,7 @@ impl Streaming {
             gone_scratch: Vec::new(),
             mesh_candidates_scratch: Vec::new(),
             mesh_columns_scratch: Vec::new(),
+            mesh_jobs_scratch: Vec::new(),
             sequence: 0,
             center: (0, 0),
             radius: 8,
@@ -1311,6 +1606,7 @@ impl Streaming {
             biome_blend: 2,
             smooth_lighting: true,
             cutout_leaves: true,
+            better_grass_mode: Default::default(),
             opaque_ice: false,
             translucent_layers: Arc::from([]),
             block_layers: Arc::default(),
@@ -1810,6 +2106,10 @@ impl Streaming {
         census.caches = (self.caches)();
         census
     }
+    /// [`ChunkGenerator::forget_kept_starts`].
+    pub fn forget_kept_starts(&self) {
+        (self.forget_starts)();
+    }
     /// How much work each stage holds: queued jobs, then what is in flight or
     /// waiting at each step from generation to meshing.
     pub fn stages(&self) -> [(&'static str, usize); 7] {
@@ -2097,6 +2397,9 @@ impl Streaming {
             paused,
         } = commit;
         if paused {
+            // Nothing is scheduled meanwhile: the first update after a pause
+            // counts as a first one, not as a long gap.
+            self.scheduled_at = None;
             return (uploads, removed);
         }
         let mut light = std::mem::take(&mut self.light_scratch);
@@ -2153,6 +2456,15 @@ impl Streaming {
             self.finalize_scratch = finalize;
         }
         hz_laps.lap("st_finalize");
+        // The jobs kept in flight per worker last until the next update when
+        // updates come once a period or faster. A tick over 50 ms leaves
+        // `pump_chunks` no slack, so the next update is a whole tick away:
+        // as many periods' worth keep the workers busy until then (#11755).
+        let now = std::time::Instant::now();
+        let scale = self.scheduled_at.map_or(1, |at| {
+            in_flight_scale(now.saturating_duration_since(at), UPDATE_PERIOD)
+        });
+        self.scheduled_at = Some(now);
         // Decorate chunks whose 3x3 proto neighbourhood is available, in
         // vanilla's order: decoration is order dependent where write regions
         // overlap (see `DecorationOrder`).
@@ -2176,7 +2488,7 @@ impl Streaming {
             };
             retain_decoration_order(&mut self.decoration_order, &ranges, &self.protos);
         }
-        if self.decorates && self.decorating < workers * 2 && !self.protos.is_empty() {
+        if self.decorates && self.decorating < workers * 2 * scale && !self.protos.is_empty() {
             // A wanted chunk holds back higher-ranked ones only if it can be
             // decorated: every neighbour in its 3x3 is either final (when the
             // generator decorates beside final chunks) or generated as a proto.
@@ -2227,7 +2539,7 @@ impl Streaming {
                 // took most of the thread that runs it while the world loaded.
                 let waiting: std::cell::RefCell<FxHashMap<(i32, i32), bool>> = Default::default();
                 while let Some(std::cmp::Reverse((_, x, z))) = wanted.pop() {
-                    if self.decorating >= workers * 2 {
+                    if self.decorating >= workers * 2 * scale {
                         break;
                     }
                     if self.decoration_order.blocked(x, z, |nx, nz| {
@@ -2285,7 +2597,7 @@ impl Streaming {
             }
         }
         hz_laps.lap("st_decorate");
-        self.schedule_generation(world, workers);
+        self.schedule_generation(world, workers * 3 * scale);
         hz_laps.lap("st_generate");
         // Lighting once all neighbours exist, nearest first and only as
         // much of it as the workers can chew. Vanilla's light engine also
@@ -2296,7 +2608,7 @@ impl Streaming {
         // were queued for (#3629). What stays in `dirty_light` is asked
         // for again, from the current centre, as capacity frees.
         if !world.dirty_light.is_empty() {
-            let room = (self.workers * 4).saturating_sub(self.lighting.len());
+            let room = (workers * 4 * scale).saturating_sub(self.lighting.len());
             {
                 let ranges = self.ranges();
                 for &(x, z) in world.dirty_light.iter() {
@@ -2426,7 +2738,11 @@ impl Streaming {
         hz_laps.lap("st_candidates");
         if room > 0 && !candidates.is_empty() {
             let settings = self.mesh_settings();
-            let mut queue = self.shared.queue.lock().unwrap();
+            // Made before the queue's lock is taken, and pushed under it together: a worker
+            // choosing its next job asks every source's queue (`Jobs::next`), so ranking the
+            // columns and building their regions under this lock held every worker that
+            // finished a job meanwhile, whatever it would have run next.
+            let mut batch = std::mem::take(&mut self.mesh_jobs_scratch);
             let submitted = submit_mesh_candidates(
                 world,
                 &mut candidates,
@@ -2436,9 +2752,12 @@ impl Streaming {
                 &mut self.meshing,
                 &mut self.sequence,
                 &mut self.order,
-                &mut queue,
+                &mut batch,
             );
-            drop(queue);
+            if !batch.is_empty() {
+                self.shared.queue.lock().unwrap().extend(batch.drain(..));
+            }
+            self.mesh_jobs_scratch = batch;
             candidates.clear();
             if submitted > 1 {
                 self.jobs.notify_all();
@@ -2453,7 +2772,8 @@ impl Streaming {
         self.mesh_columns_scratch = columns;
         (uploads, removed)
     }
-    fn schedule_generation(&mut self, world: &World, workers: usize) {
+    /// Generation, closest first, up to `capacity` jobs in flight.
+    fn schedule_generation(&mut self, world: &World, capacity: usize) {
         let input = GenerationInputs {
             ranges: Ranges {
                 center: self.center,
@@ -2471,7 +2791,7 @@ impl Streaming {
             decorates: self.decorates,
             remote: self.remote,
         };
-        if let Some(wanted) = self.generation_scan.candidates(input, workers * 3) {
+        if let Some(wanted) = self.generation_scan.candidates(input, capacity) {
             for (_, x, z) in wanted {
                 self.generating.insert((x, z));
                 self.submit(Some((x, z)), 0, Job::Generate(x, z));
@@ -2629,6 +2949,37 @@ impl Streaming {
         self.meshing.clear();
         self.lighting.clear();
         self.jobs.notify_all();
+    }
+    /// Gives back the capacity the column maps and per-update scratch grew to
+    /// at a larger view, once it has settled after a render distance went
+    /// down (`Game::update_world`, #19332). The entries left are the smaller
+    /// view's; the maps keep their room otherwise, counted by the heap census
+    /// under `streaming_plan`. Call only with no work in flight.
+    pub fn shrink_to_fit(&mut self) {
+        self.dropped_new.shrink_to_fit();
+        self.generating.shrink_to_fit();
+        self.protos.shrink_to_fit();
+        self.light_views.shrink_to_fit();
+        self.decorated.shrink_to_fit();
+        self.decorating_finals.shrink_to_fit();
+        self.viewing.shrink_to_fit();
+        self.finishing.shrink_to_fit();
+        self.lighting.shrink_to_fit();
+        self.meshing.shrink_to_fit();
+        self.compile_started.shrink_to_fit();
+        self.lit.shrink_to_fit();
+        self.meshed.shrink_to_fit();
+        self.waiting.shrink_to_fit();
+        self.written.shrink_to_fit();
+        self.light_snapshots.shrink_to_fit();
+        self.deferred.shrink_to_fit();
+        self.received_scratch.shrink_to_fit();
+        self.finalize_scratch.shrink_to_fit();
+        self.light_scratch.shrink_to_fit();
+        self.gone_scratch.shrink_to_fit();
+        self.mesh_candidates_scratch.shrink_to_fit();
+        self.mesh_columns_scratch.shrink_to_fit();
+        self.light_log.shrink_to_fit();
     }
     /// Save what generation holds outside the world: the proto chunks
     /// decoration wrote to. With `wait`, the decorations, columns and saves
@@ -3478,7 +3829,11 @@ impl Drop for Streaming {
             }
         }
         // `jobs` leaves the pool after this, once its running jobs are
-        // done; the jobs still queued go with the queue.
+        // done; the jobs still queued go with the queue. With the source
+        // gone nobody calls `all_idle` again, so the shared light scratch
+        // pool would keep its full height buffers into the title screen
+        // (#19332); free them here, the next world's jobs build them again.
+        crate::light::release_scratch();
     }
 }
 /// The queued jobs' priorities computed again from each one's column
@@ -3634,6 +3989,35 @@ fn same_values(
 /// section's worth. Past it, the columns are lit again whole on the workers.
 const INLINE_RELIGHT_MAX: usize = 4096;
 
+/// The slowest rate `Streaming::update` comes at while the game keeps up, which
+/// the generation, decoration and light jobs kept in flight per worker are
+/// sized for: a server updates each level once a tick (`MinecraftServer`'s
+/// 50 ms), and more often while `pump_chunks` fills the tick's slack (each time
+/// a job finishes, 5 ms apart at most); a window updates once a frame.
+const UPDATE_PERIOD: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The most update periods' worth of jobs one update keeps in flight
+/// (`in_flight_scale`). Ticks up to 400 ms (2.5 a second; the spread bench of
+/// #11755 warmed up at 195 ms) keep their workers fed, and the update after a
+/// long stall (an autosave, a level that was not ticked) queues no more than
+/// eight times the usual jobs. A job holds little beside what the area keeps
+/// anyway: a generation its column, until its proto chunk comes back for
+/// `protos`; a decoration the nine proto chunks it takes out of `protos`, moved,
+/// not copied; a light job its 3x3 snapshot of shared columns (one the world
+/// changes meanwhile is copied, its sections only as they change), then its
+/// column's light layers, 100 KiB at most.
+const MAX_IN_FLIGHT_SCALE: usize = 8;
+
+/// How many update periods' worth of generation, decoration and light jobs to
+/// keep in flight after `gap` since the previous update: whole periods, rounded,
+/// from 1 to [`MAX_IN_FLIGHT_SCALE`]. Updates up to half a period late keep the
+/// usual caps.
+fn in_flight_scale(gap: std::time::Duration, period: std::time::Duration) -> usize {
+    let period = period.as_nanos().max(1);
+    let periods = (gap.as_nanos() + period / 2) / period;
+    periods.clamp(1, MAX_IN_FLIGHT_SCALE as u128) as usize
+}
+
 /// Splits edits at `positions` into the columns to light again whole and the
 /// edits to relight in place. An edited column is lit whole with its
 /// neighbours (light reaches 15 blocks, never past the next column) when all
@@ -3713,9 +4097,11 @@ fn order_column_sections(
     count
 }
 
-/// Submit up to `room` dirty sections from the nearest candidate columns.
-/// Enforces the section budget inside each column's section loop and re-marks
-/// any unsubmitted sections dirty so no section is lost after `take_column`.
+/// Makes the mesh jobs of up to `room` dirty sections from the nearest
+/// candidate columns, into `jobs` for the caller to queue: none of it needs the
+/// queue's lock. Enforces the section budget inside each column's section loop
+/// and re-marks any unsubmitted sections dirty so no section is lost after
+/// `take_column`. Returns how many jobs it made.
 fn submit_mesh_candidates(
     world: &mut World,
     candidates: &mut Vec<(i64, i32, i32, SectionMask)>,
@@ -3725,7 +4111,7 @@ fn submit_mesh_candidates(
     meshing: &mut FxHashMap<(i32, i32, i32), u64>,
     sequence: &mut u64,
     order: &mut u64,
-    queue: &mut BinaryHeap<Queued>,
+    jobs: &mut Vec<Queued>,
 ) -> usize {
     if room == 0 || candidates.is_empty() {
         return 0;
@@ -3764,7 +4150,7 @@ fn submit_mesh_candidates(
             *sequence += 1;
             *order += 1;
             meshing.insert((x, sy, z), *sequence);
-            queue.push(Queued {
+            jobs.push(Queued {
                 priority,
                 at: Some((x, z)),
                 bias,
@@ -4345,6 +4731,390 @@ mod tests {
         assert_eq!(pool.bytes, 0);
     }
 
+    #[test]
+    fn batched_free_meshes_recycles_within_caps_and_skips_overflow() {
+        let pool = Mutex::new(MeshPool::default());
+        // Empty batch is a no-op.
+        free_meshes(&pool, Vec::new());
+        assert!(pool.lock().unwrap().meshes.is_empty());
+
+        // An empty mesh and an oversized mesh in the same batch must not block
+        // later valid meshes from being recycled.
+        let mut oversized = SectionMesh::default();
+        oversized.solid.reserve_exact(
+            MeshPool::BYTES / std::mem::size_of::<crate::mesher::TerrainVertex>() + 1,
+        );
+        let mut valid_a = SectionMesh::default();
+        valid_a.solid.reserve_exact(32);
+        let mut valid_b = SectionMesh::default();
+        valid_b.solid.reserve_exact(64);
+        let expected_bytes = valid_a.capacity_bytes() + valid_b.capacity_bytes();
+        free_meshes(
+            &pool,
+            vec![
+                ((0, 0, 0), SectionMesh::default()),
+                ((1, 0, 0), oversized),
+                ((2, 0, 0), valid_a),
+                ((3, 0, 0), valid_b),
+            ],
+        );
+        {
+            let guard = pool.lock().unwrap();
+            assert_eq!(guard.meshes.len(), 2);
+            assert_eq!(guard.bytes, expected_bytes);
+        }
+
+        // Batch exceeding MeshPool::COUNT fills exactly to COUNT and drops the rest.
+        let overflow: Vec<_> = (0..MeshPool::COUNT + 20)
+            .map(|i| {
+                let mut mesh = SectionMesh::default();
+                mesh.solid.reserve_exact(4);
+                ((i as i32, 0, 0), mesh)
+            })
+            .collect();
+        free_meshes(&pool, overflow);
+        {
+            let guard = pool.lock().unwrap();
+            assert_eq!(guard.meshes.len(), MeshPool::COUNT);
+            assert!(guard.bytes <= MeshPool::BYTES);
+        }
+
+        // Already-full pool rejects an incoming batch without changing caps.
+        let bytes_before = pool.lock().unwrap().bytes;
+        let mut extra = SectionMesh::default();
+        extra.solid.reserve_exact(8);
+        free_meshes(&pool, vec![((99, 0, 0), extra)]);
+        {
+            let guard = pool.lock().unwrap();
+            assert_eq!(guard.meshes.len(), MeshPool::COUNT);
+            assert_eq!(guard.bytes, bytes_before);
+        }
+    }
+
+    fn tagged_mesh(tag: u64) -> SectionMesh {
+        SectionMesh {
+            visibility: tag,
+            ..SectionMesh::default()
+        }
+    }
+
+    #[test]
+    fn pending_uploads_heap_entry_is_16_bytes() {
+        assert_eq!(
+            std::mem::size_of::<std::cmp::Reverse<(u32, (i32, i32, i32))>>(),
+            16
+        );
+    }
+
+    #[test]
+    fn pending_uploads_matches_reference_distance_order_and_extreme_coords() {
+        let mut pending = PendingUploads::new();
+        let origin = ((3, -2), 5);
+        let mut uploads = Vec::new();
+        for x in -2..=8 {
+            for sy in 2..=8 {
+                for z in -6..=3 {
+                    let key = (x, sy, z);
+                    let tag =
+                        ((x + 100) as u64) << 16 | ((sy + 100) as u64) << 8 | (z + 100) as u64;
+                    uploads.push((key, tagged_mesh(tag)));
+                }
+            }
+        }
+        // Extreme coordinates must saturate distance without panicking or wrapping.
+        uploads.push(((i32::MAX, i32::MIN, i32::MAX), tagged_mesh(u64::MAX)));
+        let unloaded_col = (5, 0);
+        let mut spent = Vec::new();
+        pending.push_batch(
+            uploads,
+            |k| (k.0, k.2) != unloaded_col,
+            origin,
+            false,
+            &mut spent,
+        );
+        assert_eq!(spent.len(), 7);
+        assert!(!pending.contains(&(5, 4, 0)));
+        assert!(pending.contains(&(3, 5, -2)));
+
+        let mut prev_dist = 0u32;
+        let mut popped = 0usize;
+        while let Some((peek_key, peek_mesh)) = pending.peek_nearest() {
+            let peek_vis = peek_mesh.visibility;
+            let (pop_key, pop_mesh) = pending.pop_nearest().expect("peeked above");
+            assert_eq!(pop_key, peek_key);
+            assert_eq!(pop_mesh.visibility, peek_vis);
+            let dist = section_distance_sq(origin, pop_key);
+            assert!(dist >= prev_dist, "distances must be non-decreasing");
+            prev_dist = dist;
+            popped += 1;
+        }
+        assert!(pending.is_empty());
+        assert!(pending.heap.is_empty());
+        assert_eq!(popped, 11 * 7 * 10 - 7 + 1);
+    }
+
+    #[test]
+    fn pending_uploads_overwrite_replaces_mesh_without_duplicating_heap_entries() {
+        let mut pending = PendingUploads::new();
+        let origin = ((0, 0), 4);
+        let mut spent = Vec::new();
+        pending.push_batch(
+            vec![
+                ((1, 4, 0), tagged_mesh(10)),
+                ((3, 4, 0), tagged_mesh(30)),
+                ((2, 4, 0), tagged_mesh(20)),
+            ],
+            |_| true,
+            origin,
+            false,
+            &mut spent,
+        );
+        assert!(spent.is_empty());
+        assert_eq!(pending.heap.len(), 3);
+
+        // Overwrite (2, 4, 0) twice across stationary frames (including duplicate within batch).
+        pending.push_batch(
+            vec![((2, 4, 0), tagged_mesh(21)), ((2, 4, 0), tagged_mesh(22))],
+            |_| true,
+            origin,
+            false,
+            &mut spent,
+        );
+        assert_eq!(spent.len(), 2);
+        assert_eq!(spent[0].1.visibility, 20);
+        assert_eq!(spent[1].1.visibility, 21);
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending.heap.len(), 3);
+
+        let order: Vec<_> = std::iter::from_fn(|| pending.pop_nearest())
+            .map(|(k, m)| (k, m.visibility))
+            .collect();
+        assert_eq!(order, [((1, 4, 0), 10), ((2, 4, 0), 22), ((3, 4, 0), 30)]);
+    }
+
+    #[test]
+    fn pending_uploads_remove_keys_and_columns_bound_tombstones_and_handle_reinsert() {
+        let mut pending = PendingUploads::new();
+        let origin = ((0, 0), 0);
+        let mut spent = Vec::new();
+        pending.push_batch(
+            (0..200)
+                .map(|x| ((x, 0, 0), tagged_mesh(x as u64)))
+                .collect(),
+            |_| true,
+            origin,
+            false,
+            &mut spent,
+        );
+        assert_eq!(pending.len(), 200);
+
+        // Remove key 0, then reinsert a newer mesh for key 0 before compaction.
+        pending.remove_keys([(0, 0, 0)], &mut spent);
+        assert!(!pending.contains(&(0, 0, 0)));
+        assert_eq!(spent.len(), 1);
+        pending.push_batch(
+            vec![((0, 0, 0), tagged_mesh(999))],
+            |_| true,
+            origin,
+            false,
+            &mut spent,
+        );
+        assert!(pending.contains(&(0, 0, 0)));
+        assert_eq!(
+            pending.peek_nearest().map(|(k, m)| (k, m.visibility)),
+            Some(((0, 0, 0), 999))
+        );
+        let (k, m) = pending.pop_nearest().unwrap();
+        assert_eq!((k, m.visibility), ((0, 0, 0), 999));
+        // Duplicate tombstone for key 0 must be skipped cleanly, yielding key 1 next.
+        assert_eq!(pending.peek_nearest().map(|(k, _)| k), Some((1, 0, 0)));
+
+        // Remove 180 columns to trigger bounded tombstone compaction.
+        let gone: FxHashSet<(i32, i32)> = (1..181).map(|x| (x, 0)).collect();
+        spent.clear();
+        pending.remove_columns(&gone, &mut spent);
+        assert_eq!(spent.len(), 180);
+        assert_eq!(pending.len(), 19);
+        assert!(pending.heap.len() <= pending.len() * 2 + 64);
+        assert_eq!(pending.heap.len(), 19);
+        assert_eq!(pending.peek_nearest().map(|(k, _)| k), Some((181, 0, 0)));
+    }
+
+    #[test]
+    fn pending_uploads_rebuilds_priority_when_camera_origin_moves() {
+        let mut pending = PendingUploads::new();
+        let mut spent = Vec::new();
+        pending.push_batch(
+            vec![
+                ((0, 0, 0), tagged_mesh(1)),
+                ((10, 0, 0), tagged_mesh(2)),
+                ((10, 8, 0), tagged_mesh(3)),
+            ],
+            |_| true,
+            ((0, 0), 0),
+            false,
+            &mut spent,
+        );
+        assert_eq!(pending.peek_nearest().map(|(k, _)| k), Some((0, 0, 0)));
+
+        // Move centre horizontally toward (10, 0): (10, 0, 0) becomes nearest.
+        pending.push_batch(Vec::new(), |_| true, ((10, 0), 0), false, &mut spent);
+        assert_eq!(pending.peek_nearest().map(|(k, _)| k), Some((10, 0, 0)));
+
+        // Move cam_y vertically toward 8: (10, 8, 0) becomes nearest.
+        pending.push_batch(Vec::new(), |_| true, ((10, 0), 8), false, &mut spent);
+        assert_eq!(pending.peek_nearest().map(|(k, _)| k), Some((10, 8, 0)));
+    }
+
+    #[test]
+    fn pending_uploads_push_batch_for_chunks_tracks_chunk_map_removals_and_resets() {
+        let mut chunks = crate::chunk_map::ChunkMap::default();
+        let c0 = Arc::new(Chunk::with_layout(
+            0,
+            0,
+            crate::chunk::ColumnLayout::VANILLA,
+        ));
+        let c1 = Arc::new(Chunk::with_layout(
+            1,
+            0,
+            crate::chunk::ColumnLayout::VANILLA,
+        ));
+        chunks.insert((0, 0), c0);
+        chunks.insert((1, 0), c1);
+
+        let mut pending = PendingUploads::new();
+        let origin = ((0, 0), 4);
+        let mut spent = Vec::new();
+        pending.push_batch_for_chunks(
+            vec![
+                ((0, 4, 0), tagged_mesh(1)),
+                ((1, 4, 0), tagged_mesh(2)),
+                ((2, 4, 0), tagged_mesh(3)),
+            ],
+            &chunks,
+            origin,
+            &mut spent,
+        );
+        // Column (2, 0) was never loaded -> sent directly to spent.
+        assert_eq!(spent.len(), 1);
+        assert_eq!(spent[0].0, (2, 4, 0));
+        assert_eq!(pending.len(), 2);
+
+        // Adding another chunk (Added-only delta) preserves existing entries.
+        let c2 = Arc::new(Chunk::with_layout(
+            2,
+            0,
+            crate::chunk::ColumnLayout::VANILLA,
+        ));
+        chunks.insert((2, 0), c2);
+        spent.clear();
+        pending.push_batch_for_chunks(Vec::new(), &chunks, origin, &mut spent);
+        assert!(spent.is_empty());
+        assert_eq!(pending.len(), 2);
+
+        // Removing column (1, 0) triggers pruning on the next stationary frame.
+        chunks.remove(&(1, 0));
+        pending.push_batch_for_chunks(Vec::new(), &chunks, origin, &mut spent);
+        assert_eq!(spent.len(), 1);
+        assert_eq!(spent[0].0, (1, 4, 0));
+        assert!(!pending.contains(&(1, 4, 0)));
+        assert!(pending.contains(&(0, 4, 0)));
+
+        // Clearing the ChunkMap (Reset delta) prunes remaining queued sections.
+        chunks.clear();
+        spent.clear();
+        pending.push_batch_for_chunks(Vec::new(), &chunks, origin, &mut spent);
+        assert_eq!(spent.len(), 1);
+        assert_eq!(spent[0].0, (0, 4, 0));
+        assert!(pending.is_empty());
+
+        // take_all drains live entries and resets cached origin/revision.
+        let c3 = Arc::new(Chunk::with_layout(
+            3,
+            0,
+            crate::chunk::ColumnLayout::VANILLA,
+        ));
+        chunks.insert((3, 0), c3);
+        pending.push_batch_for_chunks(
+            vec![((3, 4, 0), tagged_mesh(9))],
+            &chunks,
+            origin,
+            &mut spent,
+        );
+        let drained = pending.take_all();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].0, (3, 4, 0));
+        assert!(pending.is_empty());
+        assert!(pending.origin.is_none());
+    }
+
+    #[test]
+    fn upload_mesh_bytes_accounts_for_packed_solid_and_translucent_budgets() {
+        let vertex = crate::mesher::TerrainVertex {
+            pos: [0.0; 3],
+            uv: [0; 2],
+            layer: 0,
+            light: 0,
+            color: 0,
+        };
+        assert_eq!(upload_mesh_bytes(&SectionMesh::default()), 0);
+
+        // Unpacked solid + translucent: 24 bytes per vertex.
+        let mut unpacked = SectionMesh::default();
+        unpacked.solid.resize(16, vertex);
+        unpacked.translucent.resize(4, vertex);
+        assert_eq!(upload_mesh_bytes(&unpacked), (16 + 4) * 24);
+
+        // Packed solid with solid vertices also present: uses compact packed records (24 B each),
+        // matching Renderer::upload_mesh, plus translucent vertices.
+        let mut packed_with_solid = SectionMesh::default();
+        packed_with_solid.solid.resize(400, vertex);
+        packed_with_solid.packed.resize(100, [0u32; 6]);
+        packed_with_solid.translucent.resize(12, vertex);
+        assert_eq!(upload_mesh_bytes(&packed_with_solid), (100 + 12) * 24);
+
+        // Packed-only mesh (empty solid Vec) still accounts for packed.len() * 24 bytes.
+        let mut packed_only = SectionMesh::default();
+        packed_only.packed.resize(50, [0u32; 6]);
+        assert_eq!(upload_mesh_bytes(&packed_only), 50 * 24);
+
+        // Verify byte budget enforcement stops before exceeding budget once bytes > 0,
+        // while still allowing the first section and zero-byte empty sections.
+        let mut pending = PendingUploads::new();
+        let mut m1 = SectionMesh::default();
+        m1.packed.resize(40, [0u32; 6]); // 960 B
+        let mut m2 = SectionMesh::default();
+        m2.packed.resize(40, [0u32; 6]); // 960 B
+        let mut spent = Vec::new();
+        pending.push_batch(
+            vec![
+                ((0, 0, 0), m1),
+                ((1, 0, 0), SectionMesh::default()), // 0 B
+                ((2, 0, 0), m2),
+            ],
+            |_| true,
+            ((0, 0), 0),
+            false,
+            &mut spent,
+        );
+        let budget = 1024u64;
+        let mut bytes = 0u64;
+        let mut uploaded = Vec::new();
+        while let Some((_, mesh)) = pending.peek_nearest() {
+            let size = upload_mesh_bytes(mesh);
+            if bytes > 0 && bytes + size > budget {
+                break;
+            }
+            let (key, _mesh) = pending.pop_nearest().expect("peeked above");
+            uploaded.push(key);
+            bytes += size;
+        }
+        assert_eq!(uploaded, [(0, 0, 0), (1, 0, 0)]);
+        assert_eq!(bytes, 960);
+        assert_eq!(pending.len(), 1);
+        assert!(pending.contains(&(2, 0, 0)));
+    }
+
     /// The frame never waits for a worker: while one holds the mailbox, the
     /// frame takes nothing and finds the results, in order, the next time.
     #[test]
@@ -4484,6 +5254,7 @@ mod tests {
             blend_radius: 0,
             smooth_lighting: true,
             cutout_leaves: true,
+            better_grass_mode: Default::default(),
             opaque_ice: false,
             translucent_layers: Arc::from([]),
             block_layers: Arc::default(),
@@ -4493,9 +5264,11 @@ mod tests {
         let mut meshing = FxHashMap::default();
         let mut sequence = 0u64;
         let mut order = 0u64;
-        let mut queue = BinaryHeap::new();
+        let mut jobs = Vec::new();
 
-        let drain_sections = |queue: &mut BinaryHeap<Queued>| -> Vec<(i32, i32, i32)> {
+        // A pass's jobs in the order the queue runs them once they are in it.
+        let drain_sections = |jobs: &mut Vec<Queued>| -> Vec<(i32, i32, i32)> {
+            let mut queue = BinaryHeap::from(std::mem::take(jobs));
             let mut out = Vec::new();
             while let Some(item) = queue.pop() {
                 if let Job::Mesh(x, sy, z, _, _, _) = item.job {
@@ -4520,10 +5293,10 @@ mod tests {
             &mut meshing,
             &mut sequence,
             &mut order,
-            &mut queue,
+            &mut jobs,
         );
         assert_eq!(submitted, 3);
-        let first_batch = drain_sections(&mut queue);
+        let first_batch = drain_sections(&mut jobs);
         assert_eq!(first_batch, vec![(0, 7, 0), (0, 6, 0), (0, 8, 0)]);
         assert!(!meshed.contains(&(0, 0)));
         assert_eq!(world.dirty_sections.len(), 21 + 4);
@@ -4552,10 +5325,10 @@ mod tests {
             &mut meshing,
             &mut sequence,
             &mut order,
-            &mut queue,
+            &mut jobs,
         );
         assert_eq!(submitted, 22);
-        let second_batch = drain_sections(&mut queue);
+        let second_batch = drain_sections(&mut jobs);
         assert!(meshed.contains(&(0, 0)));
         assert!(!meshed.contains(&(1, 0)));
         assert_eq!(world.dirty_sections.len(), 3);
@@ -4579,10 +5352,10 @@ mod tests {
             &mut meshing,
             &mut sequence,
             &mut order,
-            &mut queue,
+            &mut jobs,
         );
         assert_eq!(submitted, 3);
-        let third_batch = drain_sections(&mut queue);
+        let third_batch = drain_sections(&mut jobs);
         assert!(meshed.contains(&(1, 0)));
         assert!(world.dirty_sections.is_empty());
 
@@ -4654,6 +5427,26 @@ mod tests {
         // Negative coordinates floor to their column.
         let (west, _) = whole_relight_columns(vec![(-1, 64, -17)], |_, _| true);
         assert!(west.contains(&(-2, -3)) && west.contains(&(0, -1)) && west.len() == 9);
+    }
+
+    /// Updates at the usual rate keep the usual jobs in flight; a tick that
+    /// left no slack gets as many periods' worth; a stall no more than the most.
+    #[test]
+    fn jobs_in_flight_scale_with_the_gap_since_the_last_update() {
+        let ms = std::time::Duration::from_millis;
+        // Pumped in a tick's slack, a frame at 60 a second, a tick on time, a
+        // frame at 14 a second, a tick 24 ms late.
+        for gap in [ms(0), ms(5), ms(16), ms(50), ms(71), ms(74)] {
+            assert_eq!(in_flight_scale(gap, UPDATE_PERIOD), 1, "{gap:?}");
+        }
+        assert_eq!(in_flight_scale(ms(100), UPDATE_PERIOD), 2);
+        // The spread bench's warm-up ticks (#11755).
+        assert_eq!(in_flight_scale(ms(195), UPDATE_PERIOD), 4);
+        assert_eq!(in_flight_scale(ms(400), UPDATE_PERIOD), 8);
+        // An autosave, a level not ticked for an hour.
+        for gap in [ms(2_000), std::time::Duration::from_secs(3_600)] {
+            assert_eq!(in_flight_scale(gap, UPDATE_PERIOD), 8, "{gap:?}");
+        }
     }
 
     #[test]

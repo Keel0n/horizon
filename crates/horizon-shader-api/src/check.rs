@@ -16,14 +16,15 @@ use crate::package::Pack;
 use crate::stages::{
     Composed, GROUP, KEPT_BINDING, RAY_ENTITY_RETAINED_BINDING, RAY_ENTITY_STORE_BINDING,
     RAY_LIGHTS_BINDING, RAY_LOOKS_BINDING, RAY_SCENE_BINDING, STEP_NAMES, StageKind, TRACE_NAMES,
-    compose_traced, identifiers, lights_on,
+    compose_traced, identifiers,
 };
 use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-/// naga expressions a stage may hold, over all its functions.
-pub const MAX_EXPRESSIONS: usize = 20_000;
+/// naga expressions a stage may hold, over all its functions: a traced material stage holds
+/// about 21 000 with the `[ray_tracing]` prelude counted in.
+pub const MAX_EXPRESSIONS: usize = 24_000;
 /// Texture reads (samples, gathers and loads) a stage may write.
 pub const MAX_TEXTURE_READS: usize = 64;
 
@@ -141,6 +142,19 @@ impl CheckedStage {
             naga::TypeInner::Struct { members, .. } => {
                 t.name.as_deref() == Some("MaterialInput")
                     && (members.iter()).any(|m| m.name.as_deref() == Some(LIT_TINT.name))
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether `EntityInput` has `entity_material` (`inputs::ENTITY_MATERIAL`): its pack's files
+    /// name it (`stages::names_entity_material`), so the renderer's constructor passes it.
+    pub fn entity_material(&self) -> bool {
+        self.module.types.iter().any(|(_, t)| match &t.inner {
+            naga::TypeInner::Struct { members, .. } => {
+                t.name.as_deref() == Some("EntityInput")
+                    && (members.iter())
+                        .any(|m| m.name.as_deref() == Some(crate::inputs::ENTITY_MATERIAL.name))
             }
             _ => false,
         })
@@ -461,18 +475,11 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
             (m.kept.before_world.iter().enumerate())
                 .map(|(i, s)| (StageKind::BeforeWorld, s, Some(i))),
         )
+        // Each `[[post]]` entry is built as its own entry says: two may share a file and differ
+        // in the rest, `files` among it (#16234).
         .chain(m.post.iter().enumerate().map(|(i, s)| match s.compute {
             true => (StageKind::Compute, s, Some(i)),
-            // In a pack without kept resources, compute passes or the light sources an ordinary
-            // pass keeps the first entry with its file, as such packs were built before, so they
-            // compose byte-identically; with them, each entry's own `reads` and `files` decide
-            // its declarations and whether it binds the light sources. So do they where an
-            // entry of the file has `trace_step`, which each entry's own files decide.
-            false => (
-                StageKind::Post,
-                s,
-                (m.computes() || lights_on(pack) || steps_in(pack, &s.file)).then_some(i),
-            ),
+            false => (StageKind::Post, s, Some(i)),
         }))
         .chain(m.tonemap.iter().map(|s| (StageKind::Tonemap, s, None)))
         .chain(m.entity.iter().map(|s| (StageKind::Entity, s, None)));
@@ -736,14 +743,6 @@ fn check_entry(
 /// stage's files name one of `STEP_NAMES`).
 fn stepped(composed: &Composed) -> bool {
     composed.text[composed.parts[0].1.clone()].contains("fn trace_step(")
-}
-
-/// Whether an ordinary `[[post]]` entry of `pack` whose file is `file` has `trace_step`: its own
-/// files name one of `STEP_NAMES` under `[ray_tracing] step = true`.
-fn steps_in(pack: &Pack, file: &str) -> bool {
-    (pack.manifest.post.iter().enumerate())
-        .filter(|(_, e)| !e.compute && e.file == file)
-        .any(|(i, _)| stepped(&compose_traced(pack, StageKind::Post, file, Some(i), false)))
 }
 
 /// naga's validation of a composed stage, for a device with `capabilities`.
@@ -1529,7 +1528,8 @@ fn kind_name(kind: &OptionKind) -> &'static str {
     }
 }
 
-fn cost(module: &naga::Module) -> (usize, usize) {
+/// Counts expressions and texture reads across all functions and entry points in `module`.
+pub fn cost(module: &naga::Module) -> (usize, usize) {
     let functions = module
         .functions
         .iter()
@@ -1634,6 +1634,91 @@ fn overridden(module: &naga::Module) -> (naga::Module, ModuleInfo) {
     (module, info)
 }
 
+fn translate_entry_backends(
+    m: &naga::Module,
+    i: &ModuleInfo,
+    stage: naga::ShaderStage,
+    entry_point: &str,
+    metal: (u8, u8),
+) -> [(&'static str, Option<String>); 3] {
+    let spv = naga::back::spv::write_vec(
+        m,
+        i,
+        &naga::back::spv::Options::default(),
+        Some(&naga::back::spv::PipelineOptions {
+            shader_stage: stage,
+            entry_point: entry_point.to_owned(),
+        }),
+    )
+    .err()
+    .map(|e| e.to_string());
+    let msl = naga::back::msl::write_string(
+        m,
+        i,
+        &naga::back::msl::Options {
+            lang_version: metal,
+            ..Default::default()
+        },
+        &naga::back::msl::PipelineOptions {
+            entry_point: Some((stage, entry_point.to_owned())),
+            ..Default::default()
+        },
+    )
+    .err()
+    .map(|e| e.to_string());
+    let mut hlsl_out = String::new();
+    let hlsl = naga::back::hlsl::Writer::new(
+        &mut hlsl_out,
+        &naga::back::hlsl::Options::default(),
+        &naga::back::hlsl::PipelineOptions {
+            entry_point: Some((stage, entry_point.to_owned())),
+        },
+    )
+    .write(m, i, None)
+    .err()
+    .map(|e| e.to_string());
+    [
+        ("Vulkan (SPIR-V)", spv),
+        ("Metal", msl),
+        ("DirectX 12 (HLSL)", hlsl),
+    ]
+}
+
+/// Translates every entry point of a validated `module` for Vulkan (SPIR-V), Metal (MSL 2.2 and
+/// 2.4, matching the shader-pack check), and DirectX 12 (HLSL).
+///
+/// Callers in the game should wrap this in `crash::contain` so any naga backend panic is contained
+/// without triggering the crash hook.
+pub fn translate_backends(module: &naga::Module, info: &ModuleInfo) -> Result<(), String> {
+    for e in &module.entry_points {
+        let mut errors = Vec::new();
+        for (backend, err) in translate_entry_backends(module, info, e.stage, &e.name, (2, 2)) {
+            if let Some(err) = err {
+                errors.push(format!("{backend} refuses it: {err}"));
+            }
+        }
+        // Also check MSL 2.4 (the higher Metal version the shader-pack path checks).
+        if let Err(err) = naga::back::msl::write_string(
+            module,
+            info,
+            &naga::back::msl::Options {
+                lang_version: (2, 4),
+                ..Default::default()
+            },
+            &naga::back::msl::PipelineOptions {
+                entry_point: Some((e.stage, e.name.clone())),
+                ..Default::default()
+            },
+        ) {
+            errors.push(format!("Metal 2.4 refuses it: {err}"));
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+    }
+    Ok(())
+}
+
 /// Translates every entry point for Vulkan (SPIR-V), Metal and DirectX 12
 /// (HLSL) with each option set, as wgpu does when it builds the pipelines; Metal's shading
 /// language at the version `metal`. A stage the game has `joined` to its own shader is taken with
@@ -1690,45 +1775,7 @@ fn translate(
                     return problems;
                 }
             };
-            let spv = naga::back::spv::write_vec(
-                &m,
-                &i,
-                &naga::back::spv::Options::default(),
-                Some(&naga::back::spv::PipelineOptions {
-                    shader_stage: e.stage,
-                    entry_point: e.name.clone(),
-                }),
-            );
-            let msl = naga::back::msl::write_string(
-                &m,
-                &i,
-                &naga::back::msl::Options {
-                    lang_version: metal,
-                    ..Default::default()
-                },
-                &naga::back::msl::PipelineOptions {
-                    entry_point: Some((e.stage, e.name.clone())),
-                    ..Default::default()
-                },
-            );
-            let mut hlsl = String::new();
-            let hlsl_result = naga::back::hlsl::Writer::new(
-                &mut hlsl,
-                &naga::back::hlsl::Options::default(),
-                &naga::back::hlsl::PipelineOptions {
-                    entry_point: Some((e.stage, e.name.clone())),
-                },
-            )
-            .write(&m, &i, None);
-            let errors = [
-                ("Vulkan (SPIR-V)", spv.err().map(|e| e.to_string())),
-                ("Metal", msl.err().map(|e| e.to_string())),
-                (
-                    "DirectX 12 (HLSL)",
-                    hlsl_result.err().map(|e| e.to_string()),
-                ),
-            ];
-            for (backend, err) in errors {
+            for (backend, err) in translate_entry_backends(&m, &i, e.stage, &e.name, metal) {
                 if let Some(err) = err {
                     problems.push(fail(backend, err));
                 }

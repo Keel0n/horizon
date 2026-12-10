@@ -734,7 +734,7 @@ impl Launcher {
         let line = trf(
             "Launcher {launcher}, game {game}",
             &[
-                ("launcher", env!("CARGO_PKG_VERSION")),
+                ("launcher", backend::VERSION),
                 (
                     "game",
                     self.selected().map_or(nightly.as_str(), String::as_str),
@@ -842,6 +842,7 @@ impl Launcher {
         let field = div()
             .id("settings-search")
             .track_focus(&self.settings_query_focus)
+            .child(crate::pad_nav::field(&self.settings_query_focus))
             .relative()
             .flex()
             .items_center()

@@ -54,6 +54,8 @@ Every item has `day` (days since 1970, UTC: no finer time), `source` (`launcher`
 
 The launcher's own items (bug reports sent from it) have no GPU or screen: only the game knows them. The memory given to the game is not a setting in Horizon (no Java heap): `peak_ram_mb` is what it used. Benchmark reports carry the same facts in their `hardware` (`docs/benchmark-report.md`).
 
+`power` is the machine as it was when the game started, and it stays that for the whole session: a laptop that unplugs keeps `ac`, because the field says what the session started on, not what it runs on now. The live state is the game's own channel (`horizon_system::power`), which reads the OS at 1 Hz on a thread of its own and never in the frame loop: the client's log line for each change and the graphics page's warning ([graphics.md](graphics.md)) read it, and nothing is collected or sent from it.
+
 No serial number, host name, user name, MAC address or path is read. Settings → Data collection → "View what would be sent" and `horizon-launcher data show` print every field as it would leave this machine.
 
 A summary (`frames`, `ticks`) is the count, the 50th, 95th and 99th percentile and the maximum in milliseconds (to the tenth), and 14 bucket counts: under 4 ms, 4–6, 6–8, 8–10, 10–12, 12–14, 14–16.7, 16.7–20, 20–25, 25–33.3, 33.3–50, 50–100, 100–250, and 250 ms and more. Raw frame times never leave: `Timings` records them in tenths of a millisecond (20 KB however long the session) and only its summary is kept. A perf item is under 1 KiB.
@@ -139,8 +141,8 @@ takes it and opens a public issue in horizon-rust/horizon:
 The issue gets `from-game`, plus `bug` and the area, or `perf`. Each piece of the player's text is made inert as
 the website's reports are (no mentions, cross-references or HTML); the log and the measurement sit in code
 blocks, and the log's start goes when the issue would pass GitHub's size limit. The server takes 20 a day from
-everyone (`HORIZON_TELEMETRY_GAME_REPORTS_PER_DAY`), apart from the website's 30, at most 20 an hour from one
-address, and the same report twice in a day gets the first one's issue. It keeps the report's text for 90 days and
+everyone (`HORIZON_TELEMETRY_GAME_REPORTS_PER_DAY`), apart from the website's 30, at most 20 an hour and 3 a day from one
+address (`HORIZON_TELEMETRY_REPORTS_PER_ADDRESS_PER_DAY`), and the same report twice in a day gets the first one's issue. It keeps the report's text for 90 days and
 never the sender's address. The answer is the issue's link, which the game shows; the player gets no GitHub
 notifications.
 

@@ -50,7 +50,52 @@ fn done_button(w: f32, h: f32) -> (f32, f32) {
     )
 }
 
+/// The preview and footer button, without the full-screen shade.
+pub(super) fn sign_editor_rect(width: f32, height: f32) -> [f32; 4] {
+    let (x, done_y) = done_button(width, height);
+    [x, 40.0, 200.0, (done_y + 20.0).max(168.0) - 40.0]
+}
+
 impl Game<'_> {
+    pub(super) fn sign_overlay_id(&self) -> Option<&'static str> {
+        let (_, sign) = self.edited_sign()?;
+        Some(if sign.hanging {
+            "hanging_sign_edit"
+        } else {
+            "sign_edit"
+        })
+    }
+
+    pub(super) fn sign_overlay_view(&self) -> Option<mod_api::EditorOverlayView> {
+        let (edit, sign) = self.edited_sign()?;
+        let side = if edit.front { &sign.front } else { &sign.back };
+        let lines = std::array::from_fn(|i| {
+            let shown = if i == edit.line {
+                &edit.edit.value
+            } else {
+                &side.lines[i]
+            };
+            shown.clone()
+        });
+        let (x, y, z) = edit.pos;
+        Some(mod_api::EditorOverlayView::Sign {
+            pos: mod_api::BlockPos::new(x, y, z),
+            front: edit.front,
+            hanging: sign.hanging,
+            lines,
+            line: edit.line,
+            selection: [edit.edit.cursor, edit.edit.highlight],
+        })
+    }
+
+    fn edited_sign(&self) -> Option<(&SignEditor, &horizon_client::signs::SignData)> {
+        let edit = self.sign_edit.as_ref()?;
+        let BlockEntity::Sign(sign) = self.world.block_entities.get(&edit.pos)? else {
+            return None;
+        };
+        Some((edit, sign))
+    }
+
     /// `SignBlockEntity.getSlotPlayerIsFacing`: whether the player stands in
     /// front of the sign's text (within 90 degrees of its facing).
     fn facing_sign_front(&self, pos: (i32, i32, i32)) -> bool {
@@ -300,30 +345,34 @@ impl Game<'_> {
         }
     }
     /// Whether `SignBlock.useWithoutItem` on the sign at `pos` consumes the
-    /// click. Vanilla answers: a waxed sign (the failed-interaction sound), a
-    /// side whose lines carry a click action (`executeClickCommandsIfPresent`,
-    /// which runs it), and a player who may build (the text editor). Every
-    /// other sign answers PASS, so `ServerPlayerGameMode.useItemOn` goes on to
-    /// `ItemStack.useOn` and an adventure-mode `can_place_on` stack places
-    /// against it. Vanilla also passes while another player is editing the
-    /// sign and when its text has styled lines; neither is modelled here.
-    pub(super) fn sign_consumes_click(&self, pos: [i32; 3]) -> bool {
+    /// click. Vanilla answers SUCCESS_SERVER for a waxed sign (the
+    /// failed-interaction sound), a side whose lines carry a click action
+    /// (`executeClickCommandsIfPresent`, which runs it), and the text editor,
+    /// which opens only while no other player is editing the sign, the player
+    /// may build and the faced side `hasEditableText`. Every other sign
+    /// answers PASS, so `ServerPlayerGameMode.useItemOn` goes on to
+    /// `ItemStack.useOn` and a held block is placed against it.
+    pub(super) fn sign_consumes_click(&mut self, pos: [i32; 3]) -> bool {
         let key = (pos[0], pos[1], pos[2]);
         let Some(BlockEntity::Sign(sign)) = self.world.block_entities.get(&key) else {
             return false;
         };
-        if sign.waxed || self.may_build() {
+        if sign.waxed {
             return true;
         }
-        let side = if self.facing_sign_front(key) {
-            &sign.front
-        } else {
-            &sign.back
-        };
-        side.click
+        let front = self.facing_sign_front(key);
+        let side = if front { &sign.front } else { &sign.back };
+        if side
+            .click
             .iter()
             .flatten()
             .any(|event| click_action(event).is_some())
+        {
+            return true;
+        }
+        !self.other_player_is_editing_sign(key)
+            && self.may_build()
+            && self.sign_side_has_editable_text(key, front)
     }
     /// `SignBlock.useItemOn` with a `SignApplicator` in hand (dyes, ink sacs,
     /// honeycomb): the item changes the side the player faces and is used up.
@@ -586,6 +635,16 @@ impl Game<'_> {
         };
         let (uuid, name) = (g.uuid, g.name.clone());
         let key = (p.pos[0], p.pos[1], p.pos[2]);
+        // SignBlockEntity.updateSignText: only the sign's allowed editor may write on it. This
+        // comes before the filter, whose refusal closes the editor: another player's rejected
+        // text must not close the editor of the player who is writing.
+        let Some(BlockEntity::Sign(sign)) = self.world.block_entities.get(&key) else {
+            return;
+        };
+        if sign.waxed || sign.allowed_editor != Some(uuid) {
+            log::warn!("{name} just tried to change non-editable sign");
+            return;
+        }
         let lines = p.lines.join(" ");
         if !self.chat_filter_text(
             conn,
@@ -596,13 +655,6 @@ impl Game<'_> {
             self.world.block_entities.set_sign_editor(key, None);
             // The player's client shows the text it sent: the sign as it is, again.
             self.mark_block_entity_updated(key);
-            return;
-        }
-        let Some(BlockEntity::Sign(sign)) = self.world.block_entities.get(&key) else {
-            return;
-        };
-        if sign.waxed || sign.allowed_editor != Some(uuid) {
-            log::warn!("{name} just tried to change non-editable sign");
             return;
         }
         // Everything vanilla checks has passed: the mods hear what is about to
@@ -695,7 +747,11 @@ impl Game<'_> {
             PhysicalKey::Code(k) => Some(k),
             _ => None,
         };
-        self.sign_input(key, event.text.as_deref());
+        let text = event
+            .text
+            .as_deref()
+            .and_then(|text| self.editor_text_pre(text));
+        self.sign_input(key, text.as_deref());
     }
     /// A key and the text it typed on the sign being edited (the keyboard,
     /// or a controller's on-screen keyboard).
@@ -910,12 +966,18 @@ impl Game<'_> {
             text.lines.to_vec(),
         ))
     }
-    pub(super) fn draw_sign_editor(&self, batch: &mut HudBatch) {
-        let Some(edit) = &self.sign_edit else { return };
-        let Some(BlockEntity::Sign(sign)) = self.world.block_entities.get(&edit.pos) else {
+    pub(super) fn draw_sign_editor(
+        &self,
+        batch: &mut HudBatch,
+        view: Option<&mod_api::ScreenView<'_>>,
+    ) {
+        let Some((edit, sign)) = self.edited_sign() else {
             return;
         };
         self.render_transparent_background("sign_editor", batch);
+        if let Some(view) = view {
+            self.native_screen_render_background(batch, view);
+        }
         let atlas = &self.gui.atlas;
         let (w, h) = (batch.width, batch.height);
         let (key, fallback) = if sign.hanging {
@@ -1064,6 +1126,9 @@ impl Game<'_> {
             u32::MAX,
             true,
         );
+        if let Some(view) = view {
+            self.native_screen_render_foreground(batch, view);
+        }
     }
 }
 

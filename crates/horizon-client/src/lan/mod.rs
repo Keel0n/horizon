@@ -47,6 +47,7 @@ pub mod ping_ledger;
 pub mod player_shown;
 pub mod playerdata;
 pub mod prediction;
+pub mod recipe_snapshot;
 pub mod recipes;
 mod recording;
 mod registry_names;
@@ -238,8 +239,8 @@ pub const HORIZON_CLIENTS_ONLY: &str = "horizon-clients-only";
 /// What another client is told.
 pub const HORIZON_CLIENTS_ONLY_REASON: &str =
     "This server is for the Horizon client: playhorizon.dev";
-/// The server.properties key (server.toml's `server.accept_older_clients`) that lets 26.2 clients join
-/// (off unless "true").
+/// The server.properties key (server.toml's `server.accept_older_clients`) that lets clients of 1.20.5 to
+/// 26.2 join and play (off unless "true").
 pub const ACCEPT_OLDER_CLIENTS: &str = "horizon-accept-older-clients";
 /// What a 26.2 client is told while only its packet ids are translated (#10404).
 pub const OLDER_CLIENTS_UNFINISHED: &str =
@@ -308,14 +309,13 @@ pub struct NetConfig {
     /// client whose `minecraft:brand` isn't Horizon's is turned away during
     /// configuration. A brand can be spoofed: a gate, not security.
     pub horizon_clients_only: bool,
-    /// `horizon-accept-older-clients` (off): a client of 26.2 joins too, its packets renumbered
+    /// `horizon-accept-older-clients` (off): a client of 1.20.5 to 26.2 joins too, its packets translated
     /// (horizon_protocol::adapter::ClientSession). Off, it is turned away as vanilla turns it away.
     pub accept_older_clients: bool,
-    /// Lets an older client past configuration although only its packet ids are translated yet
-    /// (#10404's later parts translate the registry ids and the packets whose layout changed): for tests
-    /// of the id renumbering, never in server.toml. False, such a client is told
-    /// [`OLDER_CLIENTS_UNFINISHED`] before any registry data, tag or play packet would reach it in 26.3's
-    /// ids and layouts.
+    /// Lets an older client past configuration into play. A dedicated server sets it with
+    /// `accept_older_clients` (every release from 1.20.5 to 26.2 is translated); a LAN host leaves it off.
+    /// False, such a client is told [`OLDER_CLIENTS_UNFINISHED`] before any registry data, tag or play
+    /// packet would reach it.
     pub older_clients_play: bool,
     /// `horizon-lod-distance` (Horizon's own server.properties key, 64): how
     /// far, in chunks, the server samples far terrain for Horizon clients
@@ -483,7 +483,7 @@ pub struct Shared {
     connections: AtomicUsize,
     /// Those connections by address.
     by_address: Mutex<HashMap<IpAddr, usize>>,
-    /// Those not playing yet (handshake, status, login, configuration), oldest first.
+    /// Those not admitted yet (handshake, status, login up to `try_admit`), oldest first.
     waiting: Mutex<Vec<Waiting>>,
     next_connection: AtomicU64,
     /// Those whose play ended, waiting for their writer to finish.
@@ -525,6 +525,8 @@ pub struct StatusAsk {
     pub protocol: i32,
     /// The host the client typed, cut at its first NUL; empty when it stated none.
     pub virtual_host: String,
+    /// The peer's IP; None for the integrated server's own player.
+    pub address: Option<IpAddr>,
     pub parts: StatusParts,
     pub reply: std::sync::mpsc::SyncSender<Option<StatusParts>>,
 }
@@ -592,40 +594,35 @@ impl Shared {
         {
             return Some(reason);
         }
-        {
-            let online = self.online.lock().unwrap();
-            let bypass = self.config.bypasses_limit.as_ref().is_some_and(|b| b(uuid));
-            let taken = online.len();
-            if taken >= self.max_players() && !bypass {
-                return Some(translatable("multiplayer.disconnect.server_full", &[]));
-            }
-        }
-        if self.is_online(uuid) {
-            let _ = self.events.send_over_budget(NetEvent::Duplicate(uuid));
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while self.is_online(uuid) {
-                if std::time::Instant::now() > deadline {
-                    return Some(translatable("multiplayer.disconnect.slow_login", &[]));
+        let bypass = self.config.bypasses_limit.as_ref().is_some_and(|b| b(uuid));
+        // The full check, the duplicate check and taking the place happen under one lock, so
+        // two logins as one profile (or two waiting for its old session to go) can't both get
+        // in: the first takes the place, and the other waits for it as for any duplicate.
+        let mut deadline = None;
+        loop {
+            {
+                let mut online = self.online.lock().unwrap();
+                if online.len() >= self.max_players() && !bypass {
+                    return Some(translatable("multiplayer.disconnect.server_full", &[]));
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                if !online.iter().any(|(u, _, _)| *u == uuid) {
+                    online.push((uuid, name.to_owned(), true));
+                    return None;
+                }
             }
+            let deadline = *deadline.get_or_insert_with(|| {
+                let _ = self.events.send_over_budget(NetEvent::Duplicate(uuid));
+                Instant::now() + Duration::from_secs(30)
+            });
+            if Instant::now() > deadline {
+                return Some(translatable("multiplayer.disconnect.slow_login", &[]));
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        self.online
-            .lock()
-            .unwrap()
-            .push((uuid, name.to_owned(), true));
-        None
     }
     /// A stop has begun: every login from now on is refused as the server's shutdown.
     pub fn refuse_logins(&self) {
         self.shutting_down.store(true, Ordering::Relaxed);
-    }
-    fn is_online(&self, uuid: u128) -> bool {
-        self.online
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(u, _, _)| *u == uuid)
     }
     pub fn motd(&self) -> String {
         self.motd.lock().unwrap().clone()
@@ -795,7 +792,13 @@ impl Shared {
     /// first (`server_list_ping`). `None`: no answer, the mods canceled it. The plain answer goes
     /// out when the mods take longer than [`STATUS_HOOK_WAIT`], too many requests wait, or what
     /// they made is longer than a client reads.
-    pub fn status_for(&self, protocol: i32, shown: i32, virtual_host: &str) -> Option<String> {
+    pub fn status_for(
+        &self,
+        protocol: i32,
+        shown: i32,
+        address: Option<IpAddr>,
+        virtual_host: &str,
+    ) -> Option<String> {
         let parts = self.status_parts();
         if !self.status_hook.load(Ordering::Relaxed) {
             return Some(self.render_status(&parts, shown));
@@ -809,6 +812,7 @@ impl Shared {
             asks.push_back(StatusAsk {
                 protocol,
                 virtual_host: virtual_host.to_owned(),
+                address,
                 parts: parts.clone(),
                 reply,
             });
@@ -957,9 +961,7 @@ impl Lan {
         let port = listener.local_addr()?.port();
         let stop = Arc::new(AtomicBool::new(false));
         let (accept_shared, accept_stop) = (self.shared.clone(), stop.clone());
-        let thread = std::thread::Builder::new()
-            .name("horizon-lan-accept".into())
-            .spawn(move || accept_loop(listener, accept_shared, &accept_stop))?;
+        let thread = spawn_accept(move || accept_loop(listener, accept_shared, &accept_stop))?;
         self._pinger = if announce && !test_loopback() {
             discovery::Pinger::start(self.shared.motd(), port).ok()
         } else {
@@ -1100,7 +1102,7 @@ impl Shared {
         Some(Counted(self.clone(), ip, id))
     }
 
-    /// Notes `stream`, counted as `counted`, as waiting until it plays.
+    /// Notes `stream`, counted as `counted`, as waiting until its login is admitted.
     fn wait(&self, counted: &Counted, stream: &TcpStream) {
         if let Ok(stream) = stream.try_clone() {
             let w = Waiting {
@@ -1115,8 +1117,9 @@ impl Shared {
         }
     }
 
-    /// The connection this thread serves plays now: a full server no longer closes it.
-    pub(crate) fn entered_play(&self) {
+    /// The connection this thread serves was admitted ([`Self::try_admit`]) and holds a
+    /// player's place now, through configuration and play: a full server no longer closes it.
+    pub(crate) fn admitted(&self) {
         if let Some(id) = WAITING.take() {
             self.waiting
                 .lock()
@@ -1128,7 +1131,7 @@ impl Shared {
     /// The server is full: closes the connection that has waited longest, if for more than
     /// [`MAKE_ROOM_AFTER`] (a login or a server-list ping takes a fraction of that), so that a
     /// crowd of sockets that never finish can't keep players out. Its thread ends at once. A
-    /// player in the game is never closed.
+    /// connection admitted as a player (configuring or in the game) is never closed.
     fn make_room(&self) -> bool {
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let Some(oldest) = waiting
@@ -1188,7 +1191,7 @@ impl Shared {
             "WARN",
             &format!(
                 "Turned away {count} connection(s), or closed one that waited to make room: {} of \
-                 {most} places taken ({before_play} before play, {closing} closing), by \
+                 {most} places taken ({before_play} not yet admitted, {closing} closing), by \
                  {addresses} address(es), most by {top} (at most {PER_ADDRESS} an address)",
                 self.connections.load(Ordering::Acquire)
             ),
@@ -1222,11 +1225,23 @@ fn canonical(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
+/// The listener's thread. `connection_accepted` runs on it, so it has the stack a wasm mod's
+/// call needs.
+fn spawn_accept(run: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
+    horizon_guest_stack::spawn("horizon-lan-accept".into(), run)
+}
+
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>, stop: &AtomicBool) {
     while !shared.stop.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, addr)) => {
                 let addr = canonical(addr);
+                // `connection_accepted`: the mods may turn a socket away before anything is
+                // read from it, or a thread or a place is spent on it.
+                if conn::refused_on_accept(addr.ip()) {
+                    drop(stream);
+                    continue;
+                }
                 // A thread a connection, where vanilla's Netty has a few for all: past the players
                 // the server takes and [`SPARE_CONNECTIONS`] more (logins, server-list pings), a
                 // new one is closed at once, so that a flood of sockets can't use up the threads a
@@ -1364,6 +1379,75 @@ mod tests {
         }
     }
 
+    /// A mod hears every accepted socket's IP before a byte is read: a refused one is closed with
+    /// no reply and holds no place, the next one is served.
+    #[test]
+    fn a_refused_connection_is_closed_without_a_reply() {
+        use mod_api::{Flow, Hooks, ModEntry};
+
+        crate::native_client_hooks::test_hooks::install();
+
+        type Seen = Arc<std::sync::Mutex<Vec<(String, bool)>>>;
+        struct First(Seen);
+        #[mod_api::__subscriptions]
+        impl Hooks for First {
+            fn connection_accepted(
+                &self,
+                event: &mut mod_api::ConnectionAcceptedEvent<'_>,
+            ) -> Flow {
+                let mut seen = self.0.lock().unwrap();
+                // A wasm listener's call is refused on a thread without the guest stack.
+                let guest_stack = horizon_guest_stack::check_current().is_ok();
+                seen.push((event.address.to_owned(), guest_stack));
+                if seen.len() == 1 {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            }
+        }
+
+        let lan = Lan::start_with(
+            Arc::new(data::SyncData::empty()),
+            NetConfig {
+                announce: false,
+                listen: false,
+                ..NetConfig::loopback(0, "Accept".into(), 8)
+            },
+        )
+        .unwrap();
+        let listener = Lan::bind(Some(std::net::Ipv4Addr::LOCALHOST.into()), 0).unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Seen::default();
+        let mods: mod_platform::Mods =
+            vec![ModEntry::new("first", Box::new(First(seen.clone())))].into();
+        mod_platform::testing::with_mods(mods, || {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (shared, stopped) = (lan.shared.clone(), stop.clone());
+            let accept = mod_platform::testing::inherit_mods(move |listener: &TcpListener| {
+                accept_loop(listener.try_clone().unwrap(), shared.clone(), &stopped);
+            });
+            let worker = spawn_accept(move || accept(&listener)).unwrap();
+            // The legacy ping's one byte, which an accepted connection answers.
+            let ping = || {
+                let mut socket = TcpStream::connect(address).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let _ = std::io::Write::write_all(&mut socket, &[0xFE]);
+                let mut reply = Vec::new();
+                let _ = socket.read_to_end(&mut reply);
+                reply
+            };
+            assert_eq!(ping(), Vec::<u8>::new(), "refused: closed without a reply");
+            assert_eq!(ping().first(), Some(&0xFF), "the next one is answered");
+            stop.store(true, Ordering::Relaxed);
+            worker.join().unwrap();
+        });
+        let heard = ("127.0.0.1".to_owned(), true);
+        assert_eq!(*seen.lock().unwrap(), vec![heard.clone(), heard]);
+    }
+
     /// Once a stop waits for a proxy, no login takes a place, an op's neither.
     #[test]
     fn a_server_that_refuses_logins_takes_no_one_in() {
@@ -1381,6 +1465,43 @@ mod tests {
             Some(translatable("multiplayer.disconnect.server_shutdown", &[]))
         );
         assert_eq!(lan.shared.online(), 1);
+    }
+
+    /// Two logins waiting for one profile's old session to go: when it goes, one of them takes
+    /// the place and the other waits on, until that one goes too.
+    #[test]
+    fn two_logins_as_one_profile_never_both_hold_a_place() {
+        let config = NetConfig {
+            announce: false,
+            listen: false,
+            ..NetConfig::loopback(0, "Twice".into(), 8)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let shared = lan.shared.clone();
+        assert!(shared.try_admit(MEMORY_ADDRESS, 7, "Twin").is_none());
+        let (done, finished) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let (shared, done) = (shared.clone(), done.clone());
+            std::thread::spawn(move || done.send(shared.try_admit(MEMORY_ADDRESS, 7, "Twin")));
+        }
+        // Each asks the server to kick the old session, then waits for it to go.
+        for _ in 0..2 {
+            let kick = lan
+                .events
+                .recv_timeout_owned(Duration::from_secs(5))
+                .unwrap();
+            assert!(matches!(kick.into_parts().0, NetEvent::Duplicate(7)));
+        }
+        shared.release(7);
+        let first = finished.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first, None);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(shared.online(), 1, "one place for the profile");
+        assert!(finished.try_recv().is_err(), "the other login still waits");
+        shared.release(7);
+        let second = finished.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(second, None);
+        assert_eq!(shared.online(), 1);
     }
 
     /// `IntegratedPlayerList.canPlayerLogin`: a login whose name is the
@@ -1476,7 +1597,9 @@ mod tests {
     fn a_status_request_without_a_listener_is_not_put_to_the_game() {
         let lan = status_lan();
         assert_eq!(
-            lan.shared.status_for(775, 775, "play.example.org").unwrap(),
+            lan.shared
+                .status_for(775, 775, None, "play.example.org")
+                .unwrap(),
             r#"{"description":"Status","players":{"max":8,"online":0},"version":{"name":"26.3","protocol":775}}"#
         );
         assert!(lan.shared.take_status_asks().is_empty());
@@ -1490,7 +1613,7 @@ mod tests {
         let lan = status_lan();
         lan.shared.set_status_hook(true);
         let shared = lan.shared.clone();
-        let asker = std::thread::spawn(move || shared.status_for(5, 775, "mc.example.org"));
+        let asker = std::thread::spawn(move || shared.status_for(5, 775, None, "mc.example.org"));
         let ask = loop {
             if let Some(ask) = lan.shared.take_status_asks().pop() {
                 break ask;
@@ -1526,7 +1649,7 @@ mod tests {
         );
         lan.shared.set_status_hook(true);
         let shared = lan.shared.clone();
-        let asker = std::thread::spawn(move || shared.status_for(775, 775, ""));
+        let asker = std::thread::spawn(move || shared.status_for(775, 775, None, ""));
         loop {
             if let Some(ask) = lan.shared.take_status_asks().pop() {
                 ask.reply.send(None).unwrap();
@@ -1546,7 +1669,7 @@ mod tests {
         let plain = lan.shared.render_status(&lan.shared.status_parts(), 775);
         lan.shared.set_status_hook(true);
         let shared = lan.shared.clone();
-        let asker = std::thread::spawn(move || shared.status_for(775, 775, ""));
+        let asker = std::thread::spawn(move || shared.status_for(775, 775, None, ""));
         let ask = loop {
             if let Some(ask) = lan.shared.take_status_asks().pop() {
                 break ask;
@@ -1558,19 +1681,20 @@ mod tests {
         ask.reply.send(Some(parts)).unwrap();
         assert_eq!(asker.join().unwrap().unwrap(), plain);
         // Nobody answers: the request gives up after its wait.
-        assert_eq!(lan.shared.status_for(775, 775, "").unwrap(), plain);
+        assert_eq!(lan.shared.status_for(775, 775, None, "").unwrap(), plain);
         // Past the queue's bound no request waits.
         for _ in 0..MAX_STATUS_ASKS {
             let (reply, _) = std::sync::mpsc::sync_channel(1);
             lan.shared.status_asks.lock().unwrap().push_back(StatusAsk {
                 protocol: 775,
                 virtual_host: String::new(),
+                address: None,
                 parts: lan.shared.status_parts(),
                 reply,
             });
         }
         let started = std::time::Instant::now();
-        assert_eq!(lan.shared.status_for(775, 775, "").unwrap(), plain);
+        assert_eq!(lan.shared.status_for(775, 775, None, "").unwrap(), plain);
         assert!(started.elapsed() < STATUS_HOOK_WAIT);
     }
 
@@ -1681,11 +1805,11 @@ mod tests {
         let logged = lines.lock().unwrap().clone();
         assert_eq!(logged.len(), 1, "one report a minute: {logged:?}");
         assert!(logged[0].contains("127.0.0.1"), "{logged:?}");
-        // Its thread ends and uncounts it; a connection that plays is never closed.
+        // Its thread ends and uncounts it; an admitted connection is never closed.
         held.remove(1);
         shared.wait(&newcomer, &server_side);
         WAITING.set(Some(newcomer.2));
-        shared.entered_play();
+        shared.admitted();
         assert!(shared.waiting.lock().unwrap().is_empty());
         drop((held, newcomer));
         assert_eq!(shared.connections.load(Ordering::Acquire), 0);

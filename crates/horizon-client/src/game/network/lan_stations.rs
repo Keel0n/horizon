@@ -13,6 +13,7 @@ use horizon_client::{
     containers::BlockEntity,
     items::ItemStack,
     menu::{AnvilCraft, Kind, Menu},
+    sound_engine::BLOCKS,
 };
 use horizon_core::random::RandomSource;
 use horizon_protocol::packets::play::{self, Clientbound as C};
@@ -30,6 +31,27 @@ pub(super) struct GuestStation {
     sent_data: Vec<Option<i32>>,
     /// The game time of the menu's last sound (`lastSoundTime`).
     last_sound: u64,
+}
+
+impl GuestStation {
+    /// Whether a stonecutter's input, as it is now, is one a client on `older` (`None`: 26.3) is
+    /// shown as a stand-in. Such a client lists the recipes of the item it is shown, the game
+    /// those of the item that is there, so its button would pick another recipe than the one it
+    /// shows. `item_id` gives an item's pinned id.
+    fn stonecutter_input_is_stand_in(
+        &self,
+        older: Option<horizon_protocol::adapter::ServerVersion>,
+        item_id: impl FnOnce(&std::sync::Arc<str>) -> i32,
+    ) -> bool {
+        let Some(version) = older else {
+            return false;
+        };
+        self.kind == StationKind::Stonecutter
+            && self
+                .menu
+                .slot(0)
+                .is_some_and(|s| !version.shows_item(item_id(&s.item)))
+    }
 }
 
 /// A guest's open lectern: `LecternMenu` over the block entity, made on the
@@ -164,8 +186,7 @@ impl Game<'_> {
     ) {
         // AnvilUpdateEvent after createResult; a cancelled take's undo
         // is no createResult.
-        let anvil_created =
-            kind == StationKind::Anvil && menu.anvil_created() && !cancelled;
+        let anvil_created = kind == StationKind::Anvil && menu.anvil_created() && !cancelled;
         if anvil_created
             && mod_api::__private::listened(mod_api::HookId::AnvilUpdate)
             && let Some(mut update) = menu.anvil_update()
@@ -744,7 +765,10 @@ impl Game<'_> {
     }
 
     /// The sounds the menu played, at the station (heard by everyone around,
-    /// as `level.playSound(null, pos, ...)`), once per tick.
+    /// as `level.playSound(null, pos, ...)`), once per tick. The result
+    /// slots' `onTake` (`LoomMenu`, `StonecutterMenu`,
+    /// `CartographyTableMenu`) play their `ui.*.take_result` on
+    /// `SoundSource.BLOCKS`, not on the UI source their names suggest.
     fn lan_station_sounds(&mut self, gs: &mut GuestStation) {
         let sounds = std::mem::take(&mut gs.menu.sounds);
         if sounds.is_empty() || gs.last_sound == self.ticks {
@@ -754,7 +778,7 @@ impl Game<'_> {
         let at = gs.pos.map(|v| f64::from(v) + 0.5);
         // The menu's `lastSoundTime` lets one sound through per tick, however
         // many results a shift-click took.
-        self.audio.play(sounds[0], Some(at), 1.0, 1.0);
+        self.audio.play_on(BLOCKS, sounds[0], Some(at), 1.0, 1.0);
     }
 
     /// A click on the guest's station window; false for other windows.
@@ -830,6 +854,22 @@ impl Game<'_> {
             .and_then(|p| p.station.as_ref())
             .filter(|s| s.window == window)
             .map(|s| s.kind);
+        // An older client's choice for a stand-in input is refused (until the index is translated),
+        // judged by the input in the slot now: a swap it sent before this click is already in it,
+        // whatever contents it was last sent.
+        if let Some(host) = self.lan.as_mut() {
+            let older = host.hub.guest(conn).and_then(|g| g.sender.older_client);
+            let hub = &mut host.hub;
+            let stand_in = host
+                .menus
+                .get(&conn)
+                .and_then(|p| p.station.as_ref())
+                .filter(|s| s.window == window)
+                .is_some_and(|s| s.stonecutter_input_is_stand_in(older, |item| hub.item_id(item)));
+            if stand_in {
+                return;
+            }
+        }
         self.lan_station_op(conn, Some(window), |menu, env| {
             selected = menu.button(env, id);
         });
@@ -1251,3 +1291,9 @@ pub(super) fn station_inputs(gs: &GuestStation) -> Vec<ItemStack> {
 #[cfg(test)]
 #[path = "lan_stations/portable_anvil_tests.rs"]
 mod portable_anvil_tests;
+#[cfg(test)]
+#[path = "lan_stations/stonecutter_stand_in_tests.rs"]
+mod stonecutter_stand_in_tests;
+#[cfg(test)]
+#[path = "lan_stations/take_sound_tests.rs"]
+mod take_sound_tests;

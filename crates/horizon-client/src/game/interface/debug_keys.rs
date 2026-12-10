@@ -554,17 +554,17 @@ impl Game<'_> {
     pub(super) fn debug_tps_line(&self, d: &mut debug_overlay::Displayer) {
         if self.player.is_some() {
             let [tx, rx] = self.debug_charts.packet_rates.map(|n| n.round() as i64);
+            let target_ms = || {
+                horizon_core::java_number::format_fixed(f64::from(1000.0 / self.clock.rate()), 1)
+            };
             let (target, status) = if self.clock.sprinting() {
                 ("-".to_owned(), " (sprinting)")
             } else if self.clock.stepping() {
-                (
-                    format!("{:.1}", 1000.0 / self.clock.rate()),
-                    " (frozen - stepping)",
-                )
+                (target_ms(), " (frozen - stepping)")
             } else if self.clock.frozen() {
-                (format!("{:.1}", 1000.0 / self.clock.rate()), " (frozen)")
+                (target_ms(), " (frozen)")
             } else {
-                (format!("{:.1}", 1000.0 / self.clock.rate()), "")
+                (target_ms(), "")
             };
             if self.remote.is_none() || self.integrated.is_some() {
                 let tick_ms = self
@@ -573,8 +573,9 @@ impl Game<'_> {
                     .map_or(self.debug_charts.smoothed_tick_ms, |server| {
                         server.smoothed_tick_ms()
                     });
+                let tick_ms = horizon_core::java_number::format_fixed(f64::from(tick_ms), 1);
                 d.line(format!(
-                    "Integrated server @ {tick_ms:.1}/{target} ms{status}, {tx} tx, {rx} rx",
+                    "Integrated server @ {tick_ms}/{target} ms{status}, {tx} tx, {rx} rx",
                 ));
             } else if let Some(remote) = &self.remote {
                 d.line(format!(
@@ -585,7 +586,7 @@ impl Game<'_> {
         }
     }
     /// `KeyMapping.getTranslatedKeyMessage`.
-    fn key_text(&self, mapping: &str) -> Text {
+    pub(super) fn key_text(&self, mapping: &str) -> Text {
         keybinds::display_name(self.settings.keys.get(mapping))
     }
     /// `KeyboardHandler.decorateDebugComponent`: `[Debug]:` in bold, a space,
@@ -864,7 +865,7 @@ impl Game<'_> {
             self.send(Serverbound::ChangeGameMode(ChangeGameMode { mode }));
             return;
         }
-        if self.set_game_mode(mode) {
+        if self.set_game_mode_because(mode, "switcher") {
             let name = Text::translate(&format!("gameMode.{}", mode.name()), &[]);
             self.feedback(Text::translate("commands.gamemode.success.self", &[name]));
         }
@@ -1359,20 +1360,20 @@ impl DebugQuery {
     }
 }
 
-/// `DebugEntryChunkGeneration`'s `lastPos` and `result`: F3's `Density` line is sampled again
-/// only when the feet block or the dimension changes. Vanilla adds the group only inside its
+/// `DebugEntryChunkGeneration`'s `lastPos` and `result`: F3's `Density` and `Biome builder`
+/// lines are sampled again only when the feet block or the dimension changes. Vanilla adds the group only inside its
 /// server-level branch, so with no generator (a remote server, a LAN world joined, the server
 /// thread not there yet) nothing is drawn and nothing of the last world is kept.
 #[derive(Default)]
-pub(super) struct DensityCache(Option<(&'static str, [i32; 3], Option<String>)>);
+pub(super) struct DensityCache(Option<(&'static str, [i32; 3], Vec<String>)>);
 impl DensityCache {
-    /// The line to draw; `sample` is `None` without a generator.
-    pub(super) fn line(
+    /// The generator's lines to draw; `None` (and `sample` is `None`) without a generator.
+    pub(super) fn lines(
         &mut self,
         dim: &'static str,
         feet: [i32; 3],
-        sample: Option<impl FnOnce() -> Option<String>>,
-    ) -> Option<&str> {
+        sample: Option<impl FnOnce() -> Vec<String>>,
+    ) -> Option<&[String]> {
         let Some(sample) = sample else {
             self.0 = None;
             return None;
@@ -1384,7 +1385,7 @@ impl DensityCache {
         {
             self.0 = Some((dim, feet, sample()));
         }
-        self.0.as_ref().and_then(|(_, _, line)| line.as_deref())
+        self.0.as_ref().map(|(_, _, lines)| lines.as_slice())
     }
     /// Another world: its generator, not the last one's line.
     pub(super) fn clear(&mut self) {
@@ -1425,11 +1426,11 @@ mod tests {
         let at = |cache: &mut DensityCache, dim, feet, present: bool| {
             let sample = || {
                 samples.set(samples.get() + 1);
-                Some(format!("Density {}", samples.get()))
+                vec![format!("Density {}", samples.get())]
             };
             cache
-                .line(dim, feet, if present { Some(sample) } else { None })
-                .map(str::to_owned)
+                .lines(dim, feet, if present { Some(sample) } else { None })
+                .and_then(|lines| lines.first().cloned())
         };
         // Standing still draws the first sample again and again.
         assert_eq!(

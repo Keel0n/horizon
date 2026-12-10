@@ -105,7 +105,7 @@ Start the client (needs a signed-in Microsoft account that owns Minecraft: Java 
 - `--arg`: An extra argument for the game, passed through as-is (repeatable), for example --server-thread
 - `--account`: Play this launch as this signed-in account (its name or UUID), without changing the one `account select` picked: several games can play as several accounts at once
 
-MCP: `play`, then the `game_*` tools.
+MCP: `play` (its `arg` needs `confirm: true`), then the `game_*` tools.
 
 ## `horizon-launcher server`
 
@@ -257,7 +257,7 @@ Show or set the extra arguments the game starts with (for example --server-threa
 
 - `ARGS`: Omit to show the current arguments
 
-MCP: `game_args`.
+MCP: `game_args`, needs `confirm: true`.
 
 ## `horizon-launcher share-log`
 
@@ -299,6 +299,14 @@ Look for a newer Horizon release and launcher, and install them.
 - `--check`: Only report what is available
 
 MCP: `update`.
+
+## `horizon-launcher dist-reset`
+
+Drop Horizon's saved releases and registry lists (and a damaged roles file), then fetch them again. This lowers the rollback floor to what the hosts serve now.
+
+    horizon-launcher dist-reset
+
+MCP: `dist_reset`.
 
 ## `horizon-launcher desktop-entry`
 
@@ -442,7 +450,7 @@ A Java instance's Java: its own Java home or the automatic pick, memory and JVM 
 - `--args`: Extra JVM arguments (one string; "" clears them)
 - `--window`: The game window's size, as 1280x720; "default" goes back to the game's own
 
-MCP: `instance_java`.
+MCP: `instance_java`, needs `confirm: true`.
 
 ## `horizon-launcher instance loader`
 

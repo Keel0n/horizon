@@ -206,7 +206,7 @@ impl Launcher {
                         ))),
                 )
                 .child(
-                    ui::quiet_icon("sponsor", Some("github"), tr("Sponsor on GitHub"), 36., &t)
+                    ui::quiet_icon("sponsor", None, tr("Sponsor"), 36., &t)
                         .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url)),
                 )
         });
@@ -735,6 +735,7 @@ impl Launcher {
                 }
                 cx.notify();
             }));
+        let toggle = keyboard(toggle, &self.theme);
         let body = open.then(|| {
             div()
                 .max_w(px(640.))
@@ -814,6 +815,7 @@ impl Launcher {
                 }
                 cx.notify();
             }));
+        let toggle = keyboard(toggle, &self.theme);
         let bullets = |items: Vec<String>| {
             div()
                 .flex()

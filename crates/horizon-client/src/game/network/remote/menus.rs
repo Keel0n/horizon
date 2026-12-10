@@ -23,7 +23,6 @@ impl Game<'_> {
         if let [(Some(slot), button, input)] = ops {
             self.crafter_slot_clicked(*slot, *button, *input);
         }
-        let split = self.split_click(ops);
         let (container, menu) = self.remote_menu();
         let mut clicks = Vec::with_capacity(ops.len());
         for &(slot, button, input) in ops {
@@ -36,6 +35,8 @@ impl Game<'_> {
             };
             clicks.push((slot, button, input));
         }
+        // After the check: only a slot of the menu is read.
+        let split = self.split_click(ops);
         // Unpredicted: nothing changed, the carried stack as it is.
         let mut sent: Vec<Predicted> = clicks
             .iter()
@@ -246,6 +247,102 @@ impl Game<'_> {
         }
         self.send(S::ContainerClose(play::ContainerClose { container }));
     }
+    /// `LocalPlayer.clientSideCloseContainer`: the menu goes back to the
+    /// inventory's (`Player.closeContainer`), then `Gui.setScreen(null)` takes
+    /// down whatever screen is open, whichever window the server named. Each
+    /// screen goes as its `removed` lets it go, not as its own close (Escape)
+    /// would: no packet a close would send, no return to a parent screen. A
+    /// sign editor sends its text (`AbstractSignEditScreen.removed`), the chat
+    /// keeps its draft (INTERRUPTED), the Advancements screen tells the server
+    /// it closed, and a dead player gets a new death screen instead of none.
+    /// Horizon's own screens (a mod's, the HUD editor, Studio, the emote wheel)
+    /// close as a Java mod's screen would; the HUD editor keeps its layout.
+    pub(super) fn remote_client_side_close_container(&mut self) {
+        self.remote_close_local();
+        let before = self.screen;
+        let overlay = self.screen_over_playing() || self.ui.chat_screen.is_some();
+        if before == Screen::Playing && !overlay {
+            // No screen is open: `setScreen(null)` has nothing to take down.
+            return;
+        }
+        // The screens kept beside `Screen` are vanilla's `Minecraft.screen`
+        // too: a dialog (its waiting and warning screens with it), the
+        // prompts (their callbacks don't run), a book or lectern, the sign
+        // editor, and the chat a dialog or prompt opened over.
+        self.close_dialogs();
+        self.link_prompt = None;
+        self.command_prompt = None;
+        self.server_packs.prompt = None;
+        self.book = None;
+        if self.sign_edit.is_some() {
+            self.close_sign_editor();
+        }
+        if before == Screen::Dead {
+            // `Gui.setScreen(null)` for a dying player: a new DeathScreen,
+            // its buttons waiting again (`DeathScreen.init`).
+            self.close_chat_interrupted();
+            self.ui.death_time = 0;
+            self.ui.death_confirm = None;
+            return;
+        }
+        self.set_screen(Screen::Playing);
+        if self.screen == before && before != Screen::Playing {
+            // A mod's `screen_opening` kept the screen, and a kept chat its box.
+            return;
+        }
+        self.close_chat_interrupted();
+        match before {
+            Screen::Inventory | Screen::Creative => self.mod_browser_closed(),
+            Screen::Paused => self.pause_focus = None,
+            Screen::Options => {
+                // OptionsSubScreen.removed: `Options.save`.
+                self.settings.save(&Self::options_path());
+                self.panel.recipes_settings_return = None;
+                self.options_to_world_options = false;
+                self.dragging = false;
+            }
+            Screen::WorldOptions => {
+                self.world_options = None;
+                self.options_to_world_options = false;
+            }
+            Screen::Advancements => self.advancements_removed(),
+            Screen::Win => {
+                // Only `removed`: `onFinished`'s respawn is the screen's own close.
+                let _ = self.win_screen_removed();
+            }
+            Screen::GameModeSwitcher => self.gamemode_switcher = None,
+            Screen::CommandBlock => self.command_block_screen = None,
+            Screen::BlockEditor => self.block_editor = None,
+            Screen::DebugOptions => self.debug_options = None,
+            Screen::Mod => self.native_mod_screen = None,
+            Screen::EmoteWheel => self.close_emote_wheel(None),
+            Screen::HudEditor => {
+                self.pvp.editor = None;
+                self.settings.save(&Self::options_path());
+            }
+            Screen::Playing
+            | Screen::Chat
+            | Screen::Dead
+            | Screen::Stats
+            | Screen::Friends
+            | Screen::Social
+            | Screen::ServerLinks
+            | Screen::ConfirmLink
+            | Screen::DialogWarning
+            | Screen::DemoIntro
+            | Screen::Studio => {}
+        }
+        if self.screen == Screen::Playing {
+            self.capture(true);
+        }
+    }
+    /// An open chat goes with the INTERRUPTED reason: its text stays the draft.
+    fn close_chat_interrupted(&mut self) {
+        if self.ui.chat_screen.is_some() {
+            self.chat_screen_interrupted();
+            self.ui.in_bed_chat = false;
+        }
+    }
     pub(super) fn remote_close_local_body(&mut self) {
         // `Gui.setScreen` clears the focus of the screen it takes down: the
         // container's keyboard focus must not outlive it (a Tab bound to the
@@ -287,7 +384,8 @@ impl Game<'_> {
                 .set(Some((container, "minecraft:merchant".to_owned())));
             r.set_menu_title(Some(text.clone()));
         }
-        let session = horizon_client::merchant::Session::new(Vec::new(), true);
+        let mut session = horizon_client::merchant::Session::new(Vec::new(), true);
+        session.client_side = true;
         self.open_remote_merchant(session, (!title.is_empty()).then_some(text));
     }
     /// ClientboundMerchantOffersPacket.
@@ -369,12 +467,15 @@ impl Game<'_> {
                 r.menu.set(Some((p.container, menu)));
                 r.set_menu_title(None);
             }
+            // A menu whose screen opens replaces a dialog, as below.
+            self.close_dialogs();
             self.remote_open_lectern(target.unwrap_or_default());
             return;
         }
         if let Some(kind) = Self::remote_station_kind(&menu) {
             let title = menu_title(&p.title);
             let pos = target.map_or([0, 0, 0], |t| [t.0, t.1, t.2]);
+            self.close_dialogs();
             self.remote_open_station(p.container, menu, kind, title, pos);
             return;
         }
@@ -388,6 +489,7 @@ impl Game<'_> {
                     .map(|r| r.lang.clone())
                     .unwrap_or_default(),
             );
+            self.close_dialogs();
             self.remote_open_merchant(p.container, title, menu_title(&p.title));
             return;
         }
@@ -451,6 +553,9 @@ impl Game<'_> {
                 return;
             }
         };
+        // `MenuScreens.create` ends in `Gui.setScreen`: the menu's screen replaces a dialog
+        // (and its waiting or warning screen), it does not open under it.
+        self.close_dialogs();
         let title = menu_title(&p.title);
         if let Some(r) = self.remote.as_mut() {
             r.menu.set(Some((p.container, menu.clone())));
@@ -471,7 +576,19 @@ impl Game<'_> {
             let key = target.filter(holds).unwrap_or((i32::MIN, 0, 0));
             self.world.block_entities.insert(key, entity);
             self.container = Some(key);
-            self.open_native_screen(key, target, p.container, &menu, extra);
+            // A server that negotiated menu-extra sends the block's position
+            // when it opens a mod block's screen. Only legacy connections still
+            // infer a screen's block from a click when the payload is absent.
+            let uses_menu_origins = self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.registries.menu_extra_revision > 0);
+            let layout_target = if uses_menu_origins && extra.is_none() {
+                None
+            } else {
+                target
+            };
+            self.open_native_screen(key, layout_target, p.container, &menu, extra);
             // A mod menu type shows through its mod's screen only: without one
             // (`MenuScreens.create` finds no screen) the window closes again.
             if self.mod_screen.is_none() && mod_type.is_some() {
@@ -498,6 +615,8 @@ impl Game<'_> {
             self.remote_reject_container(p.container);
             return;
         }
+        // `handleMountScreenOpen` sets the mount's inventory screen, over a dialog too.
+        self.close_dialogs();
         if let Some(r) = self.remote.as_mut() {
             r.menu
                 .set(Some((p.container, format!("{MOUNT_MENU}{columns}"))));

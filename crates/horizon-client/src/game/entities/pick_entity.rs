@@ -1,7 +1,7 @@
 //! Pick Block on an entity (`Minecraft.pickBlockOrEntity`'s entity case and
 //! `ServerGamePacketListenerImpl.handlePickItemFromEntity`): the client aims,
 //! the server answers with `Entity.getPickResult`.
-use super::Game;
+use super::{Game, lan_actions::guest_within_entity_range};
 use horizon_client::{items::ItemStack, save::uuid_text};
 use mod_api::{BlockPos, CrosshairTarget, EntityRef};
 
@@ -162,6 +162,38 @@ impl Game<'_> {
         Some(ItemStack::new(&item, 1))
     }
 
+    /// `handlePickItemFromEntity`'s `include_data`: a game master who picks
+    /// an avatar prints its profile (`FetchProfileCommand.printForAvatar`).
+    pub(super) fn guest_pick_avatar_profile(&mut self, conn: u32, id: i32, include_data: bool) {
+        if !include_data {
+            return;
+        }
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
+            return;
+        };
+        let Some((picked, bounds)) = host
+            .hub
+            .guests
+            .iter()
+            .find(|g| g.entity_id == id && host.hub.here(g))
+            .map(|g| (g.conn, g.bounds()))
+        else {
+            return;
+        };
+        // `Player.isWithinEntityInteractionRange(entity, 3.0)`, from the acting guest.
+        if !guest_within_entity_range(&host.hub.guests[gi], &bounds, 3.0) {
+            return;
+        }
+        self.as_guest_messaged(conn, |g| {
+            if g.can_use_game_master_blocks() {
+                g.report_guest_avatar_profile(picked);
+            }
+        });
+    }
+
     /// `Player.isWithinEntityInteractionRange(entity, 3.0)`: the entity's box
     /// within the interaction range plus 3 of the eyes.
     pub(super) fn within_entity_range(&self, id: i32) -> bool {
@@ -286,6 +318,12 @@ mod frame_pick_tests {
         assert_eq!(picked.custom_name().as_deref(), Some("Gallery"));
         // The framed item still wins over the frame itself.
         f.item = Some(ItemStack::new("minecraft:diamond", 1));
-        assert_eq!(&*f.item.clone().unwrap_or_else(|| f.item_stack_with_data()).item, "minecraft:diamond");
+        assert_eq!(
+            &*f.item
+                .clone()
+                .unwrap_or_else(|| f.item_stack_with_data())
+                .item,
+            "minecraft:diamond"
+        );
     }
 }

@@ -5,24 +5,22 @@ impl Launcher {
     /// After a native crash with no report (`backend::native_crash_exit`): when the game's output
     /// ends while its Vulkan or OpenGL renderer started, a crash in the graphics driver
     /// (arismoko/horizon#746, #18291), switches the game to `backend::start_crash_fallback`
-    /// (DirectX 12 on Windows, OpenGL after Vulkan on Linux; only where the crashed run left the
-    /// graphics API on Auto, `backend::switch_after_start_crash`). The crashed API's label and the
-    /// new one's when it did.
-    pub(crate) fn switched_after_start_crash(&self) -> Option<(&'static str, &'static str)> {
-        let crashed = backend::renderer_start_crash(&self.prepare_log)?;
-        let (api, label) = backend::start_crash_fallback(crashed, std::env::consts::OS)?;
+    /// when on Auto, or reports [`backend::StartCrashAction::Manual`] when the player chose the
+    /// crashed API explicitly.
+    pub(crate) fn start_crash_action(&self) -> Option<backend::StartCrashAction> {
         let game_home = backend::game_home();
         let run_home = self
             .client_home
             .clone()
             .unwrap_or_else(|| game_home.clone());
-        match backend::switch_after_start_crash(&run_home, &game_home, api) {
-            Ok(switched) => switched.then_some((crashed.label(), label)),
-            Err(e) => {
-                eprintln!("Horizon launcher: could not switch to {label}: {e}");
-                None
-            }
-        }
+        let build = self.client_build.as_deref().unwrap_or_default();
+        backend::start_crash_action(
+            &self.prepare_log,
+            std::env::consts::OS,
+            &run_home,
+            &game_home,
+            build,
+        )
     }
 
     /// The version Play starts. A Horizon instance with a missing pin has no playable build.
@@ -46,63 +44,78 @@ impl Launcher {
     /// Installs `release` for an instance made or edited to play it, after the install running
     /// now if there is one.
     pub(crate) fn install_for_instance(&mut self, release: Release) {
-        let running = self.installing.as_ref().map(|(tag, _)| tag.as_str());
-        enqueue_instance_install(&mut self.install_queue, running, release);
-        self.start_next_instance_install();
-    }
-
-    pub(super) fn start_next_instance_install(&mut self) {
-        if self.installing.is_some() {
-            return;
-        }
-        while let Some(release) = take_instance_install(&mut self.install_queue, &self.removing) {
-            // Another window or a retried Stable update may have supplied the queued build.
-            if backend::is_installed(&release.tag) {
-                if !self.installed.contains(&release.tag) {
-                    self.installed = backend::installed();
-                }
-                continue;
-            }
-            self.instance_install = Some(release.tag.clone());
-            self.start_install(&release, None);
-            return;
-        }
+        self.queue_install(release, InstallSource::Instance);
     }
 
     pub(crate) fn install(&mut self, release: &Release) {
-        let id = self
-            .selected_instance()
-            .map_or_else(|| instances::DEFAULT.into(), |i| i.id.clone());
-        self.start_install(release, Some(id));
-    }
-
-    pub(super) fn start_install(&mut self, release: &Release, manual_target: Option<String>) {
         if release.asset.is_none()
-            || self.installing.is_some()
+            || (self.installing.is_some()
+                && !self.prepare_tag.as_deref().is_some_and(|tag| {
+                    prepare_overlaps_install(tag, &backend::prepared_in(tag), &release.tag)
+                }))
             || self.removing.contains(&release.tag)
-            || self
-                .install_queue
-                .iter()
-                .any(|queued| queued.tag == release.tag)
         {
             return;
         }
-        let manual_target = match manual_target
-            .map(instances::manual_install_target)
-            .transpose()
-        {
-            Ok(target) => target,
-            Err(e) => {
-                self.install_error = Some((release.tag.clone(), e));
-                return;
+        let id = self
+            .selected_instance()
+            .map_or_else(|| instances::DEFAULT.into(), |i| i.id.clone());
+        match instances::manual_install_target(id) {
+            Ok(target) => self.queue_install(release.clone(), InstallSource::Manual(target)),
+            Err(e) => self.install_error = Some((release.tag.clone(), e)),
+        }
+    }
+
+    pub(super) fn queue_install(&mut self, release: Release, source: InstallSource) {
+        let running = self.installing.as_ref().map(|(tag, _)| tag.as_str());
+        enqueue_install(
+            &mut self.install_queue,
+            running,
+            QueuedInstall { release, source },
+        );
+        self.start_next_install();
+    }
+
+    pub(super) fn start_next_install(&mut self) {
+        if self.installing.is_some() || self.install_queue.is_empty() {
+            return;
+        }
+        let preparing = self
+            .prepare_tag
+            .as_deref()
+            .map(|tag| (tag, backend::prepared_in(tag)));
+        while let Some(QueuedInstall { release, source }) = take_next_install(
+            &mut self.install_queue,
+            &self.removing,
+            preparing.as_ref().map(|(tag, base)| (*tag, base.as_str())),
+        ) {
+            match source {
+                InstallSource::Instance => {
+                    // A different window may already have supplied an instance's queued build.
+                    if backend::is_installed(&release.tag) {
+                        if !self.installed.contains(&release.tag) {
+                            self.installed = backend::installed();
+                        }
+                        self.stable_install
+                            .take_if(|stable| stable.tag == release.tag);
+                        continue;
+                    }
+                    self.instance_install = Some(release.tag.clone());
+                }
+                InstallSource::Update => self.update_install = Some(release.tag.clone()),
+                InstallSource::Manual(target) => self.manual_install_for = Some(target),
             }
-        };
-        let (release, tx) = (release.clone(), self.tx.clone());
+            self.start_install(release);
+            break;
+        }
+    }
+
+    fn start_install(&mut self, release: Release) {
+        let tx = self.tx.clone();
         let tag = release.tag.clone();
         self.installing = Some((tag.clone(), 0.0));
         self.install_started = Some(Instant::now());
         self.bar = (0., 0.);
-        self.manual_install_for = manual_target;
         clear_install_error_for(&mut self.install_error, &tag);
         let stable = self
             .stable_install
@@ -258,10 +271,36 @@ impl Launcher {
         }
     }
 
+    pub(super) fn prepare_and_play(&mut self) {
+        if self.play_blocked_by_migration() {
+            return;
+        }
+        let Some((tag, instance)) = self
+            .selected()
+            .cloned()
+            .zip(self.selected_instance().map(|i| i.id.clone()))
+        else {
+            return;
+        };
+        self.client_error = None;
+        if self.prepare_version(tag.clone(), backend::MinecraftFrom::Install) {
+            self.play_when_prepared = Some((tag, instance));
+        } else if !self.preparing && self.prepare_error.is_none() {
+            self.client_error = Some(
+                tr("Wait for the version's download to finish, then press Play again.").into(),
+            );
+        }
+    }
+
     /// [`Self::prepare`] for `tag` rather than the selected version. False when it didn't start:
-    /// the version is gone, and `prepare_error` says so.
+    /// another job owns the preparation or its files, or the version is gone.
     pub(crate) fn prepare_version(&mut self, tag: String, from: backend::MinecraftFrom) -> bool {
-        if !self.version_still_installed(&tag) {
+        if self.preparing
+            || self.installing.as_ref().is_some_and(|(install, _)| {
+                prepare_overlaps_install(&tag, &backend::prepared_in(&tag), install)
+            })
+            || !self.version_still_installed(&tag)
+        {
             return false;
         }
         self.prepare_tag = Some(tag.clone());
@@ -342,6 +381,9 @@ impl Launcher {
             self.start_java(instance, server);
             return;
         }
+        if self.play_blocked_by_migration() {
+            return;
+        }
         let tag = match instance.resolve_version(None) {
             Ok(tag) => tag,
             Err(e) => {
@@ -349,7 +391,14 @@ impl Launcher {
                 return;
             }
         };
-        if !self.version_still_installed(&tag) || !self.can_start(&tag) {
+        if !self.version_still_installed(&tag) {
+            return;
+        }
+        if !self.can_start(&tag) {
+            if !self.preparing && self.client.is_none() && self.starting_client.is_none() {
+                self.client_error =
+                    Some(tr("This version needs to be prepared before it can play.").into());
+            }
             return;
         }
         self.starting_pack = None;
@@ -412,6 +461,17 @@ impl Launcher {
         stop
     }
 
+    /// How the running or starting game relates to the currently selected instance.
+    pub(crate) fn selected_game_state(&self) -> SelectedGameState<'_> {
+        selected_game_state(
+            self.selected_instance().map(|i| i.id.as_str()),
+            self.client.is_some(),
+            self.client_run.as_ref(),
+            self.starting_client.is_some(),
+            self.starting_instance.as_deref(),
+        )
+    }
+
     /// Whether `tag` can start now ([`starts_now`]): prepared, no preparation under way, no game
     /// running or starting.
     pub(crate) fn can_start(&self, tag: &str) -> bool {
@@ -430,19 +490,43 @@ impl Launcher {
     /// Starts Play's request after its version was prepared, once nothing else is starting:
     /// a start whose pre-launch command still runs owns the window's Stop (Windows), and the
     /// queued Play waits rather than taking the Stop over.
-    pub(crate) fn start_queued_play(&mut self) {
+    pub(crate) fn start_queued_play(&mut self) -> bool {
         let start_busy = self.preparing
             || self.pre_launch_stoppable()
             || self.starting_client.is_some()
             || self.client.is_some();
-        let Some((tag, instance)) = take_queued_play(&mut self.play_when_prepared, start_busy)
-        else {
-            return;
+        let install_overlaps = |tag: &str| {
+            let base = backend::prepared_in(tag);
+            self.installing
+                .as_ref()
+                .is_some_and(|(install, _)| prepare_overlaps_install(tag, &base, install))
+                || self
+                    .install_queue
+                    .iter()
+                    .any(|request| prepare_overlaps_install(tag, &base, &request.release.tag))
         };
-        if backend::check_prepared(&tag) {
-            self.starting_pack = None;
-            self.start_client(tag, Some(instance));
+        match take_queued_play(
+            &mut self.play_when_prepared,
+            start_busy,
+            install_overlaps,
+            backend::check_prepared,
+        ) {
+            None => return false,
+            Some(QueuedPlay::Start(tag, instance)) => {
+                self.starting_pack = None;
+                self.start_client(tag, Some(instance));
+            }
+            Some(QueuedPlay::MissingFiles(tag)) => {
+                if self.version_still_installed(&tag) {
+                    self.prepare_error = Some(trf(
+                        "The prepared files for {version} are missing. Prepare this version again to play.",
+                        &[("version", &self.version_name(&tag))],
+                    ));
+                    self.prepare_fix = None;
+                }
+            }
         }
+        true
     }
 
     /// Whether a server's Join starts the selected instance now: a Java instance too, as Play
@@ -454,11 +538,21 @@ impl Launcher {
         }
     }
 
+    /// If migration could not save a pin, starting Latest could upgrade a held world.
+    pub(super) fn play_blocked_by_migration(&mut self) -> bool {
+        if self.settings.instance_versions_migrated {
+            return false;
+        }
+        self.settings_save_error.get_or_insert_with(|| {
+            tr("Retry saving the instance settings before playing Horizon.").into()
+        });
+        true
+    }
+
     /// Starts the game: the session first (a network round trip when the token needs
     /// renewing), then `drain` starts the process when it arrives.
     pub(crate) fn start_client(&mut self, tag: String, instance_id: Option<String>) {
-        // If the migration could not save a pin, starting Latest could upgrade a held world.
-        if !self.settings.instance_versions_migrated || !self.version_still_installed(&tag) {
+        if self.play_blocked_by_migration() || !self.version_still_installed(&tag) {
             self.starting_pack = None;
             self.joining = None;
             self.quick_play = None;
@@ -490,6 +584,7 @@ impl Launcher {
         // round trip when the token needs renewing) come first; `drain` starts the game when the
         // session arrives.
         self.starting_client = Some(tag.clone());
+        self.client_build = Some(tag.clone());
         self.starting_instance = instance_id.clone();
         self.play_pressed = Some(Instant::now());
         let tx = self.tx.clone();
@@ -504,6 +599,8 @@ impl Launcher {
             });
         let mods_tx = self.mods.tx.clone();
         let auto_enabled = self.settings.auto_updates_mods();
+        let pack = self.starting_pack.clone();
+        let launched = instance_id.clone();
         std::thread::spawn(move || {
             // One step at a time, on stderr and in the window.
             let say = |stderr: &str, shown: &str| play_step::say(&tx, stderr, shown.into());
@@ -512,6 +609,17 @@ impl Launcher {
                 tr("Checking the game's assets…"),
             );
             backend::complete_assets(&tag);
+            // The game folder this start uses gets the index the launcher verified last, found as the start finds
+            // it (`handle_game_session`), not by the window's list.
+            let home = match (&pack, launched.as_deref()) {
+                (Some(work), _) => horizon_launcher::instances::pack_for_launch(work).ok(),
+                (None, Some(id)) => horizon_launcher::instances::for_launch_id(id).ok(),
+                (None, None) => None,
+            }
+            .map(|i| i.home);
+            if let Some(home) = home {
+                horizon_launcher::browser::horizon::sync_copy(&home);
+            }
             if let Some(auto) = auto {
                 say("updating registry mods", tr("Updating registry mods…"));
                 // The project downloading now, once per project.
@@ -681,55 +789,77 @@ fn clear_install_error_for(error: &mut Option<(String, String)>, tag: &str) {
     error.take_if(|(failed, _)| failed == tag);
 }
 
-fn enqueue_instance_install(
-    queue: &mut VecDeque<Release>,
+fn prepare_overlaps_install(tag: &str, base: &str, install: &str) -> bool {
+    install == tag || install == base
+}
+
+fn enqueue_install(
+    queue: &mut VecDeque<QueuedInstall>,
     running: Option<&str>,
-    release: Release,
+    request: QueuedInstall,
 ) {
-    if release.asset.is_some()
-        && running != Some(release.tag.as_str())
-        && queue.iter().all(|queued| queued.tag != release.tag)
+    let tag = &request.release.tag;
+    if request.release.asset.is_some()
+        && running != Some(tag.as_str())
+        && queue.iter().all(|queued| queued.release.tag != *tag)
     {
-        queue.push_back(release);
+        queue.push_back(request);
     }
 }
 
-fn take_instance_install(queue: &mut VecDeque<Release>, removing: &[String]) -> Option<Release> {
-    if queue
-        .front()
-        .is_some_and(|release| removing.contains(&release.tag))
-    {
+fn take_next_install(
+    queue: &mut VecDeque<QueuedInstall>,
+    removing: &[String],
+    preparing: Option<(&str, &str)>,
+) -> Option<QueuedInstall> {
+    // A different download may run while Prepare still owns its build and its native base.
+    let next = queue.iter().position(|request| {
+        !preparing
+            .is_some_and(|(tag, base)| prepare_overlaps_install(tag, base, &request.release.tag))
+    })?;
+    if removing.contains(&queue[next].release.tag) {
         return None;
     }
-    queue.pop_front()
+    queue.remove(next)
 }
 
-/// Takes the Play that waited for its version to be prepared, unless another start is under
-/// way: then it stays queued for [`Launcher::start_queued_play`] to try again.
+#[derive(Debug, PartialEq)]
+enum QueuedPlay {
+    Start(String, String),
+    MissingFiles(String),
+}
+
+/// Keep the request while another start or an install owns the files it needs.
 fn take_queued_play(
     queued: &mut Option<(String, String)>,
     start_busy: bool,
-) -> Option<(String, String)> {
-    if start_busy {
+    install_overlaps: impl FnOnce(&str) -> bool,
+    check_prepared: impl FnOnce(&str) -> bool,
+) -> Option<QueuedPlay> {
+    if start_busy || install_overlaps(&queued.as_ref()?.0) {
         return None;
     }
-    queued.take()
+    let (tag, instance) = queued.take()?;
+    Some(if check_prepared(&tag) {
+        QueuedPlay::Start(tag, instance)
+    } else {
+        QueuedPlay::MissingFiles(tag)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        clear_install_error_for, enqueue_instance_install, take_instance_install, take_queued_play,
-        Release, VecDeque,
+        clear_install_error_for, enqueue_install, take_next_install, take_queued_play,
+        InstallSource, QueuedInstall, QueuedPlay, Release, VecDeque,
     };
 
     fn queued() -> Option<(String, String)> {
         Some(("nightly-2026-11-19".into(), "instance-1".into()))
     }
 
-    #[test]
-    fn instance_downloads_wait_in_order_and_keep_each_distinct_save() {
-        let release = |tag: &str| Release {
+    fn request(tag: &str, source: InstallSource) -> QueuedInstall {
+        let release = Release {
             tag: tag.into(),
             name: tag.into(),
             body: String::new(),
@@ -739,16 +869,59 @@ mod tests {
             prerelease: false,
             nightly: None,
         };
+        QueuedInstall { release, source }
+    }
+
+    #[test]
+    fn instance_downloads_wait_in_order_and_keep_each_distinct_save() {
         let mut queue = VecDeque::new();
         for tag in ["first", "second", "first", "running", "third"] {
-            enqueue_instance_install(&mut queue, Some("running"), release(tag));
+            enqueue_install(
+                &mut queue,
+                Some("running"),
+                request(tag, InstallSource::Instance),
+            );
         }
 
-        assert!(take_instance_install(&mut queue, &["first".into()]).is_none());
+        assert!(take_next_install(&mut queue, &["first".into()], None).is_none());
         for tag in ["first", "second", "third"] {
-            assert_eq!(take_instance_install(&mut queue, &[]).unwrap().tag, tag);
+            assert_eq!(
+                take_next_install(&mut queue, &[], None)
+                    .unwrap()
+                    .release
+                    .tag,
+                tag
+            );
         }
-        assert!(take_instance_install(&mut queue, &[]).is_none());
+        assert!(take_next_install(&mut queue, &[], None).is_none());
+    }
+
+    #[test]
+    fn native_prepare_defers_the_build_and_its_base_without_losing_the_update() {
+        let mut queue = VecDeque::from([
+            request("base", InstallSource::Update),
+            request("native", InstallSource::Instance),
+            request("other", InstallSource::Instance),
+        ]);
+        let preparing = Some(("native", "base"));
+        assert_eq!(
+            take_next_install(&mut queue, &[], preparing)
+                .unwrap()
+                .release
+                .tag,
+            "other"
+        );
+        assert!(take_next_install(&mut queue, &[], preparing).is_none());
+        let update = take_next_install(&mut queue, &[], None).unwrap();
+        assert_eq!(update.release.tag, "base");
+        assert!(matches!(update.source, InstallSource::Update));
+        assert_eq!(
+            take_next_install(&mut queue, &[], None)
+                .unwrap()
+                .release
+                .tag,
+            "native"
+        );
     }
 
     #[test]
@@ -764,13 +937,37 @@ mod tests {
     #[test]
     fn a_queued_play_waits_for_a_pre_launch_command_to_finish() {
         let mut waiting = queued();
-        assert_eq!(take_queued_play(&mut waiting, true), None);
         assert_eq!(
-            waiting,
-            queued(),
-            "a queued Play is kept while another start holds the Stop"
+            take_queued_play(&mut waiting, true, |_| false, |_| true),
+            None
         );
-        assert_eq!(take_queued_play(&mut waiting, false), queued());
-        assert_eq!(waiting, None, "once no start holds the Stop, it is taken");
+        assert_eq!(waiting, queued());
+        let (tag, instance) = queued().unwrap();
+        assert_eq!(
+            take_queued_play(&mut waiting, false, |_| false, |_| true),
+            Some(QueuedPlay::Start(tag, instance))
+        );
+        assert_eq!(waiting, None);
+    }
+
+    #[test]
+    fn a_queued_play_waits_for_replacement_before_reporting_missing_files() {
+        let mut waiting = queued();
+        let (tag, _) = queued().unwrap();
+        assert_eq!(
+            take_queued_play(
+                &mut waiting,
+                false,
+                |requested| requested == tag,
+                |_| panic!("an install still owns the version's files"),
+            ),
+            None
+        );
+        assert_eq!(waiting, queued());
+        assert_eq!(
+            take_queued_play(&mut waiting, false, |_| false, |_| false),
+            Some(QueuedPlay::MissingFiles(tag))
+        );
+        assert_eq!(waiting, None);
     }
 }

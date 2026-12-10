@@ -16,7 +16,11 @@ name: launcher
 # macOS: Apple Silicon, and Intel cross-built for x86_64-apple-darwin on the same runner, its tests and smoke test
 # under Rosetta 2 (#1161). With the repository variable MACOS_SIGN_IDENTITY set, Horizon.app and the .dmg are signed with
 # Developer ID, notarized and stapled, from the runner's signing keychain (packaging/macos/README.md);
-# unset (forks) or off main, they are signed ad hoc.
+# the app uses ad hoc signing off main, when the identity is unset, or when hosted_macos is enabled.
+# With hosted_macos, macos_on_intel builds both macOS launchers on hosted Intel Macs instead (macos-15-intel), for when
+# no hosted Apple Silicon runner is free: the Intel one natively, the Apple Silicon one cross-compiled for
+# aarch64-apple-darwin, whose tests compile but don't run, and whose version check and smoke test are skipped, since
+# an Intel Mac can't run it.
 # Windows ships each architecture's launcher in its ZIP (what a launcher updates itself from) and as
 # horizon-launcher-setup.exe or horizon-launcher-setup-arm64.exe, which opens the per-user installer instead of Home
 # (launcher/src/installer.rs).
@@ -79,6 +83,14 @@ on:
         description: Release even without launcher changes, before merges settle or while paused
         type: boolean
         default: false
+      hosted_macos:
+        description: Build both macOS launchers on GitHub-hosted runners with ad hoc app signing and no notarization
+        type: boolean
+        default: false
+      macos_on_intel:
+        description: With hosted_macos, build both macOS launchers on hosted Intel Macs (Apple Silicon cross-compiled, not run)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -102,6 +114,12 @@ jobs:
       version: ${{ steps.decide.outputs.version }}
       dry_run: ${{ steps.mode.outputs.dry_run }}
       main: ${{ steps.mode.outputs.main }}
+      hosted_macos: >-
+        ${{ steps.mode.outputs.main == 'true' && github.event_name == 'workflow_dispatch'
+            && inputs.hosted_macos && 'true' || 'false' }}
+      macos_on_intel: >-
+        ${{ steps.mode.outputs.main == 'true' && github.event_name == 'workflow_dispatch'
+            && inputs.hosted_macos && inputs.macos_on_intel && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -184,14 +202,23 @@ jobs:
             setup_asset: horizon-launcher-setup-arm64.exe
             # The C runtime linked in, so the standalone ARM64 launcher needs no redistributable.
             rustflags: -C target-feature=+crt-static
-    runs-on: ${{ matrix.mac && (needs.decide.outputs.main == 'true' && (vars.MAC_RUNNER || 'ludovics-mac-mini') || 'macos-15') || matrix.os }}
+    runs-on: >-
+      ${{ matrix.mac && (needs.decide.outputs.main == 'true' && needs.decide.outputs.hosted_macos != 'true'
+          && (vars.MAC_RUNNER || 'ludovics-mac-mini')
+          || needs.decide.outputs.macos_on_intel == 'true' && 'macos-15-intel' || 'macos-15')
+          || matrix.os }}
     # Notarizing the app and then the .dmg can take a few minutes each. The Mac mini's builds (main) may first wait
     # up to 60 min for their turn at compiling (tools/compile_lock.py); the leg itself took 5-6 min on 2026-11-20.
     timeout-minutes: ${{ matrix.mac && needs.decide.outputs.main == 'true' && 90 || matrix.mac && 60 || 40 }}
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
       # Where cargo puts the launcher: target/release, or target/<target>/release for another target.
-      BIN: ${{ matrix.target && format('target/{0}/release', matrix.target) || 'target/release' }}
+      BIN: >-
+        ${{ matrix.target && format('target/{0}/release', matrix.target)
+            || matrix.name == 'macos' && needs.decide.outputs.macos_on_intel == 'true' && 'target/aarch64-apple-darwin/release'
+            || 'target/release' }}
+      # Set for the Apple Silicon launcher cross-compiled on an Intel Mac (macos_on_intel): it can't run there.
+      ARM64_ON_INTEL: ${{ matrix.name == 'macos' && needs.decide.outputs.macos_on_intel == 'true' && 'yes' || '' }}
       # Horizon's Azure app for Microsoft sign-in (docs/microsoft-account.md): a repository
       # variable, not a secret. Unset, the launcher says sign-in is not configured.
       HORIZON_MSA_CLIENT_ID: ${{ vars.HORIZON_MSA_CLIENT_ID }}
@@ -217,18 +244,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
         with:
           toolchain: stable
-          targets: ${{ matrix.target }}
+          targets: >-
+            ${{ matrix.target || matrix.name == 'macos' && needs.decide.outputs.macos_on_intel == 'true'
+                && 'aarch64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: runner.environment == 'github-hosted'
         with:
           workspaces: launcher
           shared-key: launcher-${{ matrix.name }}
-          save-if: ${{ needs.decide.outputs.main == 'true' }}
-      - name: Linux libraries GPUI links to
+          save-if: ${{ needs.decide.outputs.main == 'true' && (!matrix.mac || needs.decide.outputs.hosted_macos != 'true') }}
+      - name: Linux libraries GPUI and gilrs (controllers) link to
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev patchelf
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev patchelf
       - name: Metal shaders compiled now, or at run time without the Metal toolchain
         # GPUI compiles its Metal shaders when it builds; the Mac mini has Xcode without the Metal toolchain
         # (xcodebuild -downloadComponent MetalToolchain), so there they are compiled when the launcher starts.
@@ -240,9 +269,9 @@ jobs:
           fi
       # On the Mac mini (main's builds), the tests and the launcher compile in one turn at compiling with the other
       # jobs on that machine (tools/compile_lock.py), exec'd so a cancelled job's signals reach the turn's holder;
-      # the two steps below then only run the tests and find the launcher built. Branch builds run on GitHub's Macs.
+      # the two steps below then only run the tests and find the launcher built. Hosted Mac jobs compile in those steps.
       - name: The launcher and its tests, compiled in their turn
-        if: matrix.mac && needs.decide.outputs.main == 'true'
+        if: matrix.mac && needs.decide.outputs.main == 'true' && needs.decide.outputs.hosted_macos != 'true'
         run: |
           compile='cargo test --release --locked --no-run ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"} && cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"}'
           [ ! -f ../tools/ci/compile-lock.sh ] || exec bash ../tools/ci/compile-lock.sh build -- bash -c "$compile"
@@ -273,8 +302,9 @@ jobs:
           export HORIZON_LAUNCHER_CLIPBOARD="$scratch/clipboard"
           export HORIZON_LAUNCHER_DESKTOP="$scratch/desktop"
           export HORIZON_LAUNCHER_NO_SELF_UPDATE=1 HORIZON_NO_AUDIO=1
-          cargo test --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"}
-      - run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"}
+          cargo test --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"} \
+            ${ARM64_ON_INTEL:+--target aarch64-apple-darwin --no-run}
+      - run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) || '' }} ${LAUNCHER_FEATURES:+--features "$LAUNCHER_FEATURES"} ${ARM64_ON_INTEL:+--target aarch64-apple-darwin}
       - name: Verify Windows executable architecture
         if: runner.os == 'Windows'
         run: python ../tools/check_pe_arch.py "${{ matrix.pe_arch }}" "$BIN/${{ matrix.binary }}"
@@ -282,6 +312,7 @@ jobs:
         if: runner.os == 'Windows'
         run: python ../tools/test_launcher_dll_search.py "$BIN/${{ matrix.binary }}"
       - name: The version is the release's
+        if: matrix.name != 'macos' || needs.decide.outputs.macos_on_intel != 'true'
         run: |
           out=$("$BIN/${{ matrix.binary }}" --version)
           echo "$out"
@@ -296,6 +327,7 @@ jobs:
                    [[ -z "$others" ]] || { echo "::error::links $others"; exit 1; } ;;
           esac
       - name: Smoke test
+        if: matrix.name != 'macos' || needs.decide.outputs.macos_on_intel != 'true'
         env:
           HORIZON_LAUNCHER_NO_SELF_UPDATE: '1'
           HORIZON_GITHUB_TOKEN: ${{ github.token }}
@@ -364,13 +396,17 @@ jobs:
           fi
           rm -rf "$HORIZON_LAUNCHER_HOME"
       - name: The signing keychain, unlocked
-        if: needs.decide.outputs.main == 'true' && runner.os == 'macOS' && vars.MACOS_SIGN_IDENTITY != ''
+        if: >-
+          needs.decide.outputs.main == 'true' && needs.decide.outputs.hosted_macos != 'true'
+          && runner.os == 'macOS' && vars.MACOS_SIGN_IDENTITY != ''
         env:
           MACOS_SIGN_IDENTITY: ${{ vars.MACOS_SIGN_IDENTITY }}
         run: ../packaging/macos/keychain.sh unlock
       - name: Package
         env:
-          MACOS_SIGN_IDENTITY: ${{ needs.decide.outputs.main == 'true' && vars.MACOS_SIGN_IDENTITY || '' }}
+          MACOS_SIGN_IDENTITY: >-
+            ${{ needs.decide.outputs.main == 'true' && (!matrix.mac || needs.decide.outputs.hosted_macos != 'true')
+                && vars.MACOS_SIGN_IDENTITY || '' }}
         run: |
           rm -rf dist out && mkdir -p out
           if [[ "$RUNNER_OS" == "macOS" ]]; then
@@ -409,7 +445,9 @@ jobs:
           path: launcher/out/*
           retention-days: 3
       - name: The signing keychain, locked again
-        if: always() && needs.decide.outputs.main == 'true' && runner.os == 'macOS' && vars.MACOS_SIGN_IDENTITY != ''
+        if: >-
+          always() && needs.decide.outputs.main == 'true' && needs.decide.outputs.hosted_macos != 'true'
+          && runner.os == 'macOS' && vars.MACOS_SIGN_IDENTITY != ''
         run: ../packaging/macos/keychain.sh lock
 
   sign:

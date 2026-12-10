@@ -11,8 +11,15 @@ else (videos, Discord and other community material) lives elsewhere.
 
 **Where to start: [playhorizon.dev/hub](https://playhorizon.dev/hub).** It shows what is being done now and next
 ([ROADMAP.md](ROADMAP.md) in the repository), the work board, good first tasks, and the forms to report a bug or
-suggest something. A pull request for a roadmap item carries its `roadmap:<id>` label; ideas go to the suggestion
-queue (the hub, or `/suggest` on Discord) rather than to issues, which are for bugs.
+suggest something. A pull request for a roadmap item carries its `roadmap:<id>` label.
+
+Where to report and suggest:
+
+- **A bug:** a GitHub issue.
+- **A hook or call your mod needs that the mod API lacks:** a GitHub issue titled `mod API: ...`, naming the call or
+  hook and what your mod does with it.
+- **Any other idea:** the suggestion queue (the hub, or `/suggest` and #suggestions on Discord), where others can vote
+  on it. A GitHub issue labelled `suggestion` works too.
 
 **Mod-related pull requests are opened here, like every other.** That covers the mod API, native hooks and events
 for mods, native mods, content mods (`.hmod`), mixins, wasm mods, `cargo horizon-mod`, `horizon-mods`, mod builds and
@@ -195,6 +202,12 @@ it (edited on every push, never repeated): talk to its author in the thread befo
 Who reviews and merges: the Horizon Team, on CI for ordinary pull requests; an in-game change waits for the proof
 above, and risky ones (saves, network, world generation, the launcher's updates) also for a local proof from us
 ([merging](docs/release-flow.md#merging)).
+Prefer `COMMENT` reviews for routine suggestions so fixed PRs are not stuck waiting on one person; reserve
+`REQUEST_CHANGES` for hard blockers. If a `CHANGES_REQUESTED` review predates the fixing commits and every point
+is verified fixed on the current head, another `@horizon-rust/horizon-team` reviewer may dismiss that stale review
+(citing the fixing commit SHA) after approving. When registering new `#[ignore = "daily"]` tests, prefer a focused
+`tools/ci/ignored-tests/<area>.txt` file over appending to a shared `daily-horizon-client*.txt` list so concurrent
+PRs do not collide.
 A bot, CodeRabbit, also comments when a pull request opens. Treat it like any reviewer: fix what's right, say why
 when it isn't, and resolve the thread. It can't block a merge; `@coderabbitai review` asks it to look again.
 
@@ -225,6 +238,6 @@ new pushes, we add it again.
 ## Talk to us
 
 [Discord](https://discord.gg/playhorizon) for questions and ideas, [issues](https://github.com/horizon-rust/horizon/issues)
-for bugs. To take something on, `/claim` its issue ([above](#claim-before-you-start)).
+for bugs, mod API gaps and suggestions. To take something on, `/claim` its issue ([above](#claim-before-you-start)).
 
 How Horizon is run, and how people join the Team or lead a group: [GOVERNANCE.md](GOVERNANCE.md).

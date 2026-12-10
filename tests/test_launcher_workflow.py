@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
 import yaml  # noqa: E402
 
 WORKFLOW = ROOT / ".github/workflows/launcher.yml"
-HOSTED = re.compile(r"^(ubuntu-(latest|\d+\.\d+)|windows-(latest|\d+|11-vs\d+-arm)|macos-(latest|\d+))$")
+HOSTED = re.compile(r"^(ubuntu-(latest|\d+\.\d+)|windows-(latest|\d+|11-vs\d+-arm)|macos-(latest|\d+(-intel)?))$")
 # Repository variables as a configured repository has them: with them empty, signing would never be reached anyway.
 VARS = {"MAC_RUNNER": "own-mac-runner", "MACOS_SIGN_IDENTITY": "Developer ID Application: Test (TEAM)",
         "RELEASES_PAUSED": "", "HORIZON_MSA_CLIENT_ID": "client"}
@@ -285,7 +285,7 @@ class BranchBuilds(unittest.TestCase):
         ("push", "refs/heads/launcher", None),
         # Another branch, which an expression's case-insensitive == would take for main.
         ("push", "refs/heads/Main", None),
-        ("workflow_dispatch", "refs/heads/MAIN", {"dry_run": True, "force": False}),
+        ("workflow_dispatch", "refs/heads/MAIN", {"dry_run": True, "force": False, "hosted_macos": True}),
         ("push", "refs/heads/launcher-anything", None),
         ("workflow_dispatch", "refs/heads/some-branch", {"dry_run": False, "force": True}),
         ("workflow_dispatch", "refs/heads/some-branch", {"dry_run": True, "force": False}),
@@ -390,13 +390,83 @@ class BranchBuilds(unittest.TestCase):
         self.assertEqual([job["job"] for job in jobs if job["writes"]], [])
         self.assertFalse(any(PUBLISH.search(step["run"]) for job in jobs for step in job["steps"]))
 
+    def test_hosted_macos_keeps_the_release_gates(self):
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                inputs = {"dry_run": dry_run, "force": False, "hosted_macos": False}
+                regular_outputs, regular = run("workflow_dispatch", "refs/heads/main", inputs)
+                outputs, hosted = run("workflow_dispatch", "refs/heads/main", {**inputs, "hosted_macos": True})
+                self.assertEqual(regular_outputs["hosted_macos"], "false")
+                self.assertEqual(outputs, {**regular_outputs, "hosted_macos": "true"})
+                regular = {job["job"]: job for job in regular}
+                hosted = {job["job"]: job for job in hosted}
+                for job_name in ("build macos", "build macos-x64"):
+                    normal_job = regular.pop(job_name)
+                    mac = hosted.pop(job_name)
+                    self.assertEqual(mac["runs_on"], "macos-15")
+                    self.assertEqual(mac["environment"], "")
+                    self.assertEqual(mac["writes"], set())
+                    self.assertEqual(mac["secrets"], BRANCH_SECRETS)
+                    steps = {step["name"]: step for step in mac["steps"]}
+                    normal_steps = {step["name"]: step for step in normal_job["steps"]}
+                    self.assertNotIn("The launcher and its tests, compiled in their turn", steps)
+                    self.assertFalse(any("keychain.sh" in step["run"] for step in mac["steps"]))
+                    self.assertFalse(any(saves_cache(step) for step in mac["steps"]))
+                    self.assertEqual(steps["Smoke test"], normal_steps["Smoke test"])
+                    self.assertEqual(steps["Package"], {
+                        **normal_steps["Package"], "env": {"MACOS_SIGN_IDENTITY": ""},
+                    })
+                self.assertEqual(hosted, regular)
+
+    def test_macos_on_intel_moves_both_mac_legs(self):
+        inputs = {"dry_run": False, "force": False, "hosted_macos": True}
+        _, hosted = run("workflow_dispatch", "refs/heads/main", inputs)
+        outputs, moved = run("workflow_dispatch", "refs/heads/main", {**inputs, "macos_on_intel": True})
+        self.assertEqual(outputs["macos_on_intel"], "true")
+        hosted = {job["job"]: job for job in hosted}
+        moved = {job["job"]: job for job in moved}
+        arm = moved.pop("build macos")
+        self.assertEqual(arm["runs_on"], "macos-15-intel")
+        toolchain = next(step for step in arm["steps"] if step["uses"].startswith("dtolnay/rust-toolchain@"))
+        self.assertEqual(toolchain["with"]["targets"].strip(), "aarch64-apple-darwin")
+        # The Intel launcher builds natively there, and still runs its checks.
+        intel = moved.pop("build macos-x64")
+        self.assertEqual(intel["runs_on"], "macos-15-intel")
+        self.assertEqual(intel["env"]["ARM64_ON_INTEL"], "")
+        regular_intel = hosted.pop("build macos-x64")
+        self.assertEqual(regular_intel["runs_on"], "macos-15")
+        self.assertEqual(intel["steps"], regular_intel["steps"])
+        self.assertEqual(arm["env"]["BIN"], "target/aarch64-apple-darwin/release")
+        self.assertEqual(arm["env"]["ARM64_ON_INTEL"], "yes")
+        self.assertEqual(arm["secrets"], BRANCH_SECRETS)
+        self.assertEqual((arm["environment"], arm["writes"]), ("", set()))
+        names = {step["name"] for step in arm["steps"]}
+        # An Intel Mac can't run the arm64 launcher: no version check, no smoke test.
+        self.assertNotIn("Smoke test", names)
+        self.assertNotIn("The version is the release's", names)
+        self.assertEqual(hosted.pop("build macos")["env"]["ARM64_ON_INTEL"], "")
+        self.assertEqual(moved, hosted)
+        # Without hosted_macos, or off main, the input changes nothing.
+        for event, ref, extra in (("workflow_dispatch", "refs/heads/main", {"hosted_macos": False}),
+                                  ("workflow_dispatch", "refs/heads/some-branch", {"dry_run": True})):
+            with self.subTest(ref=ref, extra=extra):
+                outputs, jobs = run(event, ref, {**inputs, **extra, "macos_on_intel": True})
+                self.assertEqual(outputs["macos_on_intel"], "false")
+                mac = next(job for job in jobs if job["job"] == "build macos")
+                self.assertNotEqual(mac["runs_on"], "macos-15-intel")
+                self.assertIn("Smoke test", {step["name"] for step in mac["steps"]})
+
     def test_the_workflow_has_no_other_way_in(self):
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         triggers = workflow.get("on", workflow.get(True))
         # A new trigger (tags, workflow_call, pull requests) needs its own cases above.
         self.assertEqual(set(triggers), {"push", "schedule", "workflow_dispatch"})
         self.assertEqual(set(triggers["push"]), {"branches", "paths"})
-        self.assertEqual(set(triggers["workflow_dispatch"]["inputs"]), {"dry_run", "force"})
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"dry_run", "force", "hosted_macos", "macos_on_intel"})
+        for name in ("hosted_macos", "macos_on_intel"):
+            self.assertEqual(inputs[name]["type"], "boolean")
+            self.assertIs(inputs[name]["default"], False)
         for job in workflow["jobs"].values():
             self.assertNotIn("uses", job, "a called workflow is not evaluated here")
 

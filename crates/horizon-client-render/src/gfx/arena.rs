@@ -150,7 +150,7 @@ pub(super) const LOOK_BYTES: u64 = 8;
 /// One vertex buffer of the arena; only the newest page grows.
 struct Page {
     buffer: wgpu::Buffer,
-    /// Optional shader-pack source records, indexed by the vertex index / 4.
+    /// Optional shader-pack source records, one a slot (a quad's at its first vertex).
     sources: Option<wgpu::Buffer>,
     /// A 0.2 shader pack's quad looks (`mesher::QuadLook`), one a slot, while it reads them.
     looks: Option<wgpu::Buffer>,
@@ -629,15 +629,36 @@ impl Arena {
             .filter(|(i, _)| closing != Some(*i as u32))
             .find_map(|(i, page)| Some((i as u32, page.as_mut()?.free.take(len)?)))
     }
-    /// `alloc_existing` for a mesh moved off the closing page: only pages in
-    /// video memory, so compaction never pushes terrain into system memory.
+    /// `alloc_existing` for a mesh moved off the closing page: video-memory
+    /// pages first, so compaction never pushes terrain into system memory.
+    /// When the closing page is itself in system memory and no video-memory
+    /// page has room (a spilled arena), another system-memory page takes the
+    /// range instead, so this one can empty and go back (#19332).
+    ///
+    /// A compaction starts only when the arena is at least half free
+    /// (`sparsest_from`); this is the move a started compaction makes in a
+    /// spilled arena.
     pub fn alloc_moved(&mut self, vertices: u64) -> Option<(u32, u64)> {
         let len = Self::span(vertices).min(self.page_limit);
         let closing = self.closing;
-        self.pages
+        let local = self
+            .pages
             .iter_mut()
             .enumerate()
             .filter(|(i, p)| closing != Some(*i as u32) && p.as_ref().is_some_and(|p| !p.host))
+            .find_map(|(i, page)| Some((i as u32, page.as_mut()?.free.take(len)?)));
+        if local.is_some() {
+            return local;
+        }
+        let closing_host =
+            closing.is_some_and(|i| self.pages[i as usize].as_ref().is_some_and(|p| p.host));
+        if !closing_host {
+            return None;
+        }
+        self.pages
+            .iter_mut()
+            .enumerate()
+            .filter(|(i, p)| closing != Some(*i as u32) && p.as_ref().is_some_and(|p| p.host))
             .find_map(|(i, page)| Some((i as u32, page.as_mut()?.free.take(len)?)))
     }
     /// The page to empty when much of the arena is free ranges (video memory
@@ -661,20 +682,38 @@ impl Arena {
         };
         let free: u64 = pages().map(|(_, p)| p.free_vertices()).sum();
         let capacity: u64 = pages().map(|(_, p)| p.capacity).sum();
+        // Enough free bytes to be worth a move, and the arena sparse enough that emptying one page
+        // is close to free: an arena under half free is left alone. Reclaiming a merely sparse
+        // arena after a view shrink changes steady-state compaction, so it needs its own
+        // measurement (how often pages close and are recreated in flight) before it can ride along
+        // here (#19332).
         if free * self.stride < min_free || free * 2 < capacity {
             return None;
         }
-        // Moves only go to video-memory pages (`alloc_moved`).
+        // Moves only go to video-memory pages when there is room (`alloc_moved`).
         let local_free: u64 = pages()
             .filter(|(_, p)| !p.host)
+            .map(|(_, p)| p.free_vertices())
+            .sum();
+        let host_free: u64 = pages()
+            .filter(|(_, p)| p.host)
             .map(|(_, p)| p.free_vertices())
             .sum();
         pages()
             .filter_map(|(i, p)| {
                 let used = p.capacity - p.free_vertices();
-                let own = if p.host { 0 } else { p.free_vertices() };
                 // The room elsewhere, less a quarter for first fit's gaps.
-                let elsewhere = (local_free - own) / 4 * 3;
+                // A page in system memory may also empty into others in
+                // system memory (`alloc_moved`): a spilled arena with no
+                // video-memory room still returns its system-memory pages
+                // once the view shrinks (#19332).
+                let room = if p.host {
+                    local_free + host_free
+                } else {
+                    local_free
+                };
+                let own = p.free_vertices();
+                let elsewhere = (room - own) / 4 * 3;
                 // A page in system memory is emptied first.
                 (used > 0 && used <= elsewhere).then_some((!p.host, used, i as u32))
             })
@@ -861,7 +900,8 @@ impl Arena {
         if used_end > 0 {
             encoder.copy_buffer_to_buffer(&old.buffer, 0, &buffer, 0, used_end * self.stride);
             if let (Some(from), Some(to)) = (&old.sources, &sources) {
-                let bytes = used_end / 4 * 8;
+                // One record a slot, as `write_sources` and `copy` place them.
+                let bytes = used_end * 8;
                 if bytes > 0 {
                     encoder.copy_buffer_to_buffer(from, 0, to, 0, bytes);
                 }
@@ -2011,6 +2051,80 @@ mod tests {
         assert_eq!(arena.alloc_moved(GRAIN), None);
     }
 
+    /// When video memory is full and the arena spills, a closing host page
+    /// can empty into another host page so compaction still returns system
+    /// memory after the view shrinks (#19332). A closing video-memory page
+    /// still never moves into system memory.
+    #[test]
+    fn host_pages_accept_compacted_ranges_from_another_host_page() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device_with(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) else {
+            return;
+        };
+        if !device
+            .features()
+            .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+        {
+            return;
+        }
+        let mut arena = Arena::new(&device, 4, GRAIN, false);
+        arena.page_limit = 2 * GRAIN;
+        arena.video_memory_full = true;
+        // Two full pages, both in system memory (video memory is full).
+        let (first, _) = alloc(&mut arena, &device, &queue, 2 * GRAIN).unwrap();
+        let (second, _) = alloc(&mut arena, &device, &queue, 2 * GRAIN).unwrap();
+        assert_ne!(first, second);
+        assert!(arena.pages[first as usize].as_ref().unwrap().host);
+        assert!(arena.pages[second as usize].as_ref().unwrap().host);
+        // The view shrank: each page gives half its ranges back.
+        arena.release(first, 0, GRAIN);
+        arena.release(second, 0, GRAIN);
+        arena.close(first);
+        assert_eq!(
+            arena.alloc_moved(GRAIN),
+            Some((second, 0)),
+            "a closing host page empties into another host page"
+        );
+    }
+
+    /// A compaction starts only when the arena is at least half free: an arena that is merely
+    /// sparse is left alone, so steady-state play does not close and copy pages for no measured
+    /// gain (#19332 review).
+    #[test]
+    fn a_mostly_full_arena_is_not_compacted() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device_with(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) else {
+            return;
+        };
+        if !device
+            .features()
+            .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+        {
+            return;
+        }
+        let mut arena = Arena::new(&device, 6, GRAIN, false);
+        arena.page_limit = 2 * GRAIN;
+        // Three pages of two ranges; one range goes back, so a sixth of the arena is free.
+        let (first, _) = alloc(&mut arena, &device, &queue, 2 * GRAIN).unwrap();
+        let (second, _) = alloc(&mut arena, &device, &queue, 2 * GRAIN).unwrap();
+        let (third, _) = alloc(&mut arena, &device, &queue, 2 * GRAIN).unwrap();
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+        arena.release(first, 0, GRAIN);
+        assert_eq!(
+            arena.sparsest_from(0),
+            None,
+            "under half free the arena is left alone"
+        );
+        // Free one more page's worth: now the arena is at least half free and compaction runs.
+        arena.release(second, 0, 2 * GRAIN);
+        arena.release(third, 0, GRAIN);
+        assert!(
+            arena.sparsest_from(0).is_some(),
+            "at least half free, a page is emptied"
+        );
+    }
+
     #[test]
     fn no_memory_left_is_not_an_error() {
         let _gpu = crate::gfx::test_gpu::lock();
@@ -2180,6 +2294,58 @@ mod tests {
         for (q, expected) in unpacked_sources.iter().enumerate() {
             assert_eq!(read_unpacked[q * 4], *expected);
             assert_eq!(read_unpacked[q * 4 + 1], Default::default());
+        }
+    }
+
+    /// A page that grows keeps every range's sources, one record a slot (#19605): a quarter of
+    /// them came along, and the rest of the page's faces lost their block (`mc_Entity` -1).
+    #[test]
+    fn a_grown_page_keeps_every_slots_sources() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let mut arena = Arena::new(&device, 24, 4 * GRAIN, false);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut uploads = super::super::upload::Uploads::new(&device);
+        // Four ranges fill the first page; a fifth grows it.
+        let mut written = Vec::new();
+        for n in 0..5u32 {
+            let (page, start) = arena.alloc(&device, &mut encoder, GRAIN).unwrap();
+            let sources: Vec<_> = (0..GRAIN as u32)
+                .map(|i| crate::mesher::TerrainSource::new(1000 * (n + 1) + i, [1, 2, 3], 4, false))
+                .collect();
+            arena.write_sources(
+                &device,
+                &mut encoder,
+                &mut uploads,
+                page,
+                start,
+                GRAIN,
+                &sources,
+            );
+            written.push((page, start, sources));
+        }
+        assert!(
+            written.iter().all(|w| w.0 == written[0].0),
+            "one page, grown"
+        );
+        uploads.finish(&encoder);
+        queue.submit([encoder.finish()]);
+        for (n, (page, start, sources)) in written.iter().enumerate() {
+            let buffer = arena.sources(*page).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            wgpu::util::DownloadBuffer::read_buffer(
+                &device,
+                &queue,
+                &buffer.slice(start * 8..(start + GRAIN) * 8),
+                move |r| tx.send(r.unwrap().to_vec()).unwrap(),
+            );
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let read: Vec<crate::mesher::TerrainSource> =
+                bytemuck::pod_collect_to_vec(&rx.recv().unwrap());
+            assert_eq!(&read, sources, "range {n} at {start}");
         }
     }
 

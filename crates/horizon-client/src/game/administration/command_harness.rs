@@ -95,8 +95,7 @@ impl Game<'_> {
         let swap = self
             .enter_guest_in_dimension(conn, back)
             .ok_or("command harness: owner is already acting")?;
-        let result = f(self);
-        self.leave_guest(swap);
+        let result = self.in_entered_turn(swap, f);
         if let Some(host) = self.lan.as_mut() {
             host.hub.sync_all_effects();
         }
@@ -522,9 +521,7 @@ impl Game<'_> {
                 }
                 "player_loop" => {
                     let ticks = op["n"].as_u64().unwrap_or(1);
-                    let count = |g: &mut Self| {
-                        Ok(g.stats.get("custom", "minecraft:play_time"))
-                    };
+                    let count = |g: &mut Self| Ok(g.stats.get("custom", "minecraft:play_time"));
                     let before = self.harness_owner(count)?;
                     self.chat_capture = Some(Vec::new());
                     for _ in 0..ticks {
@@ -544,6 +541,9 @@ impl Game<'_> {
                 }
                 "player_state" => {
                     let state = self.harness_owner(|g| {
+                        if op["observe"] == "fishing_cast" {
+                            return Ok(json!(g.fishing_cast_settings()));
+                        }
                         let p = g.player.as_ref().ok_or("player state: no actor")?;
                         let mut loaded = Vec::new();
                         let mut done = std::collections::BTreeMap::new();
@@ -796,6 +796,12 @@ impl Game<'_> {
                                 },
                             ),
                         );
+                        Ok(())
+                    })?;
+                }
+                "release_item" => {
+                    self.harness_owner(|g| {
+                        g.release_using_item();
                         Ok(())
                     })?;
                 }
