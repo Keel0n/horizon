@@ -1339,9 +1339,9 @@ struct ServerState {
 ///
 /// A panic on a worker thread ends the process (`crash::install`), and a
 /// process that ends does not save. The hook (`run_dedicated`) therefore asks
-/// the tick loop to stop — `stop_now` reads [`Self::stop`] — and waits, bounded,
+/// the tick loop to stop вЂ” `stop_now` reads [`Self::stop`] вЂ” and waits, bounded,
 /// for the ordinary teardown to save players and worlds
-/// (`stop_dedicated` → `finish_server_save`), as single player's server does
+/// (`stop_dedicated` в†’ `finish_server_save`), as single player's server does
 /// (`world/integrated.rs`).
 #[derive(Default)]
 pub(super) struct EmergencyStop {
@@ -1396,19 +1396,6 @@ impl Drop for Finished {
     }
 }
 
-/// `SaveAllCommand.saveAll`'s reply to its source: `commands.save.success` when
-/// the save went through, `commands.save.failed` (the `ERROR_FAILED` it throws)
-/// when it did not.
-fn save_all_reply(saved: bool) -> Text {
-    Text::translate(
-        if saved {
-            "commands.save.success"
-        } else {
-            "commands.save.failed"
-        },
-        &[],
-    )
-}
 
 /// `BanIpCommands.banIp`'s `commands.banip.info`: the count of affected players and
 /// `EntitySelector.joinNames` of them (their `Player.getDisplayName`, a gray ", " between
