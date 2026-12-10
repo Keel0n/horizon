@@ -92,6 +92,11 @@ impl Game<'_> {
     pub(super) fn mount_active(&self) -> bool {
         self.screen == Screen::Inventory && self.mount_menu.open.is_some()
     }
+    /// Whether mob `id` is a mount with a horse inventory (`HasCustomInventoryScreen`).
+    pub(in crate::game) fn mob_has_mount_menu(&self, id: u32) -> bool {
+        self.mount_mob_index(id)
+            .is_some_and(|i| has_mount_menu(self.mobs[i].species()))
+    }
     fn mount_mob_index(&self, id: u32) -> Option<usize> {
         self.mobs.iter().position(|m| m.id == id)
     }
@@ -291,6 +296,7 @@ impl Game<'_> {
         let m = &mut self.mobs[index];
         let id = m.id;
         let pos = m.position;
+        let (silent, source) = (m.silent, m.sound_source());
         let saddle_off = m.extra.saddled() && saddle.is_none();
         let body_off = body
             .as_ref()
@@ -308,8 +314,18 @@ impl Game<'_> {
         m.extra.items = items;
         let (x, z) = (at[0].floor() as i32 >> 4, at[2].floor() as i32 >> 4);
         self.world.modified.insert((x, z));
-        if let Some(sound) = sound {
-            self.audio.play(&sound, Some(at), 1.0, 1.0);
+        // `LivingEntity.onEquipItem`: `playSeededSound` at the mount's feet on
+        // its own `getSoundSource()`, unless it is silent.
+        if let Some(sound) = sound
+            && !silent
+        {
+            self.audio.play_on(
+                source.index(),
+                &sound,
+                Some([pos.x, pos.y, pos.z]),
+                1.0,
+                1.0,
+            );
         }
         if saddle_put_on || body_on {
             self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);

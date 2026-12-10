@@ -263,6 +263,48 @@ pub trait LevelsBackend {
     #[access(WorldOnly)]
     fn chunk_tickets(&self, chunk: ChunkRef) -> Option<Vec<ChunkTicket>>;
     /// Side: server.
+    /// Every section of a loaded chunk, bottom to top, each as `SectionData` says: blocks and
+    /// biomes as palettes of canonical text, the counts of non-air and fluid blocks, and the stored
+    /// block and sky light. A read of memory, about the cost of reading the chunk's blocks one by
+    /// one; it loads nothing. For a chunk that is not loaded read the save with
+    /// `read_saved_chunk`. None for a stale handle, a chunk that is not loaded, a chunk of a
+    /// level other than the one in place, and on a client.
+    #[access(WorldOnly)]
+    fn chunk_sections(&self, chunk: ChunkRef) -> Option<Vec<SectionData>>;
+    /// Side: server.
+    /// The 256 column heights of a loaded chunk by `kind`, in vanilla's heightmap order
+    /// (`x + z * 16`, each 0 to 15 inside the chunk): for each column the y one above its highest
+    /// block that counts for `kind`, as `surface_heights` gives it, or the level's bottom for a
+    /// column with none. A read of memory; it loads nothing, and it reads a chunk of a parked
+    /// level as well as one in place. None for a stale handle, a chunk that is not loaded and on a
+    /// client.
+    #[access(WorldOnly)]
+    fn chunk_heightmap(&self, chunk: ChunkRef, kind: Heightmap) -> Option<Vec<i16>>;
+    /// Side: server.
+    /// When the saved chunk `pos` was last written to its region file, as the region header
+    /// stores it: whole seconds since the Unix epoch, which is what a map or backup mod compares
+    /// to know a chunk changed. A write still waiting for the region writer reads as the time of
+    /// this call. None for a chunk the save does not hold (never saved, erased, or still being
+    /// generated), a chunk outside the world, a stale handle and a client. Loaded chunks are
+    /// answered from the file too, so a chunk edited since its last save reads as older than it
+    /// is. A read of the header in memory; the disk is touched only to open a region file once.
+    /// Works for the level in place and for a parked one.
+    #[access(WorldOnly)]
+    fn level_saved_chunk_modified(&self, level: LevelRef, pos: [i32; 2]) -> Option<i64>;
+    /// Side: server.
+    /// Where the chunk request `chunk_request_ticket` stands. None for a stale handle, a request
+    /// that was released, and one whose level closed.
+    #[access(WorldOnly)]
+    fn chunk_request_ticket_state(
+        &self,
+        chunk_request_ticket: ChunkRequestTicket,
+    ) -> Option<ChunkTicketState>;
+    /// Side: server.
+    /// Where the read `read` of `level_read_saved_chunk` stands. None for an id that was never
+    /// given, was taken, or expired, and for a stale handle.
+    #[access(WorldOnly)]
+    fn level_saved_chunk_state(&self, level: LevelRef, read: u64) -> Option<SavedChunkState>;
+    /// Side: server.
     /// Whether the chunk passes vanilla's seeded slime-chunk test, independent of
     /// dimension, height, biome and other spawn conditions. Works for unloaded chunks
     /// in active or parked open levels. None for a stale level, a client or a chunk
@@ -848,6 +890,26 @@ pub trait LevelsBackend {
     /// conducts. None for a position that isn't loaded, and as for `signal`.
     #[access(WorldOnly)]
     fn level_is_redstone_conductor(&self, level: LevelRef, pos: [i32; 3]) -> Option<bool>;
+    /// Side: server.
+    /// Generates the chunk `chunk` (`[cx, cz]`) as the level's own generator makes a new one and
+    /// returns it as sections, bottom to top over the level's build height, without touching the
+    /// world: nothing is loaded, replaced or sent, and the chunk need not be loaded. The terrain is
+    /// followed by decoration over the chunk's 3x3 (features may spill into the ring, which is not
+    /// kept), so the result is what a chunk generated for the first time holds, minus entities and
+    /// block entities. `seed` builds the level's noise generator again under another seed, as a
+    /// world made with that seed would; `None` (or the level's own seed) uses the level's. A level
+    /// of a mod's chunk generator or a superflat one refuses a seed of its own
+    /// (`SeedUnsupported`). The work runs on the server thread, nine chunks per call, and a seed
+    /// other than the level's builds the generator once and keeps the last one: ask for many chunks
+    /// under the same seed in a row. Refused by `GenerateRefusal`: `Stale`, `Client`, `NotInPlace`,
+    /// `NoGenerator`, `SeedUnsupported` and `Failed`.
+    #[access(WorldOnly)]
+    fn level_generate_chunk(
+        &self,
+        level: LevelRef,
+        chunk: [i32; 2],
+        seed: Option<i64>,
+    ) -> Result<Vec<GeneratedSection>, GenerateRefusal>;
 }
 /// The handles' writes of the `levels` area, implemented by the game and reached through [`BackendMut`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -912,7 +974,8 @@ pub trait LevelsBackendMut {
     /// spawn pass on, as `set_spawn_limits` does for all of them, with the same keeping and
     /// refusals. `MobCategory::Misc` has no limit: false, with nothing set.
     #[access(WorldOnly)]
-    fn level_set_spawn_limit(&mut self, level: LevelRef, category: MobCategory, limit: u32) -> bool;
+    fn level_set_spawn_limit(&mut self, level: LevelRef, category: MobCategory, limit: u32)
+    -> bool;
     /// Sets how many ticks pass between one category's natural spawn passes (Paper's
     /// `World#setTicksPerSpawns`), from the next pass on: 1 is every tick, as monsters have it,
     /// and vanilla gives creatures 400. Kept and refused as `set_spawn_limits`. False, with
@@ -1150,6 +1213,98 @@ pub trait LevelsBackendMut {
     #[access(WorldOnly)]
     fn level_block_tick(&mut self, level: LevelRef, pos: [i32; 3]) -> bool;
     /// Side: server.
+    /// Start reading the saved chunk `pos` of the level in place from its region file, without
+    /// loading it, ticketing it or generating anything: the read and the decoding run on a worker
+    /// thread, so the server tick never waits for the disk. Returns the id of the read, to ask
+    /// about with `saved_chunk_state` and take with `saved_chunk_take`; a read nobody takes within
+    /// 600 seconds is dropped. At most 256 reads wait at once. A chunk that is loaded right now
+    /// is read from the save too, so it may be older than the live one: use `chunk_sections` for it.
+    /// None for a stale handle, a level other than the one in place, a client, a chunk outside the
+    /// world and a full queue.
+    #[access(WorldOnly)]
+    fn level_read_saved_chunk(&mut self, level: LevelRef, pos: [i32; 2]) -> Option<u64>;
+    /// Side: server.
+    /// The sections of a read that is `Ready`, bottom to top as `chunk_sections` gives them, and
+    /// forget the read. A `Missing` read is forgotten too and gives None, as does any id that
+    /// is pending, was never given, was taken, or expired.
+    #[access(WorldOnly)]
+    fn level_saved_chunk_take(&mut self, level: LevelRef, read: u64) -> Option<Vec<SectionData>>;
+    /// Side: server.
+    /// Erase the saved chunks `chunks` (chunk x, z) of the level in place from the world: their
+    /// region records, entity records and points of interest, queued for the region writer as a
+    /// save is, so later reads see them gone at once. Chunks that are loaded now, held by a ticket
+    /// or forced are left alone, as are those outside the world: the count says how many were
+    /// erased, and a mod retries the rest once they unload. Chunks that were never saved count
+    /// as erased. A later visit generates them again. At most 4096 chunks per call.
+    /// None for a stale handle, a level other than the one in place, a client, and too long a list.
+    #[access(WorldOnly)]
+    fn level_delete_chunks(&mut self, level: LevelRef, chunks: &[(i32, i32)]) -> Option<usize>;
+    /// Side: server.
+    /// `level_delete_chunks` that first copies every region, entity and point-of-interest file
+    /// holding one of the chunks into `backups/delete_chunks/<unix seconds>/` of the level's
+    /// folder, after waiting for the region writer to finish what it has queued, so the copy
+    /// holds the chunks' last saves. Nothing is erased unless the copy worked. The wait and the
+    /// copy run on the server tick: they take as long as the files are big, so erase in
+    /// pieces. Only the files of regions that hold a chunk to erase are copied, at most 32
+    /// regions a call. Returns what `level_delete_chunks` does, and None also for a copy that
+    /// failed and for more regions than that.
+    #[access(WorldOnly)]
+    fn level_delete_chunks_with_backup(
+        &mut self,
+        level: LevelRef,
+        chunks: &[(i32, i32)],
+    ) -> Option<usize>;
+    /// Side: server.
+    /// Ask for the chunk `pos` of a level to be loaded and held for the calling mod, without
+    /// sending it to any player: a ticket of `controller` (the mod's own, as
+    /// `chunk_set_transient_forced` takes) that lasts until `chunk_request_ticket_release` or the end of
+    /// the level, and is never saved. The chunk loads over the next ticks; ask with
+    /// `chunk_request_ticket_state`. With `generate` false only a chunk the save already holds as a
+    /// finished chunk is requested: for any other the request answers `Absent` and holds
+    /// nothing (the save is checked with one chunk read, on the tick). With `generate` true a
+    /// chunk the save lacks is generated as a visit would. Works for the level in place and
+    /// for a parked, open level; a level the server has not opened is not opened. At most 1024
+    /// requests wait at once. None for a stale handle, a controller that is not the mod's own,
+    /// a client, a chunk outside the world, a level not open and a full table.
+    #[access(WorldOnly)]
+    fn level_request_chunk(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 2],
+        controller: TicketController,
+        generate: bool,
+    ) -> Option<ChunkRequestTicket>;
+    /// Side: server.
+    /// Give back a chunk request: the chunk is no longer held for it. True when the request was
+    /// live. False for a stale handle, a request already released and another mod's request.
+    #[access(WorldOnly)]
+    fn chunk_request_ticket_release(&mut self, chunk_request_ticket: ChunkRequestTicket) -> bool;
+    /// Side: server.
+    /// The state the block at `pos` takes when its neighbour in `direction` becomes `neighbour`
+    /// (`BlockState.updateShape` with the neighbour's position, as `Level.setBlock` runs it): fences
+    /// and walls connect, stairs reshape, a plant without support turns to air. Nothing is written:
+    /// the mod places the result with `level_set_block`. Ticks the block asks for are queued.
+    /// None for a stale or parked handle, a client, an unloaded or out-of-height position and a
+    /// `neighbour` that is no block state.
+    #[access(WorldOnly)]
+    fn level_update_shape(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        direction: Direction,
+        neighbour: BlockState,
+    ) -> Option<BlockState>;
+    /// Side: server.
+    /// The state the block at `pos` takes when it looks at all six neighbours as they are
+    /// (`Block.updateFromNeighbourShapes`, which a placement runs before it writes). Nothing is
+    /// written. None as for `level_update_shape`.
+    #[access(WorldOnly)]
+    fn level_update_from_neighbour_shapes(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Option<BlockState>;
+    /// Side: server.
     /// Ask for the level to be saved: its level data, chunks and entities, as the autosave and
     /// `/save-all` save a level, with its chunks on disk when it ends. The save runs at the start
     /// of the next server tick, not inside the call, which may be in a hook of the very tick that
@@ -1342,6 +1497,23 @@ pub trait LevelsBackendMut {
     /// named by `ChunkRefusal`: `Stale`, `Client`, `NotInPlace` and `NotLoaded`.
     #[access(WorldOnly)]
     fn chunk_resend(&mut self, chunk: ChunkRef) -> Result<(), ChunkRefusal>;
+    /// Side: server.
+    /// Generate the terrain of each loaded chunk of `chunks` again from the level's own generator
+    /// and seed, as a fresh world would (noise, surface, carvers, structures, then the features,
+    /// which may spill into the eight chunks around), and put it in place of what stands there:
+    /// blocks, biomes and block entities are the new ones, light is queued to be worked out again,
+    /// and the chunk goes whole to its watchers at the end of the tick. Entities and players stay.
+    /// The ring around each chunk is generated for the features but not written. Returns how many
+    /// chunks were replaced. Refusals are whole, checked before any chunk changes, and named by
+    /// `RegenRefusal`: `Stale`, `Client`, `NotInPlace`, `NotLoaded` (a chunk is not loaded),
+    /// `NoGenerator` (the level has no generator of the engine's own) and `TooManyChunks` (over 64
+    /// a call; the generation runs on the server thread).
+    #[access(WorldOnly)]
+    fn level_regenerate_chunks(
+        &mut self,
+        level: LevelRef,
+        chunks: &[[i32; 2]],
+    ) -> Result<u32, RegenRefusal>;
     /// Side: server.
     /// Plays sound event `sound` at `at` for the players in this level
     /// within range (16 blocks, times the volume above 1), as
@@ -1704,6 +1876,43 @@ pub trait LevelsBackendMut {
         pos: [i32; 3],
         feature: &str,
     ) -> Result<bool, FeatureRefusal>;
+    /// Side: server.
+    /// Place the registry structure `structure` (`minecraft:village_plains`, `minecraft:shipwreck`)
+    /// with its start in the chunk of `pos`, as `/place structure` does (`Structure.generate` for
+    /// that chunk, then `StructureStart.placeInChunk` for every chunk of the start's box with the
+    /// level's random): its pieces, their block entities and loot, and the entities they carry.
+    /// `Ok(true)` when it placed, `Ok(false)` when the structure found no start there, a chunk of
+    /// its box is not loaded, `pos` is locked by a carrier transfer, or a piece failed to place.
+    /// Each refusal queues nothing and is named by `StructureRefusal`: `Stale`, `Client`,
+    /// `NotInPlace` and `UnknownStructure`. The changed blocks go out as the level's own writes do.
+    #[access(WorldOnly)]
+    fn level_generate_structure(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        structure: &str,
+    ) -> Result<bool, StructureRefusal>;
+    /// Side: server.
+    /// Use `item` on the block at `pos` from `face` as a survival player standing beside that
+    /// face would, with no player of the caller's: the engine runs the path a player's right
+    /// click takes (`ServerGamePacketListenerImpl.handleUseItemOn`: reach, protection and the
+    /// border, the block's use, then the item's `useOn`, with the mods' hooks) for a
+    /// connectionless actor that exists for this call only, so every item does what it does in
+    /// a hand (bucket, flint and steel, hoe, shovel, axe, bone meal, spawn eggs, mod items).
+    /// `item` is a value: nothing is taken from anywhere, and what the use costs is the mod's to
+    /// decide. `Success` when the click was consumed, `Pass` when nothing took the item, `Fail`
+    /// when the click was refused (an unloaded or locked position, out of reach, protected) or
+    /// started an effect an actor cannot take part in (a menu, sleep, a ride). Each refusal acts
+    /// on nothing and is named by `UseRefusal`: `Stale`, `Client`, `NotInPlace` and
+    /// `UnknownItem`.
+    #[access(WorldOnly)]
+    fn level_use_item_on_block(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        item: ItemStack,
+        face: Direction,
+    ) -> Result<InteractionResult, UseRefusal>;
     /// Side: both.
     /// Apply bone meal to the block at `pos` as a dispenser does (`BoneMealItem.growCrop`, then
     /// `growWaterPlant`), with no player and no item: the mods' `bonemeal` hook first, level event

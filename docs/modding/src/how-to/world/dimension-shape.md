@@ -284,6 +284,28 @@ naming the generator and what is missing; the surface and the carvers alone need
 what it did before; one that asks for any runs on vanilla's generator, with the mod's terrain in
 place of the noise.
 
+A generator can own only some of its level's chunks. `declines_chunks` (asked once, at
+registration) answers true and `owns_chunk(level, seed, pos)` then says per chunk whether the
+generator builds it. A chunk it declines gets vanilla's whole pipeline over the level's
+`noise_settings` (noise terrain, surface, carvers, structures, features) and none of the
+generator's code; a chunk it owns gets `build_terrain` and the `vanilla_stages` it asked for. Both
+default to owning everything. `stages_at(level, seed, pos)` gives the stages an owned chunk keeps (per zone: vanilla caves, structures or decoration under the mod's terrain), defaulting to `vanilla_stages`. `owns_chunk` runs on the worker threads, more than once per chunk, so
+keep it pure, cheap and a function of the level, seed and position only. The level needs the
+`noise_settings` and resources the stages need, as with `vanilla_stages`, because it runs all of
+them. Chunks generated before a change in the answer keep the terrain they have.
+
+`ChunkAccess::biome_at(pos)` names the biome stored at a block of the chunk being built
+(`minecraft:plains`), because the biome cells are filled before `build_terrain`: pick a surface by
+biome. It answers None outside the chunk and range, and on a level with no vanilla stage (those
+keep a fixed or registered biome source and no name table). `vanilla_mobs_at(level, seed, pos)`
+(false by default) asks vanilla's creature packs for a new chunk it owns; a chunk it declines
+always gets them. It runs on the game thread when the chunk is first built, with the same purity
+rules as `owns_chunk`.
+
+A mod reads what a level's generator makes without touching the world with
+`level.generate_chunk(chunk, seed)`: the sections of a new chunk (terrain, then decoration over its
+3x3), under the level's seed or, as a world made with that seed would, another one.
+
 A generator in an unowned namespace, an empty name, a name that is not a folder of the world (as
 for a dimension), an id registered twice and `minecraft:noise` stop the game at startup with a
 message naming the mod. Wasm mods can register dimensions using `minecraft:noise`, but cannot register a chunk generator.

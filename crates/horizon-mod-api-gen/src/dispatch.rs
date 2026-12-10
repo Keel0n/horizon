@@ -848,6 +848,11 @@ pub(super) fn emit<'a>(
         };
         // A trait mod's call is marked with the mod for a panic to name.
         let each = match &hook.owner {
+            // An answered replace hook asks only the mod the `owner` argument names: the other
+            // mods are not called, so they never see the event's arguments.
+            Some(owner) if answered => {
+                format!("super::entered_owned_with_id(HookId::{hook_id}, \"{name}\", {owner})")
+            }
             Some(owner) => format!("super::entered_owned(HookId::{hook_id}, \"{name}\", {owner})"),
             None if answered || hook.collect_validator.is_some() => {
                 format!("super::entered_with_id(HookId::{hook_id}, \"{name}\")")
@@ -953,11 +958,13 @@ pub(super) fn emit<'a>(
                     "for (mod_id, {mod_item}) in super::entered_with_id(HookId::{hook_id}, \"{name}\") {{ let mut local = Vec::new(); {{ let mut {event} = {event_type} {{ {name}: &mut local }}; {mod_item}.{name}(context, &mut {event}); }} for declaration in &mut local {{ if let Err(reason) = super::parts::own_declaration(mod_id, declaration) {{ context.refuse_declaration(reason); }} }} {event}.{name}.extend(local); }}"
                 ),
             ),
-            None if name == "setting_changed" => (
+            // The one mod the hook names (its `owner` argument) is the only one told.
+            None if matches!(name, "setting_changed" | "http_response") => (
                 String::new(),
                 format!(
-                    "{{ let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if owner.id != {event}.mod_id {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
+                    "{{ let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if owner.id != {event}.{field} {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
                     call(&mod_item, "break"),
+                    field = hook.owner.as_deref().unwrap_or("mod_id"),
                 ),
             ),
             None if name == "apply_effect_tick" => (
@@ -965,6 +972,15 @@ pub(super) fn emit<'a>(
                 format!(
                     "{{ let __owner = super::effect_owner({event}.effect); let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if let Some(expected) = __owner && owner.id != expected {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
                     call(&mod_item, "break"),
+                ),
+            ),
+            // A vanilla root a mod took over (`replace_vanilla_commands`) runs only in that mod:
+            // the game names it around the dispatch, and every other listener is skipped.
+            None if mod_cancel && name == "run_mod_command" => (
+                String::new(),
+                format!(
+                    "{{ let __owner = super::command_owner(); let mut {entered} = super::runtime::ListenerScope::new(); for ({receives}, {mod_entry}) in super::listening(HookId::{hook_id}) {{ if __owner.is_some_and(|expected| {mod_entry}.id != expected) || ({event}.cancelled && !{receives}) {{ continue; }} let {mod_item} = {entered}.enter({mod_entry}, \"{name}\"); {cancel_step} }} }} *{o} = {event}.cancelled;",
+                    o = cancel_out.unwrap()
                 ),
             ),
             None if mod_cancel && hook.isolate => (
@@ -983,7 +999,10 @@ pub(super) fn emit<'a>(
             ),
             None => (
                 String::new(),
-                format!("for {binding} in {each} {{ {} }}", call(&mod_item, "break")),
+                format!(
+                    "for {binding} in {each} {{ if super::contain_listener_refusal(|| {{ {} false }}) {{ break; }} }}",
+                    call(&mod_item, "return true")
+                ),
             ),
             Some((_, lookup)) => (
                 // The parts are looked up first: the key may be moved into the event. A worldgen
@@ -2289,6 +2308,7 @@ fn main() {{ game::run(std::env::args_os().nth(1).unwrap().into()); }}
 struct Gatherer {{ pushes: &'static [u32] }}
 static MODS: [(&str, Gatherer); 3] = [("a", Gatherer {{ pushes: &[1, 2] }}), ("quiet", Gatherer {{ pushes: &[] }}), ("b", Gatherer {{ pushes: &[3] }})];
 fn listened(_: generated::HookId) -> bool {{ true }}
+fn contain_listener_refusal(f: impl FnOnce() -> bool) -> bool {{ f() }}
 fn entered_with_id(_: generated::HookId, _: &str) -> impl Iterator<Item = (&'static str, &'static Gatherer)> {{ MODS.iter().map(|(id, m)| (*id, m)) }}
 impl Gatherer {{ fn gather(&self, _: &mut dyn generated::ServerHost, event: &mut generated::GatherEvent<'_>) {{ assert!(event.entries.is_empty()); event.entries.extend(self.pushes); }} }}
 mod generated {{
@@ -2310,6 +2330,94 @@ fn main() {{
 "#
         );
         let dir = root.join("target/answered-collect-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("main.rs");
+        let binary = dir.join("main");
+        std::fs::write(&source, program).unwrap();
+        let output = std::process::Command::new("rustc")
+            .arg("--edition=2024")
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let run = std::process::Command::new(binary).output().unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn an_answered_replace_with_an_owner_calls_only_that_mod() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let hook = Hook {
+            name: "ask".into(),
+            contract: Contract::Replace,
+            out: Some("answer".into()),
+            answered_by_mod: true,
+            owner: Some("provider".into()),
+            ..Hook::sample(
+                "horizon_client::game::native_hooks::ask::Game<'_>::native_ask",
+                Side::Server,
+            )
+        };
+        let method: syn::ItemFn = syn::parse_quote! {
+            fn native_ask(&mut self, provider: &str, secret: u128, answer: &mut Option<Answered<u32>>) {
+                let _ = (provider, secret, answer);
+            }
+        };
+        let sources = emit(&root, std::iter::once(&hook), &[method], &[]).unwrap();
+        let (traits, dispatch) = (sources.traits, sources.dispatch);
+        // "first" answers everything it is asked, so only the filter keeps it from ending the
+        // query before the provider; every mod counts the times it was called.
+        let program = format!(
+            r#"
+#![allow(dead_code, unused_variables)]
+use std::sync::atomic::{{AtomicU32, Ordering}};
+struct Mod {{ id: &'static str, answer: u32, calls: AtomicU32 }}
+static MODS: [Mod; 3] = [
+    Mod {{ id: "first", answer: 1, calls: AtomicU32::new(0) }},
+    Mod {{ id: "provider", answer: 2, calls: AtomicU32::new(0) }},
+    Mod {{ id: "last", answer: 3, calls: AtomicU32::new(0) }},
+];
+fn listened(_: generated::HookId) -> bool {{ true }}
+fn contain_listener_refusal(f: impl FnOnce() -> bool) -> bool {{ f() }}
+fn entered_owned_with_id(_: generated::HookId, _: &str, owner: &str) -> impl Iterator<Item = (&'static str, &'static Mod)> {{
+    let owner = owner.to_owned();
+    MODS.iter().filter(move |m| m.id == owner).map(|m| (m.id, m))
+}}
+impl Mod {{ fn ask(&self, _: &mut dyn generated::ServerHost, _: &mut generated::AskEvent<'_>) -> Option<u32> {{ self.calls.fetch_add(1, Ordering::Relaxed); Some(self.answer) }} }}
+mod generated {{
+pub trait ServerHost {{}}
+impl ServerHost for () {{}}
+pub enum HookId {{ Ask }}
+#[derive(Debug, PartialEq)]
+pub struct Answered<T> {{ pub answer: T, pub mod_id: &'static str }}
+pub trait Hooks {{ {traits} }}
+{dispatch}
+}}
+use generated::Answered;
+fn main() {{
+    let mut answer = None;
+    generated::dispatch_ask(&mut (), "provider", 7, &mut answer);
+    assert_eq!(answer, Some(Answered {{ answer: 2, mod_id: "provider" }}));
+    let calls: Vec<u32> = MODS.iter().map(|m| m.calls.load(Ordering::Relaxed)).collect();
+    assert_eq!(calls, [0, 1, 0], "only the owner is called");
+    let mut none = None;
+    generated::dispatch_ask(&mut (), "absent", 7, &mut none);
+    assert_eq!(none, None);
+}}
+"#
+        );
+        let dir = root.join("target/answered-owner-test");
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("main.rs");
         let binary = dir.join("main");

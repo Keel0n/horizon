@@ -541,6 +541,7 @@ pub(super) fn preload_world_data(
                     ) {
                         // The Overworld's feature decoration, which every
                         // seed shares: about 140 ms off opening the world.
+                        let _step = startup::step("worldgen.decoration");
                         let _ = data.prepare_decoration("minecraft:normal", "minecraft:overworld");
                     }
                     // The loot data's item tables and the server's data both
@@ -628,6 +629,7 @@ pub(super) fn preload_launch_world(
                 &data_source,
             ) {
                 let preset = horizon_client::save::WorldGen::preset(&world_root);
+                let _step = startup::step("worldgen.decoration");
                 let _ = data.prepare_decoration(preset, "minecraft:overworld");
             }
             // As in `preload_world_data`: the loot data and the server's
@@ -653,6 +655,22 @@ pub(super) fn preload_launch_world(
 /// A world opens: what `preload_world_data` read is the world's from now on.
 pub(super) fn world_data_used() {
     *PRELOAD.lock().unwrap_or_else(|e| e.into_inner()) = Preload::Used;
+}
+
+/// A world closed back to the title: the bundle and loot tables were let go
+/// (`Game::give_back_memory_after_world_close`), so the preload is idle again and the title
+/// behaves as a fresh one — the world screens start a new preload, and a
+/// world opened meanwhile reads what it needs (#19332). A preload still
+/// reading (a world never opened) is left alone.
+pub(super) fn world_data_released() {
+    release_preload(&mut PRELOAD.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// `world_data_released` on a given state, so a test can check it without the shared one.
+fn release_preload(preload: &mut Preload) {
+    if matches!(*preload, Preload::Used) {
+        *preload = Preload::Idle;
+    }
 }
 
 /// A server's world opens: the loot tables its first placed block or broken
@@ -1027,6 +1045,9 @@ fn mod_terrain(
     }
     let (overrides, _) =
         worldgen_overrides_of(world_root, resources, biomes, enabled_features, additional);
+    let replacement = horizon_world::worldgen::mod_generators::level_generator_replacements()
+        .get(dim.id())
+        .cloned();
     let stem = runtime_stem.cloned().or_else(|| {
         overrides
             .entries(DIMENSIONS)
@@ -1038,10 +1059,19 @@ fn mod_terrain(
                     .map(|stem| horizon_client::scoreboard::tag_to_json(&stem))
             })
     })?;
+    // A vanilla level a mod's generator owns (`replace_level_generator`): its stem, with that
+    // generator, as a mod's own level stem would name it.
+    let stem = match replacement {
+        Some(generator) => {
+            horizon_world::worldgen::mod_generators::with_generator_type(&stem, &generator)
+                .unwrap_or(stem)
+        }
+        None => stem,
+    };
     if let Some(generator) = stem["generator"]["type"]
         .as_str()
         .and_then(|id| generators.get(id))
-        && generator.vanilla_stages().any()
+        && (generator.vanilla_stages().any() || generator.declines_chunks())
     {
         let staged = VanillaTerrain::for_mod(
             terrain_resources,
@@ -1497,6 +1527,26 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Closing a world back to the title makes the preload idle again, so the
+    /// title behaves as a fresh one and the world screens may start a new
+    /// preload (#19332). A preload still reading (no world opened) is left
+    /// alone, and an already-idle preload stays idle.
+    #[test]
+    fn closing_a_world_makes_the_preload_idle_again() {
+        // Its own state, not the process's PRELOAD: other tests open worlds and set that one.
+        let mut preload = Preload::Used;
+        release_preload(&mut preload);
+        assert!(
+            matches!(preload, Preload::Idle),
+            "a released world's preload is idle again"
+        );
+        release_preload(&mut preload);
+        assert!(
+            matches!(preload, Preload::Idle),
+            "releasing an idle preload keeps it idle"
+        );
     }
 
     #[test]

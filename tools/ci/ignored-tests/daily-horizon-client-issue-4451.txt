@@ -24,6 +24,9 @@ horizon-client game::api_values::small_values::recipe_tests::recipe_json_text_fi
 horizon-client game::armor_stands::postbaseline_lodestone_controls::postbaseline_six_slots_noncompass_guard_and_dimension_preservation lib daily resources
 horizon-client game::armor_stands::pumpkin_equippable_use_tests::h207_connected_use_item_adopts_actual_pumpkin_equippable_and_preserves_controls lib daily resources
 horizon-client game::armor_stands::stand_lodestone_inventory_tick_tests::actual_stand_equipment_compasses_tick_after_loaded_lodestone_removal lib daily resources
+horizon-client game::armor_stands::stand_water_fall_tests::a_falling_stand_entering_water_has_its_fall_reset_that_tick lib daily resources
+horizon-client game::armor_stands::stand_water_fall_tests::a_no_gravity_stand_in_flowing_lava_is_pushed_once_a_tick lib daily resources
+horizon-client game::armor_stands::stand_water_fall_tests::a_stand_dropping_into_flowing_water_has_that_current_dragged lib daily resources
 horizon-client game::attachment_index::attached_storage_tests::attached_energy_refuses_past_its_capacity lib daily resources
 horizon-client game::attachment_index::attached_storage_tests::attached_items_are_undone_by_an_abort_and_saved_by_their_codec lib daily resources
 horizon-client game::attachment_index::block_entity_tests::block_entity_rows_follow_load_restore_replacement_and_chunk_unload_in_their_dimension lib daily resources
@@ -436,6 +439,7 @@ horizon-client game::creatures::living_visibility_tests::a_mod_halves_a_guests_v
 horizon-client game::creatures::loaded_arrow_shot_tests::a_falling_rocket_hits_the_ground_and_one_in_water_splashes lib daily resources
 horizon-client game::creatures::loaded_arrow_shot_tests::a_landing_orb_posts_hit_ground_after_a_fall lib daily resources
 horizon-client game::creatures::loaded_arrow_shot_tests::a_rocket_posts_its_shot_once_and_a_silent_one_launches_quietly lib daily resources
+horizon-client game::creatures::loaded_arrow_shot_tests::an_orb_dropping_into_a_bubble_column_forgets_its_fall lib daily resources
 horizon-client game::creatures::loaded_arrow_shot_tests::bow_launch_uses_only_the_first_tick_event lib daily resources
 horizon-client game::creatures::loaded_arrow_shot_tests::crossbow_launch_uses_only_the_first_tick_event lib daily resources
 horizon-client game::creatures::loaded_arrow_shot_tests::damage_by_a_shulker_bullet_teleports_an_open_shulker lib daily resources
@@ -654,6 +658,7 @@ horizon-client game::fireworks::events_tests::launching_from_a_block_and_while_g
 horizon-client game::fireworks::hit_attempt_tests::remaining_hit_callers_observe_refusals_and_zero_damage lib daily resources
 horizon-client game::fireworks::tests::a_flying_rocket_opens_a_motion_run_of_its_own lib daily resources
 horizon-client game::fireworks::tests::a_gliding_firework_drops_leads_and_plays_lead_break lib daily resources
+horizon-client game::first_tick_registration_tests::an_unloaded_chunk_drops_its_inhabited_time_and_a_reloaded_one_reads_it_back lib daily resources
 horizon-client game::first_tick_registration_tests::an_unloaded_chunk_saves_its_ticks_and_a_reloaded_one_gets_them_back lib daily resources
 horizon-client game::first_tick_registration_tests::early_registration_keeps_saved_ticks_and_ticks_nothing lib daily resources
 horizon-client game::first_tick_registration_tests::saved_block_and_fluid_ticks_unpack_when_the_chunk_starts_ticking lib daily resources
@@ -1148,6 +1153,9 @@ horizon-client game::native_capability_cache_tests::moves_through_kept_handlers_
 horizon-client game::native_cauldron_contents::tests::registered_contents_and_rebuilt_tables_are_read_through_public_host lib daily resources
 horizon-client game::native_chunk_areas::tests::a_mods_areas_reach_the_client_and_refusals_come_back_typed lib daily resources
 horizon-client game::native_chunk_queries::tests::slime_queries_work_without_loading_and_refuse_stale_handles lib daily resources
+horizon-client game::native_chunk_sections::tests::chunk_sections_give_palettes_counts_and_refuse_unloaded_chunks lib daily resources
+horizon-client game::native_chunk_sections::tests::saved_chunks_read_off_the_tick_and_delete_only_unloaded_ones lib daily resources
+horizon-client game::native_chunk_sections::tests::update_shape_reads_the_state_a_neighbour_gives_without_writing lib daily resources
 horizon-client game::native_client_particles::tests::a_client_mods_fireworks_sound_only_when_audible lib daily resources
 horizon-client game::native_client_services::tests::mod_widgets_draw_as_the_games_own lib daily resources
 horizon-client game::native_client_services::tests::tooltip_helpers_read_live_keys_and_draw_count_overrides lib daily resources
@@ -1253,6 +1261,7 @@ horizon-client game::native_entity_layers_tests::a_living_type_draws_its_layers_
 horizon-client game::native_entity_layers_tests::a_mob_looks_up_only_its_own_types_or_models_layers lib daily child-process
 horizon-client game::native_entity_layers_tests::a_player_draws_the_layers_of_its_model lib daily child-process
 horizon-client game::native_entity_layers_tests::this_windows_player_is_told_its_own_entity_id lib daily child-process
+horizon-client game::entity_index_tests::the_entity_index_names_the_entity_the_walk_names lib daily resources
 horizon-client game::native_entity_motion::tests::entity_set_fall_distance_writes_a_mob_or_guest_and_refuses_the_rest lib daily resources
 horizon-client game::native_entity_motion::tests::entity_set_swimming_writes_a_players_flag_and_refuses_a_mob lib daily resources
 horizon-client game::native_entity_motion::tests::on_block_picks_the_support_nearest_the_entity_and_pick_clips_blocks lib daily resources
@@ -1537,7 +1546,6 @@ horizon-client game::native_hooks::fluid_tick::tests::fluid_tick_dispatch_keeps_
 horizon-client game::native_hooks::guest_death_lifecycle_tests::cancelled_corpse_teleported_in_player_tick_keeps_original_removal_deadline lib daily resources
 horizon-client game::native_hooks::guest_death_lifecycle_tests::listener_healed_guest_stays_visible_through_player_tick_teleport lib daily resources
 horizon-client game::native_hooks::hud_mode::tests::hud_mode_game_bridge_respects_client_and_guest_guards lib daily resources
-horizon-client game::native_hooks::incoming_tests::held_durability_retains_the_stack_hand_and_explicit_break_slot lib daily resources
 horizon-client game::native_hooks::ingredient_test::enumeration_tests::ingredient_keys_are_exact_for_tags_shapes_and_refuse_component_predicates lib daily resources
 horizon-client game::native_hooks::item_fall_on_tests::a_dropped_item_lands_on_a_fall_on_part lib daily resources
 horizon-client game::native_hooks::item_fall_on_tests::item_fall_on_returns_progressed_level_loan_after_part_panic lib daily resources
@@ -1876,6 +1884,7 @@ horizon-client game::native_mob_refs::tests::piglin_target_write_drives_anger_so
 horizon-client game::native_mob_refs::tests::player_target_round_trips_through_the_mob_binding lib daily resources
 horizon-client game::native_mob_refs::tests::redirected_fake_target_is_refused_with_the_original_target_intact lib daily resources
 horizon-client game::native_net::tests::mod_packets_require_joined_player_and_physical_transport lib daily resources
+horizon-client game::native_offline_player_data::tests::a_fresh_offline_player_file_is_created_once_for_a_player_who_never_joined lib daily resources
 horizon-client game::native_offline_player_data::tests::an_offline_player_file_is_read_whole_and_refused_without_a_server lib daily resources
 horizon-client game::native_offline_player_data::tests::an_offline_player_file_is_refused_for_the_guest_and_the_owner_and_written_for_others lib daily resources
 horizon-client game::native_on_caught_fire_tests::a_block_part_hears_it_burned_and_writes_the_level lib daily resources
@@ -2045,6 +2054,7 @@ horizon-client game::native_world_read::tests::fluid_sameness_buckets_and_bucket
 horizon-client game::native_world_read::tests::recipes_of_type_answers_vanilla_types_from_the_live_table lib daily resources
 horizon-client game::native_world_read::tests::tag_and_fluid_reads_follow_vanilla_and_load_nothing lib daily resources
 horizon-client game::native_worldgen::tests::fresh_game_lifetimes_keep_worker_and_generator_snapshots_separate lib daily resources
+horizon-client game::natural_spawning::tests::a_level_lists_its_players_when_it_first_reads_them lib daily resources
 horizon-client game::natural_spawning::tests::a_loner_tropical_fish_reports_its_group_is_full lib daily resources
 horizon-client game::natural_spawning::tests::alive_player_near_tests_guests_where_they_stand lib daily resources
 horizon-client game::natural_spawning::tests::authoritative_world_border_gates_positions_and_whole_chunks lib daily resources
@@ -2171,7 +2181,6 @@ horizon-client game::persist::item_display_saved_transform_tests::item_display_m
 horizon-client game::persist::item_display_saved_transform_tests::omitted_item_display_transformation_is_saved_as_typed_identity lib daily resources
 horizon-client game::persist::loaded_tag_tests::loaded_pig_tags_cap_before_dedup_and_live_rewrites_adopt_the_set lib daily resources
 horizon-client game::persist::lookup_order_tests::chunk_loaded_families_keep_vanilla_lookup_and_save_order lib daily resources
-horizon-client game::persist::mob_hurt_cooldown_tests::the_hurt_cooldown_compares_the_incoming_damage_before_its_reductions lib daily resources
 horizon-client game::persist::mob_inventory_merge_tests::a_piglin_and_a_villager_merge_their_saved_inventory_stacks lib daily resources
 horizon-client game::persist::object_memory::namespace_review_tests::captured_content_vehicle_type_matches_its_actual_save_id lib daily resources
 horizon-client game::persist::restored_vehicle_transfer_tests::runtime_transfers_do_not_alias_a_saved_player_vehicle_with_the_same_uuid lib daily resources
@@ -2181,11 +2190,11 @@ horizon-client game::persist::sulfur_body_attribute_tests::a_sulfur_cube_reads_i
 horizon-client game::persist::sulfur_body_attribute_tests::command_knockback_changes_reach_the_cache_without_archetype_values lib daily resources
 horizon-client game::persist::summon_uuid_conflict_tests::a_resident_below_an_offlevel_passenger_round_trips_and_resumes_after_dismount lib daily resources
 horizon-client game::persist::summon_uuid_conflict_tests::boat_root_refused_by_its_passenger_uuid_stays_off_level_through_travel lib daily resources
-horizon-client game::persist::summon_uuid_conflict_tests::cloud_fangs_and_kept_entities_keep_their_constructor_uuid lib daily resources
 horizon-client game::persist::summon_uuid_conflict_tests::constructed_and_saved_mob_uuids_survive_repeated_reconstruction lib daily resources
 horizon-client game::persist::summon_uuid_conflict_tests::data_load_keeps_passenger_links_on_both_sides_of_an_offlevel_object lib daily resources
 horizon-client game::persist::summon_uuid_conflict_tests::dimension_travel_admits_the_duplicate_child_before_the_copied_root lib daily resources
 horizon-client game::persist::summon_uuid_conflict_tests::dismount_uses_the_retained_vehicle_and_repairs_both_object_lists lib daily resources
+horizon-client game::persist::summon_uuid_conflict_tests::loaded_entities_use_exactly_one_constructor_uuid lib daily resources
 horizon-client game::persist::summon_uuid_conflict_tests::minecart_root_refused_by_its_passenger_uuid_stays_off_level_through_travel lib daily resources
 horizon-client game::persist::summon_uuid_conflict_tests::pruning_keeps_graph_owned_objects_without_aliasing_duplicate_owners lib daily resources
 horizon-client game::persist::summon_uuid_conflict_tests::rejected_passenger_does_not_destroy_its_resident_duplicates_scores lib daily resources
@@ -2488,6 +2497,8 @@ horizon-client game::sign_edit::sign_edit_tests::a_sign_lets_its_editor_go_when_
 horizon-client game::sign_edit::sign_edit_tests::one_sign_belongs_to_one_editor lib daily resources
 horizon-client game::sign_edit::sign_edit_tests::the_control_close_closes_the_sign_editor lib daily resources
 horizon-client game::sign_edit::sign_edit_tests::the_editor_opens_only_on_plain_text lib daily resources
+horizon-client game::slot_pickup_tests::a_lan_hub_click_leaves_a_refused_slot_in_the_chest lib daily resources
+horizon-client game::slot_pickup_tests::a_refused_slot_keeps_its_stack_under_every_click lib daily resources
 horizon-client game::slot_rules_tests::a_click_asks_the_part_for_each_slot_and_stack_it_consults_in_order lib daily resources
 horizon-client game::slot_rules_tests::a_failing_listener_leaves_the_slots_own_answers_and_the_next_click_works lib daily resources
 horizon-client game::slot_rules_tests::a_lan_hub_click_asks_the_same_questions_in_the_same_order lib daily resources
@@ -2676,11 +2687,14 @@ horizon-client game::villager_professions::tests::villager_failed_reload_keeps_p
 horizon-client game::villager_professions::tests::villager_game_load_resolves_saved_names_for_both_species_without_reroll lib daily resources
 horizon-client game::villager_professions::tests::villager_game_missing_mod_keeps_both_species_unresolved_and_offers_untouched lib daily resources
 horizon-client game::villager_professions::tests::villager_load_world_save_dir_preserves_custom_workstation lib daily resources
+horizon-client game::villager_professions::tests::villager_mod_namespace_work_sound_registers lib daily resources
 horizon-client game::villager_professions::tests::villager_native_slots_ignore_declaring_mod_order lib daily resources
 horizon-client game::villager_professions::tests::villager_no_mods_world_retains_farmer_composter_and_five_levels lib daily resources
 horizon-client game::villager_professions::tests::villager_overlapping_poi_publishes_zero_entries lib daily resources
 horizon-client game::villager_professions::tests::villager_registered_profession_keeps_a_guest_trade_screen_valid lib daily resources
 horizon-client game::villager_professions::tests::villager_reserved_profession_publishes_zero_entries lib daily resources
+horizon-client game::villager_professions::tests::villager_unknown_vanilla_work_sound_publishes_zero_entries lib daily resources
+horizon-client game::villager_professions::tests::villager_vanilla_work_sound_registers lib daily resources
 horizon-client game::villager_professions::tests::villager_wasm_engineer_declaration_resolves_with_assembler lib daily resources
 horizon-client game::villager_professions::tests::villager_wasm_slots_ignore_declaring_mod_order lib daily resources
 horizon-client game::villagers::birth_tests::rejected_birth_leaves_bed_free_and_parents_resting lib daily resources
@@ -2719,3 +2733,7 @@ horizon-client game::zombie_villagers::tests::conversions_preserve_body_equipmen
 horizon-client game::runtime_levels_tests::a_reset_of_the_vanilla_levels_is_refused_until_the_mod_can_hold_the_place_and_nobody_is_inside lib daily resources
 horizon-client game::runtime_levels_tests::a_reset_regenerates_the_vanilla_levels_from_the_new_seed_and_keeps_the_world_border lib daily resources
 horizon-client game::control::tests::benchmark_smoke_counts_each_burst_before_the_particle_tick lib daily resources
+horizon-client game::with_level_alone_tests::the_rain_at_a_block_is_the_same_with_the_level_alone_or_with_its_guests lib daily resources
+horizon-client game::native_level_access::tests::chunk_heightmaps_read_loaded_chunks_of_either_level lib daily resources
+horizon-client game::native_level_access::tests::saved_chunks_have_a_timestamp_and_a_backup_precedes_the_erase lib daily resources
+horizon-client game::native_level_refs::tests::chunk_requests_hold_only_what_they_ask_for_and_release_once lib daily resources

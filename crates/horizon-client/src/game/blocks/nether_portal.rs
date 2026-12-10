@@ -1074,7 +1074,8 @@ impl Game<'_> {
     /// The rest of `NetherPortalBlock.randomTick` after a won roll: with a
     /// player close enough for spawning, a zombified piglin spawns on the block
     /// under the portal column when it is a valid spawn, plays its ambient
-    /// sound (`EntityType.spawn`) and waits out a portal cooldown.
+    /// sound (`EntityType.spawn`) and waits out a portal cooldown, with the
+    /// vehicle it spawned riding, if any.
     pub(super) fn portal_spawn(&mut self, pos: [i32; 3]) {
         // ChunkMap.anyPlayerCloseEnoughForSpawning: a non-spectator within 128
         // blocks of the chunk centre.
@@ -1119,6 +1120,16 @@ impl Game<'_> {
             let _ = self.mob_ambient(id);
             // setPortalCooldown: the new piglin does not travel at once.
             self.set_portal_cooldown(id);
+            // ...nor does the vehicle `Zombie.finalizeSpawn` seated a baby on
+            // (a chicken jockey): `entity.getVehicle().setPortalCooldown()`.
+            if let Some(vehicle) = self
+                .mobs
+                .iter()
+                .find(|m| m.id == id)
+                .and_then(|m| m.extra.mount)
+            {
+                self.set_portal_cooldown(vehicle);
+            }
         }
     }
     /// `canUsePortal(false)` of a mob: what the mob itself decides
@@ -1643,6 +1654,11 @@ impl Game<'_> {
 
     fn send_through_portal(&mut self, id: u32, entry: BlockPos) {
         let arrivals = self.portals.arrivals.len();
+        // The entities that leave with it, whose spectators follow them
+        // (`Entity.teleportSpectators` for each passenger and the vehicle):
+        // taken once the tree may travel, so a passenger a hook kept back stays
+        // with its spectators.
+        let mut travellers = Vec::new();
         // `Entity.handlePortal`: setPortalCooldown before the teleport, which
         // restoreFrom copies to the arriving entity.
         let cooldown = self.dimension_changing_delay(id);
@@ -1652,6 +1668,7 @@ impl Game<'_> {
             if !self.may_travel_through(id, &plan) {
                 return;
             }
+            travellers = self.portal_travellers(id);
             let tnt_used_portal = self.tnts.iter().any(|t| t.id == id);
             let Some((tag, state)) = self.take_lone_traveller(id) else {
                 return;
@@ -1669,6 +1686,7 @@ impl Game<'_> {
             if !self.may_travel_through(id, &plan) {
                 return;
             }
+            travellers = self.portal_travellers(id);
             let Some((mut tag, state)) = self.take_vehicle_tree_transfer(id) else {
                 return;
             };
@@ -1691,6 +1709,7 @@ impl Game<'_> {
             if !self.may_travel_through(id, &plan) {
                 return;
             }
+            travellers = self.portal_travellers(id);
             self.release_vehicle_container(id);
             let Some((tag, state)) = self.take_vehicle_tree_transfer(id) else {
                 return;
@@ -1713,6 +1732,7 @@ impl Game<'_> {
             if !self.may_travel_through(id, &plan) {
                 return;
             }
+            travellers = self.portal_travellers(id);
             self.release_vehicle_container(id);
             let Some((mut tag, state)) = self.take_vehicle_tree_transfer(id) else {
                 return;
@@ -1741,8 +1761,29 @@ impl Game<'_> {
             {
                 c.insert("PortalCooldown".into(), Tag::Int(cooldown));
             }
+            if let Some(a) = self.portals.arrivals.last() {
+                let (plan, uuid) = (a.plan, horizon_client::entity_nbt::uuid(&a.tag));
+                self.queue_portal_spectators(&travellers, plan, uuid);
+            }
             self.native_entity_portal(self.dim.id(), id, [entry.x, entry.y, entry.z]);
         }
+    }
+    /// The network ids of the tree `id` heads, when a guest watches through
+    /// one of them (`Entity.teleportSpectators` runs for each).
+    fn portal_travellers(&self, id: u32) -> Vec<u32> {
+        if self.cmds.guest_cameras.is_empty() {
+            Vec::new()
+        } else {
+            self.passenger_tree(id)
+        }
+    }
+    /// Whether the entity with this UUID still waits in `portals.arrivals`
+    /// for its exit.
+    pub(super) fn arrival_pending(&self, uuid: [i32; 4]) -> bool {
+        self.portals
+            .arrivals
+            .iter()
+            .any(|a| horizon_client::entity_nbt::uuid(&a.tag) == Some(uuid))
     }
     /// The chunks of the arrivals still waiting to land in `dim`, for the
     /// streaming `extra` areas that light them: vanilla's portal ticket
@@ -1840,6 +1881,9 @@ impl Game<'_> {
             };
             set_arrival_pose(&mut tag, at, motion, [yaw, pitch], yaw - was_yaw);
             preserve_arrival_cooldown(&mut tag);
+            if let Some(uuid) = horizon_client::entity_nbt::uuid(&tag) {
+                self.spectators_landed(uuid, at, yaw);
+            }
             // ServerLevel.addDuringTeleport: a fresh add, not loaded from disk.
             if let Some(TransferredArrivalState::VehicleTree(state)) = transferred {
                 let key = Self::chunk_of(at);
@@ -2044,6 +2088,10 @@ impl Game<'_> {
             transferred,
         });
         self.portals.dirty = true;
+        // Entity.teleportSpectators: the guests watching the block go with it.
+        if f.id != 0 {
+            self.queue_portal_spectators(&[f.id], plan, Some(uuid));
+        }
         Some(plan.dim)
     }
 
@@ -2625,11 +2673,7 @@ mod tests {
             let half = f64::from(width) / 2.0;
             Aabb::new(
                 Vec3::new(pos.x - half, pos.y, pos.z - half),
-                Vec3::new(
-                    pos.x + half,
-                    pos.y + f64::from(height),
-                    pos.z + half,
-                ),
+                Vec3::new(pos.x + half, pos.y + f64::from(height), pos.z + half),
             )
         };
         // A dropped item falling through the slab, or in it.

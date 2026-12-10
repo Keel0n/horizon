@@ -396,20 +396,17 @@ impl Game<'_> {
         if host.hub.guests[gi].spectator() {
             return Ok(false);
         }
-        // handleUseItem: the client's rotation (absSnapRotationTo, which
-        // sends nothing back), then the item alone. What it looked at a
+        // handleUseItem: the client's rotation (Mth.wrapDegrees, then
+        // absSnapRotationTo, which sends nothing back), then the item alone. What it looked at a
         // moment ago (a block, a mob) is UseItemOn's or Interact's.
         let Some(host) = self.lan.as_mut() else {
             return Err(ActionRefused::Stale);
         };
-        if let Some((yaw, pitch)) = rotation {
-            host.hub
-                .guests
-                .update(gi, |g| (g.yaw, g.pitch) = (yaw, pitch));
-        }
+        host.hub.snap_rotation(gi, rotation);
         let g = &host.hub.guests[gi];
         // SpawnEggItem.use calls ServerLevel.mayInteract at its own
-        // fluid ray's position, unlike useOn's packet-supplied block.
+        // fluid ray's position, unlike useOn's packet-supplied block:
+        // spawn protection, then the world border.
         let held = if hand == Hand::Off {
             g.offhand.as_ref()
         } else {
@@ -420,7 +417,12 @@ impl Game<'_> {
                 .as_guest_at(gi, conn, |g| g.with_hand(hand, |g| g.spawn_egg_fluid_hit()))
                 .ok()
                 .flatten();
-            if hit.is_some_and(|h| self.under_spawn_protection(gi, h.pos)) {
+            if hit.is_some_and(|h| {
+                self.under_spawn_protection(gi, h.pos)
+                    || !self
+                        .border
+                        .contains(f64::from(h.pos[0]), f64::from(h.pos[2]))
+            }) {
                 return Err(ActionRefused::Protected);
             }
         }
@@ -602,12 +604,12 @@ impl Game<'_> {
         }
         if let Some(victim) = self.pvp_victim(conn, id) {
             if let Ok(Some(strike)) = self.as_guest_at(gi, conn, |g| g.pvp_strike(id as u32))
-                && self.pvp_land(victim, &strike)
+                && let Some(dealt) = self.pvp_land(victim, &strike)
             {
-                let on_ground = self.pvp_victim_on_ground(victim);
+                let target = self.pvp_smash_target(victim);
                 let stops_sprint = strike.stops_sprint();
                 let sent = self
-                    .as_guest_at(gi, conn, |g| g.pvp_hit_after(on_ground, stops_sprint))
+                    .as_guest_at(gi, conn, |g| g.pvp_hit_after(&dealt, target, stops_sprint))
                     .ok()
                     .flatten();
                 self.send_guest_motion(conn, sent);

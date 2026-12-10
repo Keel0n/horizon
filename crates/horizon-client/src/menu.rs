@@ -26,7 +26,9 @@ pub use models::{
     SlotContext, SlotRules, SlotView, StackedOnOther,
 };
 mod slot_context;
-pub use slot_context::{SlotSnapshot, apply_menu_slot_rules, lan_container};
+pub use slot_context::{
+    SlotSnapshot, apply_menu_slot_pickup, apply_menu_slot_rules, lan_container,
+};
 use std::sync::Arc;
 
 mod bundle;
@@ -112,6 +114,10 @@ pub struct Env<'a> {
     pub banners: &'a Banners,
     /// The stonecutter's recipes.
     pub station_recipes: &'a crate::stations::StationRecipes,
+    /// A remote server's stonecutter list, which replaces
+    /// `station_recipes.stonecutting`: its order is the button ids the server
+    /// expects. None lists this game's own recipes.
+    pub stonecutting: Option<&'a Arc<[crate::stations::Stonecutting]>>,
     /// The grindstone's and the anvil's enchantment rules.
     pub enchantments: &'a crate::enchant::Enchantments,
     /// Item display names: the anvil compares the rename box with the
@@ -130,6 +136,14 @@ pub struct Env<'a> {
     /// The mods' `menu_slot_rules`, lent by the game with the read-only `Host` behind it (none
     /// keeps every slot's own answer: a data-only consumer, or a click made without the game).
     pub slot_rules: Option<&'a dyn SlotRules>,
+}
+
+impl<'a> Env<'a> {
+    /// The stonecutter's table: the server's list, else this game's recipes.
+    pub fn stonecutting(&self) -> &'a [crate::stations::Stonecutting] {
+        self.stonecutting
+            .map_or(&self.station_recipes.stonecutting, |table| table)
+    }
 }
 
 /// The maps of the level a menu is in.
@@ -436,6 +450,8 @@ const RESULT: usize = 3;
 /// `Container.getMaxStackSize`.
 const CONTAINER_MAX: u32 = 99;
 const OFFHAND: usize = 40;
+/// `menu_slot_pickup`'s key for the player's own inventory menu (`Kind::Inventory`) only.
+pub const PLAYER_INVENTORY_MENU: &str = "horizon:player_inventory";
 
 pub struct Menu {
     state: storage::State,
@@ -465,14 +481,74 @@ pub struct AnvilUndo {
 }
 
 /// `StonecutterMenu`'s state besides its slots and `selectedRecipeIndex`.
-#[derive(Clone, Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug)]
 pub struct Stonecutter {
-    /// `recipesForInput`: indices into `StationRecipes.stonecutting`.
-    pub recipes: Vec<usize>,
+    /// `recipesForInput`, one per button: the recipes as they were when the
+    /// input was put in. The menu keeps them until the input changes, as a
+    /// server's menu keeps its list across a `/reload`, so a button means
+    /// the same recipe on both sides while the menu is open.
+    pub recipes: Arc<[crate::stations::Stonecutting]>,
     /// The item the list was made for (`input`; None for nothing).
     pub input: Option<Arc<str>>,
-    /// `ResultContainer.recipeUsed`.
+    /// `ResultContainer.recipeUsed`: the button.
     pub used: Option<usize>,
+    /// Whether the list came from a server's table (`Env::stonecutting`).
+    pub from_server: bool,
+    /// Whether that table had a choice waiting for the server's item tags.
+    pub waiting: bool,
+}
+impl Stonecutter {
+    /// `setupRecipeList`: `input`'s recipes from `env`'s table, none used.
+    pub fn listed(env: &Env, input: Option<&ItemStack>) -> Self {
+        let recipes = match input {
+            Some(stack) => env
+                .stonecutting()
+                .iter()
+                .filter(|r| r.input.test_in(env.loop_context, stack))
+                .map(|r| {
+                    // A remote player's list on this server numbers by what
+                    // the packet sent; the recipe itself (its full input
+                    // test and result) is this game's.
+                    env.stonecutting
+                        .filter(|_| !r.id.is_empty())
+                        .and_then(|_| {
+                            env.station_recipes
+                                .stonecutting
+                                .iter()
+                                .find(|own| own.id == r.id)
+                        })
+                        .unwrap_or(r)
+                        .clone()
+                })
+                .collect(),
+            None => Arc::from([]),
+        };
+        Self {
+            recipes,
+            input: input.map(|s| s.item.clone()),
+            used: None,
+            from_server: env.stonecutting.is_some(),
+            waiting: env.stonecutting.is_some_and(|t| waits(t)),
+        }
+    }
+    /// A list made before the server's table came lists again from it, and
+    /// one made while a choice waited for the item tags lists again once none
+    /// does; any other list stays until its input changes.
+    pub fn relists(&self, env: &Env) -> bool {
+        env.stonecutting
+            .is_some_and(|t| !self.from_server || (self.waiting && !waits(t)))
+    }
+}
+impl PartialEq for Stonecutter {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.recipes, &other.recipes)
+            && (&self.input, self.used, self.from_server, self.waiting)
+                == (&other.input, other.used, other.from_server, other.waiting)
+    }
+}
+
+fn waits(table: &[crate::stations::Stonecutting]) -> bool {
+    table.iter().any(|r| r.waiting)
 }
 
 fn same_item(a: &ItemStack, b: &ItemStack) -> bool {
@@ -946,7 +1022,10 @@ impl Menu {
         }
         if self.state.kind == Kind::Stonecutter {
             // StonecutterMenu.clickMenuButton: an invalid index is taken too.
-            if self.state.data[0] == id {
+            // A list made while a choice waits for the server's item tags
+            // leaves that choice out, so its buttons aren't the server's
+            // numbers: no click counts until the tags come and it lists again.
+            if self.state.data[0] == id || self.state.stone.waiting {
                 return false;
             }
             if id >= 0 && (id as usize) < self.state.stone.recipes.len() {
@@ -1120,31 +1199,37 @@ impl Menu {
         if input == self.state.stone.input {
             return;
         }
-        self.state.stone.input = input;
         self.state.data[0] = -1;
         self.state.containers[RESULT][0] = None;
-        self.state.stone.recipes = match &self.state.containers[MAIN][0] {
-            Some(stack) => env
-                .station_recipes
-                .stonecutting
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.input.test_in(env.loop_context, stack))
-                .map(|(i, _)| i)
-                .collect(),
-            None => Vec::new(),
-        };
+        self.state.stone = Stonecutter::listed(env, self.state.containers[MAIN][0].as_ref());
     }
 
     /// `StonecutterMenu.setupResultSlot`.
     fn stone_setup_result(&mut self, env: &Env, index: i32) {
         self.touch();
-        let recipe = usize::try_from(index)
+        let used = usize::try_from(index)
             .ok()
-            .and_then(|i| self.state.stone.recipes.get(i).copied());
-        self.state.stone.used = recipe;
-        self.state.containers[RESULT][0] =
-            recipe.map(|r| env.station_recipes.stonecutting[r].result.clone());
+            .filter(|&i| i < self.state.stone.recipes.len());
+        self.state.stone.used = used;
+        // The input's own test decides whether the recipe makes anything: a
+        // list numbered by the packet's items may hold one it fails.
+        let input = self.state.containers[MAIN][0].as_ref();
+        self.state.containers[RESULT][0] = used
+            .map(|i| &self.state.stone.recipes[i])
+            .filter(|r| input.is_some_and(|i| r.input.test_in(env.loop_context, i)))
+            .map(|r| r.result.clone());
+    }
+
+    /// The stonecutter's list between clicks (`selected`, `state`), put
+    /// back over what copying the slots in just listed. A list made before a
+    /// server's table arrived is not kept once it has: the input lists again
+    /// from it, with none selected.
+    pub fn stone_restore(&mut self, env: &Env, selected: i32, state: Stonecutter) {
+        if state.relists(env) {
+            return;
+        }
+        self.state.data[0] = selected;
+        self.state.stone = state;
     }
 
     /// `Slot.setChanged` on slot `s`: the loom recomputes from its inputs,
@@ -1688,6 +1773,24 @@ impl Menu {
     }
 
     fn may_pickup(&self, env: &Env, s: usize) -> bool {
+        self.vanilla_may_pickup(env, s) && self.parts_may_pickup(env, s)
+    }
+
+    /// The parts' `menu_slot_pickup` for the stack slot `s` holds. The player's own inventory
+    /// menu is asked as `PLAYER_INVENTORY_MENU`; an empty slot, and any other menu with no
+    /// registered type (the creative picker), are not asked.
+    fn parts_may_pickup(&self, env: &Env, s: usize) -> bool {
+        let id = self
+            .registry_id()
+            .or((self.state.kind == Kind::Inventory).then_some(PLAYER_INVENTORY_MENU));
+        let (Some(id), Some(stack)) = (id, self.slot(s)) else {
+            return true;
+        };
+        let index = self.state.slots[s].index;
+        apply_menu_slot_pickup(env.slot_rules, id, index, stack, self.slot_context(env, s))
+    }
+
+    fn vanilla_may_pickup(&self, env: &Env, s: usize) -> bool {
         match self.state.slots[s].role {
             Role::Inert | Role::Hidden => false,
             Role::CraftResult => self.crafting_result_is_current(env, s),
@@ -2082,12 +2185,14 @@ impl Menu {
         self.state.containers[RESULT][0] = result;
     }
 
-    /// `FurnaceResultSlot.checkTakeAchievements`: what `carried` and
-    /// `removeCount` were, kept for `ItemSmeltedEvent` when a server caller
-    /// listens; the count starts again.
+    /// `FurnaceResultSlot.checkTakeAchievements`: `carried.onCraftedBy(player, removeCount)`
+    /// (`Stats.ITEM_CRAFTED`), then what `carried` and `removeCount` were, kept for
+    /// `ItemSmeltedEvent` when a server caller listens; the count starts again. The caller
+    /// awards the furnace's used recipes after the click.
     fn furnace_take(&mut self, env: &Env, carried: &ItemStack) {
         self.touch();
         let removed = std::mem::take(&mut self.state.output_removed);
+        self.crafted_by(carried, removed as i32);
         if self.state.item_smelted_hook && env.loop_context.side() == LoopSide::Server {
             let carried = (carried.count > 0).then(|| carried.clone());
             self.state.item_smelted.push((carried, removed));
@@ -2484,8 +2589,7 @@ impl Menu {
                         return None;
                     }
                 } else if env
-                    .station_recipes
-                    .stonecutting
+                    .stonecutting()
                     .iter()
                     .any(|r| r.input.test_in(env.loop_context, &stack))
                 {
@@ -3106,6 +3210,7 @@ pub(crate) mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &station_recipes,
+            stonecutting: None,
             enchantments: &enchantments,
             names: &names,
             trade: None,
@@ -3276,6 +3381,7 @@ pub(crate) mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &station_recipes,
+            stonecutting: None,
             enchantments: &enchantments,
             names: &names,
             trade: None,
@@ -3325,6 +3431,7 @@ pub(crate) mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &station_recipes,
+            stonecutting: None,
             enchantments: &enchantments,
             names: &names,
             trade: None,
@@ -3410,6 +3517,7 @@ pub(crate) mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &station_recipes,
+            stonecutting: None,
             enchantments: &enchantments,
             names: &names,
             trade: None,
@@ -3575,6 +3683,37 @@ pub(crate) mod tests {
         });
     }
 
+    /// `FurnaceResultSlot.checkTakeAchievements` calls `carried.onCraftedBy(player,
+    /// removeCount)`: a pickup counts the whole stack; a shift-click with room for 2 counts
+    /// the 2 (`onQuickCraft`), then the 62 left with 0 (`onTake`).
+    #[test]
+    fn a_furnace_take_counts_the_item_crafted() {
+        bare_env(|env| {
+            let mut menu = Menu::new(Kind::Furnace("smelting"));
+            menu.set_slot(env, 2, stack("iron_ingot", 64));
+            menu.click(env, 2, 0, Input::Pickup).unwrap();
+            assert_eq!(
+                menu.crafted_counts,
+                [(Arc::<str>::from("minecraft:iron_ingot"), 64)]
+            );
+
+            let mut menu = Menu::new(Kind::Furnace("smelting"));
+            menu.set_slot(env, 2, stack("iron_ingot", 64));
+            for s in 3..39 {
+                menu.set_slot(env, s, stack("dirt", 64));
+            }
+            menu.set_slot(env, 3, stack("iron_ingot", 62));
+            menu.click(env, 2, 0, Input::QuickMove).unwrap();
+            assert_eq!(
+                menu.crafted_counts,
+                [
+                    (Arc::<str>::from("minecraft:iron_ingot"), 2),
+                    (Arc::<str>::from("minecraft:iron_ingot"), 0)
+                ]
+            );
+        });
+    }
+
     #[path = "remainder_tests.rs"]
     mod remainder;
 
@@ -3612,6 +3751,7 @@ pub(crate) mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &station_recipes,
+            stonecutting: None,
             enchantments: &enchantments,
             names: &names,
             trade: None,
@@ -4022,10 +4162,7 @@ pub(crate) mod tests {
                 .stone
                 .recipes
                 .iter()
-                .position(|&r| {
-                    &*env.station_recipes.stonecutting[r].result.item
-                        == "minecraft:polished_granite"
-                })
+                .position(|r| &*r.result.item == "minecraft:polished_granite")
                 .expect("granite cuts into polished granite");
             assert!(menu.button(env, polished as i32));
             menu.click(env, 1, 0, Input::QuickMove).unwrap();
@@ -4252,7 +4389,7 @@ pub(crate) mod tests {
 
     #[test]
     fn installed_slot_rules_change_mod_menu_placement() {
-        use crate::native_client_hooks::test_hooks::{JUMPS, STILL_VALID_ASKED};
+        use crate::native_client_hooks::test_hooks::{jumps, still_valid_asked};
         crate::native_client_hooks::test_hooks::install();
         let kind = Kind::Mod(Box::leak(Box::new(crate::containers::ModMenuType {
             id: "test:rules",
@@ -4512,7 +4649,7 @@ pub(crate) mod tests {
             landing(&after),
             (4.0, 2.0, false, true, [1.0, 3.0, 3.0], true)
         );
-        assert_eq!(JUMPS.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(jumps(), 2);
         // Heal, breathe and drown read it as well.
         let health = |context: &LoopContext| {
             let (mut amount, mut cancel) = (2.0, false);
@@ -4522,6 +4659,7 @@ pub(crate) mod tests {
                 context,
                 1,
                 "minecraft:zombie",
+                [120, 300],
                 &mut can_breathe,
                 &mut consume,
                 &mut refill,
@@ -4536,10 +4674,29 @@ pub(crate) mod tests {
                 &mut 8,
                 &mut cancel_drown,
             );
-            (amount, cancel, can_breathe, consume, drowning, damage)
+            (
+                amount,
+                cancel,
+                can_breathe,
+                consume,
+                drowning,
+                damage,
+                refill,
+            )
         };
-        assert_eq!(health(&before), (2.0, false, true, 1, false, 2.0));
-        assert_eq!(health(&after), (3.0, true, false, 5, true, 3.0));
+        assert_eq!(health(&before), (2.0, false, true, 1, false, 2.0, 4));
+        assert_eq!(health(&after), (3.0, true, false, 5, true, 3.0, 420));
+        // `breathe`, which the player's and the mobs' air logic call, hands the hooks the air and
+        // its maximum: with the mod, a zombie's refill reports them.
+        let vanilla = crate::breathing::Breath {
+            can_breathe: true,
+            consume: 1,
+            refill: 4,
+        };
+        let breathe = |context: &LoopContext| {
+            crate::breathing::breathe(context, 1, "minecraft:zombie", 120, 300, vanilla).refill
+        };
+        assert_eq!((breathe(&before), breathe(&after)), (4, 420));
         // A listener that lets a cod breathe: on land for 300 ticks it keeps
         // full air and takes no damage.
         let mut air = 300;
@@ -4623,7 +4780,7 @@ pub(crate) mod tests {
             };
             menu.still_valid(context, &world, &guest)
         };
-        let asked = || STILL_VALID_ASKED.load(std::sync::atomic::Ordering::Relaxed);
+        let asked = still_valid_asked;
         // The guest's eyes are at (0, 65.62, 0), its reach 4.5 plus 4: a chest 3
         // blocks away stays open, one 20 blocks away closes, and a vanilla menu
         // type asks no part either way, though one answers for it.
@@ -4699,6 +4856,7 @@ pub(crate) mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &station_recipes,
+            stonecutting: None,
             enchantments: &enchantments,
             names: &names,
             trade: None,
@@ -4790,6 +4948,7 @@ pub(crate) mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &station_recipes,
+            stonecutting: None,
             enchantments: &enchantments,
             names: &names,
             trade: None,
@@ -4961,6 +5120,7 @@ pub(crate) mod tests {
     mod crafted_stat_tests;
     mod hook_result_tests;
     mod mod_grid_tests;
+    mod stonecutter_server_tests;
 
     /// Extra sources (`native_recipe_sources`) count as more inventory: the
     /// grid fills as the table's does when the player holds what the sources
@@ -5196,6 +5356,7 @@ pub(crate) mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &station_recipes,
+            stonecutting: None,
             enchantments: &enchantments,
             names: &names,
             trade: None,
@@ -5252,6 +5413,7 @@ pub(crate) mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &station_recipes,
+            stonecutting: None,
             enchantments: &enchantments,
             names: &names,
             trade: None,
@@ -5308,6 +5470,7 @@ pub(crate) mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &station_recipes,
+            stonecutting: None,
             enchantments: &enchantments,
             names: &names,
             trade: None,
@@ -5368,6 +5531,7 @@ pub(crate) mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &station_recipes,
+            stonecutting: None,
             enchantments: &enchantments,
             names: &names,
             trade: None,
@@ -5421,6 +5585,7 @@ pub(crate) mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &station_recipes,
+            stonecutting: None,
             enchantments: &enchantments,
             names: &names,
             trade: None,

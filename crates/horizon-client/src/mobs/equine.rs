@@ -421,9 +421,23 @@ pub fn moved_by_rider(s: Species) -> bool {
     matches!(s, Species::Pig | Species::Strider) || (is_equine(s) && !super::llama::is_llama(s))
 }
 /// A server's mount that its rider's client moves: `travelRidden` without
-/// `canSimulateMovement` turns it (`tickRidden`) and stops it there.
+/// `canSimulateMovement` turns it (`tickRidden`) and stops it there. A player
+/// is client-authoritative (`Player.isClientAuthoritative`), so every mount
+/// with a player for its controlling passenger is: the equines, pigs and
+/// striders above, a harnessed adult happy ghast that is not held still
+/// (`HappyGhast.getControllingPassenger`) and a saddled nautilus
+/// (`AbstractNautilus.getControllingPassenger`).
 pub fn moved_by_client(m: &Mob) -> bool {
-    moved_by_rider(m.species()) && m.rider.is_some_and(|r| r.client) && controlled(m)
+    if !m.rider.is_some_and(|r| r.client) {
+        return false;
+    }
+    match m.species() {
+        Species::HappyGhast => {
+            super::happy_ghast::controlled(m) && !super::happy_ghast::on_still_timeout(m)
+        }
+        Species::Nautilus | Species::ZombieNautilus => super::nautilus::controlled(m),
+        s => moved_by_rider(s) && controlled(m),
+    }
 }
 /// `ItemBasedSteering.boost`: 140 to 980 ticks of extra speed.
 pub fn boost(m: &mut Mob) -> bool {
@@ -922,7 +936,7 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext) {
             m.velocity.x += f64::from(-0.4 * s * r.jump);
             m.velocity.z += f64::from(0.4 * c * r.jump);
         }
-        crate::motion::native_living_jump(context, m.id, &m.kind.id);
+        crate::motion::fire_living_jump(context, m.id, &m.kind.id, m.velocity);
         if let Some(rider) = m.rider.as_mut() {
             rider.jump = 0.0;
         }

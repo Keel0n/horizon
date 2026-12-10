@@ -54,8 +54,6 @@ pub(crate) static TEST_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const PREFIX: &str = "native-";
 // A staging change invalidates both installed builds and patched-source snapshots.
 const STAGING: &str = "area-aware-mixins-input-v1";
-/// horizon-mixins, for bundles that don't name the revision they were tested with.
-const MIXINS_GIT: &str = "https://github.com/horizon-rust/horizon-mixins";
 pub const MIXINS_REV: &str = horizon_platform::mod_package::mixins_tool::REV;
 
 /// `native-build --mixins-from-source`: this process builds the horizon-mixins tool from its
@@ -473,6 +471,7 @@ pub fn sync_internals(
     folder: &Path,
 ) -> Result<Vec<horizon_platform::mod_package::internals::ListedInternal>, Failed> {
     require_consent()?;
+    let _lists = Operation::start();
     internals_sync::check(folder).map_err(|error| Failed::Other(error.to_string()))
 }
 
@@ -570,7 +569,15 @@ pub(crate) fn stage_installed(home: &Path, out: PathBuf) -> Result<Option<PathBu
                         &[("id", &id), ("file", &path.display().to_string())],
                     ));
                 }
-                None => return Err(format!("{}: {e}", path.display())),
+                // Not left out: the build's left-out record and its world guard (`guard_worlds`)
+                // are keyed by the manifest id, which this file can't give. The Mods page lists
+                // the file, with this error, so it can be removed.
+                None => {
+                    return Err(crate::i18n::trf(
+                        "{file}: {error}\nRemove it on the Mods page, or install a version of it that fixes this, then build again.",
+                        &[("file", &path.display().to_string()), ("error", &e)],
+                    ));
+                }
             },
         };
         if !crate::browser::java::is_enabled(home, &bundle.manifest.id) {
@@ -753,46 +760,84 @@ fn newest(
         .unwrap_or_default())
 }
 
-/// When commit `revision` of GitHub's `repo` was made (ISO 8601, so it sorts), from the dates kept
-/// in [`DATES`] when it was asked before: a commit's date never changes, so a build of mods made
-/// for different revisions can be used again offline or past GitHub's rate limit.
-fn committed(repo: &str, revision: &str) -> Result<String, String> {
-    remembered(&root().join(DATES), repo, revision, ask_github)
+/// The signed lists one native operation (a build, a route or update check, an internals sync)
+/// reads from start to end: taken once at its start through the refreshing path. A failed read
+/// is kept as it is: a build whose every piece is kept needs no list.
+type Lists = Result<crate::dist::Snapshot, String>;
+
+thread_local! {
+    static LISTS: std::cell::RefCell<Option<std::rc::Rc<Lists>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// The file in [`root`] keeping the commit dates GitHub gave, as `{"repo@revision": date}`.
-const DATES: &str = "commit-dates.json";
+/// Holds the [`Lists`] of the operation running on this thread until it is dropped. An operation
+/// inside another reads the outer one's.
+pub struct Operation(bool);
 
-/// The date `file` keeps for `repo`'s `revision`, else `ask`'s, then kept in `file`.
-fn remembered(
-    file: &Path,
-    repo: &str,
-    revision: &str,
-    ask: impl FnOnce(&str, &str) -> Result<String, String>,
-) -> Result<String, String> {
-    let key = format!("{repo}@{revision}");
-    let mut dates: serde_json::Map<String, serde_json::Value> = fs::read(file)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    if let Some(date) = dates.get(&key).and_then(|d| d.as_str()) {
-        return Ok(date.to_owned());
+impl Operation {
+    /// Refreshes the lists, unless an outer operation on this thread already holds them: an
+    /// operation started under the build lease or turn reads, never fetches.
+    pub fn start() -> Self {
+        Self::starting(crate::backend::release_list)
     }
-    let date = ask(repo, revision)?;
-    dates.insert(key, date.clone().into());
-    if let Ok(text) = serde_json::to_vec_pretty(&dates) {
-        let _ = fs::write(file, text);
+
+    fn starting(read: impl FnOnce() -> Lists) -> Self {
+        match LISTS.with(|held| held.borrow().is_some()) {
+            true => Self(false),
+            false => Self::with(read()),
+        }
     }
-    Ok(date)
+
+    fn with(lists: Lists) -> Self {
+        Self(LISTS.with(|held| {
+            let mut held = held.borrow_mut();
+            let outer = held.is_none();
+            if outer {
+                *held = Some(std::rc::Rc::new(lists));
+            }
+            outer
+        }))
+    }
 }
 
-fn ask_github(repo: &str, revision: &str) -> Result<String, String> {
-    let url = format!("https://api.github.com/repos/{repo}/commits/{revision}");
-    let commit = crate::github::json(&url)?;
-    commit["commit"]["committer"]["date"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| format!("GitHub doesn't know {repo} commit {revision}."))
+impl Drop for Operation {
+    fn drop(&mut self) {
+        if self.0 {
+            LISTS.with(|held| *held.borrow_mut() = None);
+        }
+    }
+}
+
+/// This thread's operation's lists; outside one, the records as they are now.
+fn lists() -> std::rc::Rc<Lists> {
+    LISTS
+        .with(|held| held.borrow().clone())
+        .unwrap_or_else(|| std::rc::Rc::new(crate::dist::snapshot()))
+}
+
+/// `read` on [`lists`]'s snapshot, or why there is none.
+fn listed<T>(read: impl FnOnce(&crate::dist::Snapshot) -> Result<T, String>) -> Result<T, String> {
+    read(lists().as_ref().as_ref().map_err(String::clone)?)
+}
+
+/// When the source `key` (`horizon-mixins@<rev>`) was committed (ISO 8601, so it sorts), as the
+/// current releases list pins it: a source no list pins is refused.
+fn committed(key: &str) -> Result<String, String> {
+    listed(|snapshot| Ok(pinned_object(snapshot, key)?.date.clone()))
+}
+
+/// The source `key` the releases list pins (`horizon@<commit>`, `horizon-mixins@<rev>`).
+fn pinned_object<'a>(
+    snapshot: &'a crate::dist::Snapshot,
+    key: &str,
+) -> Result<&'a horizon_release_sign::dist::Object, String> {
+    snapshot.releases()?.objects.get(key).ok_or_else(|| {
+        trf(
+            "{key} is a source Horizon's releases list doesn't pin, so it isn't used until a \
+             list does.",
+            &[("key", key)],
+        )
+    })
 }
 
 /// How [`build`] starts its error when mods pin another Horizon revision.
@@ -830,12 +875,8 @@ pub fn revision_of(version: &str) -> Result<String, String> {
     if crate::developer_install::is_developer(version) {
         return crate::developer_install::revision(version);
     }
-    sdk_cache::build_of(
-        version,
-        &sdk_cache::Base::from_env(),
-        &horizon_release_sign::sdk_keys_for(backend::REPO),
-    )
-    .map_err(|refusal| refusal.to_string())
+    let base = sdk_cache::reader();
+    sdk_cache::build_of(version, &base).map_err(|refusal| refusal.to_string())
 }
 
 /// What a native build was made from: its `native-mods.json`.
@@ -1532,27 +1573,57 @@ fn diagnostic(text: &str) -> Option<String> {
     Some(line)
 }
 
-/// horizon-mixins at commit `rev`, built once with the launcher's cargo (`cargo install --locked`);
-/// `progress` hears [`Step::Tool`] only when it is built.
+/// horizon-mixins at commit `rev`, built once with the launcher's cargo (`cargo install --locked`)
+/// from the source the releases list pins; `progress` hears [`Step::Tool`] only when it is built.
 fn tool(rust: &Toolchain, rev: &str, progress: &impl Fn(Step)) -> Result<PathBuf, String> {
     let dir = root().join("tools").join(&rev[..12]);
     let bin = dir
         .join("bin")
         .join(format!("horizon-mixins{}", std::env::consts::EXE_SUFFIX));
-    if !bin.is_file() {
+    let key = format!("horizon-mixins@{rev}");
+    let pin = listed(|snapshot| Ok(pinned_object(snapshot, &key)?.sha256.clone()))?;
+    if !bin.is_file() || !made_under(&dir, &pin) {
         progress(Step::Tool);
+        let _ = fs::remove_file(dir.join(PIN));
+        let partial = dir.join(".source");
+        let top = unpack_object_until(
+            &format!("horizon-mixins@{rev}"),
+            &partial,
+            256 << 20,
+            &|| Ok(()),
+        )?;
         let mut cmd = rust.command(&rust.cargo());
         rust_toolchain::low_priority(&mut cmd);
         rust.configure_cargo(&mut cmd);
-        cmd.args([
-            "install", "--locked", "--git", MIXINS_GIT, "--rev", rev, "--root",
-        ])
-        .arg(&dir)
-        .arg("horizon-mixins-cli");
-        run(cmd, "Building horizon-mixins", |_| {})?;
+        cmd.args(["install", "--locked", "--path"])
+            .arg(top.join("crates/horizon-mixins-cli"))
+            .arg("--root")
+            .arg(&dir);
+        let built = run(cmd, "Building horizon-mixins", |_| {});
+        let _ = fs::remove_dir_all(&partial);
+        built?;
+        fs::write(dir.join(PIN), &pin).map_err(|e| e.to_string())?;
     }
     crate::storage::mark_used(&dir).map_err(cache_error)?;
     Ok(bin)
+}
+
+/// The current list's digest of the Horizon source at `revision`.
+fn source_pin(revision: &str) -> Result<String, String> {
+    listed(|snapshot| {
+        Ok(pinned_object(snapshot, &format!("horizon@{revision}"))?
+            .sha256
+            .clone())
+    })
+}
+
+/// The file in a cache folder naming the list's digest of what the folder was made from.
+const PIN: &str = ".pin";
+
+/// Whether the cache folder `dir` was made from what the current list pins at `pin`: one made
+/// before the lists, or under another pin, is made again, never reused.
+fn made_under(dir: &Path, pin: &str) -> bool {
+    fs::read_to_string(dir.join(PIN)).is_ok_and(|made| made == pin)
 }
 
 /// External mixins traverse ordinary module declarations, not generated OUT_DIR includes.
@@ -1609,17 +1680,15 @@ fn source(revision: &str) -> Result<PathBuf, String> {
 /// [`check_cancelled`]; internals sync, outside a build, never stops).
 fn source_until(revision: &str, stop: &dyn Fn() -> Result<(), String>) -> Result<PathBuf, String> {
     let dir = root().join("source").join(revision);
-    if dir.join(".horizon-revision").is_file() {
+    let key = format!("horizon@{revision}");
+    let pin = source_pin(revision)?;
+    if made_under(&dir, &pin) {
         crate::storage::mark_used(&dir).map_err(cache_error)?;
         return Ok(dir);
     }
-    let archive = format!(
-        "https://codeload.github.com/{}/tar.gz/{revision}",
-        horizon_platform::mod_package::index::native::PREBUILT_REPO
-    );
     let partial = root().join("source").join(format!(".{revision}.partial"));
-    let top = unpack_archive_until(&archive, &partial, u64::MAX, stop)?;
-    fs::write(top.join(".horizon-revision"), revision).map_err(|e| e.to_string())?;
+    let top = unpack_object_until(&key, &partial, u64::MAX, stop)?;
+    fs::write(top.join(PIN), &pin).map_err(|e| e.to_string())?;
     let _ = fs::remove_dir_all(&dir);
     fs::rename(&top, &dir).map_err(|e| e.to_string())?;
     let _ = fs::remove_dir_all(&partial);
@@ -1678,6 +1747,52 @@ pub(super) fn unpack_archive_until(
         let reader = flate2::read::GzDecoder::new(response.into_reader()).take(limit);
         unpack_source(reader, partial, stop)
     });
+    if let Err(error) = unpacked {
+        let _ = fs::remove_dir_all(partial);
+        // A request that failed while Stop was pending ends as the stop, not as its error.
+        stop()?;
+        return Err(error);
+    }
+    // The archive's one top folder (<repo>-<commit>/) is the source's root.
+    fs::read_dir(partial)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .ok_or_else(|| "The source archive is empty.".into())
+}
+
+/// The source `key` the releases list pins, downloaded whole from its bases and checked, then
+/// unpacked as [`unpack_archive_until`] does.
+pub(super) fn unpack_object_until(
+    key: &str,
+    partial: &Path,
+    limit: u64,
+    stop: &dyn Fn() -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    use std::io::Read;
+    stop()?;
+    let lists = lists();
+    let snapshot = lists.as_ref().as_ref().map_err(String::clone)?;
+    let object = pinned_object(snapshot, key)?;
+    let _ = fs::remove_dir_all(partial);
+    fs::create_dir_all(partial).map_err(|e| e.to_string())?;
+    // Downloaded whole and checked before anything is unpacked.
+    let archive = partial.with_extension("tar.gz");
+    let unpacked = crate::dist::download(
+        &snapshot.releases()?.bases,
+        "objects",
+        (&object.sha256, &object.sha256, Some(object.size)),
+        &archive,
+        &|_| {},
+        stop,
+    )
+    .and_then(|()| fs::File::open(&archive).map_err(|e| e.to_string()))
+    .and_then(|file| {
+        let reader = flate2::read::GzDecoder::new(file).take(limit);
+        unpack_source(reader, partial, stop)
+    });
+    let _ = fs::remove_file(&archive);
     if let Err(error) = unpacked {
         let _ = fs::remove_dir_all(partial);
         // A request that failed while Stop was pending ends as the stop, not as its error.
@@ -2032,6 +2147,7 @@ fn pipeline(
     progress: &impl Fn(Step),
 ) -> Result<Built, Failed> {
     let started = std::time::Instant::now();
+    let _lists = Operation::start();
     let built_on = checked_about(base)?;
     backend::ready(base).map_err(|not| match not {
         backend::NotReady::Unprepared(tag) => Failed::NotPrepared(tag),
@@ -2171,8 +2287,7 @@ fn pipeline(
     }
     let revision = build_revision(base, built_on.as_ref())?;
     let developer = crate::developer_install::is_developer(origin);
-    let sdk_base = sdk_cache::Base::from_env();
-    let keys = horizon_release_sign::sdk_keys_for(backend::REPO);
+    let sdk_base = sdk_cache::reader();
     // A developer install's checkout has no published surface to test against: its mods are
     // made for it exactly. Any other build tests each mod made for another build (SDK design §10).
     let sdk = if developer {
@@ -2182,7 +2297,7 @@ fn pipeline(
         None
     } else {
         check_cancelled()?;
-        Some(sdk_cache::index(&sdk_base, &revision, &keys).map_err(refused_unless_stopped)?)
+        Some(sdk_cache::index(&sdk_base, &revision).map_err(refused_unless_stopped)?)
     };
     let mut fitted: Vec<String> = Vec::new();
     if let Some(sdk) = &sdk {
@@ -2303,7 +2418,7 @@ fn pipeline(
         |b| Some(&b.native().mixins),
         || Ok(MIXINS_REV.into()),
         Some(MIXINS_REV),
-        |r| committed("horizon-rust/horizon-mixins", r),
+        |r| committed(&format!("horizon-mixins@{r}")),
     )?;
     // Keep developer provenance distinct from a signed base at the same source commit.
     let developer_key = crate::developer_install::is_developer(origin)
@@ -2351,7 +2466,7 @@ fn pipeline(
                     Some(sdk) => sdk,
                     None => {
                         check_cancelled()?;
-                        fetched = sdk_cache::index(&sdk_base, &revision, &keys)
+                        fetched = sdk_cache::index(&sdk_base, &revision)
                             .map_err(refused_unless_stopped)?;
                         &fetched
                     }
@@ -2699,6 +2814,8 @@ pub fn build_then<R>(
     if let Err(error) = require_consent() {
         return deliver(Err(error));
     }
+    // Refreshed before the turn and lease are taken: nothing waits behind its fetch.
+    let _lists = Operation::start();
     let (_turn, cache) = match build_turn(&progress) {
         Ok(turn) => turn,
         Err(error) => return deliver(Err(error)),
@@ -2800,6 +2917,7 @@ pub fn build_server(
 ) -> Result<PathBuf, Failed> {
     require_consent()?;
     CANCEL.store(false, Ordering::Relaxed);
+    let _lists = Operation::start();
     // Only the command line exports a server: its errors are already the command line's words.
     logged(String::clone, &progress, |cache| {
         // Native mods turned off while this waited for the lease end it before anything.
@@ -2950,6 +3068,7 @@ pub(crate) fn copy_base(
                 .and_then(|()| fs::set_permissions(&to, entry.metadata()?.permissions()))
         };
         copied.map_err(|e| format!("Could not copy {}: {e}", entry.path().display()))?;
+        backend::installation::step("copied")?;
     }
     Ok(())
 }
@@ -3127,6 +3246,451 @@ mod tests {
         assert!(!folder.path().join("outside").exists());
     }
 
+    /// Whether this is the copy of the test `name` that runs in a launcher home of its own (the
+    /// version folders are the process's). Run from the test harness, it starts that copy and
+    /// waits for it to pass.
+    fn in_own_home(name: &str) -> bool {
+        if std::env::var_os("HORIZON_OWN_HOME_TEST").is_some() {
+            return true;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--include-ignored", "--exact", name])
+            .env("HORIZON_OWN_HOME_TEST", "1")
+            .env("HORIZON_LAUNCHER_HOME", home.path().join("launcher"))
+            .env("HORIZON_HOME", home.path().join("home"))
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        false
+    }
+
+    const FILES: [&str; 4] = [
+        "horizon-ctl",
+        "horizon-prepare",
+        "horizon-server",
+        "research-lock.json",
+    ];
+    /// A release archive as GitHub serves it, every file saying which install it came from.
+    fn archive(install: &str) -> (Vec<u8>, String) {
+        let mut archive = Vec::new();
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            &mut archive,
+            flate2::Compression::fast(),
+        ));
+        for name in FILES.iter().copied().chain([backend::CLIENT]) {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(install.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(
+                &mut header,
+                format!("horizon-linux-x86_64/{name}"),
+                install.as_bytes(),
+            )
+            .unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        let sha256: String =
+            sha2::Digest::finalize(<sha2::Sha256 as sha2::Digest>::new_with_prefix(&archive))
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+        (archive, sha256)
+    }
+    /// `tag` installed by the launcher's own install, from a local server.
+    fn install_release(tag: &str, install: &str) -> Result<(), String> {
+        use std::io::Write;
+        let (body, sha256) = archive(install);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pinned = backend::Pinned {
+            bases: vec![format!(
+                "http://{}/{{tag}}/{{file}}",
+                listener.local_addr().unwrap()
+            )],
+            tag: tag.into(),
+            name: "horizon-linux-x86_64.tar.gz".into(),
+            sha256,
+            size: Some(body.len() as u64),
+        };
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = std::io::Read::read(&mut stream, &mut [0; 4096]);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        });
+        let installed = backend::install_as(tag, &pinned, None, |_| {});
+        server.join().unwrap();
+        installed
+    }
+
+    /// Sets this thread's [`backend::installation::STEP`] hook.
+    fn on_step(hook: impl FnMut(&str) -> Result<(), String> + 'static) {
+        backend::installation::STEP.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// The files of `target` that a build copies from its base, in the build's folder `built`.
+    fn carried(built: &Path, target: Target) -> Vec<PathBuf> {
+        FILES
+            .iter()
+            .filter(|n| carried_over(std::ffi::OsStr::new(n), target))
+            .map(|n| built.join(n))
+            .collect()
+    }
+
+    /// `copy` (a build of `base`, returning the files it copied) paused after its first copied
+    /// entry while `base` is installed again with other files: the reinstall reaches the version
+    /// lock and waits there until the copy is done. Every copied file is the first install's, and
+    /// the base is the second's afterwards.
+    fn reinstall_waits_for(
+        base: &'static str,
+        copy: impl FnOnce() -> Result<Vec<PathBuf>, String> + Send + 'static,
+    ) {
+        install_release(base, "first").unwrap();
+        let (copying, paused) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel::<()>();
+        let build = std::thread::spawn(move || {
+            let mut first = true;
+            on_step(move |step| {
+                if step == "copied" && std::mem::take(&mut first) {
+                    copying.send(()).unwrap();
+                    resumed.recv().unwrap();
+                }
+                Ok(())
+            });
+            copy()
+        });
+        paused.recv().unwrap();
+        let (steps, reached) = std::sync::mpsc::channel();
+        let reinstall = std::thread::spawn(move || {
+            on_step(move |step| {
+                let _ = steps.send(step.to_owned());
+                Ok(())
+            });
+            install_release(base, "second")
+        });
+        while reached.recv().unwrap() != "lock" {}
+        assert_eq!(
+            reached.recv_timeout(std::time::Duration::from_millis(500)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "the reinstall took the version lock while the build copied the base"
+        );
+        resume.send(()).unwrap();
+        let copied = build.join().unwrap().unwrap();
+        reinstall.join().unwrap().unwrap();
+        assert!(!copied.is_empty());
+        for file in copied {
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                "first",
+                "{}",
+                file.display()
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(backend::version_dir(base).join("horizon-ctl")).unwrap(),
+            "second"
+        );
+    }
+
+    /// A reinstall of a native build's base waits at the version lock while the build copies it.
+    #[test]
+    fn a_reinstall_of_the_base_waits_for_a_build_copying_it() {
+        if !in_own_home("native_mods::tests::a_reinstall_of_the_base_waits_for_a_build_copying_it")
+        {
+            return;
+        }
+        let binary = dir("copy-lock").join("built");
+        fs::write(&binary, b"native game").unwrap();
+        let base = "v2026.12.01";
+        reinstall_waits_for(base, move || {
+            let native = "native-copy-lock";
+            let about =
+                serde_json::json!({"base": base, "horizon": "0".repeat(40), "target": "server"});
+            install(base, native, Target::Server, &binary, &[], &about, &[])?;
+            Ok(carried(&Target::Server.directory(native), Target::Server))
+        });
+    }
+
+    /// The same for an imported build (`build_import`), which copies its base too.
+    #[test]
+    fn a_reinstall_of_the_base_waits_for_an_import_copying_it() {
+        if !in_own_home(
+            "native_mods::tests::a_reinstall_of_the_base_waits_for_an_import_copying_it",
+        ) {
+            return;
+        }
+        let base = "v2026.12.05";
+        reinstall_waits_for(base, move || {
+            let versions = backend::version_dir(base).parent().unwrap().to_path_buf();
+            let tag =
+                crate::build_import::install_in(&versions, base, b"game", "game", "2026-12-07")?;
+            Ok(carried(&versions.join(tag), Target::Client))
+        });
+    }
+
+    /// A reinstall whose new folder can't be moved in leaves the old one whole and complete, and a
+    /// build waiting at the version lock meanwhile copies it.
+    #[test]
+    fn a_reinstall_that_cant_move_in_keeps_the_old_version() {
+        if !in_own_home("native_mods::tests::a_reinstall_that_cant_move_in_keeps_the_old_version") {
+            return;
+        }
+        let base = "v2026.12.04";
+        install_release(base, "first").unwrap();
+        let (moving, paused) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel::<()>();
+        let reinstall = std::thread::spawn(move || {
+            on_step(move |step| match step {
+                "rename" => {
+                    moving.send(()).unwrap();
+                    resumed.recv().unwrap();
+                    Err("could not move in".into())
+                }
+                _ => Ok(()),
+            });
+            install_release(base, "second")
+        });
+        paused.recv().unwrap();
+        let binary = dir("move-in").join("built");
+        fs::write(&binary, b"native game").unwrap();
+        let (waiting, at_lock) = std::sync::mpsc::channel();
+        let native = "native-move-in";
+        let build = std::thread::spawn(move || {
+            on_step(move |step| {
+                if step == "lock" {
+                    let _ = waiting.send(());
+                }
+                Ok(())
+            });
+            let about =
+                serde_json::json!({"base": base, "horizon": "0".repeat(40), "target": "server"});
+            install(base, native, Target::Server, &binary, &[], &about, &[])
+        });
+        at_lock.recv().unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(reinstall.join().unwrap(), Err("could not move in".into()));
+        build.join().unwrap().unwrap();
+        let installed = backend::version_dir(base);
+        assert!(installed.join(backend::COMPLETE).is_file());
+        for file in carried(&installed, Target::Client) {
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                "first",
+                "{}",
+                file.display()
+            );
+        }
+        for file in carried(&Target::Server.directory(native), Target::Server) {
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                "first",
+                "{}",
+                file.display()
+            );
+        }
+    }
+
+    /// A reinstall that can neither move its new folder in nor put the old one back keeps the old
+    /// version whole in its staging folder, and the error names it.
+    #[test]
+    fn a_reinstall_that_cant_put_the_old_version_back_keeps_it() {
+        if !in_own_home(
+            "native_mods::tests::a_reinstall_that_cant_put_the_old_version_back_keeps_it",
+        ) {
+            return;
+        }
+        let tag = "v2026.12.08";
+        install_release(tag, "first").unwrap();
+        let target = backend::version_dir(tag);
+        let in_the_way = target.join("in the way");
+        on_step(move |step| {
+            if step == "rename" {
+                // In the way of the new folder and of the old one's way back.
+                fs::create_dir_all(&in_the_way).unwrap();
+            }
+            Ok(())
+        });
+        let error = install_release(tag, "second").unwrap_err();
+        on_step(|_| Ok(()));
+        let root = target.parent().unwrap();
+        let kept = fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path().join("replaced"))
+            .find(|kept| kept.is_dir())
+            .expect("the old version is kept");
+        assert!(error.contains(&kept.display().to_string()), "{error}");
+        for name in FILES {
+            assert_eq!(
+                fs::read_to_string(kept.join(name)).unwrap(),
+                "first",
+                "{name}"
+            );
+        }
+    }
+
+    /// An old version a killed install moved aside (and never put back) stays through the next
+    /// install's sweep, and goes once the tag is installed again.
+    #[test]
+    fn a_sweep_keeps_an_old_version_a_killed_install_moved_aside() {
+        if !in_own_home(
+            "native_mods::tests::a_sweep_keeps_an_old_version_a_killed_install_moved_aside",
+        ) {
+            return;
+        }
+        let tag = "v2026.12.09";
+        install_release(tag, "first").unwrap();
+        let target = backend::version_dir(tag);
+        let killed = target
+            .parent()
+            .unwrap()
+            .join(format!(".{tag}.partial-killed"));
+        fs::create_dir_all(&killed).unwrap();
+        fs::write(killed.join(".lock"), b"").unwrap();
+        fs::rename(&target, killed.join("replaced")).unwrap();
+        install_release(tag, "second").unwrap();
+        let kept = killed.join("replaced/horizon-ctl");
+        assert_eq!(fs::read_to_string(kept).unwrap(), "first");
+        install_release(tag, "third").unwrap();
+        assert!(
+            !killed.exists(),
+            "it stays after the tag is installed again"
+        );
+    }
+
+    /// An install stages in a folder made new, never in one that is there already: another
+    /// install's folder, under the name every install once shared or under its own name with its
+    /// lock held, is left as it is. A killed install's folder (its lock free) is removed.
+    #[test]
+    fn an_install_never_stages_in_a_folder_already_there() {
+        if !in_own_home("native_mods::tests::an_install_never_stages_in_a_folder_already_there") {
+            return;
+        }
+        let tag = "v2026.12.03";
+        let root = backend::version_dir(tag).parent().unwrap().to_path_buf();
+        let [shared, live, killed] =
+            ["", "-live", "-killed"].map(|end| root.join(format!(".{tag}.partial{end}")));
+        for folder in [&shared, &live, &killed] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("download"), b"another install's").unwrap();
+            fs::write(folder.join(".lock"), b"").unwrap();
+        }
+        let held = fs::File::open(live.join(".lock")).unwrap();
+        held.lock().unwrap();
+        install_release(tag, "first").unwrap();
+        drop(held);
+        assert_eq!(
+            fs::read_to_string(backend::version_dir(tag).join("horizon-ctl")).unwrap(),
+            "first"
+        );
+        for kept in [&shared, &live] {
+            assert_eq!(
+                fs::read(kept.join("download")).unwrap(),
+                b"another install's"
+            );
+        }
+        assert!(!killed.exists(), "a killed install's folder stays");
+    }
+
+    /// Two builds of one version each stage in a folder of their own: a build paused in its copy
+    /// while another build of the version runs whole still installs.
+    #[test]
+    fn two_builds_of_a_version_each_stage_their_own() {
+        if !in_own_home("native_mods::tests::two_builds_of_a_version_each_stage_their_own") {
+            return;
+        }
+        let base = "v2026.12.06";
+        install_release(base, "first").unwrap();
+        let binary = dir("two-builds").join("built");
+        fs::write(&binary, b"native game").unwrap();
+        let native = "native-two-builds";
+        let build = move || {
+            let about =
+                serde_json::json!({"base": base, "horizon": "0".repeat(40), "target": "server"});
+            install(base, native, Target::Server, &binary, &[], &about, &[])
+        };
+        let (copying, paused) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel::<()>();
+        let first = std::thread::spawn({
+            let build = build.clone();
+            move || {
+                let mut once = true;
+                on_step(move |step| {
+                    if step == "copied" && std::mem::take(&mut once) {
+                        copying.send(()).unwrap();
+                        resumed.recv().unwrap();
+                    }
+                    Ok(())
+                });
+                build()
+            }
+        });
+        paused.recv().unwrap();
+        build().unwrap();
+        resume.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        for file in carried(&Target::Server.directory(native), Target::Server) {
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                "first",
+                "{}",
+                file.display()
+            );
+        }
+    }
+
+    /// Two installs of one tag each unpack the download they checked: the first is paused once its
+    /// download is checked, the second downloads other files meanwhile, and the first still
+    /// installs its own files, then the second its own.
+    #[test]
+    fn two_installs_of_a_tag_each_unpack_their_own_download() {
+        if !in_own_home("native_mods::tests::two_installs_of_a_tag_each_unpack_their_own_download")
+        {
+            return;
+        }
+        let tag = "v2026.12.02";
+        let paused_install = |install: &'static str| {
+            let (checked, paused) = std::sync::mpsc::channel();
+            let (resume, resumed) = std::sync::mpsc::channel::<()>();
+            let installing = std::thread::spawn(move || {
+                on_step(move |step| {
+                    if step == "downloaded" {
+                        checked.send(()).unwrap();
+                        resumed.recv().unwrap();
+                    }
+                    Ok(())
+                });
+                install_release(tag, install)
+            });
+            paused.recv().unwrap();
+            (resume, installing)
+        };
+        let (resume_first, first) = paused_install("first");
+        let (resume_second, second) = paused_install("second");
+        resume_first.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        let installed = backend::version_dir(tag);
+        assert_eq!(
+            fs::read_to_string(installed.join("horizon-ctl")).unwrap(),
+            "first"
+        );
+        resume_second.send(()).unwrap();
+        second.join().unwrap().unwrap();
+        assert_eq!(
+            fs::read_to_string(installed.join("horizon-ctl")).unwrap(),
+            "second"
+        );
+    }
+
     /// The player's route, from a fresh data folder with nothing registered by hand: the
     /// launcher's own install of a release, a native build on it, then an update to a newer
     /// release and a switch to it. The native build reads its base's resources throughout.
@@ -3180,10 +3744,7 @@ mod tests {
                 .collect();
         let install_release = |tag: &str| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!(
-                "http://{}/horizon-linux-x86_64.tar.gz",
-                listener.local_addr().unwrap()
-            );
+            let listener_addr = listener.local_addr().unwrap();
             let body = archive.clone();
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -3197,17 +3758,14 @@ mod tests {
                 .unwrap();
                 stream.write_all(&body).unwrap();
             });
-            let release = backend::Release {
+            let pinned = backend::Pinned {
+                bases: vec![format!("http://{}/{{tag}}/{{file}}", listener_addr)],
                 tag: tag.into(),
-                name: tag.into(),
-                body: String::new(),
-                date: String::new(),
-                time: String::new(),
-                asset: Some((url, archive.len() as u64)),
-                prerelease: false,
-                nightly: None,
+                name: "horizon-linux-x86_64.tar.gz".into(),
+                sha256: sha256.clone(),
+                size: Some(archive.len() as u64),
             };
-            backend::install_as(&release, tag, &sha256, None, |_| {}).unwrap();
+            backend::install_as(tag, &pinned, None, |_| {}).unwrap();
             server.join().unwrap();
             // `horizon-launcher prepare` writes the resources from the player's own Minecraft.
             let resources = backend::resources(tag);
@@ -4115,36 +4673,43 @@ mod tests {
         assert!(installed_mods(&home).is_err(), "only Rust and TOML sources");
     }
 
-    /// A player's report (11-04): Right-Click Crops 1.0.0 pins Nightly 2026-10-31's commit, so
-    /// The commit-date cache (`dates.json`) is asked once per revision and kept for later
-    /// builds.
+    /// A source (and its commit date) is used only when the releases list pins it.
     #[test]
-    fn a_commit_date_is_asked_once_and_kept() {
-        let d = dir("commit-dates");
-        let file = d.join(DATES);
-        let ask = |_: &str, r: &str| -> Result<String, String> { Ok(format!("date of {r}")) };
+    fn a_source_no_list_pins_is_refused() {
+        let keys = crate::dist::tests::Keys::new();
+        let snapshot = keys.snapshot_of(serde_json::json!({
+            "tags": [], "bases": ["https://dl.example/{tag}/{file}"],
+            "objects": {format!("horizon-mixins@{A}"):
+                {"sha256": "1".repeat(64), "size": 5, "date": "2026-12-01T00:00:00Z"}}
+        }));
+        let pinned = pinned_object(&snapshot, &format!("horizon-mixins@{A}")).unwrap();
         assert_eq!(
-            remembered(&file, "acme/x", A, ask).unwrap(),
-            format!("date of {A}")
+            (pinned.size, pinned.date.as_str()),
+            (5, "2026-12-01T00:00:00Z")
         );
-        let offline = |_: &str, _: &str| -> Result<String, String> { Err("offline".into()) };
-        assert_eq!(
-            remembered(&file, "acme/x", A, offline).unwrap(),
-            format!("date of {A}")
-        );
-        // Another repo or revision isn't known yet.
-        assert!(remembered(&file, "acme/y", A, offline).is_err());
-        assert!(remembered(&file, "acme/x", B, offline).is_err());
-        // A broken file is asked again and rewritten.
-        fs::write(&file, "not json").unwrap();
-        assert_eq!(
-            remembered(&file, "acme/x", B, ask).unwrap(),
-            format!("date of {B}")
-        );
-        assert_eq!(
-            remembered(&file, "acme/x", B, offline).unwrap(),
-            format!("date of {B}")
-        );
+        assert!(pinned_object(&snapshot, &format!("horizon-mixins@{B}")).is_err());
+        assert!(pinned_object(&snapshot, &format!("horizon@{A}")).is_err());
+    }
+
+    /// One operation reads one snapshot from start to end, an operation inside it the same one;
+    /// outside an operation the records are read each time.
+    #[test]
+    fn one_native_operation_reads_one_snapshot() {
+        let keys = crate::dist::tests::Keys::new();
+        {
+            let _build = Operation::with(Ok(keys.snapshot(serde_json::json!([]))));
+            let taken = lists();
+            assert!(std::rc::Rc::ptr_eq(&taken, &lists()));
+            {
+                let _inner = Operation::with(Err("another read".into()));
+                assert!(std::rc::Rc::ptr_eq(&taken, &lists()));
+            }
+            assert!(std::rc::Rc::ptr_eq(&taken, &lists()));
+            // Under an outer operation (a build holding its lease), a start fetches nothing.
+            let _under_lease = Operation::starting(|| panic!("refreshed under the lease"));
+            assert!(listed(|s| Ok(s.roles.epoch)).is_ok());
+        }
+        assert!(!std::rc::Rc::ptr_eq(&lists(), &lists()));
     }
 
     #[test]

@@ -110,8 +110,10 @@ fn main() -> ExitCode {
         Some("update") => {
             flag(&args[1..], "--horizon")
                 .and_then(|horizon| {
-                    sdk_cmds::update_report(entry, Path::new("."), horizon)
-                        .and_then(|()| update(Path::new("."), horizon))
+                    // The build reported is the one pinned, however the list moves meanwhile.
+                    sdk_cmds::update_report(entry, Path::new("."), horizon).and_then(|reported| {
+                        update(Path::new("."), reported.as_deref().or(horizon))
+                    })
                 })
                 .map(|()| println!("Run `cargo horizon-mod check`."))
         }
@@ -487,10 +489,10 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// The build a code mod pins: `--horizon`'s (a sha or a Nightly name), or the current Nightly's,
 /// the build players have.
 fn pin(horizon: Option<&str>) -> Result<String, String> {
-    sdk_fetch::resolve(
-        &sdk_fetch::Base::from_env(),
-        horizon.unwrap_or(horizon_release_sign::NIGHTLY),
-    )
+    let text = horizon.unwrap_or(horizon_release_sign::NIGHTLY);
+    let base = sdk_fetch::Base::from_env();
+    let trust = sdk_fetch::Trust::read(&base, !horizon_mod_package::manifest::revision(text))?;
+    sdk_fetch::resolve(&base, &trust, text)
 }
 
 /// Repins the native mod, reporting signature changes before writing. Its `Cargo.toml` names the
@@ -512,9 +514,21 @@ fn update(dir: &Path, horizon: Option<&str>) -> Result<(), String> {
     let horizon = pin(horizon)?;
     if !manifest.internals.is_empty() {
         // arismoko/horizon#2593: these become the pinned catalogs with the mod's own modules applied.
-        let old = internals::load(dir, &native.horizon)?;
-        let new = internals::load(dir, &horizon)?;
-        print!("{}", internals::refresh(&manifest, &mut doc, &old, &new)?);
+        // An old build whose build data every host answers is gone, with none here that can be
+        // used, doesn't hold the move back: nothing could verify its catalog. The declarations
+        // follow the new catalog, uncompared, after the reason is shown once.
+        let old = internals::load_old(dir, &native.horizon)?;
+        let new = internals::load_target(dir, &horizon)?;
+        if let Err(why) = &old {
+            println!(
+                "Not compared with Horizon {}: its build data can't be used or fetched again ({why})",
+                native.horizon
+            );
+        }
+        print!(
+            "{}",
+            internals::refresh(&manifest, &mut doc, old.as_deref().ok(), &new)?
+        );
     }
     internals::set_string(
         doc["native"]["horizon"].as_value_mut().expect("native pin"),

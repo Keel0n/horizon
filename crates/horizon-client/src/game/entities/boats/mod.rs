@@ -4,9 +4,13 @@
 //! saving and `AbstractBoatRenderer` with animated paddles.
 mod below_world;
 #[cfg(test)]
+mod dismount_tests;
+#[cfg(test)]
 mod friction_tests;
 #[cfg(test)]
 mod lifetime_tests;
+#[cfg(test)]
+mod paddle_sound_tests;
 mod placement;
 pub(super) use placement::OutlineFluidRay;
 
@@ -512,12 +516,12 @@ impl Game<'_> {
             0.0,
             b.on_ground,
         ) {
-            b.fall_distance = self.vehicle_fall_reset(b.fall_distance, b.position, moved);
-            b.position = Vec3::new(
-                b.position.x + moved.x,
-                b.position.y + moved.y,
-                b.position.z + moved.z,
-            );
+            // A step the collisions cut to under sqrt(1e-7) is dropped; the rest of the
+            // move's effects still run.
+            if horizon_client::entities::move_applies(movement, moved) {
+                b.fall_distance = self.vehicle_fall_reset(b.fall_distance, b.position, moved);
+                b.position = b.position.add_vector(moved);
+            }
             b.on_ground = movement.y < 0.0 && moved.y > movement.y;
             // checkFallDamage saves lastYd before the collisions below zero it.
             b.last_yd = b.velocity.y;
@@ -538,17 +542,22 @@ impl Game<'_> {
         // Entity.move's last step: soul sand and honey slow the boat too.
         let factor = crate::motion::block_speed_factor_at(
             &self.world,
-            &self.motion.blocks,
+            self.world_movement(),
             &self.loop_context,
             b.position,
             None,
         );
         b.velocity = horizon_world::entity_move::scale_by_block_speed(b.velocity, factor);
-        Self::tick_boat_paddles(&mut b, &mut self.audio);
+        Self::tick_boat_paddles(&mut b, &mut self.audio, self.remote.is_none());
         b
     }
-    /// `AbstractBoat.tick` advances the oars even when this client does not move the hull.
-    pub(super) fn tick_boat_paddles(b: &mut Boat, audio: &mut super::Audio) {
+    /// `AbstractBoat.tick`'s paddle loop: it advances the oars on both sides,
+    /// even when this side does not move the hull. Its sound is
+    /// `level.playSound(null, …)`: a server (`server`) sends it to every player
+    /// in range, the driver too; on a client `ClientLevel.playSeededSound` plays
+    /// only a sound whose `except` is the local player, so the client draws the
+    /// pitch and the level's seed and plays nothing (it hears the server's packet).
+    pub(super) fn tick_boat_paddles(b: &mut Boat, audio: &mut super::Audio, server: bool) {
         // Paddle sounds at the top of each stroke.
         for i in 0..2 {
             if b.paddle_state(i) {
@@ -565,12 +574,17 @@ impl Game<'_> {
                         let v = view_vector(b.yaw, 0.0);
                         let (dx, dz) = if i == 1 { (-v[2], v[0]) } else { (v[2], -v[0]) };
                         let pitch = 0.8 + 0.4 * b.random.next_float();
-                        audio.play(
-                            sound,
-                            Some([b.position.x + dx, b.position.y, b.position.z + dz]),
-                            1.0,
-                            pitch,
-                        );
+                        if server {
+                            audio.play(
+                                sound,
+                                Some([b.position.x + dx, b.position.y, b.position.z + dz]),
+                                1.0,
+                                pitch,
+                            );
+                        } else {
+                            // `Level.playSound` draws `soundSeedGenerator.nextLong()`.
+                            audio.next_sound_seed();
+                        }
                     }
                 }
                 b.paddles[i] += PI / 8.0;
@@ -726,6 +740,15 @@ impl Game<'_> {
             self.eject_boat_riders(i);
         }
         self.boat_bubble_tick(i);
+        // `AbstractBoat.tick`'s paddle loop, after `tickBubbleColumn`, on the
+        // server too for the boat its player drives: the strokes the guest's
+        // `ServerboundPaddleBoatPacket` set sound for every player in range.
+        if driven.contains(&id) {
+            let server = self.remote.is_none();
+            let audio = &mut self.audio;
+            self.boats
+                .update(i, |b| Self::tick_boat_paddles(b, audio, server));
+        }
         self.boat_contacts(i);
     }
     /// `Entity.canSimulateMovement`: for a boat (`AUTHORITATIVE_SIDE`) a
@@ -1183,8 +1206,8 @@ impl Game<'_> {
                 max_y: b.bounds().max_position().y,
             })
     }
-    /// `getDismountLocationForPassenger`: in front of the player if there is
-    /// floor there, else on top of the boat.
+    /// `getDismountLocationForPassenger` (`Game::boat_player_dismount`): ahead
+    /// of the player where they fit, else on top of the boat.
     pub(super) fn dismount(&mut self, i: usize) {
         let id = self.boats[i].id;
         if self.riding == Some(id) && !self.native_may_leave(id) {
@@ -1201,38 +1224,19 @@ impl Game<'_> {
         if self.dismount_in_portal(self.boats[i].position) {
             return;
         }
-        let target = self.boat_player_dismount_target(i, self.yaw);
+        let Some(p) = self.player.as_ref() else {
+            return;
+        };
+        let (target, pose) = self.boat_player_dismount(&self.boats[i], self.yaw, p);
         if let Some(p) = self.player.as_mut() {
             p.position = target;
             p.velocity = Vec3::ZERO;
-        }
-    }
-    /// Where the boat at `i` lets a player facing `yaw` off.
-    pub(super) fn boat_player_dismount_target(&self, i: usize, yaw: f32) -> Vec3 {
-        self.boat_dismount_target(&self.boats[i], 0.6, yaw)
-    }
-    /// `getDismountLocationForPassenger` for a passenger `width` wide
-    /// facing `yaw`.
-    pub(super) fn boat_dismount_target(&self, b: &Boat, width: f64, yaw: f32) -> Vec3 {
-        let r = yaw.to_radians();
-        let distance = (WIDTH * std::f64::consts::SQRT_2 + width + 1.0e-5) / 2.0;
-        let (s, c) = (-(r.sin()) as f64, r.cos() as f64);
-        let m = s.abs().max(c.abs());
-        let (x, z) = (
-            b.position.x + s * distance / m,
-            b.position.z + c * distance / m,
-        );
-        let top = b.bounds().max_position().y;
-        let (bx, by, bz) = (x.floor() as i32, top.floor() as i32, z.floor() as i32);
-        let below = self.res.facts().get(self.world.block(bx, by - 1, bz));
-        let here = self.res.facts().get(self.world.block(bx, by, bz));
-        if below.fluid != Fluid::Water
-            && !here.full_collision
-            && (below.full_collision || below.legacy_solid)
-        {
-            Vec3::new(x, f64::from(by), z)
-        } else {
-            Vec3::new(b.position.x, top, b.position.z)
+            // LivingEntity.setPose: the dismount pose that fit.
+            if let Some(pose) = pose
+                && let Err(e) = p.set_pose(pose)
+            {
+                log::warn!("boat dismount pose: {e}");
+            }
         }
     }
     /// `Entity.setYRot` on a boat just made (its old rotation moves with it).
@@ -1455,7 +1459,14 @@ impl Game<'_> {
         let area = self.boats[i].bounds();
         // Player.attack's full damage against the boat's entity type.
         let (kind, id) = (self.boats[i].entity_type(), self.boats[i].id as i32);
-        let (damage, scale, _, magic) = self.melee_damage(&kind, false, Some(id as u32));
+        let ((damage, scale, _, magic), admitted) =
+            self.melee_damage_with_admission(&kind, false, Some(id as u32));
+        if !admitted {
+            // Player.attack: no base or enchantment damage, so no hurt, no
+            // sounds and no sweep; `onAttack` still resets the charge.
+            self.attack_ticks = 0;
+            return;
+        }
         let sweep = self.sweep_before_hit(&kind, false);
         let chest = self.boats[i].chest;
         let attacker = self.own_entity_id();
@@ -2255,6 +2266,55 @@ mod drop_tests {
             stack.custom_name().as_deref(),
             Some("Raft"),
             "the drop is named as the boat was"
+        );
+    }
+}
+#[cfg(test)]
+mod small_move_tests {
+    use super::Boat;
+    use crate::game::game_tests::tests::server_game;
+    use horizon_client::chunk::Chunk;
+    use horizon_core::geometry::Vec3;
+    use std::sync::Arc;
+
+    /// `Entity.move` drops a step that the collisions cut and that is shorter than
+    /// `sqrt(1e-7)`: a boat on the ground creeping 1e-4 a tick (gravity's step down cut by
+    /// the floor) stays where it is, as vanilla's does; one moving 0.05 a tick still goes.
+    #[test]
+    #[ignore = "daily"]
+    fn a_boat_creeping_on_the_ground_does_not_move() {
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        for x in 4..13 {
+            game.world.set(x, 63, 8, stone).unwrap();
+        }
+        let boat = |vx: f64| {
+            let mut b = Boat::new(1, Arc::from("oak"), Vec3::new(8.5, 64.0, 8.5), 0.0);
+            b.velocity = Vec3::new(vx, 0.0, 0.0);
+            b.on_ground = true;
+            b
+        };
+        let creeping = game.tick_boat(boat(1.0e-4), false);
+        assert_eq!(
+            creeping.position,
+            Vec3::new(8.5, 64.0, 8.5),
+            "the tiny step is dropped"
+        );
+        assert!(creeping.on_ground, "it stays on the ground");
+        let moving = game.tick_boat(boat(0.05), false);
+        assert!(
+            moving.position.x > 8.5,
+            "a real step goes: {:?}",
+            moving.position
         );
     }
 }

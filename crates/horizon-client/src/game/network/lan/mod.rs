@@ -5,6 +5,8 @@
 mod control;
 mod event_timings;
 #[cfg(test)]
+mod game_rule_sync_tests;
+#[cfg(test)]
 mod level_event_targets;
 mod mob_metadata;
 mod mob_states;
@@ -20,7 +22,9 @@ use super::{
     shield::OFFHAND_SLOT,
 };
 use crate::game::api_values::{TryIntoApi, TryIntoEngine};
-use event_timings::{EventTimings, UseDetail, describe_burst, event_kind, note_event};
+use event_timings::{
+    EventTimings, KindTotals, UseDetail, count_kinds, describe_burst, event_kind, note_event,
+};
 use horizon_client::{
     Result,
     effects::{
@@ -104,6 +108,9 @@ pub(super) struct LanHost {
     pub(super) states_next_entity: Option<u32>,
     /// Last tick's states of the idle mobs and items (game/network/lan_idle.rs).
     pub(super) idle_states: super::lan_idle::IdleStates,
+    /// Pearls from the players' files waiting for their chunks
+    /// (game/network/lan_ender_pearls.rs).
+    pub(super) ender_pearls: Vec<super::lan_ender_pearls::WaitingPearl>,
 }
 
 impl Game<'_> {
@@ -155,6 +162,21 @@ pub(super) struct Owner {
     pub uuid: u128,
     /// The world's player as loaded, until the owner joins.
     pub saved: Option<Box<horizon_client::save::Level>>,
+}
+
+/// Where a player is in a server's stop (`Game::stop_players`, `save_leaving_guests`). Only a
+/// saved player is skipped later: the stop's fallback saves the others again. A player a panic
+/// left displaced has no state of their own here: `keep_interrupted_players` unplaces them, and
+/// no save writes an unplaced player, so they keep their last file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StopSave {
+    /// Not written yet: a player the stop has no entry for.
+    Unsaved,
+    /// Their file is written: the write reported success.
+    Saved,
+    /// Their file could not be written: tried once more in the stop (`retried` once it was), and
+    /// the stop fails if it still cannot be.
+    Failed { retried: bool },
 }
 
 /// A stable UUID for an entity that has none.
@@ -361,12 +383,14 @@ pub(super) fn mob_meta_sync(
     // Entity.DATA_SHARED_FLAGS_ID: on fire 0x01, sprinting 0x08 (a dashing
     // cat or ocelot), swimming 0x10 (a drowned under water,
     // `Drowned.setSwimming`), invisible 0x20 (the effect's flag) and glowing
-    // 0x40 (LivingEntity.updateGlowingStatus).
+    // 0x40 (LivingEntity.updateGlowingStatus), and a mannequin's glide 0x80
+    // (Entity.isFallFlying, which its client draws as a player's).
     let shared = i8::from(m.is_on_fire())
         | i8::from(m.extra.sprinting) << 3
         | i8::from(m.species() == Species::Drowned && m.extra.flag) << 4
         | i8::from(m.is_invisible()) << 5
-        | i8::from(m.is_currently_glowing()) << 6;
+        | i8::from(m.is_currently_glowing()) << 6
+        | i8::from(m.species() == Species::Mannequin && m.extra.fall_flying) << 7;
     if shared != 0 {
         meta.push((0, serializer::BYTE, Value::Byte(shared)));
     }
@@ -1349,6 +1373,7 @@ impl Game<'_> {
             states: Default::default(),
             states_next_entity: None,
             idle_states: Default::default(),
+            ender_pearls: Vec::new(),
         });
         self.audio.capture = Some(Vec::new());
         Ok(())
@@ -1409,8 +1434,15 @@ impl Game<'_> {
     }
 
     /// `PlayerList.removeAll`: every guest leaves in turn, the vehicle it
-    /// alone rides with it (`PlayerList.remove`), and is saved.
+    /// alone rides with it (`PlayerList.remove`), and is saved. A panic for one guest does not
+    /// stop the others: it goes on once every guest is through, and the guest it hit is back
+    /// in the hub. Every place here that catches a panic settles the players it displaced
+    /// (`settle_interrupted_players`) before the next player is touched, so none is saved from
+    /// another's state. In a server's stop, a player whose file the stop wrote is not saved
+    /// again, and a file that could not be written is tried once more.
     pub(super) fn save_leaving_guests(&mut self) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut panic = None;
         let Some(host) = self.lan.as_ref() else {
             return;
         };
@@ -1426,38 +1458,113 @@ impl Game<'_> {
             .map(|g| (g.conn, super::Dim::from_id(&g.dimension)))
             .collect();
         for (conn, dim) in open {
-            if self.enter_level(dim).is_ok() {
-                self.guest_close_all(conn);
+            let placed = |game: &Self| {
+                let host = game.lan.as_ref();
+                host.and_then(|host| host.hub.guest(conn))
+                    .is_some_and(|g| g.placed)
+            };
+            if !placed(self) {
+                continue;
+            }
+            let closed = catch_unwind(AssertUnwindSafe(|| {
+                if self.enter_level(dim).is_ok() {
+                    self.guest_close_all(conn);
+                }
+            }));
+            if let Err(payload) = closed {
+                self.settle_interrupted_players();
+                panic = panic.or(Some(payload));
             }
         }
         if let Err(e) = self.enter_level(back) {
             log::error!("could not reopen {}: {e}", back.id());
         }
-        let Some(host) = self.lan.as_ref() else {
-            return;
-        };
-        let count = host.hub.guests.len();
-        for i in 0..count {
-            let Some(host) = self.lan.as_mut() else {
-                return;
-            };
-            if !host.hub.guests[i].participates_in_player_simulation() {
-                continue;
+        self.save_leaving_pass(false, &mut panic);
+        self.save_leaving_pass(true, &mut panic);
+        if let Some(host) = self.lan.as_ref() {
+            for guest in host.hub.guests.iter() {
+                if matches!(self.stop_save(guest.uuid), StopSave::Failed { .. }) {
+                    log::error!("Could not save the player file of {}", guest.name);
+                }
             }
-            let _logout = host.hub.hold_player_logout(host.hub.guests[i].uuid);
-            let mut g = host.hub.guests.take_for_save(i);
-            self.take_parent_vehicle(&mut g);
-            self.save_guest(&mut g);
-            let Some(host) = self.lan.as_mut() else {
-                return;
-            };
-            host.hub.guests.insert(i, g);
+        }
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
         }
     }
+
+    /// One pass of `save_leaving_guests` over the guests: every one the stop has not tried to
+    /// save, or with `retry`, those whose file could not be written and was not tried again yet:
+    /// a stop tries each player's write at most twice, its fallback included.
+    fn save_leaving_pass(
+        &mut self,
+        retry: bool,
+        panic: &mut Option<Box<dyn std::any::Any + Send>>,
+    ) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let count = self.lan.as_ref().map_or(0, |host| host.hub.guests.len());
+        for i in 0..count {
+            let Some(guest) = (self.lan.as_ref()).and_then(|host| host.hub.guests.get(i)) else {
+                break;
+            };
+            let (uuid, simulated) = (guest.uuid, guest.participates_in_player_simulation());
+            let wanted = match self.stop_save(uuid) {
+                StopSave::Saved => false,
+                StopSave::Unsaved => !retry,
+                StopSave::Failed { retried } => retry && !retried,
+            };
+            if !simulated || !wanted {
+                continue;
+            }
+            let Some(host) = self.lan.as_mut() else {
+                break;
+            };
+            let _logout = host.hub.hold_player_logout(uuid);
+            let mut g = host.hub.guests.take_for_save(i);
+            let saved = catch_unwind(AssertUnwindSafe(|| {
+                // PlayerList.remove: their ender pearls go into their file and leave the world,
+                // once a stop: a retry or the fallback writes the ones taken, which are no longer
+                // in the world for another take to find.
+                if !self.stop_pearls_taken.contains(&uuid) {
+                    self.take_ender_pearls(&mut g);
+                    if self.stop_players.is_some() {
+                        self.stop_pearls_taken.insert(uuid);
+                    }
+                }
+                crate::game::dedicated::crash_fixture("pearls_taken", || true);
+                self.take_parent_vehicle(&mut g);
+                self.save_guest(&mut g);
+            }));
+            let lost = match self.lan.as_mut() {
+                Some(host) => {
+                    host.hub.guests.insert(i, g);
+                    false
+                }
+                None => true,
+            };
+            if let Err(payload) = saved {
+                // Before the next guest: a save callback may have entered another player's turn.
+                self.settle_interrupted_players();
+                panic.get_or_insert(payload);
+            }
+            if lost {
+                break;
+            }
+        }
+    }
+
+    /// Where player `uuid` is in the server's stop: unsaved outside one.
+    pub(super) fn stop_save(&self, uuid: u128) -> StopSave {
+        (self.stop_players.as_ref())
+            .and_then(|players| players.get(&uuid).copied())
+            .unwrap_or(StopSave::Unsaved)
+    }
+
     /// Save a guest when they leave or the world closes (after
     /// `take_parent_vehicle`, `PlayerList.save`): an integrated server's owner
-    /// into the level (`/data`) and both its files (`playerdata::save_owner`),
-    /// anyone else into their own file.
+    /// into the level (`/data`) and their file (`playerdata::save_owner`),
+    /// anyone else into their own file. `PlayerEvent.SaveToFile` is heard only for a file that
+    /// was written.
     pub(super) fn save_guest(&mut self, guest: &mut horizon_client::lan::guest::Guest) {
         if !guest.participates_in_player_simulation() {
             return;
@@ -1478,8 +1585,19 @@ impl Game<'_> {
             if let Some(host) = self.lan.as_mut() {
                 host.hub.record_player_logout_save(guest.uuid, saved);
             }
-            let directory = playerdata::directory(&self.world_root);
-            self.native_player_save_to_file(guest.uuid, &guest.name, &directory);
+            if let Some(players) = self.stop_players.as_mut() {
+                let retried = matches!(players.get(&guest.uuid), Some(StopSave::Failed { .. }));
+                let state = if saved {
+                    StopSave::Saved
+                } else {
+                    StopSave::Failed { retried }
+                };
+                players.insert(guest.uuid, state);
+            }
+            if saved {
+                let directory = playerdata::directory(&self.world_root);
+                self.native_player_save_to_file(guest.uuid, &guest.name, &directory);
+            }
         }
         if let Some(host) = self.lan.as_ref() {
             self.save_guest_records(host, guest);
@@ -1727,32 +1845,29 @@ impl Game<'_> {
         let vehicle = self
             .parent_vehicle_in(&dim, riding, &others, false)
             .map(|(tag, _)| tag);
-        let mut host = self.lan.take()?;
-        let mut stored = None;
-        if let Some(i) = host
-            .hub
-            .guests
-            .iter()
-            .position(|g| g.uuid == uuid && g.placed)
-        {
-            let live = Some(self.player_state.attachments.clone());
+        let stored = self.with_lan_lifted(|game, host| {
+            let i = (host.hub.guests.iter()).position(|g| g.uuid == uuid && g.placed);
+            let Some(i) = i else {
+                if let Some(saved) = host.owner.as_ref().and_then(|o| o.saved.as_ref()) {
+                    game.level.position = saved.position;
+                }
+                return None;
+            };
+            let live = Some(game.player_state.attachments.clone());
             // The warden spawn tracker is saved with the player (#16696).
-            let warden = self.warden_tracker_tag();
+            let warden = game.warden_tracker_tag();
             host.hub.guests.update(i, |g| {
                 let g = playerdata::with_warden(g, warden);
                 let held = live.map(|a| std::mem::replace(&mut g.attachments, a));
-                playerdata::store(g, &mut self.level, vehicle);
+                playerdata::store(g, &mut game.level, vehicle);
                 if let Some(held) = held {
                     g.attachments = held;
                 }
             });
             let g = &host.hub.guests[i];
-            self.save_guest_records(&host, g);
-            stored = Some(g.name.clone());
-        } else if let Some(saved) = host.owner.as_ref().and_then(|o| o.saved.as_ref()) {
-            self.level.position = saved.position;
-        }
-        self.lan = Some(host);
+            game.save_guest_records(host, g);
+            Some(g.name.clone())
+        })?;
         stored.map(|name| (uuid, name))
     }
 
@@ -2100,9 +2215,10 @@ impl Game<'_> {
         // again on the way through.
         self.lan = Some(host);
         let mut timings = EventTimings::new(horizon_client::spans::NOTE_MS);
+        let mut kinds = KindTotals::default();
         for event in events {
             if timed && let Some(host) = self.lan.as_ref() {
-                note_event(host, previous.take(), &mut timings);
+                note_event(host, previous.take(), &mut timings, &mut kinds);
             }
             if timed {
                 let detail = self
@@ -2118,14 +2234,6 @@ impl Game<'_> {
                     self.lan_log_event(event);
                 }
                 HostEvent::Ban { uuid, name, reason } => self.anticheat_ban(uuid, &name, &reason),
-                HostEvent::ChatFiltered {
-                    sender,
-                    name,
-                    place,
-                    text,
-                    count,
-                    action,
-                } => self.chat_filtered(sender, &name, place, &text, count, action),
                 HostEvent::PlayerChat { sender, text } => {
                     self.lan_player_chatted(sender, &text);
                 }
@@ -2135,11 +2243,18 @@ impl Game<'_> {
                     name,
                 } => {
                     let host = self.lan.as_ref()?;
+                    // A line read before an earlier one of the same batch kicked or banned
+                    // its sender goes nowhere.
                     let Some((id, conn)) = host
                         .hub
                         .guests
                         .iter()
-                        .find(|g| g.placed && g.participates_online() && g.uuid == message.sender)
+                        .find(|g| {
+                            g.placed
+                                && g.participates_online()
+                                && !g.disconnect_pending
+                                && g.uuid == message.sender
+                        })
                         .map(|g| (g.entity_id, g.conn))
                     else {
                         continue;
@@ -2156,30 +2271,46 @@ impl Game<'_> {
                     if mod_api::__private::listened(mod_api::HookId::ServerChat)
                         && let Ok(mut api_text) = text.try_into_api()
                     {
-                        self.native_server_chat(mod_api::__private::ServerChatCall {
-                            player_id: id,
-                            player: sender,
-                            username: &name,
-                            raw_text: &raw,
-                            message: &mut api_text,
-                            replies: &mut replies,
-                            cancel: &mut cancel,
-                        });
+                        // A filter that panics never stops the server: its line counts as
+                        // cancelled, and the batch goes on.
+                        let heard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.native_server_chat(mod_api::__private::ServerChatCall {
+                                player_id: id,
+                                player: sender,
+                                username: &name,
+                                raw_text: &raw,
+                                message: &mut api_text,
+                                replies: &mut replies,
+                                cancel: &mut cancel,
+                            });
+                        }));
                         // Validate all fields before applying any event writes.
-                        let converted: std::result::Result<_, mod_api::text::TextFormError> =
-                            (|| {
+                        let converted: std::result::Result<_, String> = match heard {
+                            Err(_) => Err("panicked".to_owned()),
+                            Ok(()) => (|| {
                                 Ok((
                                     api_text.try_into_engine(&())?,
                                     replies.try_into_engine(&())?,
                                 ))
-                            })();
+                            })()
+                            .map_err(
+                                |e: mod_api::text::TextFormError| {
+                                    format!("left a message or reply that is not a text ({e})")
+                                },
+                            ),
+                        };
                         match converted {
                             Ok((message, answers)) => {
                                 text = message;
                                 engine_replies = answers;
                             }
-                            Err(_) => {
-                                cancel = false;
+                            // A filter's line it broke is dropped, never relayed as typed.
+                            Err(why) => {
+                                cancel = true;
+                                let mods =
+                                    mod_api::__private::listening_mods(mod_api::HookId::ServerChat);
+                                let who = chat_listener_blame(&mods);
+                                log::warn!("Horizon: {who} {why}: {name}'s chat line is dropped");
                             }
                         }
                     }
@@ -2211,8 +2342,11 @@ impl Game<'_> {
                             Some(horizon_client::lan::data::component_nbt(&text.component()));
                         line = format!("<{name}> {}", text.plain());
                     }
-                    self.lan_broadcast_chat(&message, &bound, line, &name, &text.plain())?;
-                    self.lan_player_chatted(sender, &raw);
+                    let said = text.plain();
+                    self.lan_broadcast_chat(&message, &bound, line, &name, &said)?;
+                    // The event stream and its bridges record what players saw, a mod's
+                    // rewrite included.
+                    self.lan_player_chatted(sender, if text != original { &said } else { &raw });
                 }
                 HostEvent::ChatSessionStarted(update) => {
                     let host = self.lan.as_mut()?;
@@ -2329,9 +2463,7 @@ impl Game<'_> {
                 }
                 HostEvent::Left(mut guest) => {
                     if !guest.participates_online() {
-                        let mut host = self.lan.take()?;
-                        self.cleanup_fake_player(&mut host, &guest);
-                        self.lan = Some(host);
+                        self.with_lan_lifted(|game, host| game.cleanup_fake_player(host, &guest))?;
                         self.native_guest_left(&guest);
                         continue;
                     }
@@ -2365,7 +2497,9 @@ impl Game<'_> {
                     if guest.placed {
                         self.award_leave_game(guest.conn, guest.uuid, &guest.name);
                     }
-                    // PlayerList.remove: the vehicle it alone rides goes too.
+                    // PlayerList.remove: their ender pearls go into their file and leave the
+                    // world, and the vehicle it alone rides goes too.
+                    self.take_ender_pearls(&mut guest);
                     self.take_parent_vehicle(&mut guest);
                     self.save_guest(&mut guest);
                     drop(logout);
@@ -2487,7 +2621,8 @@ impl Game<'_> {
             }
         }
         if timed && let Some(host) = self.lan.as_ref() {
-            note_event(host, previous, &mut timings);
+            note_event(host, previous, &mut timings, &mut kinds);
+            count_kinds(&kinds);
             for burst in timings.bursts() {
                 horizon_client::spans::note(burst.ms, || describe_burst(host, &burst));
             }
@@ -2507,16 +2642,22 @@ impl Game<'_> {
         }
         // The mods hear the handshakes the connection threads wait on before the tick's joins.
         self.answer_handshakes();
+        self.answer_ban_screens();
         let Some(mut host) = self.lan.take() else {
             return;
         };
-        crate::game::dedicated::crash_fixture("hub", || host.hub.guests.iter().any(|g| g.placed));
         let holding = lan::Holding::start();
         // Last tick's tracked entities: enough for place collision and joins
         // before this tick moves anyone.
         let entities = std::mem::take(&mut host.states);
+        // What the guests' moves collide with, as last tick left it.
+        self.guest_entity_collisions(&mut host.hub.entity_colliders);
         let spawn = self.world_spawn_position();
-        let events = {
+        // The hub is out of the game while it reads the connections: a panic puts it back.
+        let events = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::game::dedicated::crash_fixture("hub", || {
+                host.hub.guests.iter().any(|g| g.placed)
+            });
             let clock_rate = self.network_clock_rate();
             let mut ctx = TickCtx {
                 sea_level: self.end.locator().map_or(63, |terrain| terrain.sea_level()),
@@ -2544,6 +2685,13 @@ impl Game<'_> {
                     .rules
                     .bool_at(horizon_client::gamerules::vanilla::ELYTRA_MOVEMENT_CHECK),
             );
+            // Before `poll`: a player placed while the packets drain gets the
+            // rule as it is now in Login (`PlayerList.placeNewPlayer`).
+            host.hub.set_reduced_debug_info(
+                self.ui
+                    .rules
+                    .bool_at(horizon_client::gamerules::vanilla::REDUCED_DEBUG_INFO),
+            );
             Self::sync_hub_mod_flags(&mut host.hub);
             let pass = self.level_pass;
             let mut events = if pass.first {
@@ -2555,6 +2703,14 @@ impl Game<'_> {
                 host.hub.drain_packets(&mut ctx)
             }));
             events
+        }));
+        let events = match events {
+            Ok(events) => events,
+            Err(payload) => {
+                host.states = entities;
+                self.lan = Some(host);
+                std::panic::resume_unwind(payload);
+            }
         };
         let Some(back) = self.drain_raw_turns(host, events, entities.as_slice(), spawn) else {
             return;
@@ -2644,30 +2800,26 @@ impl Game<'_> {
     /// described (their ids are above the counter the states were taken at),
     /// and nothing when the counter has not moved or no guest is in the level.
     pub(super) fn lan_note_joined(&mut self) {
-        let Some(host) = self.lan.take() else {
+        if self.lan.is_none() {
             return;
-        };
-        let mut host = self.lan_flush_tracking(host);
-        host.states_next_entity = None;
-        self.lan = Some(host);
+        }
+        self.lan_flush_tracking();
+        if let Some(host) = self.lan.as_mut() {
+            host.states_next_entity = None;
+        }
         self.flush_attachment_sync();
     }
     /// Deliver start/stop callbacks before sounds and attachment snapshots.
     /// A callback can spawn another entity, whose pairing is part of the same
     /// operation, as a nested ChunkMap.addEntity would be in vanilla.
-    fn lan_flush_tracking(&mut self, mut host: LanHost) -> LanHost {
-        loop {
-            self.lan_pair_joined(&mut host);
+    fn lan_flush_tracking(&mut self) {
+        let collect = |game: &mut Self, host: &mut LanHost| {
+            game.lan_pair_joined(host);
             host.hub.collect_tracking();
-            if host.hub.native_tracking.is_empty() {
-                return host;
-            }
-            self.lan = Some(host);
+            !host.hub.native_tracking.is_empty()
+        };
+        while self.with_lan_lifted(collect) == Some(true) {
             self.run_native_tracking();
-            host = self
-                .lan
-                .take()
-                .expect("the hub is back after the tracking events");
         }
     }
     /// Pair late arrivals before a sound flush as well as at the end of the
@@ -2793,6 +2945,7 @@ impl Game<'_> {
                     if let Some(kept) = kept {
                         kept.finish();
                     }
+                    self.tick_npc_hooks();
                     self.lan_hook_states(&mut states);
                     self.lan_entity_uuids(&mut states);
                 });
@@ -2851,12 +3004,16 @@ impl Game<'_> {
                 host.hub.entity_event(id, event);
             }
             host.hub.far_level(&self.save);
+            // What the guests' moves collide with (a paused tick drains here).
+            let mut colliders = std::mem::take(&mut host.hub.entity_colliders);
+            self.guest_entity_collisions(&mut colliders);
             let spawn = self.world_spawn_position();
             let events = {
                 let clock_rate = self.network_clock_rate();
                 let Some(host) = self.lan.as_mut() else {
                     return;
                 };
+                host.hub.entity_colliders = colliders;
                 let mut ctx = TickCtx {
                     sea_level: self.end.locator().map_or(63, |terrain| terrain.sea_level()),
                     world: &mut self.world,
@@ -2900,6 +3057,13 @@ impl Game<'_> {
                         .rules
                         .bool_at(horizon_client::gamerules::vanilla::LIMITED_CRAFTING),
                 );
+                // `MinecraftServer.onGameRuleChanged` sends entity event 22 / 23,
+                // and `PlayerList.placeNewPlayer` puts the rule in Login.
+                host.hub.set_reduced_debug_info(
+                    self.ui
+                        .rules
+                        .bool_at(horizon_client::gamerules::vanilla::REDUCED_DEBUG_INFO),
+                );
                 // A server with several levels runs a pass for each
                 // (`tick_server`): the network is read once, before the first.
                 // Player packets may already have been drained before
@@ -2932,6 +3096,7 @@ impl Game<'_> {
                 return;
             };
             host.states = states;
+            self.lan_vehicle_effects();
         }
         if self.lan.as_ref().is_some_and(|host| !host.quiet.is_empty()) {
             self.run_quiet_commands();
@@ -3127,6 +3292,7 @@ impl Game<'_> {
             entities
         };
         let clock_rate = self.network_clock_rate();
+        let defer = self.defers_command_tree();
         let mut ctx = TickCtx {
             sea_level: self.end.locator().map_or(63, |terrain| terrain.sea_level()),
             world: &mut self.world,
@@ -3148,11 +3314,14 @@ impl Game<'_> {
         let Some(host) = self.lan.as_mut() else {
             return;
         };
-        host.hub.place_new_player(conn, &mut ctx);
+        host.hub.place_new_player_with(conn, &mut ctx, !defer);
+        self.send_or_hold_initial_tree(conn, defer);
         self.bind_player_attachments(conn, false);
         if elsewhere && let Err(e) = self.enter_level(back) {
             log::error!("could not reopen {}: {e}", back.id());
         }
+        // PrepareSpawnTask.Ready.spawn: the ender pearls their file holds, after placeNewPlayer.
+        self.load_and_spawn_ender_pearls(conn);
     }
 
     /// `AsyncPlayerSpawnLocationEvent`: the mods may move a joining player, whose saved place is
@@ -3165,7 +3334,16 @@ impl Game<'_> {
             .lan
             .as_ref()
             .and_then(|host| host.hub.guest(conn))
-            .map(|g| (g.uuid, g.name.clone(), super::Dim::from_id(&g.dimension), g.position, g.yaw, g.pitch))
+            .map(|g| {
+                (
+                    g.uuid,
+                    g.name.clone(),
+                    super::Dim::from_id(&g.dimension),
+                    g.position,
+                    g.yaw,
+                    g.pitch,
+                )
+            })
         else {
             return;
         };
@@ -3244,6 +3422,13 @@ impl Game<'_> {
         // Event 16: zombie villagers play their cure sound on each client.
         if event == 16 && self.options.execution_role.is_client() {
             self.zombie_villager_cure_sound(id as u32);
+        }
+        // Event 32: a window that simulates the world itself wobbles the
+        // stand and hears its hit (ArmorStand.handleEntityEvent).
+        if event == super::armor_stands::ARMOR_STAND_HIT_EVENT
+            && self.options.execution_role.is_client()
+        {
+            self.armor_stand_hit_event(id as u32);
         }
         // Event 63: a sniffer's digging sound loop starts (ClientPacketListener.handleEntityEvent 63).
         if event == 63 && self.options.execution_role.is_client() {
@@ -3747,6 +3932,32 @@ impl Game<'_> {
     }
 }
 
+/// Who a dropped chat line is put down to in the log, from the mods that listen to
+/// `server_chat`: they answer as one event, so the one at fault is known only when it is the only
+/// one; else each of them is named.
+fn chat_listener_blame(mods: &[&str]) -> String {
+    match mods {
+        [one] => format!("{one}'s chat listener"),
+        [] => "a chat listener".to_owned(),
+        many => format!("one of the chat listeners ({})", many.join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod chat_blame_tests {
+    /// With one chat listener the drop log names it; with several, the one at fault can't be told
+    /// apart, so it names each of them.
+    #[test]
+    fn a_dropped_line_names_the_chat_listeners_it_could_be() {
+        use super::chat_listener_blame;
+        assert_eq!(chat_listener_blame(&["guard"]), "guard's chat listener");
+        assert_eq!(
+            chat_listener_blame(&["guard", "emotes"]),
+            "one of the chat listeners (guard, emotes)"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{EventTimings, OFFHAND_SLOT, equipment_slot_name, living_flags, mob_freeze_meta};
@@ -3915,6 +4126,7 @@ mod tests {
             states: Default::default(),
             states_next_entity: None,
             idle_states: Default::default(),
+            ender_pearls: Vec::new(),
         });
         for (block, expected) in [
             ("minecraft:ladder", false),
@@ -4492,8 +4704,8 @@ mod tests {
         let owner = [1, 2, 3, 4];
         let expected = Value::OptUuid(Some(0x00000001000000020000000300000004));
         for kind in ["minecraft:parrot", "minecraft:cat", "minecraft:wolf"] {
-            let mut mob = mob_of(kind)
-                .unwrap_or_else(|| panic!("prepared mob data missing for {kind}"));
+            let mut mob =
+                mob_of(kind).unwrap_or_else(|| panic!("prepared mob data missing for {kind}"));
             mob.extra.tame = true;
             mob.extra.owner = Some(owner);
             let metadata = |mob: &Mob| {
@@ -4801,7 +5013,7 @@ mod tests {
                         unsigned_content: None,
                     };
                     let bound = play::ChatTypeBound {
-                        chat_type: 0,
+                        chat_type: play::ChatTypeHolder::Registry(0),
                         name: horizon_client::lan::data::component_nbt(
                             &Text::literal("guest12").component(),
                         ),
@@ -4825,6 +5037,182 @@ mod tests {
                 assert_eq!(received(&other), ["player"]);
             });
         });
+    }
+
+    /// A line read before an earlier one of the same batch got its sender kicked goes nowhere:
+    /// `server_chat` hears only the first.
+    #[test]
+    #[ignore = "daily"]
+    fn chat_read_before_a_kick_goes_nowhere() {
+        use horizon_client::lan::hub::{HostEvent, chat::ChatMessage};
+        use horizon_protocol::packets::play;
+        use mod_api::{Flow, Hooks, ServerChatEvent, ServerHost};
+        use std::sync::{Arc, Mutex};
+
+        /// Keeps what it hears and kicks whoever says "slur".
+        struct Kicker(Arc<Mutex<Vec<String>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Kicker {
+            fn server_chat(
+                &self,
+                host: &mut dyn ServerHost,
+                event: &mut ServerChatEvent<'_>,
+            ) -> Flow {
+                self.0.lock().unwrap().push(event.raw_text.to_owned());
+                if event.raw_text == "slur" {
+                    let player = host.player(event.player).unwrap();
+                    assert_eq!(
+                        player.disconnect(host, mod_api::Text::literal("slurs")),
+                        Ok(true)
+                    );
+                    return Flow::Cancel;
+                }
+                Flow::Continue
+            }
+        }
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "kicker",
+            Box::new(Kicker(heard.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            super::super::native_guest_turn_tests::with_guests(|game| {
+                let said = |content: &str| HostEvent::ChatSubmitted {
+                    message: Box::new(ChatMessage {
+                        sender: 12,
+                        index: 0,
+                        signature: None,
+                        content: content.to_owned(),
+                        timestamp: 0,
+                        salt: 0,
+                        last_seen: Vec::new(),
+                        unsigned_content: None,
+                    }),
+                    bound: Box::new(play::ChatTypeBound {
+                        chat_type: play::ChatTypeHolder::Registry(0),
+                        name: horizon_core::nbt::Tag::String("guest12".into()),
+                        target: None,
+                    }),
+                    name: "guest12".into(),
+                };
+                let host = game.lan.take().unwrap();
+                game.lan = game.lan_process_events(
+                    host,
+                    [said("slur"), said("hello")],
+                    &[],
+                    [0.5, 64.0, 0.5],
+                );
+                assert_eq!(*heard.lock().unwrap(), ["slur"]);
+            });
+        });
+    }
+
+    /// What guest 13 is relayed of guest 12's chat lines `said` in one batch, with `mods` loaded:
+    /// the content of each player chat packet that reaches it.
+    fn relayed_to_another(mods: mod_api::Mods, said: &[&str]) -> Vec<String> {
+        use horizon_client::lan::hub::{HostEvent, chat::ChatMessage};
+        use horizon_client::lan::{Out, PlayerSender};
+        use horizon_protocol::packets::play;
+        use std::sync::{Arc, mpsc};
+        let mut relayed = Vec::new();
+        mod_platform::testing::with_mods(mods, || {
+            super::super::native_guest_turn_tests::with_guests(|game| {
+                let (tx, rx) = mpsc::channel();
+                let host = game.lan.as_mut().unwrap();
+                let i = host.hub.guests.iter().position(|g| g.conn == 13).unwrap();
+                host.hub
+                    .guests
+                    .update(i, |g| g.sender = PlayerSender::new(tx, Arc::default()));
+                let events = said.iter().map(|content| HostEvent::ChatSubmitted {
+                    message: Box::new(ChatMessage {
+                        sender: 12,
+                        index: 0,
+                        signature: None,
+                        content: (*content).to_owned(),
+                        timestamp: 0,
+                        salt: 0,
+                        last_seen: Vec::new(),
+                        unsigned_content: None,
+                    }),
+                    bound: Box::new(play::ChatTypeBound {
+                        chat_type: play::ChatTypeHolder::Registry(0),
+                        name: horizon_core::nbt::Tag::String("guest12".into()),
+                        target: None,
+                    }),
+                    name: "guest12".into(),
+                });
+                let host = game.lan.take().unwrap();
+                game.lan = game.lan_process_events(host, events, &[], [0.5, 64.0, 0.5]);
+                for out in rx.try_iter() {
+                    let bodies = match out {
+                        Out::Packet(body) => vec![body],
+                        Out::Packets(bodies) => bodies,
+                        Out::Disconnect(_) => continue,
+                    };
+                    for body in bodies {
+                        let mut reader = horizon_protocol::buf::Reader::new(&body);
+                        let id = reader.varint().unwrap();
+                        if let Ok(play::Clientbound::PlayerChat(chat)) =
+                            play::Clientbound::decode(id, reader.rest())
+                        {
+                            relayed.push(chat.content);
+                        }
+                    }
+                }
+            });
+        });
+        relayed
+    }
+
+    /// A line whose `server_chat` message is not a valid text (deeper than 512 nodes) is dropped,
+    /// not relayed as typed: a filter that broke its text never lets the line through.
+    #[test]
+    #[ignore = "daily"]
+    fn a_line_a_listener_left_invalid_goes_nowhere() {
+        use mod_api::{Flow, Hooks, ServerChatEvent, ServerHost};
+        struct Deepens;
+        #[mod_api::__subscriptions]
+        impl Hooks for Deepens {
+            fn server_chat(
+                &self,
+                _host: &mut dyn ServerHost,
+                event: &mut ServerChatEvent<'_>,
+            ) -> Flow {
+                if event.raw_text == "deep" {
+                    let mut text = mod_api::Text::literal("leaf");
+                    for _ in 1..513 {
+                        text = mod_api::Text::literal("parent").append(text);
+                    }
+                    *event.message = text;
+                }
+                Flow::Continue
+            }
+        }
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new("deepens", Box::new(Deepens))].into();
+        assert_eq!(relayed_to_another(mods, &["deep", "hello"]), ["hello"]);
+    }
+
+    /// A `server_chat` listener that panics drops its line, as a cancel, and the server goes on:
+    /// the next line of the batch is relayed.
+    #[test]
+    #[ignore = "daily"]
+    fn a_line_whose_listener_panics_goes_nowhere_and_the_batch_goes_on() {
+        use mod_api::{Flow, Hooks, ServerChatEvent, ServerHost};
+        struct Panics;
+        #[mod_api::__subscriptions]
+        impl Hooks for Panics {
+            fn server_chat(
+                &self,
+                _host: &mut dyn ServerHost,
+                event: &mut ServerChatEvent<'_>,
+            ) -> Flow {
+                assert_ne!(event.raw_text, "boom", "a broken filter");
+                Flow::Continue
+            }
+        }
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new("panics", Box::new(Panics))].into();
+        assert_eq!(relayed_to_another(mods, &["boom", "hello"]), ["hello"]);
     }
 
     /// A guest who left takes its menu owners with it: the hub's leave event (`HostEvent::Left`)
@@ -5402,6 +5790,7 @@ mod sources_tests {
             overlay_key(&PackOverlay {
                 conditions: &horizon_world::conditions::LoadConditions::vanilla(),
                 files,
+                hidden: &[],
             })
         };
         assert_eq!(key(&files), key(&files.clone()));
@@ -6368,6 +6757,7 @@ mod merchant_packet_tests {
                 states: Default::default(),
                 states_next_entity: None,
                 idle_states: Default::default(),
+                ender_pearls: Vec::new(),
             });
 
             use crate::game::trading::MerchantState;
@@ -6618,7 +7008,11 @@ mod spawn_location_hook_tests {
                 assert_eq!(g.yaw, 90.0);
                 assert_eq!(g.dimension, "minecraft:overworld");
                 let other = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
-                assert_eq!(other.position, [3.0, 64.0, 5.0], "another guest is not moved");
+                assert_eq!(
+                    other.position,
+                    [3.0, 64.0, 5.0],
+                    "another guest is not moved"
+                );
             });
         });
     }

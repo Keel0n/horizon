@@ -28,15 +28,9 @@ use horizon_client::join_seq::{
 };
 use horizon_client::spans::time as span;
 use horizon_client::{
-    Result,
-    block_entity_anim::BlockEntityAnims,
-    random_tick_sections::RandomTickSections,
-    save::SaveDir,
-    streaming::Streaming,
-    tick_chunk_membership::TickChunkMembership,
-    ticket_levels::{ChunkTickets, PortalTicket},
-    vanillagen::VanillaTerrain,
-    world::World,
+    Result, block_entity_anim::BlockEntityAnims, random_tick_sections::RandomTickSections,
+    save::SaveDir, streaming::Streaming, tick_chunk_membership::TickChunkMembership,
+    ticket_levels::ChunkTickets, vanillagen::VanillaTerrain, world::World,
 };
 use horizon_world::level::{LevelEvent, Ticks};
 use mod_api::DimensionKey;
@@ -171,7 +165,7 @@ pub(super) struct Parked {
     jukebox_sounds: HashMap<(i32, i32, i32), u64>,
     bolts: Vec<lightning::Bolt>,
     crystals: horizon_client::join_seq::JoinList<dragon::Crystal>,
-    dragon: super::native_entity_refs::dragon_parts_table::DragonSlot,
+    dragon: super::native_entity_refs::dragon_parts_table::DragonSet,
     breath_clouds: horizon_client::join_seq::ResidentList<dragon::Breath>,
     tridents: horizon_client::join_seq::JoinList<trident::ThrownTrident>,
     rockets: horizon_client::join_seq::JoinList<fireworks::Rocket>,
@@ -216,6 +210,8 @@ pub(super) struct Parked {
     /// last told of it (`LanHost::border_sent`).
     border: horizon_client::worldborder::WorldBorder,
     border_sent: Option<horizon_client::lan::border::Sent>,
+    /// The level's own `SleepStatus` counts at its last announcement (`Game::sleep_seen`).
+    sleep_seen: (i64, i64),
 }
 
 impl Parked {
@@ -588,6 +584,11 @@ impl Levels {
             })
     }
 
+    /// The save folder of the level not in place whose dimension is `dimension`.
+    pub(super) fn parked_save_of(&self, dimension: &str) -> Option<&Arc<SaveDir>> {
+        self.parked_of(dimension).map(|level| &level.save)
+    }
+
     /// The streaming of the level not in place whose dimension is `dimension`.
     pub(super) fn parked_streaming_of(&self, dimension: &str) -> Option<&Streaming> {
         self.parked
@@ -885,6 +886,7 @@ impl Game<'_> {
             closing: false,
             border: self.load_border(dim),
             border_sent: None,
+            sleep_seen: (0, 0),
         })
     }
 
@@ -1056,6 +1058,7 @@ impl Game<'_> {
         self.creaking.swap_level(&mut p.creaking);
         swap(&mut self.spawn_scratch, &mut p.spawn_scratch);
         swap(&mut self.border, &mut p.border);
+        swap(&mut self.sleep_seen, &mut p.sleep_seen);
         // What only the client draws starts over.
         self.clear_client_particles();
     }
@@ -1416,6 +1419,13 @@ impl Game<'_> {
                 }
             }
         }
+        // The levels left out still tick their border, as every `ServerLevel.tick` does. Before
+        // the view passes, which leave the last viewed level in place: every level left out is
+        // parked here, and a viewed one is sent its border as it now is.
+        if result.is_ok() && running == Some(true) {
+            let _span = horizon_client::spans::guard("idle_borders");
+            result = self.tick_idle_borders(&order);
+        }
         // The levels only `Loaded` areas name: streamed and sent, never ticked.
         if result.is_ok() {
             result = self.run_view_passes(&order);
@@ -1475,7 +1485,10 @@ impl Game<'_> {
         record: impl FnOnce(TickTiming),
     ) -> Result<()> {
         if self.options.spikes.is_none() && !horizon_client::spans::recording_here() {
-            return self.tick_server(paused);
+            let result = self.tick_server(paused);
+            // An event trace alone still empties the mod timings' pool on its beat.
+            super::native_profile_session::tick_end(&[]);
+            return result;
         }
         // Discard between-tick work (such as the chunk pump) before timing this tick.
         horizon_client::spans::take_raw();
@@ -1487,6 +1500,8 @@ impl Game<'_> {
             .map(|(end, start)| (end - start).as_secs_f32() * 1000.0);
         // Taken every tick: nothing else takes this thread's spans.
         let raw = horizon_client::spans::take_raw();
+        // A profiler session sums them, and empties the mod timings' pool when it is due.
+        super::native_profile_session::tick_end(&raw);
         // The spans go to the slow ring; whose packets or events took the tick stays in the owner's log.
         let notes = horizon_client::spans::take_notes();
         if let Some(threshold) = self.options.spikes
@@ -1647,9 +1662,9 @@ impl Game<'_> {
                     // A pending portal arrival keeps its destination level
                     // running so it can land and tick (the portal ticket).
                     || !self.arrival_chunks(*d).is_empty()
-                    // A portal ticket keeps its dimension active
+                    // A portal or ender pearl ticket keeps its dimension active
                     // (`TicketType.shouldKeepDimensionActive`).
-                    || !self.portal_tickets_in(*d).is_empty()
+                    || self.timed_tickets_hold(*d)
                     // So does a viewed `Ticking` area (arismoko/horizon#3716), for its chunks only.
                     || self.viewed_level(*d) == Some(true)
                     // A reset's spawn search runs in the Overworld's turn, whoever else is playing.
@@ -1662,19 +1677,69 @@ impl Game<'_> {
         dims
     }
 
-    /// The portal tickets of `dim`'s level (`placePortalTicket`, or saved).
-    pub(super) fn portal_tickets_in(&self, dim: Dim) -> &[PortalTicket] {
+    /// `ServerLevel.tick`'s `getWorldBorder().tick()` for the parked levels this server tick
+    /// leaves out (`levels_to_tick`): `MinecraftServer.tickChildren` ticks every level, players
+    /// or not, so a border set to move keeps moving with nobody in its level. Nobody watches
+    /// such a level (a player in it has it ticked), so what its players were told is brought
+    /// up to date without a packet; whoever enters gets the whole border
+    /// (`PlayerList.sendLevelInfo`). A change that ends here fires the finish hook with its
+    /// level in place, as it does from the level's own tick (`tick_worldborder`).
+    fn tick_idle_borders(&mut self, ticked: &[Dim]) -> Result<()> {
+        let mut finished = Vec::new();
+        for (dim, p) in &mut self.levels.parked {
+            // A static border's tick changes nothing (`StaticBorderExtent.update`).
+            if ticked.contains(dim) || p.border.remaining_ticks() <= 0 {
+                continue;
+            }
+            p.border.tick();
+            if let Some(sent) = p.border_sent.as_mut() {
+                *sent = horizon_client::lan::border::Sent::of(&p.border);
+            }
+            if p.border.remaining_ticks() == 0 {
+                finished.push(*dim);
+            }
+        }
+        if finished.is_empty() || (self.serving.is_none() && self.options.dedicated.is_none()) {
+            return Ok(());
+        }
+        let back = self.dim;
+        for dim in finished {
+            self.enter_level(dim)?;
+            self.native_world_border_bounds_change_finish();
+        }
+        self.enter_level(back)
+    }
+
+    /// Whether `dim`'s level holds a portal ticket (`placePortalTicket`, or
+    /// saved) or an ender pearl one (`placeEnderPearlTicket`).
+    pub(super) fn timed_tickets_hold(&self, dim: Dim) -> bool {
         if dim == self.dim {
-            self.tickets.portal_tickets()
+            self.tickets.keeps_dimension_active()
         } else {
             self.levels
                 .parked
                 .get(&dim)
-                .map_or(&[], |p| p.tickets.portal_tickets())
+                .is_some_and(|p| p.tickets.keeps_dimension_active())
         }
     }
 
-    /// The areas the level in place's portal tickets keep streamed: around each
+    /// The parked levels that hold a projectile `of` matches.
+    pub(super) fn parked_levels_with_projectile(
+        &self,
+        of: impl Fn(&horizon_client::projectiles::Projectile) -> bool,
+    ) -> Vec<Dim> {
+        let mut dims: Vec<Dim> = self
+            .levels
+            .parked
+            .iter()
+            .filter(|(_, p)| p.projectiles.iter().any(&of))
+            .map(|(d, _)| *d)
+            .collect();
+        dims.sort_by_key(|d| d.id());
+        dims
+    }
+
+    /// The areas the level in place's portal and ender pearl tickets keep streamed: around each
     /// exit its block-ticking chunks and their neighbours, the ring vanilla
     /// keeps `FULL` (level 33), so the outer block-ticking ring is a ticking
     /// chunk too; and at least the chunks its expiry waits for
@@ -1682,8 +1747,7 @@ impl Game<'_> {
     pub(super) fn portal_ticket_areas(&self) -> Vec<((i32, i32), i32)> {
         let block_ticking = i32::from(horizon_client::ticket_levels::BLOCK_TICKING);
         self.tickets
-            .portal_tickets()
-            .iter()
+            .timed_tickets()
             .map(|t| (t.chunk, (block_ticking - t.level).max(1)))
             .collect()
     }
@@ -1710,7 +1774,10 @@ impl Game<'_> {
         // A level at its idle limit, and one whose queued save may be on disk.
         let (mut to_save, mut to_finish) = (Vec::new(), Vec::new());
         for (dim, p) in &mut self.levels.parked {
-            if occupied.contains(dim) || waiting.contains(dim) {
+            // A level whose border is moving stays open, so that its border keeps ticking
+            // (`tick_idle_borders`): vanilla never closes a level, and a closed one's border
+            // would stand still until it opened again.
+            if occupied.contains(dim) || waiting.contains(dim) || p.border.remaining_ticks() > 0 {
                 p.not_closing();
                 continue;
             }
@@ -2148,6 +2215,41 @@ mod tests {
         assert_eq!(game.border.size(), 1000.0);
         let nether = game.levels.parked_border(Dim::Nether).unwrap();
         assert_eq!(nether.size(), 100.0);
+    }
+
+    /// `MinecraftServer.tickChildren` ticks every level, and `ServerLevel.tick` its border
+    /// first: a border moving in the Nether while the player is in the Overworld reaches its
+    /// size in the change's time, and its level is not closed for idling while it moves.
+    #[test]
+    #[ignore = "daily"]
+    fn a_border_keeps_moving_in_a_level_nobody_is_in() {
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let home =
+            std::path::PathBuf::from(std::env::var_os("HORIZON_HOME").unwrap()).join("h20686");
+        let world = home.join("saves/h20686");
+        let _ = std::fs::remove_dir_all(&home);
+        let mut resources = None;
+        let mut game = open_game(&mut resources, &root, &home, &world);
+        // One second: 20 server ticks.
+        assert!(game.run_command("execute in minecraft:the_nether run worldborder set 100 1s"));
+        assert_eq!(game.dim, Dim::Overworld);
+        assert_eq!(game.levels_to_tick(), [Dim::Overworld]);
+        // The Nether is one tick short of its idle limit.
+        game.levels.parked_mut(Dim::Nether).unwrap().idle = IDLE_TICKS - 1;
+        for tick in 1..=20 {
+            game.tick_server(false).unwrap();
+            let nether = game
+                .levels
+                .parked
+                .get(&Dim::Nether)
+                .unwrap_or_else(|| panic!("the Nether closed at tick {tick}"));
+            assert!(
+                tick == 20 || !nether.closing,
+                "the Nether began closing at tick {tick}, its border still moving"
+            );
+        }
+        let nether = game.levels.parked_border(Dim::Nether).unwrap();
+        assert_eq!((nether.size(), nether.remaining_ticks()), (100.0, 0));
     }
 
     /// `Game::find_portals` asks every tick whether a palette of the level's chunks may hold a
@@ -3053,6 +3155,20 @@ mod tests {
             let got = sizes(&mut game);
             if got != (Some(70.0), Some(100.0), Some(DEFAULT)) {
                 failures.push(format!("after the save and another reopen: {got:?}"));
+            }
+            // Back to the default (#20634): the Overworld's saved file is rewritten with it.
+            assert!(game.run_command("worldborder set 59999968"));
+            game.tick_world(true).unwrap();
+            game.save_game().unwrap();
+        }
+        {
+            let mut resources = None;
+            let mut game = open_game(&mut resources, &root, &home, &world);
+            let got = sizes(&mut game);
+            if got != (Some(DEFAULT), Some(100.0), Some(DEFAULT)) {
+                failures.push(format!(
+                    "after a reset to the default and a reopen: {got:?}"
+                ));
             }
         }
         assert!(failures.is_empty(), "reopened borders: {failures:#?}");

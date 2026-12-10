@@ -1,6 +1,7 @@
 //! The block phases of a level's tick (`ServerLevel.tick`): scheduled ticks, random ticks in the
 //! chunks the tickets simulate, block events and moving pistons (`tick_blocks`).
 use super::*;
+use horizon_core::jmath::Floor;
 
 impl Game<'_> {
     /// ServerLevel.tick block phases: scheduled ticks, random ticks in the
@@ -53,9 +54,9 @@ impl Game<'_> {
             }))
             .chain(guests);
         for (lo, hi) in boxes {
-            for x in (lo[0] + 1e-7).floor() as i32..=(hi[0] - 1e-7).floor() as i32 {
-                for y in (lo[1] + 1e-7).floor() as i32..=(hi[1] - 1e-7).floor() as i32 {
-                    for z in (lo[2] + 1e-7).floor() as i32..=(hi[2] - 1e-7).floor() as i32 {
+            for x in (lo[0] + 1e-7).floor_i32()..=(hi[0] - 1e-7).floor_i32() {
+                for y in (lo[1] + 1e-7).floor_i32()..=(hi[1] - 1e-7).floor_i32() {
+                    for z in (lo[2] + 1e-7).floor_i32()..=(hi[2] - 1e-7).floor_i32() {
                         scratch.inside.push(BlockPos::new(x, y, z));
                     }
                 }
@@ -110,7 +111,7 @@ impl Game<'_> {
                 if !e.is_removed()
                     && e.is_alive()
                     && e.sweeps_blocks_inside()
-                    && entity_ticking(at.x.floor() as i32, at.z.floor() as i32)
+                    && entity_ticking(at.x.floor_i32(), at.z.floor_i32())
                 {
                     let b = e.bounds();
                     standing_feet(
@@ -128,7 +129,7 @@ impl Game<'_> {
                 let at = t.position;
                 if !t.is_removed()
                     && t.is_alive()
-                    && entity_ticking(at.x.floor() as i32, at.z.floor() as i32)
+                    && entity_ticking(at.x.floor_i32(), at.z.floor_i32())
                 {
                     let b = t.bounds();
                     standing_feet(
@@ -142,7 +143,7 @@ impl Game<'_> {
         }
         for c in &self.carts {
             let at = c.position;
-            if entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
+            if entity_ticking(at.x.floor_i32(), at.z.floor_i32()) {
                 standing_feet(&mut scratch.standing, [at.x, at.y, at.z], c.on_ground, 0.49);
             }
         }
@@ -152,9 +153,9 @@ impl Game<'_> {
             scratch.boat_cells.clear();
             for bounds in level.boat_trigger_boxes() {
                 let (lo, hi) = (bounds.min_position(), bounds.max_position());
-                for x in (lo.x + 1e-7).floor() as i32..=(hi.x - 1e-7).floor() as i32 {
-                    for y in (lo.y + 1e-7).floor() as i32..=(hi.y - 1e-7).floor() as i32 {
-                        for z in (lo.z + 1e-7).floor() as i32..=(hi.z - 1e-7).floor() as i32 {
+                for x in (lo.x + 1e-7).floor_i32()..=(hi.x - 1e-7).floor_i32() {
+                    for y in (lo.y + 1e-7).floor_i32()..=(hi.y - 1e-7).floor_i32() {
+                        for z in (lo.z + 1e-7).floor_i32()..=(hi.z - 1e-7).floor_i32() {
                             scratch.boat_cells.push(BlockPos::new(x, y, z));
                         }
                     }
@@ -168,9 +169,9 @@ impl Game<'_> {
             use entity::{Entity as _, for_each_entity};
             let mut touch = |bounds: Aabb| {
                 let (lo, hi) = (bounds.min_position(), bounds.max_position());
-                for x in (lo.x + 1e-7).floor() as i32..=(hi.x - 1e-7).floor() as i32 {
-                    for y in (lo.y + 1e-7).floor() as i32..=(hi.y - 1e-7).floor() as i32 {
-                        for z in (lo.z + 1e-7).floor() as i32..=(hi.z - 1e-7).floor() as i32 {
+                for x in (lo.x + 1e-7).floor_i32()..=(hi.x - 1e-7).floor_i32() {
+                    for y in (lo.y + 1e-7).floor_i32()..=(hi.y - 1e-7).floor_i32() {
+                        for z in (lo.z + 1e-7).floor_i32()..=(hi.z - 1e-7).floor_i32() {
                             scratch.touched.push(BlockPos::new(x, y, z));
                         }
                     }
@@ -179,7 +180,7 @@ impl Game<'_> {
             for_each_entity!(level.entities(), entity => {
                 if entity.triggers_blocks() && entity.sweeps_blocks_inside() {
                     let at = entity.position();
-                    if entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
+                    if entity_ticking(at.x.floor_i32(), at.z.floor_i32()) {
                         touch(entity.bounds());
                     }
                 }
@@ -425,13 +426,33 @@ impl Game<'_> {
             self.block_ticks
                 .moving_pistons
                 .retain(|(p, _)| (p.x >> 4, p.z >> 4) != key);
+            // Its inhabited time was saved with it (`attach_save_data`) and loads back with it
+            // (`register_chunk_ticks`); vanilla's lives in the chunk and goes with it too.
+            self.world.inhabited.remove(&key);
         }
         self.tick_chunks.recycle_added(added);
     }
 
     /// `ServerLevel.tick`: moving block entities push after entity travel.
     pub(super) fn tick_moving_pistons(&mut self) -> Result<()> {
+        // With no moving piston the level pass ticks nothing, and building the level would only list every
+        // player again: do what `with_level` does around the pass and no more.
+        if self.block_ticks.moving_pistons.is_empty() {
+            self.skip_level_call();
+        } else {
+            self.with_level(|b, level, ticks| b.tick_block_entities(level, ticks));
+        }
+        self.finish_moving_pistons()
+    }
+
+    /// [`Self::tick_moving_pistons`] with the level pass always built: what the skip is compared with.
+    #[cfg(test)]
+    pub(super) fn tick_moving_pistons_full(&mut self) -> Result<()> {
         self.with_level(|b, level, ticks| b.tick_block_entities(level, ticks));
+        self.finish_moving_pistons()
+    }
+
+    fn finish_moving_pistons(&mut self) -> Result<()> {
         let pushes = std::mem::take(&mut self.block_ticks.piston_pushes);
         self.push_piston_entities(pushes);
         self.process_level_events()?;
@@ -489,9 +510,9 @@ pub(in crate::game) fn standing_feet(
     w: f64,
 ) {
     let epsilon = f64::from(1.0e-5_f32);
-    let y = (at[1] + epsilon).floor() as i32;
-    for x in (at[0] - w + epsilon).floor() as i32..=(at[0] + w - epsilon).floor() as i32 {
-        for z in (at[2] - w + epsilon).floor() as i32..=(at[2] + w - epsilon).floor() as i32 {
+    let y = (at[1] + epsilon).floor_i32();
+    for x in (at[0] - w + epsilon).floor_i32()..=(at[0] + w - epsilon).floor_i32() {
+        for z in (at[2] - w + epsilon).floor_i32()..=(at[2] + w - epsilon).floor_i32() {
             out.push((BlockPos::new(x, y, z), on_ground, at[1]));
         }
     }
@@ -518,8 +539,7 @@ mod tests {
                     let _ = game.block_ticks.add_empty_chunk(ChunkPos::new(cx, cz));
                 }
             }
-            game.player =
-                Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 65.0, 8.5)).unwrap());
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 65.0, 8.5)).unwrap());
             game.update_chunk_tickets();
             game.world.random = horizon_core::random::LevelRandom::for_level(
                 horizon_core::random::LegacyRandom::new(12345),

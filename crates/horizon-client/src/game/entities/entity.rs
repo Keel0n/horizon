@@ -177,6 +177,14 @@ pub(super) trait Entity: EntityRules {
     fn pushed_by_explosion(&self) -> bool {
         true
     }
+    /// `ServerExplosion.hurtEntities`: the share of the push a `LivingEntity`
+    /// resists (`EXPLOSION_KNOCKBACK_RESISTANCE`); nothing for the rest.
+    fn explosion_knockback_resistance(
+        &self,
+        _cx: &super::living_attributes::AttributeReads<'_>,
+    ) -> f64 {
+        0.0
+    }
     /// The box the blast casts its rays at: `getSeenPercent`.
     fn explosion_box(&self) -> Aabb {
         self.bounds()
@@ -406,8 +414,10 @@ impl RenderEntityBounds for Mob {
         )
     }
 
-    fn render_glowing(&self, _game: &Game<'_>) -> bool {
-        self.is_currently_glowing()
+    /// `Minecraft.shouldEntityAppearGlowing`: a glowing mob, or a player a spectator
+    /// highlights, draws behind walls.
+    fn render_glowing(&self, game: &Game<'_>) -> bool {
+        self.is_currently_glowing() || game.spectator_highlights(&self.kind.id)
     }
 }
 
@@ -1694,6 +1704,8 @@ impl Entity for Mob {
     fn on_ground(&self) -> bool {
         self.on_ground
     }
+    /// The type's default: the piston push reads [`Mob::max_up_step`], with
+    /// the mob's attribute map.
     fn get_step_height(&self) -> f32 {
         self.kind.step_height as f32
     }
@@ -1716,6 +1728,12 @@ impl Entity for Mob {
             || blast.spared == Some(self.id)
             || (self.species() == Species::Warden
                 && horizon_client::mobs::warden::digging_or_emerging(self))
+    }
+    fn explosion_knockback_resistance(
+        &self,
+        cx: &super::living_attributes::AttributeReads<'_>,
+    ) -> f64 {
+        super::living_attributes::explosion_knockback_resistance(cx, self)
     }
     /// `getEyeHeight` of the mob as it stands: a baby's, a slime's or a
     /// phantom's own scaled eye height, not the adult kind's. The blast's box
@@ -1753,6 +1771,10 @@ impl Entity for Mob {
 }
 
 impl Entity for ItemEntity {
+    fn set_position(&mut self, position: Vec3) {
+        ItemEntity::set_position(self, position);
+    }
+
     fn reset_fall_distance(&mut self) {
         self.fall_distance = 0.0;
     }
@@ -1760,8 +1782,7 @@ impl Entity for ItemEntity {
         if gate.skipped() {
             return;
         }
-        let position = self.position_mut();
-        *position = position.add_vector(movement);
+        ItemEntity::set_position(self, self.position.add_vector(movement));
     }
 
     fn set_on_ground(&mut self, on_ground: bool) {

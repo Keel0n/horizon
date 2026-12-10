@@ -750,6 +750,13 @@ fn a_perched_dragon_shrugs_arrows_off() {
         Hurt::Landed { full: true }
     );
     assert_eq!(d.health, MAX_HEALTH - 9.0);
+    // DragonHoverPhase sits but keeps the base onHurt: an arrow lands (#20703).
+    let mut d = dragon(Phase::Hover { target: None });
+    assert_eq!(
+        d.hurt(level, 0, 9.0, HIT, true),
+        Hurt::Landed { full: true }
+    );
+    assert_eq!(d.health, MAX_HEALTH - 9.0);
 }
 
 /// `EnderDragon.knockback` calls `LivingEntity.knockback` only when the
@@ -1331,6 +1338,7 @@ fn player(who: FightWho, x: f64, creative: bool, spectator: bool) -> FightPlayer
         alive: true,
         creative,
         spectator,
+        visibility: 1.0,
     }
 }
 
@@ -1369,21 +1377,64 @@ fn the_dragon_targets_any_player_it_can_attack() {
         player(FightWho::Guest(7), 2.0, true, false),
         player(FightWho::Guest(8), 30.0, false, false),
     ];
-    let t = nearest_enemy(&players, false, at, None, |_| true);
+    let t = nearest_enemy(&players, at, None, |_| true);
     assert_eq!(t.map(|p| p.who), Some(FightWho::Guest(8)));
-    // Out of a 20-block range, or filtered out, or on Peaceful: none.
-    assert!(nearest_enemy(&players, false, at, Some((at, 20.0)), |_| true).is_none());
-    assert!(nearest_enemy(&players, false, at, None, |p| p.position.x < 10.0).is_none());
-    assert!(nearest_enemy(&players, true, at, None, |_| true).is_none());
+    // Out of a 20-block range, or filtered out: none.
+    assert!(nearest_enemy(&players, at, Some((at, 20.0)), |_| true).is_none());
+    assert!(nearest_enemy(&players, at, None, |p| p.position.x < 10.0).is_none());
     // The nearest of several, measured from where it looks (the egg).
     let players = [
         player(FightWho::Host, 5.0, false, false),
         player(FightWho::Guest(8), -3.0, false, false),
     ];
-    let t = nearest_enemy(&players, false, at, None, |_| true);
+    let t = nearest_enemy(&players, at, None, |_| true);
     assert_eq!(t.map(|p| p.who), Some(FightWho::Guest(8)));
-    let t = nearest_enemy(&players, false, Vec3::new(9.0, 64.0, 0.0), None, |_| true);
+    let t = nearest_enemy(&players, Vec3::new(9.0, 64.0, 0.0), None, |_| true);
     assert_eq!(t.map(|p| p.who), Some(FightWho::Host));
+}
+
+/// `TargetingConditions.test` with the dragon as targeter scales a range by
+/// `getVisibilityPercent`, to no less than 2 blocks: a perched dragon's
+/// 20-block scan misses a player sneaking 18 blocks off (16 blocks) and an
+/// unarmoured invisible one 3 blocks off (0.07 × 20, floored at 2); a full
+/// suit keeps an invisible player seen out to 14 blocks.
+#[test]
+fn sneaking_and_invisibility_shorten_the_dragons_ranges() {
+    let at = Vec3::new(0.0, 64.0, 0.0);
+    let seen = |x: f64, sneaking, invisible, cover| {
+        let mut p = player(FightWho::Host, x, false, false);
+        p.visibility = visibility_percent(sneaking, invisible, cover);
+        nearest_enemy(&[p], at, Some((at, 20.0)), |_| true).is_some()
+    };
+    assert!(seen(18.0, false, false, 0.0));
+    assert!(!seen(18.0, true, false, 0.0));
+    assert!(seen(15.0, true, false, 0.0));
+    assert!(!seen(3.0, false, true, 0.0));
+    assert!(seen(2.0, false, true, 0.0));
+    assert!(seen(13.5, false, true, 1.0));
+    assert!(!seen(14.5, false, true, 1.0));
+}
+/// `DragonSittingScanningPhase.doServerTick` searches with the dragon as
+/// targeter, and `TargetingConditions.test` asks the difficulty only without
+/// one: on Peaceful a dragon that scanned 100 ticks with nobody in its
+/// 20-block range charges a survival player 30 blocks off, not taking off.
+#[test]
+#[ignore = "daily"]
+fn on_peaceful_a_perched_dragon_still_charges_a_player() {
+    use horizon_client::motion::PlayerMotion;
+    super::super::native_entity_refs::tests::with_game(|game| {
+        game.ui.difficulty = 0;
+        game.creative = false;
+        let at = Vec3::new(30.0, 70.0, 0.0);
+        game.player = Some(PlayerMotion::new(game.motion, at).unwrap());
+        game.dragon.replace(dragon(Phase::Scanning { time: 99 }));
+        game.tick_phase();
+        let phase = &game.dragon.as_ref().unwrap().phase;
+        assert!(
+            matches!(phase, Phase::Charging { target: Some(t), .. } if *t == at),
+            "{phase:?}"
+        );
+    });
 }
 #[test]
 fn a_landed_hurt_sets_the_dragon_hurt_flash_time() {
@@ -1408,6 +1459,7 @@ fn the_tracked_dragon_lists_its_data_defaults() {
         assert_eq!(
             state.defaults,
             vec![
+                (4, serializer::BOOLEAN, Value::Bool(false)),
                 (9, serializer::FLOAT, Value::Float(1.0)),
                 (15, serializer::BYTE, Value::Byte(0)),
                 (16, serializer::INT, Value::Int(10)),
@@ -1448,4 +1500,206 @@ fn respawn_crystals_load_and_save_as_vanilla_uuids() {
     assert_eq!(saved[0].1, Tag::IntArray(vec![3, 65, 0]));
     // No respawn: neither key, as vanilla leaves the empty list out.
     assert!(respawn_crystals_to_nbt(&[]).is_empty());
+}
+
+/// `DragonHoldingPatternPhase.findNewTarget` aims the fight's dragon at the
+/// outer ring whenever its fight is set (`aliveCrystals() >= 0`), while
+/// `DragonStrafePlayerPhase.findNewTarget` and any dragon that isn't the
+/// fight's keep to the middle ring once no crystal stands
+/// (`aliveCrystals() > 0`). `findPath` never enters the outer ring then, so
+/// an outer target the dragon's own node is nearest to gives no path.
+#[test]
+#[ignore = "daily"]
+fn the_holding_pattern_aims_at_the_outer_ring_with_no_crystal_left() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        game.dim = super::super::Dim::End;
+        game.reset_entity_residency();
+        let mut dragon = Dragon::new(Vec3::ZERO, 0.0, 0);
+        dragon.id = 15;
+        game.dragon.replace(dragon);
+        let fight_uuid = game.uuid_for(15);
+        // Node 14 is (0, 40) on the middle ring; one step clockwise is 15,
+        // or 3, the outer node at (0, 60), whose nearest middle node is 14.
+        let node = game.dragon_nodes()[14];
+        // A seed whose first `nextInt(8)` keeps the direction.
+        let seed = (0..)
+            .find(|&s| LegacyRandom::new(s).next_int_bound(8) != Ok(0))
+            .unwrap();
+        let step = |game: &mut Game<'_>, ours: bool, crystals: i32, holding: bool| {
+            game.fight.dragon_uuid = Some(if ours { fight_uuid } else { [1, 2, 3, 4] });
+            game.fight.alive_crystals = crystals;
+            let d = game.dragon.as_mut().unwrap();
+            d.position = Vec3::new(node[0].into(), node[1].into(), node[2].into());
+            d.random = LegacyRandom::new(seed);
+            let mut clockwise = true;
+            game.ring_path(&mut clockwise, holding)
+                .map(|p| p.nodes.last().copied().unwrap())
+        };
+        let nodes = game.dragon_nodes();
+        // Crystals standing: the fight's dragon goes to the outer node.
+        assert_eq!(step(game, true, 3, true), Some(nodes[3]));
+        assert_eq!(step(game, true, 3, false), Some(nodes[3]));
+        // None left: the holding pattern still aims there and finds no path;
+        // a strafe goes round the middle ring.
+        assert_eq!(step(game, true, 0, true), None);
+        assert_eq!(step(game, true, 0, false), Some(nodes[15]));
+        // Not the fight's dragon: the middle ring, whatever the count.
+        assert_eq!(step(game, false, 3, true), Some(nodes[15]));
+    });
+}
+
+/// `DragonChargePlayerPhase.doServerTick`: once counting, the counter steps
+/// twice a tick near the point and once away from it, and the charge ends on
+/// the tick its old value is 10 or more. Reaching the point (the first step)
+/// and staying within 10 blocks ends it 6 ticks later; leaving at once, 10.
+#[test]
+fn the_charge_ends_six_ticks_after_the_point_when_near_and_ten_when_away() {
+    let ticks_after_reaching = |near_after: bool| {
+        let mut since = 0;
+        assert!(!charge_tick(&mut since, 400.0, false));
+        assert_eq!(since, 0, "far from the point and inside 150 blocks");
+        assert!(!charge_tick(&mut since, 50.0, false));
+        assert_eq!(since, 1, "reaching the point starts the count");
+        let dist = if near_after { 50.0 } else { 400.0 };
+        (1..=20)
+            .find(|_| charge_tick(&mut since, dist, false))
+            .expect("the charge ends")
+    };
+    assert_eq!(ticks_after_reaching(true), 6);
+    assert_eq!(ticks_after_reaching(false), 10);
+}
+
+/// The dragon sounds a game played, by event name, from its captured sounds.
+fn dragon_sounds(game: &Game<'_>, event: &str) -> usize {
+    game.audio
+        .capture
+        .as_ref()
+        .unwrap()
+        .iter()
+        .filter(|s| s.event == event)
+        .count()
+}
+
+/// `EnderDragon.onFlap` and the client growl of `aiStep` check `isSilent`: a
+/// client's copy of a dragon the server marked silent (`DATA_SILENT`) makes
+/// neither sound, while the same copy without the mark, flying its holding
+/// pattern, beats its wings and growls within 400 ticks (`growlTime` is at
+/// most 399).
+#[test]
+#[ignore = "daily"]
+fn a_silent_dragons_client_copy_neither_flaps_nor_growls() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        for silent in [false, true] {
+            let mut dragon = Dragon::new(Vec3::new(0.5, 100.0, 0.5), 0.0, 0);
+            dragon.id = 15;
+            game.dragon.replace(dragon);
+            // In the holding pattern (phase 0): a hovering dragon sits, and never growls.
+            game.remote_dragon_data(15, &[(4, 0, Value::Bool(silent)), (16, 0, Value::Int(0))]);
+            game.audio.capture = Some(Vec::new());
+            for _ in 0..400 {
+                game.tick_remote_dragon(None);
+            }
+            let flaps = dragon_sounds(game, "minecraft:entity.ender_dragon.flap");
+            let growls = dragon_sounds(game, "minecraft:entity.ender_dragon.growl");
+            if silent {
+                assert_eq!((flaps, growls), (0, 0), "a silent dragon is heard");
+                // `--growlTime` is skipped too: the countdown keeps its start.
+                assert_eq!(game.dragon.as_ref().unwrap().growl, 100);
+            } else {
+                assert!(flaps > 0 && growls > 0, "flaps {flaps}, growls {growls}");
+            }
+            // A dead copy whose countdown has run out growls on its next tick
+            // and restarts the countdown at 200..400, unless it is silent.
+            let mut dragon = Dragon::new(Vec3::new(0.5, 100.0, 0.5), 0.0, 0);
+            dragon.id = 15;
+            dragon.growl = 0;
+            game.dragon.replace(dragon);
+            game.remote_dragon_data(
+                15,
+                &[
+                    (4, 0, Value::Bool(silent)),
+                    (9, 0, Value::Float(0.0)),
+                    (16, 0, Value::Int(0)),
+                ],
+            );
+            game.audio.capture = Some(Vec::new());
+            game.tick_remote_dragon(None);
+            let growls = dragon_sounds(game, "minecraft:entity.ender_dragon.growl");
+            let growl = game.dragon.as_ref().unwrap().growl;
+            if silent {
+                assert_eq!((growls, growl), (0, 0), "a dead silent dragon growls");
+            } else {
+                assert_eq!(growls, 1, "a dead dragon's growl");
+                assert!((200..400).contains(&growl), "growl time {growl}");
+            }
+        }
+    });
+}
+
+/// The server leaves the flaps and growls to the clients (`onFlap` and the
+/// growl run only where `level().isClientSide()`), and tells them a dragon
+/// is silent through `DATA_SILENT`, whose ambient sound it then keeps quiet
+/// (`Entity.playSound` checks `isSilent`).
+#[test]
+#[ignore = "daily"]
+fn the_server_sends_a_dragons_silence_and_never_its_flaps_or_growls() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        game.set_allow_commands(true);
+        for silent in [false, true] {
+            let _ = game.dragon.extract();
+            let nbt = if silent { "{Silent:1b}" } else { "{}" };
+            game.summon_with_nbt("minecraft:ender_dragon", [0.5, 100.0, 0.5], nbt)
+                .unwrap();
+            game.assign_dragon_and_crystal_ids();
+            let state = game.lan_dragon_state().unwrap();
+            assert_eq!(
+                state
+                    .meta
+                    .iter()
+                    .any(|e| e.0 == 4 && e.2 == Value::Bool(true)),
+                silent,
+                "DATA_SILENT in {:?}",
+                state.meta
+            );
+            game.audio.capture = Some(Vec::new());
+            for _ in 0..400 {
+                game.tick_dragon();
+            }
+            assert_eq!(dragon_sounds(game, "minecraft:entity.ender_dragon.flap"), 0);
+            assert_eq!(
+                dragon_sounds(game, "minecraft:entity.ender_dragon.growl"),
+                0
+            );
+            let ambient = dragon_sounds(game, "minecraft:entity.ender_dragon.ambient");
+            assert_eq!(ambient == 0, silent, "{ambient} ambient sounds");
+        }
+    });
+}
+
+/// `EnderDragonFight.abortRespawnSequence` resets only the spike crystals: a
+/// portal crystal still alive keeps the beam the respawn gave it (#20783).
+#[test]
+#[ignore = "daily"]
+fn an_aborted_respawn_leaves_the_surviving_portal_crystals_beams_on() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        game.crystals.clear();
+        let portal = [
+            Vec3::new(3.5, 65.0, 0.5),
+            Vec3::new(-2.5, 65.0, 0.5),
+            Vec3::new(0.5, 65.0, 3.5),
+            Vec3::new(0.5, 65.0, -2.5),
+        ];
+        let beam = Some([42, 77, 0]);
+        for (i, p) in portal.into_iter().enumerate() {
+            let mut c = Crystal::new(9000 + i as u32, p, false, 0);
+            c.beam = beam;
+            game.crystals.push(c);
+        }
+        game.fight.respawn_crystals = portal.map(RespawnCrystal::At).to_vec();
+        game.fight.respawn = Some((Respawn::Pillars, 40));
+        game.kill_crystal(9000);
+        assert!(game.fight.respawn.is_none(), "the respawn is aborted");
+        let left: Vec<_> = game.crystals.iter().map(|c| (c.id, c.beam)).collect();
+        assert_eq!(left, vec![(9001, beam), (9002, beam), (9003, beam)]);
+    });
 }

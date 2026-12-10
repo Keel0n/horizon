@@ -169,7 +169,7 @@ impl Game<'_> {
     /// A non-mob kind's saved invulnerability (arismoko/horizon#916), the one parse of its
     /// entity data: the `Invulnerable` flag and the `invulnerable_time`
     /// window. `(false, 0)` where its data has neither.
-    fn saved_invulnerability(&self, id: u32) -> (bool, i32) {
+    pub(in crate::game) fn saved_invulnerability(&self, id: u32) -> (bool, i32) {
         use horizon_core::nbt::{JavaString, Tag};
         use std::sync::LazyLock;
         // The two keys, built once: a `JavaString` is UTF-16 in a `Vec`, and building one per
@@ -964,9 +964,23 @@ mod tests {
         use horizon_core::nbt::Tag;
         super::super::native_entity_refs::tests::with_game(|game| {
             let shapes: Vec<Option<Tag>> = {
-                let mut v = vec![None, Some(Tag::Int(3)), Some(Tag::Compound(Default::default()))];
-                for flag in [None, Some(Tag::Byte(1)), Some(Tag::Byte(0)), Some(Tag::Int(1))] {
-                    for window in [None, Some(Tag::Int(7)), Some(Tag::Int(-2)), Some(Tag::Byte(5))] {
+                let mut v = vec![
+                    None,
+                    Some(Tag::Int(3)),
+                    Some(Tag::Compound(Default::default())),
+                ];
+                for flag in [
+                    None,
+                    Some(Tag::Byte(1)),
+                    Some(Tag::Byte(0)),
+                    Some(Tag::Int(1)),
+                ] {
+                    for window in [
+                        None,
+                        Some(Tag::Int(7)),
+                        Some(Tag::Int(-2)),
+                        Some(Tag::Byte(5)),
+                    ] {
                         let mut map = std::collections::BTreeMap::new();
                         if let Some(f) = &flag {
                             map.insert("Invulnerable".into(), f.clone());

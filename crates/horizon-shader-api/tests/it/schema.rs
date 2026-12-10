@@ -358,8 +358,8 @@ fn refuses_what_this_build_does_not_read() {
     assert!(refused(no_stage).contains("no stage"));
     let mirror = format!("{no_stage}[sky]\nfile = \"sky.wgsl\"\n[reflection]\n");
     assert!(refused(&mirror).contains("[reflection] needs [material]"));
-    let many = (0..13).map(|i| format!("[[post]]\nfile = \"p{i}.wgsl\"\n"));
-    assert!(refused(&format!("{no_stage}{}", many.collect::<String>())).contains("13 post passes"));
+    let many = (0..41).map(|i| format!("[[post]]\nfile = \"p{i}.wgsl\"\n"));
+    assert!(refused(&format!("{no_stage}{}", many.collect::<String>())).contains("41 post passes"));
 }
 
 #[test]
@@ -761,6 +761,48 @@ fn reads_particle_lights_and_refuses_bad_ones() {
 }
 
 #[test]
+fn reads_entity_materials_and_refuses_bad_ones() {
+    use horizon_shader_api::manifest::entity_material;
+    let with = |entries: &str| {
+        format!(
+            "schema = 1\nid = \"t\"\nname = \"t\"\nversion = \"1\"\napi = \"0.2\"\n\
+             [entity]\nfile = \"e.wgsl\"\n{entries}"
+        )
+    };
+    let m = Manifest::parse(&with(
+        "[[entity_materials]]\nid = 2\nentities = [\"spider\", \"cave_spider\"]\n\
+         block_entities = [\"*_sign\"]\n\
+         [[entity_materials]]\nid = 7\nentities = [\"*\"]\n\
+         [[entity_materials]]\nid = 300\nitems = [\"*_ingot\"]\n",
+    ))
+    .unwrap();
+    let e = &m.entity_materials;
+    assert_eq!(entity_material(e, "minecraft:spider", 0), 2);
+    assert_eq!(entity_material(e, "minecraft:oak_sign", 1), 2);
+    // Entities, block entities and items are named apart; the first entry naming one wins.
+    assert_eq!(entity_material(e, "minecraft:chest", 1), 0);
+    assert_eq!(entity_material(e, "minecraft:zombie", 0), 7);
+    assert_eq!(entity_material(e, "minecraft:iron_ingot", 2), 300);
+    assert_eq!(entity_material(e, "minecraft:iron_ingot", 0), 7);
+    // The hand and particles have none.
+    assert_eq!(entity_material(e, "minecraft:iron_ingot", 4), 0);
+    let bad = [
+        ("id = 65536\nentities = [\"pig\"]", "not in 1..=65535"),
+        ("id = 0\nentities = [\"pig\"]", "not in 1..=65535"),
+        ("id = 1", "needs entities, block_entities or items"),
+    ];
+    for (entry, why) in bad {
+        let r = refused(&with(&format!("[[entity_materials]]\n{entry}\n")));
+        assert!(r.contains(why), "{r}");
+    }
+    let sky = format!(
+        "{}[[entity_materials]]\nid = 1\nentities = [\"pig\"]\n",
+        sample_text()
+    );
+    assert!(refused(&sky).contains("give it an [entity]"));
+}
+
+#[test]
 fn displacement_needs_the_material_stage_and_stays_in_range() {
     let with = |section: &str| format!("{}\n[displacement]\n{section}", sample_text());
     let d = Manifest::parse(&with(
@@ -1152,4 +1194,19 @@ file = \"s.wgsl\"
     );
     let why = Manifest::parse(&sky).unwrap_err().to_string();
     assert!(why.contains("a [material] or an [entity]"), "{why}");
+}
+
+/// A pack may declare 128 options: a ray-traced pack with pages for its water, clouds, sky,
+/// lights and materials declares about 80. The sample declares 5.
+#[test]
+fn a_pack_declares_up_to_128_options() {
+    let with = |extra: usize| {
+        let options: String = (0..extra)
+            .map(|i| format!("[[options]]\nid = \"o{i}\"\nname = \"O{i}\"\ntype = \"bool\"\ndefault = false\n"))
+            .collect();
+        format!("{}{options}", sample_text())
+    };
+    let m = Manifest::parse(&with(123)).unwrap();
+    assert_eq!(m.options.len(), 128);
+    assert!(refused(&with(124)).contains("129 options; a pack may declare 128"));
 }

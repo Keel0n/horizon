@@ -120,6 +120,51 @@ fn piglin_admire_hit_keeps_baby_gold_and_cancels_adult_barter() {
     });
 }
 
+#[test]
+#[ignore = "daily"]
+fn piglin_inside_scaffolding_sees_gold_outside_reach() {
+    mod_platform::testing::with_mods(Vec::new().into(), || {
+        with_game(|g| {
+            g.build_registries();
+            let loot = horizon_world::loot::LootData::load(
+                &g.options.resources,
+                &Default::default(),
+                g.res.item_defaults(),
+            )
+            .unwrap();
+            g.server_loot.set(Some(std::sync::Arc::new(loot)));
+            g.set_allow_commands(true);
+            g.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            assert!(g.run_command("setblock 0 99 0 minecraft:stone"));
+            assert!(g.run_command("setblock 0 100 0 minecraft:scaffolding"));
+            assert!(g.run_command("setblock 1 98 0 minecraft:stone"));
+
+            assert!(
+                g.run_command("summon minecraft:piglin 0.5 100 0.5 {IsImmuneToZombification:1b}")
+            );
+            g.mobs[0].extra.set_main_hand(None);
+            g.mobs[0].extra.age = 0;
+            let id = g.mobs[0].id;
+            g.creatures.ticked.insert(id);
+            g.spawn_item(
+                ItemStack::new("minecraft:gold_ingot", 1),
+                [1.95, 99.0, 0.5],
+                [0.0; 3],
+                0,
+            );
+            g.piglin_pickups();
+            assert_eq!(
+                g.mobs[0].extra.point,
+                Some([1.95, 99.0, 0.5]),
+                "piglin standing inside scaffolding should see gold outside immediate reach"
+            );
+        })
+    });
+}
+
 /// `Piglin.wantsToPickUp`: a piglin saved with `CanPickUpLoot:0b` leaves gold on the ground.
 #[test]
 #[ignore = "daily"]
@@ -173,7 +218,12 @@ fn piglin_picks_up_wanted_item_in_reach_without_line_of_sight() {
             g.creatures.ticked.insert(id);
 
             // Block line of sight with a stone pillar between the piglin and the item.
-            let stone = g.pack.assets.registry.default_state("minecraft:stone").unwrap();
+            let stone = g
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
             g.world.set(1, 64, 1, stone).unwrap();
             g.world.set(1, 65, 1, stone).unwrap();
 
@@ -189,7 +239,10 @@ fn piglin_picks_up_wanted_item_in_reach_without_line_of_sight() {
             let w = g.mob_world();
             let eye = horizon_core::geometry::Vec3::new(1.5, g.mobs[0].eye_y(), 1.5);
             let at = horizon_core::geometry::Vec3::new(0.875, 65.0 + 0.2125, 0.875);
-            assert!(!w.line_of_sight(eye, at), "line of sight should be obstructed");
+            assert!(
+                !w.line_of_sight(eye, at),
+                "line of sight should be obstructed"
+            );
 
             // Piglin should still pick up the item because it is in reach (#20557).
             g.piglin_pickups();
@@ -198,4 +251,3 @@ fn piglin_picks_up_wanted_item_in_reach_without_line_of_sight() {
         })
     });
 }
-

@@ -616,6 +616,17 @@ fn the_entity_stage_is_checked_like_the_material_s() {
     );
 }
 
+/// `EntityInput.entity_material` is there for a pack whose files name it, and only then.
+#[test]
+fn an_entity_stage_has_its_material_id_where_it_names_it() {
+    let reads = "fn entity(input: EntityInput) -> Surface {\n    \
+                 return Surface(input.albedo * f32(input.entity_material));\n}\n";
+    let report = entity_pack(reads).unwrap();
+    assert!(report.stages[0].entity_material());
+    let plain = "fn entity(input: EntityInput) -> Surface { return Surface(input.albedo); }\n";
+    assert!(!entity_pack(plain).unwrap().stages[0].entity_material());
+}
+
 /// A pack with `[ray_tracing]` whose post pass is `post`.
 fn traced(post: &str) -> Result<horizon_shader_api::Report, Vec<Problem>> {
     post_pack(post, TONEMAP, "[ray_tracing]\n")
@@ -1374,7 +1385,7 @@ fn a_traced_pack_that_doesn_t_name_ray_entity_composes_as_before() {
         hashes,
         [
             "799b33836c979da0988245348c9d7ed9bb42b16f499794e7dcfc711b9fadc7cd",
-            "dccdd1f28f0ea7624e8a4c006f80196bf2311c61dc116e29ae33878c97ac0a06",
+            "6f2972cbf3fe4e356bfa0b2cb640b00c4ff4ecda46df564c525110b0f9e3e07b",
             "e646501b8bcd9097579a8bcb14e11710439d85617dfc61b044bde4e0490c8681",
             "6c25d87e7bd62b1d8ba9fccc35d6ef6426a845e344e3bf45c197afdf1bdb7db2",
         ]
@@ -1418,7 +1429,7 @@ fn a_traced_pack_that_reads_no_hit_look_composes_as_before() {
         hashes,
         [
             "4f8521322a8e7da2f5eef9345eafa5e0a03329d460e7ccfdb5dc7c30de5e0342",
-            "cf83d4f5161d6cff5cce8e868f0e683533f088620d14a442b154b098c7f77682",
+            "7c79426cd25ad64e51b9a396d928326fecf08fe5596da36e95fc49a338887a6a",
             "dd8aade96c75cdd11a2866b8ab9164c7a7d36355d317dc527de0b1eba4f4880c",
             "1e944762ceee869009feb9a014806d08aa635aa706fb2683cdf1b28e4b325880",
         ]
@@ -1782,6 +1793,96 @@ fn a_hit_s_look_fields_bring_the_scene_s_looks() {
         assert!(!ray_looks(text, plain), "{text}");
     }
     assert!(!ray_looks(&none[0], looked), "uncalled look helper");
+}
+
+/// A stage may hold 24 000 naga expressions: a traced material stage with the `[ray_tracing]`
+/// prelude holds about 21 000, past the 20 000 there were. Exactly 24 000 passes, 24 001 is
+/// refused. (Daily: naga unoptimized takes half a minute over stages this size.)
+#[test]
+#[ignore = "daily"]
+fn a_stage_holds_twenty_four_thousand_expressions() {
+    // `post/grade.wgsl` with `steps` dependent steps, each adding the same few expressions, and
+    // `fill` lines `c = c;` of one expression each (a load), to land on a count exactly.
+    let grade = |steps: usize, fill: usize| {
+        let body: String = (0..steps)
+            .map(|i| {
+                format!(
+                    "    c = c * 0.999 + vec3<f32>(f32({i}u) * 1e-6) - c * c * 0.001 + c.zxy * 0.002 \
+                     - c.yzx * 0.003 + abs(c) * 0.004;\n"
+                )
+            })
+            .collect();
+        let fill = "    c = c;\n".repeat(fill);
+        format!(
+            "override saturation: f32 = 1.1;\noverride tonemap: u32 = 1u;\n\
+             fn post(input: PostInput) -> vec4<f32> {{\n    var c = input.color.rgb * saturation;\n\
+             {body}{fill}    return vec4<f32>(c * f32(tonemap), input.color.a);\n}}\n"
+        )
+    };
+    let expressions = |steps: usize, fill: usize| {
+        let mut files = sample().files;
+        files.insert(GRADE.into(), grade(steps, fill).into_bytes());
+        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+        (report.stages.iter())
+            .find(|s| s.label == "Colour grade")
+            .unwrap()
+            .expressions
+    };
+    let base = expressions(0, 0);
+    assert_eq!(expressions(0, 3), base + 3, "a fill line is one expression");
+    let step = (expressions(100, 0) - base) / 100;
+    assert!(step >= 1);
+    let steps = (24_000 - base) / step - 1;
+    let under = expressions(steps, 0);
+    assert!(under <= 24_000);
+    let fill = 24_000 - under;
+    assert_eq!(expressions(steps, fill), 24_000);
+    one(
+        GRADE,
+        &grade(steps, fill + 1),
+        "24001 expressions; a stage may hold 24000",
+    );
+}
+
+/// The limits through the whole check, not the manifest alone: 40 post passes and 128 options,
+/// each option an `override` one pass reads, translate for every backend; one more pass or one
+/// more option and the pack is refused.
+#[test]
+fn a_pack_at_the_post_and_option_limits_passes_the_check() {
+    let pack = |passes: usize, options: usize| {
+        let mut manifest =
+            String::from("schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n");
+        let mut files = std::collections::BTreeMap::new();
+        for i in 0..passes {
+            manifest += &format!("[[post]]\nfile = \"p{i}.wgsl\"\n");
+            // Pass `i` reads options i, i + passes, ...: each option is read once.
+            let mine: Vec<usize> = (i..options).step_by(passes).collect();
+            let overrides: String = (mine.iter())
+                .map(|o| format!("override o{o}: bool = false;\n"))
+                .collect();
+            let dim =
+                (mine.iter()).fold("1.0".to_owned(), |f, o| format!("select({f}, 0.5, o{o})"));
+            let text = format!(
+                "{overrides}fn post(input: PostInput) -> vec4<f32> {{\n    \
+                 return input.color * {dim};\n}}\n"
+            );
+            files.insert(format!("p{i}.wgsl"), text.into_bytes());
+        }
+        for o in 0..options {
+            manifest += &format!(
+                "[[options]]\nid = \"o{o}\"\nname = \"O{o}\"\ntype = \"bool\"\ndefault = false\n"
+            );
+        }
+        files.insert(MANIFEST.into(), manifest.into_bytes());
+        Pack::from_files(files)
+    };
+    let report = check(&pack(40, 128).unwrap()).unwrap();
+    let post = (report.stages.iter()).filter(|s| s.kind == StageKind::Post);
+    assert_eq!(post.count(), 40);
+    let e = pack(41, 128).unwrap_err();
+    assert!(e.contains("41 post passes; a pack may chain 40"), "{e}");
+    let e = pack(40, 129).unwrap_err();
+    assert!(e.contains("129 options; a pack may declare 128"), "{e}");
 }
 
 /// A 0.2 pack with `[ray_tracing]` and the entity stage `entity` (no post pass, no material),

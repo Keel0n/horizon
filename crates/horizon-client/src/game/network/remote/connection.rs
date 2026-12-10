@@ -205,6 +205,7 @@ impl Game<'_> {
         let transferred = local.is_none() && cookies.is_some();
         self.server_packs_connect_for(local.is_none().then_some(address), user, cookies.is_some());
         let external_server = local.is_none();
+        self.insecure_chat.connect(cookies.is_some());
         let session = match local {
             Some(pipe) => Session::connect_local(
                 pipe,
@@ -420,6 +421,7 @@ impl Game<'_> {
             first_passenger: false,
             passenger_index: 0,
             pending_items: HashMap::new(),
+            entity_mirror: Default::default(),
             health: (20.0, 20, 5.0),
             flash_on_set_health: false,
             game_mode: 0,
@@ -470,6 +472,7 @@ impl Game<'_> {
             input: Default::default(),
             pending_keys: InputQueue::new(queued_keys::PENDING_KEYS),
             swap_answer: [false; 2],
+            unpredicted_use: [false; 2],
             stop_mining: false,
             placing: None,
             flat: false,
@@ -675,6 +678,7 @@ impl Game<'_> {
             first_passenger: false,
             passenger_index: 0,
             pending_items: HashMap::new(),
+            entity_mirror: Default::default(),
             health: (20.0, 20, 5.0),
             flash_on_set_health: false,
             game_mode: 0,
@@ -725,6 +729,7 @@ impl Game<'_> {
             input: Default::default(),
             pending_keys: InputQueue::new(queued_keys::PENDING_KEYS),
             swap_answer: [false; 2],
+            unpredicted_use: [false; 2],
             stop_mining: false,
             placing: None,
             flat: false,
@@ -752,8 +757,18 @@ impl Game<'_> {
         Ok(())
     }
 
-    /// Disconnect and return to the multiplayer screen (DisconnectedScreen), whose Back
-    /// leads to the title after a single player world.
+    /// The window's streaming keeps the world's generator alive (and through
+    /// it the shared worldgen bundle) after a close. Replace it with the empty
+    /// generator a disconnected client keeps, so the bundle's last reference
+    /// goes and the streaming source leaves the worker pool (#19332).
+    pub(in crate::game) fn forget_streaming_terrain(&mut self) {
+        self.streaming = Streaming::new(Arc::new(NoTerrain), self.worker_context(), 1);
+        self.streaming.paused = true;
+    }
+
+    /// Disconnect: with a reason to DisconnectedScreen, whose Back leads to the server list,
+    /// the Realms screen or the title; without one to the server list, or Realms after a Realm
+    /// (`Minecraft.disconnectFromWorld`).
     pub(super) fn leave_server_body(&mut self, reason: Option<Text>) -> Result<()> {
         self.leave_server_with(reason, false)
     }
@@ -842,6 +857,7 @@ impl Game<'_> {
         if let Some(mut r) = self.remote.take() {
             r.session.disconnect();
         }
+        self.set_server_items(None);
         super::super::lan::sync::forget_sync_data();
         self.gui.atlas.clear_object_skins();
         if transferring {
@@ -898,9 +914,15 @@ impl Game<'_> {
         if let Some(r) = self.renderer.as_mut() {
             r.clear_sections(self.world.layout());
         }
+        // DisconnectionDetails: what an exception left goes to this screen, or with the world.
+        let details = self.disconnect_details.take().unwrap_or_default();
         if transferring {
             return Ok(());
         }
+        // The world is gone; a screen is next, not another world. (A transfer keeps its pages:
+        // the next connection follows at once and would only commit them again.)
+        // The peak's pages, the worldgen bundle and the loot tables go here (#19332).
+        self.give_back_memory_after_world_close();
         let saves = std::env::current_dir()?.join("saves");
         let mut title = self
             .new_title(saves.clone())
@@ -912,16 +934,31 @@ impl Game<'_> {
             self.capture(false);
             return Ok(());
         }
-        title.mode = horizon_client::title::Mode::Multiplayer(match reason {
-            Some(reason) => horizon_client::multiplayer::Screen::Disconnected {
-                title: ended,
-                reason,
-                retry: None,
-                lines: std::cell::Cell::new(1),
-                to_title: single_player,
-            },
-            None => horizon_client::multiplayer::Screen::list(&saves),
-        });
+        // `getCurrentServer().isRealm()`: the connection came from Realms.
+        let realm = !single_player && self.realm_session;
+        title.mode = match reason {
+            // `ClientCommonPacketListenerImpl.createDisconnectScreen`.
+            Some(reason) => horizon_client::title::Mode::Multiplayer(
+                horizon_client::multiplayer::Screen::Disconnected {
+                    title: ended,
+                    reason,
+                    retry: None,
+                    lines: std::cell::Cell::new(1),
+                    back: horizon_client::multiplayer::DisconnectBack::after(single_player, realm),
+                    report: details.report,
+                    bug_report: details.bug_report,
+                },
+            ),
+            // `Minecraft.disconnectFromWorld`: a Realm's player goes back to
+            // `new RealmsMainScreen(new TitleScreen())`, a server's to its list.
+            None if realm => horizon_client::title::Mode::Realms(
+                horizon_client::realms::Screen::with_saves(Some(saves.clone())),
+            ),
+            None => horizon_client::title::Mode::Multiplayer(
+                horizon_client::multiplayer::Screen::list(&saves),
+            ),
+        };
+        title.disconnected_without_multiplayer();
         self.show_title(title);
         self.capture(false);
         Ok(())

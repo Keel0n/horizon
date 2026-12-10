@@ -13,6 +13,7 @@ use horizon_client::{
     lan::guest::Guest,
     mesher::Vertex,
     mobs::{Damage, DamageKind, Species, Who, anim::Poses},
+    projectiles::border_stop,
 };
 use horizon_core::{
     geometry::{Aabb, Vec3, traverse_blocks},
@@ -22,7 +23,9 @@ use horizon_core::{
 use mod_api::SoundSource;
 
 pub(super) use horizon_gameplay::trident::ThrownTrident;
-use horizon_gameplay::trident::{HALF, breeze_deflect, loyalty_from_item, segment_box};
+use horizon_gameplay::trident::{
+    HALF, border_bounce, breeze_deflect, loyalty_from_item, segment_box,
+};
 
 /// A player a trident can return to (its owner) or that can pick it up: this
 /// game's own, or a server's guest in this level, which is all a server has.
@@ -274,7 +277,8 @@ impl Game<'_> {
         if !self.creative {
             *self.held_mut() = None;
         }
-        let start = Vec3::new(eye[0], eye[1] - 0.1, eye[2]);
+        // ThrownTrident's AbstractArrow(type, owner, level, ...): getEyeY() - 0.1F.
+        let start = Vec3::new(eye[0], eye[1] - f64::from(0.1_f32), eye[2]);
         let mut projectile = horizon_client::projectiles::Projectile::new(
             horizon_client::projectiles::ProjectileKind::Snowball,
             start,
@@ -347,17 +351,48 @@ impl Game<'_> {
         .in_source(SoundSource::Players);
         self.play_bound_sound(throw, id, None);
     }
-    /// `settle_dealt_absorbed` for the player who threw a trident: a LAN guest's own
-    /// statistics are only reachable inside `as_guest`, so the host is not credited.
-    fn thrower_dealt_absorbed(&mut self, guest: Option<u32>) {
-        let Some(conn) = guest.filter(|c| self.lan_acting != Some(*c)) else {
-            self.settle_dealt_absorbed(true);
-            return;
+    /// `TridentItem.asProjectile` and `Projectile.spawnProjectileUsingShoot`:
+    /// a `ThrownTrident` of one of `stack` at `at` (its loyalty read from the
+    /// item, `Pickup.ALLOWED`), shot along `dir` with its own random, then
+    /// `setOwner` (`owner`'s UUID; an ominous item spawner's is gone by the
+    /// trident's first tick, so nobody owns it then). No throw sound.
+    pub(in crate::game) fn shoot_trident_item(
+        &mut self,
+        at: Vec3,
+        dir: [f64; 3],
+        stack: &ItemStack,
+        power: f32,
+        uncertainty: f32,
+        owner: Option<[i32; 4]>,
+    ) {
+        let one = ItemStack {
+            count: 1,
+            ..stack.clone()
         };
-        let entered = self.as_guest(conn, |g| g.settle_dealt_absorbed(true));
-        if entered.is_none() {
-            self.settle_dealt_absorbed(false);
+        let mut t = ThrownTrident::remote(self.take_entity_id(), at, 0.0, 0.0);
+        // The constructor's `getLoyaltyFromItem` draws from the level's random.
+        t.loyalty = loyalty_from_item(
+            &world_stations!(self).enchantments,
+            &one,
+            &mut self.world.random,
+        );
+        t.stack = one;
+        t.pickup = Pickup::Allowed;
+        let mut shot = horizon_client::projectiles::Projectile::new(
+            horizon_client::projectiles::ProjectileKind::Trident,
+            at,
+            None,
+        );
+        shot.shoot_own(dir, power, uncertainty);
+        t.velocity = shot.velocity;
+        t.yaw = shot.yaw;
+        t.pitch = shot.pitch;
+        t.random = shot.random.0;
+        if let Some(uuid) = shot.uuid {
+            self.persist.uuids.insert(t.id, uuid);
         }
+        t.owner_uuid = owner;
+        self.tridents.push(t);
     }
     /// The thrower's `PLAYER_HURT_ENTITY` for a trident hit: run as the
     /// guest that threw it, and not at all once they have left.
@@ -382,8 +417,7 @@ impl Game<'_> {
             .as_ref()?
             .hub
             .guests
-            .iter()
-            .find(|g| g.entity_id as u32 == id)
+            .find_entity(id as i32, |_| true)
             .map(|g| g.conn)
     }
     /// `ThrownTrident.onHitEntity` on the guest `conn`: the hurt runs as them and
@@ -412,7 +446,7 @@ impl Game<'_> {
             g.with_attack(attack, |g| {
                 g.combat.refuse_player_hit = refused;
                 g.combat.projectile_attacker = shooter;
-                g.mob_hits_player(damage, from, "minecraft:trident");
+                g.attack_hits_player(damage, from, "minecraft:trident");
                 g.combat.refuse_player_hit = false;
                 g.combat.projectile_attacker = None;
             })
@@ -574,7 +608,10 @@ impl Game<'_> {
                 let to = t.position;
                 self.entity_section_step(t.id, [from.x, from.y, from.z], [to.x, to.y, to.z]);
                 if t.returning == 0 {
-                    self.audio.play(
+                    // `ThrownTrident.tick`: `playSound(TRIDENT_RETURN, 10, 1)`, the
+                    // trident's own `getSoundSource()`: NEUTRAL, not PLAYERS.
+                    self.audio.play_on(
+                        SoundSource::Neutral.index(),
                         "minecraft:item.trident.return",
                         Some([t.position.x, t.position.y, t.position.z]),
                         10.0,
@@ -810,7 +847,7 @@ impl Game<'_> {
                                 hurt_at = Some([m.position.x, m.position.y, m.position.z]);
                             }
                         }
-                        self.thrower_dealt_absorbed(t.guest);
+                        self.settle_dealt_stats_of(t.guest);
                         // ThrownTrident.onHitEntity on a boat or minecart:
                         // VehicleEntity.hurtServer takes the damage; an item
                         // frame's ItemFrame.hurtServer.
@@ -896,7 +933,10 @@ impl Game<'_> {
                             Some(Who::Player),
                             [t.position.x, t.position.y, t.position.z],
                         );
-                        self.audio.play(
+                        // `ThrownTrident.onHitEntity`: `playSound(TRIDENT_HIT, 1, 1)`
+                        // on the trident's NEUTRAL source.
+                        self.audio.play_on(
+                            SoundSource::Neutral.index(),
                             "minecraft:item.trident.hit",
                             Some([t.position.x, t.position.y, t.position.z]),
                             1.0,
@@ -918,9 +958,22 @@ impl Game<'_> {
                     let flight = t.velocity;
                     let clip =
                         clip_block_hit(&self.world, self.res.facts(), self.collision, from, flight);
+                    // `clipIncludingBorder`: a ray that would leave the world
+                    // border stops on it instead.
+                    let end = clip.map_or(from.add_vector(flight), |(at, _, _)| at);
+                    let border = border_stop(from, end, self.border.bounds());
                     // Block effects reach the clip location before onHitBlock backs off.
-                    let fire_to = clip.map_or(from.add_vector(flight), |(at, _, _)| at);
+                    let fire_to = border.map_or(end, |b| b.at);
                     self.trident_block_effects(&mut t, from, fire_to);
+                    // `hitTargetOrDeflectSelf` on the border: REVERSE at 0.2,
+                    // no `onHit`, so no impact hook, sound or sticking.
+                    let clip = if let Some(stop) = border {
+                        t.position = stop.at;
+                        border_bounce(&mut t);
+                        None
+                    } else {
+                        clip
+                    };
                     // ProjectileImpactEvent for the block hit: a canceled one
                     // doesn't stick the trident, which stays where it would
                     // have hit, still flying.
@@ -963,7 +1016,7 @@ impl Game<'_> {
                         let sound = t.hit_ground_sound();
                         self.audio
                             .play(&sound, Some([stop.x, stop.y, stop.z]), 1.0, 1.0);
-                    } else {
+                    } else if border.is_none() {
                         // A MISS moves the whole segment.
                         t.position =
                             Vec3::new(from.x + flight.x, from.y + flight.y, from.z + flight.z);
@@ -1147,6 +1200,8 @@ impl Game<'_> {
             let packed = (u32::from(l >> 4) * 16) | ((u32::from(l & 15) * 16) << 8);
             let poses = Poses::new(model);
             let start = out.len();
+            // Each trident is a run of its own, past its flames: the group's mark reaches none.
+            self.mark_entity_material(start, "minecraft:trident", false);
             horizon_client::mobs::render::draw(
                 model,
                 base,
@@ -1182,6 +1237,35 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// `AbstractArrow.tick`'s `clipIncludingBorder`, then the border branch of
+    /// `hitTargetOrDeflectSelf`: a trident thrown at the world border stops on
+    /// it and comes back at a tenth of its speed (`REVERSE` at 0.2), without
+    /// `onHit`: no impact, no sticking.
+    #[test]
+    #[ignore = "daily"]
+    fn a_trident_bounces_back_off_the_world_border() {
+        use crate::game::native_projectiles::impact_probe::{Action, with_probe};
+        use horizon_core::geometry::Vec3;
+        with_probe(Action::Allow, true, |game, observed| {
+            // The border's east edge at x = 3, short of the throw's 4.5.
+            game.border.set_size(6.0);
+            let mut t = super::ThrownTrident::remote(0, Vec3::new(0.5, 64.5, 0.5), 0.0, 0.0);
+            t.velocity = Vec3::new(4.0, 0.0, 0.0);
+            game.tridents.push(t);
+            // The forced chunk ticks entities once its ticket is applied.
+            game.tickets.update(None);
+            game.tick_tridents();
+            assert!(observed.hits.lock().unwrap().is_empty());
+            let t = &game.tridents[0];
+            assert!(!t.in_ground);
+            assert!(t.needs_sync);
+            assert_eq!(t.position.x, 3.0 - f64::from(1.0e-5_f32));
+            assert_eq!(t.position.y, 64.5);
+            // (4, 0, 0) * -0.1, then the air drag.
+            assert_eq!(t.velocity.x, -0.4 * f64::from(0.99_f32));
+        });
+    }
+
     /// A guest's trident hits with that guest's abilities, whatever the
     /// server's own state (`local`) holds: a creative guest's trident discards
     /// the boat it breaks and knocks a framed item loose without a drop.
@@ -1343,10 +1427,7 @@ mod tests {
             })
             .unwrap();
             let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
-            assert_eq!(
-                guest.position,
-                [3.0, 64.0 + f64::from(1.1999999_f32), 5.0]
-            );
+            assert_eq!(guest.position, [3.0, 64.0 + f64::from(1.1999999_f32), 5.0]);
             let teleports = packets(&rx)
                 .into_iter()
                 .filter(|p| matches!(p, C::PlayerPosition(_)))

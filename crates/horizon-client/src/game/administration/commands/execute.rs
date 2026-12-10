@@ -5,6 +5,7 @@ use super::{Arg, Context, Dim, Game, R, Target, data::DataRef, err, wrap_degrees
 use horizon_client::{command::CommandError, nbt_path::NbtPath, text::Text};
 use horizon_core::geometry::trig;
 use horizon_core::nbt::Tag;
+use horizon_world::{heightmap::HeightmapType, worldgen::terrain::TerrainBlockStates};
 
 /// `CommandSourceStack` fields Horizon models: the executing entity (None for
 /// the server), position, rotation, anchor, whether feedback is suppressed
@@ -286,6 +287,17 @@ impl Game<'_> {
     /// Run a parsed command (`root` is the first context; `ctx` the one with
     /// the executable node): `execute` and `return` walk their own chains.
     pub(in crate::game) fn run_chain(&mut self, root: &Context, ctx: &Context) -> R<i32> {
+        // What a command changes is the command's (`block_changed_by`): `/setblock`, `/fill`...
+        if horizon_world::level::change_cause::active() {
+            return horizon_world::level::change_cause::scope(
+                || horizon_world::level::change_cause::ChangeCause::Command,
+                || self.run_chain_caused(root, ctx),
+            );
+        }
+        self.run_chain_caused(root, ctx)
+    }
+
+    fn run_chain_caused(&mut self, root: &Context, ctx: &Context) -> R<i32> {
         self.exec.commands += 1;
         let limit = self
             .ui
@@ -990,32 +1002,32 @@ impl Game<'_> {
             self.level_entity(i32::try_from(id).ok()?)
         })
     }
-    /// The highest block of a heightmap type at a column (`Level.getHeight`).
+    /// `Level.getHeight` for `execute positioned over <heightmap>`: one above
+    /// the highest block of the column that `Heightmap.Types`' predicate
+    /// counts. WORLD_SURFACE is `!state.isAir()`; OCEAN_FLOOR is
+    /// `#blocks_motion_in_heightmap`, MOTION_BLOCKING that or a fluid, and
+    /// MOTION_BLOCKING_NO_LEAVES `#blocks_motion_in_heightmap_no_leaves` or a
+    /// fluid. The tags, not `BlockState.isSolid()`: a cobweb or a bamboo
+    /// sapling is solid but in neither tag, so the scan passes through it.
     fn heightmap_at(&self, kind: &str, x: i32, z: i32) -> i32 {
-        let top = self.world.top_y();
+        let kind = match kind {
+            "ocean_floor" => HeightmapType::OceanFloor,
+            "motion_blocking" => HeightmapType::MotionBlocking,
+            "motion_blocking_no_leaves" => HeightmapType::MotionBlockingNoLeaves,
+            _ => HeightmapType::WorldSurface,
+        };
         let facts = self.res.facts();
-        for y in (self.world.bottom_y()..top).rev() {
+        let properties = &self.pack.assets.properties;
+        for y in (self.world.bottom_y()..self.world.top_y()).rev() {
             let state = self.world.block(x, y, z);
             // `Heightmap.NOT_AIR` is `!state.isAir()`, so cave air and void
             // air are skipped as well as air.
             if facts.is_air(state) {
                 continue;
             }
-            let facts = facts.get(state);
-            let blocks = facts.legacy_solid || facts.fluid != horizon_client::blocks::Fluid::None;
-            let leaves = self
-                .pack
-                .assets
-                .registry
-                .state(state)
-                .is_some_and(|s| s.name.ends_with("_leaves"));
-            let found = match kind {
-                "ocean_floor" => facts.legacy_solid,
-                "motion_blocking" => blocks,
-                "motion_blocking_no_leaves" => blocks && !leaves,
-                _ => true,
-            };
-            if found {
+            if kind == HeightmapType::WorldSurface
+                || kind.is_opaque(properties.heightmap_state(state))
+            {
                 return y + 1;
             }
         }
@@ -1753,6 +1765,60 @@ mod terminal_fork_tests {
         );
         assert!(empty.0.is_empty() && empty.1.is_empty());
         assert_eq!(game.world.game_time, time);
+    }
+}
+
+#[cfg(test)]
+mod conditional_feedback_key_tests {
+    use super::*;
+    use crate::game::game_tests::tests::server_game;
+
+    fn key(game: &mut Game<'_>, command: &str) -> (bool, Vec<Option<String>>) {
+        game.chat_capture = Some(Vec::new());
+        let ok = game.run_command(command);
+        let said = game.chat_capture.take().unwrap_or_default();
+        (
+            ok,
+            said.iter()
+                .map(|t| t.translation_key().map(str::to_owned))
+                .collect(),
+        )
+    }
+
+    /// `ExecuteCommand`: `if entity|data|items|slots|blocks` answer
+    /// `pass_count` (`createNumericConditionalHandler`, `checkIfRegions`);
+    /// `unless` and every other test (`if block`, `if score`, ...) answer `pass`.
+    #[test]
+    #[ignore = "daily"]
+    fn terminal_conditions_answer_with_the_vanilla_key() {
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        assert!(game.run_command("fill 0 99 0 3 99 3 stone"));
+        assert!(game.run_command("summon minecraft:pig 1 100 1"));
+        for (command, want) in [
+            (
+                "execute if block 1 99 1 stone",
+                "commands.execute.conditional.pass",
+            ),
+            (
+                "execute unless block 1 98 1 stone",
+                "commands.execute.conditional.pass",
+            ),
+            (
+                "execute if entity @e[type=pig]",
+                "commands.execute.conditional.pass_count",
+            ),
+            (
+                "execute unless entity @e[type=cow]",
+                "commands.execute.conditional.pass",
+            ),
+        ] {
+            let (ok, said) = key(&mut game, command);
+            assert!(ok, "{command}: {said:?}");
+            assert_eq!(said, vec![Some(want.to_owned())], "{command}");
+        }
     }
 }
 

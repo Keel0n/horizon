@@ -72,8 +72,8 @@ and bindable, as the player list is. A settings file from before these defaults
 keeps its buttons where they were and leaves the menu unbound (Controller Settings > Bindings
 offers it).
 
-Also bindable, with no default button: fullscreen, player social, quick actions, the save and load
-toolbar activators and hotbar slots 1 to 9. They act in play only: in a menu or a prompt the button
+Also bindable, with no default button: the command line, screenshot, hide HUD, cinematic camera, emote,
+fullscreen, player social, quick actions, the save and load toolbar activators and hotbar slots 1 to 9. They act in play only: in a menu or a prompt the button
 does what that screen says. A toolbar activator does nothing by itself: a creative player holds it and
 presses a hotbar slot's button, as with the keys, and a spectator's hotbar buttons drive the spectator
 menu.
@@ -278,7 +278,9 @@ Position or By Letter, saved as `nintendoLetters:true|false` in
 `horizon-controller.txt`. By position unless changed (a build for the Switch
 itself goes by letters). The row is always there, like the DualSense rows
 beside it, and changes nothing until a Nintendo controller is the one
-playing (the glyph choice alone doesn't turn it on). Bindings name the part, so a rebinding means the same on
+playing, or Glyphs is set to Nintendo: a third-party Switch-layout pad is
+seldom detected as Nintendo, so choosing its glyphs is how it goes by letters
+(the glyph choice alone, with By Position, doesn't turn letters on). Bindings name the part, so a rebinding means the same on
 either.
 
 ## Menus and inventories
@@ -579,9 +581,8 @@ it waits for A on the chat box. It types into chat (local and server), signs, bo
 every options page's fields (searches, the packs', the language list's,
 splitscreen profiles), the creative and recipe-book searches, the mod browser's search, the anvil, the
 LAN screen's port and its game rules, a server dialog's inputs, command blocks, the game master blocks'
-edit screens, Player Social's search and Debug Options' search. The one exception is a native mod's
-own screen (`Screen::Mod`), which takes its input through the screen hooks: the keyboard types nothing
-there.
+edit screens, Player Social's search, Debug Options' search and a focused text field on a native mod's
+own screen (`Screen::Mod`), whose keys and text reach the mod through its screen hooks.
 
 Done (Menu, or the keyboard's Done key) closes the keyboard, and on the way:
 
@@ -596,7 +597,12 @@ Done (Menu, or the keyboard's Done key) closes the keyboard, and on the way:
 On a Steam Deck under Steam (`SteamDeck=1`), A asks Steam for its own
 keyboard instead (`steam://open/keyboard`), which types like a real keyboard;
 Steam + X opens it at any time. "On-Screen Keyboard: Auto / Horizon / Steam"
-(`keyboard:`) picks one.
+(`keyboard:`) picks one. Steam's keyboard is asked for only when Steam seems
+to have started the game (`SteamGameId` or `SteamAppId` set, a non-Steam
+shortcut's too; a heuristic, as another program can pass them on), and Horizon's
+opens otherwise. When `xdg-open` reports that nothing took the link, Horizon's
+keyboard opens over the same screen. A link that went through can't say whether
+Steam showed its keyboard.
 
 ### Screens covered
 
@@ -625,7 +631,9 @@ button, without changing its position in Nintendo letter mode ([ui-kit.md](ui-ki
 |---|---|---|
 | Xbox, also Auto, Steam Deck and anything unknown | `xb_*`: a b x y, lb rb lt rt, view menu, l3 r3, up down left right | none |
 | PlayStation | `psx_*`: cross circle square triangle, l1 r1 l2 r2, create options, l3 r3, up down left right | none |
-| Nintendo | `nx_*`, by what the pad prints: b a y x at south, east, west and north, l r zl zr, minus plus, l3 r3, up down left riEach family has its own file for every picture, so a family's art can change without touching another's.
+| Nintendo | `nx_*`, by what the pad prints: b a y x at south, east, west and north, l r zl zr, minus plus, l3 r3, up down left right | none |
+
+Each family has its own file for every picture, so a family's art can change without touching another's.
 Only the sticks and the D-pad are the same picture in all three. Nintendo's letters are plain white, as the
 pad prints them, where Xbox's carry Xbox's colours. Text remains for what runs inside a line of text, and for
 an atlas without the sprite.
@@ -634,8 +642,6 @@ Nintendo's art, Xbox's View and Menu and PlayStation's Create and Options are dr
 `tools/pad_glyphs/gen.py` (standard library only: `python3 tools/pad_glyphs/gen.py` rewrites them in place,
 byte for byte); the rest is hand-made. The script measures nothing at run time: the key shapes and bevel
 were measured from the hand-made art and typed in, so the set matches.
-
- the sprite.
 
 The art is in `crates/horizon-client/assets/horizon/textures/gui/controller/`, built into the binary, one
 line of `pad_glyph::ART` per picture: a button with no line is text, and adding one is that line and its
@@ -650,8 +656,8 @@ glyph shows 12 tall, as a text glyph does: a square picture 12 wide, a bumper or
 button's label leaves room for it.
 
 Art shows on declared buttons and a focused field's A, in notices, the gameplay guide, the radial
-menu's hints and splitscreen's strips. What runs inside a line of text stays text: the recipe tooltip,
-the on-screen keyboard's hint line and the buttons on the Bindings page. Vanilla's own messages that name a key (tutorial hints) keep the keyboard's names.
+menu's hints and splitscreen's strips. What runs inside a line of text stays text: the recipe tooltip
+and the on-screen keyboard's hint line. The Bindings page's chips draw the art too. Vanilla's own messages that name a key (tutorial hints) keep the keyboard's names.
 
 The inventory crosshair is `crosshair_inv` in the same folder, drawn at 16 GUI pixels on the point it
 clicks (`pad_cursor.rs`).
@@ -706,14 +712,22 @@ lookDeadzone:0.12
 triggerThreshold:0.4
 toggleSneak:true
 glyphs:auto
-bind_key.jump:south
+nintendoLetters:false
+keyboard:auto
 craftOnServers:false
 gameplayGuide:full
-bind_pad.hotbarNext:rb
+pointerSpeed:1
+scrollSpeed:12
+repeatDelay:0.35
+repeatInterval:0.09
+bind_key.jump:east
+playInBackground:false
+radialMode:hold
+radialStick:right
 bindLayout:2
 ```
 
-Only bindings that differ from the defaults are written. A file without `bindLayout` comes from before the
+That is the default file with Jump moved to East. Only bindings that differ from the defaults are written, after the menu speeds, and the radial menu's pages only once they differ from the default ones. A file without `bindLayout` comes from before the
 current defaults and keeps its buttons where they were. A file below `bindLayout:2` comes from before the radial
 menu's opener: on its first load the opener stays off D-pad Right if the player had put another action there.
 That happens once; from layout 2 on, a conflict the player makes in the binds list stays as they made it.
@@ -1077,19 +1091,55 @@ ids.
   and sends it again with every report and when the pad comes back; Off drops
   it, so later reports leave the lightbar to the pad. Windows, Linux and macOS
   all take these reports; unit tests pin them to SDL's `SDL_hidapi_ps4.c`.
-- **A Bluetooth report takes the control pipe on Windows.** A report written to
+- **A DualShock 4 that isn't Sony's reads the USB offsets.** The ids Sony's
+  pads wear are the ones a clone copies, and those pads know only the USB
+  layout. A 0x11 report still reaches them, but they read its bytes with the
+  USB offsets: its byte 1 is `0xC0 | 4`, which they take for the mask — blink
+  bit (0x04) set, motors' bit (0x01) clear — so the lightbar blinks its default
+  white and neither handle moves. That is exactly what a player's `054c:05c4`
+  did over Bluetooth while the same pad rumbled and changed colour over a
+  cable. Those pads take a packet with the USB effect offsets now: the mask at
+  byte 1, the handles at 4 and 5, the colour at 6..8. Which packet carries them
+  depends on the report ID the pad's Bluetooth collection declares, and Windows
+  refuses any other with `ERROR_INVALID_PARAMETER` before it reaches the pad:
+  most clones declare 0x11 as Sony's do, and take the 32-byte USB report's
+  bytes inside it (78 bytes, effect at 4..8, CRC-32 of the seed 0xA2 and the
+  first 74 bytes); a pad that declares 0x05 takes the USB report with the CRC
+  after it (32 bytes, SDL's third-party mask — handles, LED and blink — with
+  the colour after the handles, black when the game has none, CRC over the
+  first 28 bytes), which is what SDL sends its third-party branch on both links
+  and what DS4Windows calls `OnlyOutputData0x05`. The writer tries the first
+  and, if the stack refuses it, the second, keeps the one that took, and says so
+  once. Sony's own pads keep 0x11 with the effect at 6. On Windows the pad is
+  Sony's when its descriptor lists a serial, which is where DS4Windows reads one
+  on Bluetooth; a pad that lists none is one of the clones, which Windows lists
+  as a generic "HID-compliant game controller". That test is Windows-only, where
+  the evidence is: elsewhere a genuine pad whose serial the backend doesn't
+  expose keeps Sony's report, as before. The log says which was opened, the
+  product, maker and serial the pad lists, and which report it got. A clone that
+  copies a serial too is the one guess that can go wrong, so
+  `HORIZON_CONTROLLER_REPORT=btusb|usb|sony` forces the report.
+- **A Bluetooth report takes the interrupt pipe first.** A report written to
   a Bluetooth pad's interrupt-out pipe can be accepted and never delivered: the
   driver returns success and the adapter drops it (hidapi's known issue,
   [libusb/hidapi#513](https://github.com/libusb/hidapi/issues/513),
   "hid_write may silently drop output reports on some BLE adapters/devices").
-  A DualShock 4 is one of the pads that report was about, so its Bluetooth
-  report goes out with Set_Report over the control endpoint
-  (`hidapi`'s `send_output_report`), falling back to the interrupt-out write
-  where the stack refuses it; DS4Windows sends its own Bluetooth output the
-  same way. The other pads keep the interrupt-out pipe, which is the path SDL
-  takes. If the pad still ignores reports, `HORIZON_CONTROLLER_LOG` now logs the
-  collection the writer opened (vendor and product ids, usage page, usage,
-  interface) beside each report.
+  A DualShock 4 was one of the pads that report was about, so a first attempt
+  sent its Bluetooth report with Set_Report over the control endpoint
+  (`hidapi`'s `send_output_report`) instead. The pad took every report and did
+  nothing: a player's DualShock 4 stayed silent on Bluetooth while the log
+  showed each write accepted, which is what a control-pipe report the pad
+  ignores looks like. The report goes back on the interrupt-out pipe now, as
+  SDL (`SDL_hidapi_ps4.c`) and DS4Windows (`DS4Device.writeOutput`) send it,
+  and the control pipe is the fallback only for a stack that refuses the
+  interrupt write: one report that has to take it says so once in the log. The
+  other pads keep the interrupt-out pipe. That fallback cannot see a silent
+  drop, which also returns success, so `HORIZON_CONTROLLER_PIPE=control` sends
+  a Bluetooth pad's report on the control pipe first: it is the way out for a
+  genuine pad that comes out silent on an adapter with that fault, without a
+  build.
+  `HORIZON_CONTROLLER_LOG` also logs the collection the writer opened (vendor
+  and product ids, usage page, usage, interface) beside each report.
 - **Splitscreen.** Each player's pad keeps its own four motors. P1's game owns
   its output while its turn runs; a guest's game has no output path of its own,
   so the router that feeds the guests opens one link per guest pad, with that
@@ -1127,16 +1177,20 @@ ids.
 - **Thread.** A report can block for milliseconds, so a thread of its own owns
   the pad, as the DualSense's does: the game hands it the vibration's steps, it
   writes the motors and ends them, and it looks for the pad again when it goes.
-- **Failures.** A failed write drops the handle and the thread scans again. The
-  writer does *not* probe with a zero-timeout read first: on Windows hidapi's
-  overlapped read answers `ERROR_BUSY` (0xAA) whenever no input report is
-  waiting, which closed the link on the first vibration over Bluetooth. A
-  handle the launcher holds makes the HID open fail, and the writer then tries
-  WGI, which isn't exclusive.
+- **Failures.** A failed write drops the handle and the thread scans again
+  after the usual second: a pad that refuses every report is not opened and
+  dropped thousands of times a second, which is what a report ID its Bluetooth
+  collection doesn't declare (above) used to do. The writer does *not* probe
+  with a zero-timeout read first: on Windows hidapi's overlapped read answers
+  `ERROR_BUSY` (0xAA) whenever no input report is waiting, which closed the link
+  on the first vibration over Bluetooth. A handle the launcher holds makes the
+  HID open fail, and the writer then tries WGI, which isn't exclusive.
 - **Seeing what is sent.** `HORIZON_CONTROLLER_LOG=1` logs, at info level,
   every rumble the game plays (its name, the path it took and the four levels
   after the strengths split them) and, once per pad, what the link opened
-  (frame and transport) or that it found none. It is how a "vibration does
+  (frame and transport) or that it found none — and for a DualShock 4 on
+  Bluetooth, the product, maker and serial the pad lists, the verdict taken
+  from that serial, and which report it was given. It is how a "vibration does
   nothing" report is read: no "opened" line means the link never had the pad.
   Set it in the environment before starting the game; the log lands with the
   rest of the game's log.
@@ -1147,7 +1201,8 @@ them (Chromium's writer is BSD):
 | Reference | Read at | What it settles |
 | --- | --- | --- |
 | SDL [`SDL_hidapi_xboxone.c`](https://github.com/libsdl-org/SDL/blob/6defbc0129b5ba90bab3f6c67bbc1e9329e24ff1/src/joystick/hidapi/SDL_hidapi_xboxone.c) (zlib) | `6defbc0` | the 13-byte USB and 9-byte Bluetooth reports, 0x0F, the device ids, `ControllerHasTriggerRumble`, the Windows `\\?\HID#` skip, the 0..100 GIP levels |
-| SDL [`SDL_hidapi_ps4.c`](https://github.com/libsdl-org/SDL/blob/6defbc0129b5ba90bab3f6c67bbc1e9329e24ff1/src/joystick/hidapi/SDL_hidapi_ps4.c) (zlib) | `6defbc0` | the DualShock 4's report 0x05 over USB and 0x11 over Bluetooth, the effect mask, `DS4EffectsState_t`'s rumble, LED and flash order, the offsets and order, the Bluetooth CRC |
+| SDL [`SDL_hidapi_ps4.c`](https://github.com/libsdl-org/SDL/blob/6defbc0129b5ba90bab3f6c67bbc1e9329e24ff1/src/joystick/hidapi/SDL_hidapi_ps4.c) (zlib) | `6defbc0` | the DualShock 4's report 0x05 over USB and 0x11 over Bluetooth, the effect mask, `DS4EffectsState_t`'s rumble, LED and flash order, the offsets and order, the Bluetooth CRC, and the USB report a third-party pad takes on both links |
+| DS4Windows [`DS4Device.cs`](https://github.com/Ryochan7/DS4Windows) | 2026-11 | report 0x11's bytes over Bluetooth, `writeOutput` on the interrupt pipe, the serial a pad lists and `isValidSerial`, and `OnlyOutputData0x05` pads that take the USB report over Bluetooth |
 | Chromium [`xbox_hid_controller.cc`](https://chromium.googlesource.com/chromium/src/+/main/device/gamepad/xbox_hid_controller.cc) (BSD) | 2026-11 | the same output report driven on every OS over Bluetooth |
 | Windows [`Gamepad.SetVibration`](https://learn.microsoft.com/uwp/api/windows.gaming.input.gamepad.setvibration) | 2026-11 | `GamepadVibration`'s four motor fields and their 0..1 range |
 
@@ -1160,10 +1215,12 @@ and cable ↔ Bluetooth worked both ways without a restart —
 Windows.Gaming.Input's trigger motors do reach a wired pad. The player's wired
 DualShock 4 (`054c:05c4`) plays the dualshock frame: the block's tick, damage and
 Lightbar Health and Dimension all landed. Over Bluetooth the same pad took the
-reports without buzzing, its light blinking to the right colour for an instant
-on a block break: the signature of writes the adapter never delivers, which is
-why the gamepad collection now goes first and why a Bluetooth report takes the
-control pipe (§ above). Both changes need the retest. The
+reports without buzzing, its lightbar flashing white for an instant on every
+block break: the pad reads a 0x11 report with the USB offsets, so the blink bit
+it finds there is what flashes. A log of that retest also showed the writer
+asking for report 0x05 and the stack refusing it with `ERROR_INVALID_PARAMETER`
+once per frame, which is why the packet now depends on the report ID the pad
+declares (§ above). That one needs the retest over Bluetooth. The
 flat hit step, a splitscreen guest's triggers, the split's tick and a GameSir G7
 still need a physical check.
 

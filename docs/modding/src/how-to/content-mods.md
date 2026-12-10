@@ -421,6 +421,13 @@ block's `thickness` outline). Omitted `collision_shapes` preserves the existing 
 outline also becomes collision, otherwise the template collision is retained. An explicit collision
 table can be used without an outline override, and overrides `thickness` collision too.
 
+`"scaffolding_collision": true` (native: `scaffolding_collision` on `mod_api::Block`) gives every state
+of the block the collision of vanilla's supported scaffolding: a full top face to stand on when the
+entity is above it and not sneaking down, and nothing inside, so entities pass through and can descend.
+The flagged states are also climbable, like scaffolding, without adding the block to
+`#minecraft:climbable`. For movement, the flag takes the place of `collision_shapes`; the outline,
+rendering and lighting are unchanged.
+
 ### Entity-context shape declarations
 
 Native declarations use the same fields on `mod_api::Block`, with API-owned
@@ -849,7 +856,18 @@ from (`results`, as a furnace's result slot):
 { "slots": 9, "data_slots": 2, "results": [7, 8] }
 ```
 
-It is the menu type `<id>:<name>`, with its network id after vanilla's. A mod block's container opens it when its
+It is the menu type `<id>:<name>`, with its network id after vanilla's. A content mod's block names the menu it
+opens in its block file, instead of a native mod's `block_container` call:
+
+```json
+{ "template": "minecraft:barrel", "menu": "ruby:press" }
+```
+
+The name must be one of the mod's own `menu/` declarations, or the mod is refused as it loads. Right-clicking the
+block opens that menu on a container of the menu's slots, held by the block's block entity, which a block that has
+never been opened does not have. A block whose template holds items in vanilla (`minecraft:chest`, `barrel`,
+`hopper`, a furnace) needs no `menu` at all: it opens its template's container, as a chest of the mod's own does.
+A mod block's container opens it when its
 `menu` names it with as many slots ([native mods](native-mods.md), `r.block_container(&block, container)`). The menu holds
 its slots, then the player's 36. A shift-click from the inventory goes to the first slots with room, never a result
 slot, and one on the container goes to the inventory, as a chest's does. `results` fence players only: hoppers follow the

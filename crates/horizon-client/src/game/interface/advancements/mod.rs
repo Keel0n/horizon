@@ -128,6 +128,84 @@ pub(super) struct TravelMarks {
     pub(super) effects: Vec<(&'static str, i32)>,
     /// `PlayerEffects::changes` as the last tick saw it.
     pub(super) effect_changes: u32,
+    /// `nether` and `blast` were read from the player's saved compound
+    /// ([`TravelMarks::restore`]).
+    restored: bool,
+}
+/// The keys `ServerPlayer.addAdditionalSaveData` stores `enteredNetherPosition`
+/// and `currentExplosionImpactPos` under.
+const ENTERED_NETHER_KEY: &str = "entered_nether_pos";
+const EXPLOSION_IMPACT_KEY: &str = "last_explosion_impact_pos";
+impl TravelMarks {
+    /// `ServerPlayer.readAdditionalSaveData`: `entered_nether_pos` and
+    /// `last_explosion_impact_pos` (`Vec3.CODEC`, read `orElse(null)`) from the
+    /// player's saved compound, once per player. The blast's cause is not
+    /// saved, so a restored one has none.
+    pub(super) fn restore(&mut self, saved: Option<&horizon_core::nbt::Tag>) {
+        if std::mem::replace(&mut self.restored, true) {
+            return;
+        }
+        let read = |key: &str| saved.and_then(|p| p.get(key)).and_then(read_vec3);
+        self.nether = read(ENTERED_NETHER_KEY);
+        self.blast = read(EXPLOSION_IMPACT_KEY).map(|at| (at, None));
+    }
+    /// `ServerPlayer.addAdditionalSaveData`: `storeNullable` of both positions
+    /// into the compound the player's file is written from; a position that is
+    /// gone drops its key. Marks never restored leave the compound as it is.
+    pub(super) fn store(&self, saved: &mut Option<horizon_core::nbt::Tag>) {
+        if !self.restored {
+            return;
+        }
+        store_vec3(saved, ENTERED_NETHER_KEY, self.nether);
+        store_vec3(
+            saved,
+            EXPLOSION_IMPACT_KEY,
+            self.blast.as_ref().map(|b| b.0),
+        );
+    }
+}
+/// `Vec3.CODEC`: a list of exactly three numbers.
+fn read_vec3(tag: &horizon_core::nbt::Tag) -> Option<[f64; 3]> {
+    use horizon_core::nbt::Tag;
+    let Tag::List(list) = tag else {
+        return None;
+    };
+    let [x, y, z] = list.as_slice() else {
+        return None;
+    };
+    let number = |t: &Tag| match *t {
+        Tag::Byte(v) => Some(f64::from(v)),
+        Tag::Short(v) => Some(f64::from(v)),
+        Tag::Int(v) => Some(f64::from(v)),
+        Tag::Long(v) => Some(v as f64),
+        Tag::Float(bits) => Some(f64::from(f32::from_bits(bits))),
+        Tag::Double(bits) => Some(f64::from_bits(bits)),
+        _ => None,
+    };
+    Some([number(x)?, number(y)?, number(z)?])
+}
+/// `storeNullable(key, Vec3.CODEC, at)`: three doubles (`DoubleTag.valueOf`
+/// saves -0.0 as 0.0), or no key. An unchanged position is not rewritten.
+fn store_vec3(saved: &mut Option<horizon_core::nbt::Tag>, key: &str, at: Option<[f64; 3]>) {
+    use horizon_core::nbt::Tag;
+    let Some(at) = at else {
+        if let Some(Tag::Compound(map)) = saved {
+            map.remove(&key.into());
+        }
+        return;
+    };
+    let bits = at.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+    let current = saved.as_ref().and_then(|p| p.get(key));
+    if let Some(Tag::List(list)) = current
+        && list.len() == 3
+        && list.iter().zip(bits).all(|(t, b)| *t == Tag::Double(b))
+    {
+        return;
+    }
+    let extra = saved.get_or_insert_with(|| Tag::Compound(Default::default()));
+    if let Tag::Compound(map) = extra {
+        map.insert(key.into(), Tag::List(bits.map(Tag::Double).to_vec()));
+    }
 }
 #[derive(Default)]
 pub(super) struct AdvState {
@@ -536,6 +614,10 @@ impl Game<'_> {
             Some(tables) => tables.conditions.clone(),
             None => horizon_world::conditions::LoadConditions::vanilla(),
         };
+        let filters = match &self.world_tables {
+            Some(tables) => tables.filters.clone(),
+            None => super::functions::pack_filters(stack),
+        };
         self.adv.pending_tree = std::thread::Builder::new()
             .name("horizon-advancements".into())
             .spawn(move || {
@@ -544,6 +626,7 @@ impl Game<'_> {
                     &horizon_world::loot::PackOverlay {
                         conditions: &conditions,
                         files: &files,
+                        hidden: &filters,
                     },
                 )
             })
@@ -1579,7 +1662,8 @@ impl Game<'_> {
                 candidates.clear();
                 for (pos, &(ai, ci)) in list.iter().enumerate() {
                     let a = &tree.list[ai];
-                    if self.adv.progress.done(a) || self.adv.progress.has(&a.id, &a.criteria[ci].name)
+                    if self.adv.progress.done(a)
+                        || self.adv.progress.has(&a.id, &a.criteria[ci].name)
                     {
                         continue;
                     }
@@ -2168,17 +2252,31 @@ impl Game<'_> {
         });
     }
     /// `FishingRodHookedTrigger`: the rod, what the hook is in (or the hook)
-    /// and the items it caught.
+    /// and the items it caught. `hooked_stack` is the stack of a hooked
+    /// `ItemEntity`: `TriggerInstance.matches` tests `item` against it as
+    /// well as against the caught items.
     pub(super) fn trigger_fishing_rod_hooked(
         &mut self,
         rod: &ItemStack,
         hooked: &EntityView,
+        hooked_stack: Option<&ItemStack>,
         items: &[ItemStack],
     ) {
         let me = self.player_entity_for("minecraft:fishing_rod_hooked");
         let rod = item_view(rod);
         let hooked = hooked.clone();
-        let items: Vec<ItemView> = items.iter().map(item_view).collect();
+        // `custom_data` projected: an empty compound is the actual absence, so
+        // a `minecraft:custom_data` requirement fails on a stack without it.
+        let items: Vec<ItemView> = hooked_stack
+            .into_iter()
+            .chain(items)
+            .map(|stack| ItemView {
+                custom_data: Some(horizon_core::nbt::Tag::Compound(
+                    stack.custom_data().cloned().unwrap_or_default(),
+                )),
+                ..item_view(stack)
+            })
+            .collect();
         self.trigger("minecraft:fishing_rod_hooked", move |c, w| {
             let pctx = adv::Entities {
                 this: Some(&me),
@@ -2607,7 +2705,7 @@ impl Game<'_> {
             }
         }
     }
-    /// The slots held by shown advancement, recipe, pack and narrator toasts,
+    /// The slots held by shown advancement, recipe, pack, narrator and insecure-chat toasts,
     /// as bits.
     pub(super) fn toast_slots_used(&self) -> u32 {
         let packs = self.server_packs.toast_slots();
@@ -2617,6 +2715,7 @@ impl Game<'_> {
             .filter_map(|t| t.slot)
             .chain(packs)
             .chain(self.narrator_toast.as_ref().and_then(|t| t.slot))
+            .chain(self.insecure_chat.toast.as_ref().and_then(|t| t.slot))
             .fold(self.tutorial_toast_slots(), |used, slot| used | 1 << slot)
     }
     pub(super) fn add_advancement_toast(&mut self, mut toast: Toast) {

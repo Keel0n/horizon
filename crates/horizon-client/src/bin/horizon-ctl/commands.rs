@@ -396,6 +396,12 @@ pub const COMMANDS: &[Cmd] = &[
     cmd!("screenshot", Session, "screenshot PATH", "write the next rendered frame as a PNG",
         "Relative paths are taken from horizon-ctl's directory. Over MCP the image is returned directly.",
         ["horizon-ctl screenshot view.png"], &[], mcp: true, local: false),
+    cmd!("panorama", Session, "panorama PATH [--size N] [--format cube|equirect]", "write a 360-degree capture of the world, without any GUI, as one equirectangular PNG or six cube-face PNGs",
+        "Draws the six 90-degree cube faces from the player's eye, one a frame over six frames, into a target that is never shown: only the world (sky, terrain, entities), no HUD, hand, open screen, chat, overlay or mod GUI, and the window's own frames are untouched. The faces are read back without waiting for the GPU and written on a worker; the reply comes once the files exist. cube writes PATH_south.png, _west, _north, _east, _up and _down (PATH's .png is dropped first); equirect (the default) writes PATH, four faces wide and two tall (at most 8192x4096) with the player's heading in the middle column. --size is a face's side in pixels, 16 to 4096 (default 1024). Relative paths are taken from horizon-ctl's directory. With --headless it answers as screenshot does.",
+        ["horizon-ctl panorama view.png", "horizon-ctl panorama faces/day.png --size 2048 --format cube"],
+        &[p("path", Ty::Str, "the PNG to write (cube: the name the faces' names are added to)"),
+          flag("size", Ty::Int, "a cube face's side in pixels, 16 to 4096 (default 1024)"),
+          flag("format", Ty::Enum(&["cube", "equirect"]), "equirect: one picture (default); cube: six faces")], mcp: true, local: false),
     // Observe
     cmd!("state", Observe, "state", "player, world, screen and crosshair target in one reply",
         "position, block_pos, eye, yaw, pitch, velocity, on_ground, health, food, saturation, xp, effects, gamemode, dimension, time, weather, the screen or title menu, the held item, what the crosshair points at and whether an action is running.",
@@ -451,6 +457,10 @@ pub const COMMANDS: &[Cmd] = &[
         "Without --over the view jumps. With --over S the turn is mouse motion fed over S seconds with ease-in-out, through the same path as a real mouse (sensitivity, inverted axes, cinematic camera), and the reply comes once it is done.",
         ["horizon-ctl turn 45 0", "horizon-ctl turn -90 10 --over 0.5"],
         &[p("dyaw", Ty::Num, "yaw change in degrees"), p("dpitch", Ty::Num, "pitch change in degrees"), OVER], mcp: true, local: false),
+    cmd!("camera", Move, "camera pose X Y Z YAW PITCH | camera off | camera status", "draw the world from a view-only camera pose",
+        "Only the rendered picture, sound listener and camera-facing billboards use the pose. The player entity, input, movement packets and the chunks the server streams stay unchanged; camera off returns to normal. On a server this is the camera primitive to use where tp would be corrected as invalid movement. Values must be finite; pitch clamps to -90..90. Studio freecam keeps its existing precedence while it is flying.",
+        ["horizon-ctl camera pose 12 70 -8 42 -12", "horizon-ctl camera status", "horizon-ctl camera off"],
+        &[p("action", Ty::Enum(&["pose", "off", "status"]), "pose, off or status"), opt("x", Ty::Num, "camera X for pose"), opt("y", Ty::Num, "camera Y for pose"), opt("z", Ty::Num, "camera Z for pose"), opt("yaw", Ty::Num, "camera yaw for pose"), opt("pitch", Ty::Num, "camera pitch for pose")], mcp: true, local: false),
     cmd!("mouse-move", Move, "mouse-move DX DY", "move the mouse: relative motion that turns the view like a player's mouse",
         "DX and DY are mouse units (pixels of relative motion) added to the frame's accumulated movement and turned by MouseHandler.turnPlayer: degrees = units x 0.15 x (sensitivity x 0.6 + 0.2)^3 x 8 (without the 8 while scoping), inverted axes and the cinematic camera included. Positive DX turns right, positive DY looks down. Works in the world with no screen open; replies with yaw and pitch after the frame that turned.",
         ["horizon-ctl mouse-move 100 0", "horizon-ctl mouse-move -25 40"],
@@ -1102,6 +1112,19 @@ mod tests {
         assert_eq!(
             line_for(turn, &json!({ "dyaw": -90, "dpitch": 10.5, "over": 0.5 })).unwrap(),
             ["turn", "-90", "10.5", "--over", "0.5"]
+        );
+        let camera = find("camera").unwrap();
+        assert_eq!(
+            line_for(
+                camera,
+                &json!({ "action": "pose", "x": 12, "y": 70, "z": -8, "yaw": 42, "pitch": -12 })
+            )
+            .unwrap(),
+            ["camera", "pose", "12", "70", "-8", "42", "-12"]
+        );
+        assert_eq!(
+            line_for(camera, &json!({ "action": "off" })).unwrap(),
+            ["camera", "off"]
         );
         let mouse = find("mouse-move").unwrap();
         assert_eq!(tool_name(mouse), "mouse_move");

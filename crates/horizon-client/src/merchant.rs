@@ -345,6 +345,7 @@ impl Session {
 }
 
 /// The trade registries.
+#[derive(Clone)]
 pub struct Trades {
     pub professions: std::sync::Arc<crate::mobs::villager::ResolvedProfessions>,
     pub trades: HashMap<String, Value>,
@@ -378,6 +379,11 @@ impl Trades {
         walk(&data.join("trade_set"), &mut sets);
         let mut raw_potions = HashMap::new();
         walk(&data.join("tags/potion"), &mut raw_potions);
+        // A pack's filter hides the game's own files (`FallbackResourceManager`).
+        trades.retain(|id, _| !overlay.hides_id("villager_trade", id));
+        raw_tags.retain(|id, _| !overlay.hides_id("tags/villager_trade", id));
+        sets.retain(|id, _| !overlay.hides_id("trade_set", id));
+        raw_potions.retain(|id, _| !overlay.hides_id("tags/potion", id));
         // The packs' trade files: a trade or set's top pack file replaces
         // the game's own (`SimpleJsonResourceReloadListener` sees one
         // resource per id), a tag's entries join in pack order with a

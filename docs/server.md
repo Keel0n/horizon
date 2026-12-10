@@ -31,8 +31,8 @@ The dedicated server is the game itself, run headless:
   online. It supports `pause-when-empty-seconds`, `player-idle-timeout` and the autosave.
 - **Console (stdin).** `stop`, `save-all`, `save-on`/`save-off`, `list [uuids]`, `op`/`deop`,
   `whitelist on|off|list|reload|add|remove`, `ban`, `ban-ip`, `pardon`, `pardon-ip`, `banlist`, `kick` and
-  `say` behave as in `DedicatedServer`. `tempban <player> <duration> [reason]` is Horizon's own: a ban that
-  ends by itself ([hosting](hosting.md#temporary-bans)). Every other command goes to the game's own dispatcher as the
+  `say` behave as in `DedicatedServer`. Mutes and temporary bans come from a server mod
+  ([mutes and temporary bans](mutes.md)). Every other command goes to the game's own dispatcher as the
   server (permission level 4). The log follows vanilla's Log4j pattern, in `logs/latest.log` and on stdout.
 - **Player names.** `usercache.json` in the universe folder works as vanilla's `CachedUserNameToIdResolver`.
   Players are added when they join and kept for a month, and the file keeps the 1000 most recently used,
@@ -470,11 +470,10 @@ comes out of the headless-engine work.
 **One-command install** (`packaging/server/`):
 
 - Linux and macOS:
-  `curl -fsSL https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.sh | sh`
+  `curl -fsSL https://dl.playhorizon.dev/install/install.sh | sh`
   The script picks the release archive for the OS and architecture (on Linux x86_64 the server archive,
-  on macOS arm64 the game's), downloads it from GitHub Releases, and checks it against the release's signed
-  `SHA256SUMS` when OpenSSL 3 is installed, else against the SHA-256 GitHub publishes for each asset
-  (docs/security.md). It never asks for sudo. Options: `--version vX.Y.Z`, `--dir` (default
+  on macOS arm64 the game's) from Horizon's signed releases list on `dl.playhorizon.dev`, checks the list's
+  signature with OpenSSL 3, and checks the download against the SHA-256 the list pins (docs/security.md). It never asks for sudo. Options: `--version vX.Y.Z`, `--dir` (default
   `~/.local/share/horizon`), `--bin` (default `~/.local/bin`), and `--archive FILE` to install an archive
   already on the machine (a build of your own; no download and no checksum).
   A Linux release from before the server archive installs the full game, which links ALSA's and udev's
@@ -483,7 +482,7 @@ comes out of the headless-engine work.
   any that are missing, `init` warns, and `run` stops at once with what to install, rather than restarting
   a game that can't load.
 - Windows:
-  `irm https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.ps1 | iex`
+  `irm https://dl.playhorizon.dev/install/install.ps1 | iex`
   The script does the same into `%LOCALAPPDATA%\Horizon` (`-Version`, `-Dir`), with junctions instead of
   links (no admin rights), and adds `bin` to the user's PATH. It finds OpenSSL 3 on the PATH or in Git for
   Windows to check the signature.
@@ -549,6 +548,30 @@ deadline; restore a private writable `.horizon-cache/wasm` and working executabl
 Removing the key restores the available-thread default; see the
 [wasm compilation settings](modding/src/how-to/wasm-mods.md#compilation-time-setting)
 for the exact formula and platform limitations.
+
+`permission-handler` (in `[properties]`, or `server.properties`) names the permission handler a mod
+provides for permission nodes. Empty, the default, keeps the operator-level answers, and the key is
+not written to `server.properties`. A name no mod provides is logged, every permission query is
+refused, and mod commands that ask a permission node are refused, not run at an operator level. A
+handler that fails refuses the query; it never grants.
+
+A mod can take over a vanilla command on a dedicated server (`ban`, `kick`, `list`...): its
+command of that name, and none of vanilla's aliases of it, is the one players, the console and RCON
+run. Two mods that take over the same command stop the server at start, naming both, until a
+`command-override.<command>` line in `[properties]` (or `server.properties`) names the mod that gets
+it. A line naming a mod that doesn't take the command over keeps vanilla's, and so does a mod that
+takes a command over without registering a usable command of that name; both are logged as errors.
+
+```toml
+[properties]
+"command-override.ban" = "punishments"   # punishments' /ban, not another mod's
+"command-override.kick" = "punishments"
+```
+
+Such mods keep vanilla's ban lists: they write `banned-players.json` and `banned-ips.json` through
+the server (`ban_player`, `ban_ip`, `unban_player`, `unban_ip`), so `/banlist`, the login check and
+other tools read the same entries. An address is kept in one canonical spelling, and an end time is
+rounded up to a whole second, as the files keep it.
 
 ```toml
 # Horizon server settings (docs/server.md). The server writes them into server.properties before
@@ -748,14 +771,14 @@ runtime or new dependency. Server-sent events can replace the polling later if a
 - **Updates** (`crates/horizon-server/src/update.rs`), for a `horizon-server` installed by `install.sh` or
   `install.ps1`. Releases ship often (release-flow.md), so updates stay opt-in: a running server looks for a
   newer release a minute after it starts and then every 6 hours, and only says so, in its log, in `status`
-  and in the panel (`HORIZON_NO_UPDATE_CHECK=1` turns the check off). `update --check` asks GitHub once.
+  and in the panel (`HORIZON_NO_UPDATE_CHECK=1` turns the check off). `update --check` refreshes Horizon's signed lists once (docs/security.md, "Signed lists").
   `update`:
-  1. downloads the current Nightly's archive for this computer (the only build Horizon ships since 2026-10-28;
-     GitHub's latest release while there is none; on Linux the server build; `--version` picks another: a
-     `vX.Y.Z` release, or a `nightly-<date>` of the last 7 days) and checks it against its SHA256SUMS, whose Ed25519
-     signature must check with a key built into `horizon-server` (docs/release-flow.md, "Signed checksums"),
-     signed for the Nightly channel: an unsigned or tampered build is refused. A Nightly installs as
-     `nightly-<date>-<commit>`, newer than every `vX.Y.Z`; another build of the same day is an update too;
+  1. downloads the newest build Horizon's signed releases list offers for this computer (on Linux the server
+     build) from the hosts the list names, and checks it against the SHA-256 the list pins. `--version` picks
+     another: a listed tag, or one the list doesn't offer, whose `SHA256SUMS` must then be signed for exactly that
+     tag by the current release keys. A Nightly installs as `nightly-<date>-<commit>`, newer than every `vX.Y.Z`;
+     another build of the same day is an update too. The list and the roles it is checked under are kept in
+     `<dir>/.horizon/dist/`;
   2. unpacks it into `<dir>/releases/<tag>`, beside the others, with its game files linked to
      `<dir>/game-files` as the installers do;
   3. stops the game, backs up the world (`backups/<time>-before-<tag>.zip`), records the release in use in
@@ -896,11 +919,15 @@ reproducible by anyone, and show the same gameplay on both sides.
   offline login and configuration, accepts teleports, answers keep-alives and pings, acknowledges chunk
   batches as vanilla's client does, and sends movement at 20 Hz. The bots play in creative and fly 24 blocks
   above their spawn point: they never touch terrain, so they need no copy of the world, and no server can
-  refuse a move for walking into a block. Each behaviour is deterministic per bot from a seed:
+  refuse a move for walking into a block. (`build` bots change blocks, but only ones they place in the air.) Each behaviour is deterministic per bot from a seed:
   - `idle`: hovers above spawn;
   - `walk`: flies to random points within 48 blocks of spawn at sprint speed (5.6 blocks/s);
   - `explore`: flies straight outwards at creative flying speed (22 blocks/s), which forces chunk generation;
   - `mixed`: 60 % walk, 20 % explore, 20 % idle.
+  - `build`: a block log's and chat moderation's load. Each bot flies to its own spot over the spawn and there places
+    and breaks 2 blocks a second, moves a stack into or out of a chest every 20 s, chats every 10 s and sends `/msg`
+    to another bot every 30 s (`--build-rate`, `--chest-every`, `--chat-every`, `--msg-every`). The report counts the
+    block changes the server told the bots of (`block_changes`), and `server_bench.py` prints them a second.
   - `fight`: survival bots (`gamemode=survival`, `force-gamemode=true`, `allow-flight=true`) that track the entities the server
     sends, walk to the nearest living one and attack it every 5 ticks, vanilla's bare-hand cooldown; with `--pvp true` (the
     default) they attack each other too, which needs `pvp=true` on the server. The report counts `attacks`.
@@ -928,9 +955,8 @@ reproducible by anyone, and show the same gameplay on both sides.
   machine, commit, Java version, settings and every run) and prints a comparison table. Results are
   published like the client benchmark, with the machine, the versions and the exact commands. TPS is derived
   from `/tick query`'s average (20 while it fits in 50 ms), since the command reports times, not the rate.
-- **Published four-way results.** The comparison against vanilla, Paper and Fabric + Lithium is
-  [performance/server-vs-vanilla.md](performance/server-vs-vanilla.md); the newer Horizon-versus-Pumpkin run is in
-  [performance/server-vs-pumpkin.md](performance/server-vs-pumpkin.md). `tools/server_bench.py` reruns both.
+- **Published results.** The comparison against vanilla, Paper, Fabric + Lithium and Pumpkin is
+  [performance/server-benchmarks.md](performance/server-benchmarks.md). `tools/server_bench.py` reruns it.
 - **First run (PR 5,** on a busy shared Mac mini, so the numbers are noisy). With 1 bot Horizon ticks in
   3.5 ms against vanilla's 11.2 ms and uses 1.6 GB against 3.6 GB. At 10 and 25 `mixed` bots Horizon falls
   to about 10 TPS where vanilla keeps 20, and at 50 both land at about 15 TPS. The work isn't equal yet:

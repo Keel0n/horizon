@@ -955,6 +955,42 @@ impl Dispatcher {
         }
         tree
     }
+    /// This tree without the command paths a player is refused (each path is the node names from
+    /// the root): the node ending a path stops running its command, and it leaves its parent once
+    /// nothing is below it, walking back up the same way. A node other usages still reach stays.
+    /// A path the tree lacks is skipped. It is the pruning a player's sent tree gets, for the
+    /// completions the server answers with.
+    pub fn without_paths(&self, paths: &[Vec<String>]) -> Self {
+        let mut tree = self.clone();
+        for path in paths {
+            let mut chain: Vec<(usize, usize)> = Vec::new();
+            let mut current = 0;
+            for name in path {
+                let next = tree.nodes[current]
+                    .children
+                    .iter()
+                    .copied()
+                    .find(|&child| tree.nodes[child].name() == name);
+                let Some(next) = next else {
+                    chain.clear();
+                    break;
+                };
+                chain.push((current, next));
+                current = next;
+            }
+            if chain.is_empty() {
+                continue;
+            }
+            tree.nodes[current].command = None;
+            for &(parent, child) in chain.iter().rev() {
+                if !tree.nodes[child].children.is_empty() || tree.nodes[child].command.is_some() {
+                    break;
+                }
+                tree.nodes[parent].children.retain(|&c| c != child);
+            }
+        }
+        tree
+    }
     fn add(&mut self, parent: usize, kind: NodeKind) -> usize {
         let name = match &kind {
             NodeKind::Literal(l) => l.clone(),
@@ -1353,6 +1389,8 @@ impl Dispatcher {
                 .flatten()
         })
     }
+    /// `CommandDispatcher.getCompletionSuggestions`: an empty merge has range `(0, 0)`,
+    /// even if a child was given a builder at a nonzero offset.
     fn suggestions_within(
         &self,
         parse: &ParseResults,
@@ -1388,16 +1426,6 @@ impl Dispatcher {
             all.extend(builder.out);
         }
         let (range, list) = merge_suggestions(truncated, all);
-        // The reply's range is the builder's, covering the token being typed, even when nothing
-        // is suggested locally: a node that asks the server (`ask_server`, and the mods' own
-        // `tab_complete` answers for the free `id`) brings its completions with the server's
-        // reply, which the chat applies to that token. The empty list's `(0, 0)` would paste
-        // what the server adds at the start of the line.
-        let range = if list.is_empty() {
-            (start, truncated.len())
-        } else {
-            range
-        };
         (range, list, ask)
     }
     /// Brigadier's `getSmartUsage(node, source, optional, deep)`. Brigadier recurses once per

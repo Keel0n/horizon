@@ -150,7 +150,7 @@ pub trait ConfigServerHost {
     /// Sets the server's simulation distance live, as `PlayerList.setSimulationDistance`
     /// does: every player is sent `ClientboundSetSimulationDistancePacket`, and the chunks
     /// around the players tick to the new distance from the next tick. `server.properties`
-    /// is not written. False for a distance outside 2 to 32, and off a dedicated server.
+    /// is not written. False for a distance outside 0 to 32, and off a dedicated server.
     #[access(WorldOnly)]
     fn server_set_simulation_distance(&mut self, distance: i32) -> bool;
     /// Side: server.
@@ -207,6 +207,15 @@ pub trait ConfigServerHost {
     /// The retained server reload listeners of the last successful reload.
     #[access(WorldOnly)]
     fn reload_resources(&self) -> &dyn ServerReloadResources;
+    /// Side: server.
+    /// The language template the server has for a translation key (`Language.getOrDefault`'s
+    /// lookup), with its `%s` and `%1$s` placeholders left in: `death.attack.lava` gives
+    /// `%1$s tried to swim in lava`. A dedicated server reads the game's `en_us` strings
+    /// (plus any resource pack's), so the text is the same for every player. `None` when no
+    /// language layer defines the key, or no language is loaded yet. [`Text::render`] fills
+    /// the placeholders.
+    #[access(WorldOnly)]
+    fn translate(&self, key: &str) -> Option<String>;
 }
 /// The client host's methods of the `config` area, implemented by the game and reached through [`crate::ClientHost`].
 #[horizon_mod_api_macros::host_area]

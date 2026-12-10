@@ -272,7 +272,7 @@ pub(super) fn load_core(
                             Biomes::load(resources)
                         }
                     })
-                        .map_err(|e| e.to_string())?,
+                    .map_err(|e| e.to_string())?,
                 );
                 // A launch that names a world: its data preload needs only the
                 // block registry and the biomes, so it starts here rather than
@@ -726,7 +726,15 @@ pub(super) fn load_resources(
             visibility,
             api_values::mod_tint_values(assets.registry)?,
         )
-        .map(|tables| tables.with_polytone_colormaps(resolved.source(), assets.registry))
+        .map(|tables| {
+            // The packs' Polytone colormaps only tint what a client draws
+            // (terrain, particles); a server skips the scan of their files.
+            if headless {
+                tables
+            } else {
+                tables.with_polytone_colormaps(resolved.source(), assets.registry)
+            }
+        })
     })?);
     let pack_step = startup::step("pack.assemble");
     let mut pack = PackResources::assemble(
@@ -737,6 +745,7 @@ pub(super) fn load_resources(
         item_renderer,
         biomes.clone(),
         Arc::new(light),
+        !headless,
     );
     pack.additional_data = additional_data.into();
     drop(pack_step);

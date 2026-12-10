@@ -1,7 +1,7 @@
 //! The live attribute map of a living entity, shared by the player, mobs,
 //! armor stands and the dragon: vanilla's `AttributeMap` over the type's
 //! defaults, the `attributes` NBT list (`AttributeMap.pack` and `apply`) and
-//! the item modifiers of `LivingEntity.collectEquipmentChanges`.
+//! the item and enchantment modifiers of `LivingEntity.collectEquipmentChanges`.
 //!
 //! A player owns its map from the start. The others build theirs on first use
 //! (an item with attribute modifiers, a read through a `LivingRef`, the save),
@@ -9,6 +9,7 @@
 use crate::Result;
 use horizon_client_core::nbt_value::{float, string, text};
 use horizon_items::{
+    enchant::Enchantments,
     equipment::Equipment,
     items::{ItemStack, Items},
 };
@@ -312,11 +313,65 @@ impl LivingAttributes {
             .is_some_and(|w| w.iter().any(Option::is_some))
     }
 
+    /// Whether a map built now would hold something of `name` beyond the
+    /// type's default: a loaded or written base or permanent modifier, or a
+    /// mod's transient modifier. A built map answers for itself, and item
+    /// modifiers only live on a built one.
+    pub fn holds(&self, name: &str) -> bool {
+        self.saved
+            .iter()
+            .flat_map(|s| s.iter())
+            .any(|e| text(e.get("id")).as_deref() == Some(name))
+            || self
+                .transient
+                .iter()
+                .flat_map(|t| t.iter())
+                .any(|(n, _)| &**n == name)
+    }
+
     /// Drops the map, because what it was built from changed: the next use
     /// builds it again and the next equipment pass puts the item modifiers back.
     pub fn invalidate(&mut self) {
         self.map.take();
         self.worn = None;
+    }
+
+    /// Whether a map not built yet would hold something of `name` past the
+    /// type's default: a loaded entry or a mod's transient modifier names it.
+    /// A read that finds neither can take the default without building.
+    pub fn unbuilt_names(&self, name: &str) -> bool {
+        self.saved
+            .iter()
+            .flat_map(|s| s.iter())
+            .any(|entry| text(entry.get("id")).as_deref() == Some(name))
+            || self
+                .transient
+                .iter()
+                .flat_map(|t| t.iter())
+                .any(|(n, _)| &**n == name)
+    }
+
+    /// The ids of `attribute`'s modifiers the map holds from the items it last
+    /// collected (`lastEquipmentItems`), the ones `collectEquipmentChanges`
+    /// takes away first. A read that puts the current gear's modifiers in
+    /// drops these, so it never mixes two equipment states.
+    pub fn worn_modifier_ids(&self, attribute: &str, items: &Items) -> Vec<String> {
+        let Some(worn) = self.worn.as_deref() else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        for (slot, stack) in worn.iter().enumerate() {
+            let Some(stack) = stack else {
+                continue;
+            };
+            let slot_name = horizon_items::equipment::SLOT_NAMES[slot];
+            for row in crate::item_attributes::attribute_modifiers(stack, items).iter() {
+                if row.attribute == attribute && modifier_applies(&row.slot, slot_name) {
+                    ids.push(row.id.clone());
+                }
+            }
+        }
+        ids
     }
 
     /// The map, if it is built.
@@ -467,14 +522,16 @@ impl LivingAttributes {
     /// `LivingEntity.collectEquipmentChanges` for the item modifiers: every
     /// slot, in `EquipmentSlot` order, whose item is not the one the map
     /// holds loses the old item's modifiers; then the changed slots, in the
-    /// same order, take the new item's. Nothing is allocated when no slot
-    /// changed.
+    /// same order, take the new item's (`ItemStack.forEachModifier`: its
+    /// `attribute_modifiers`, then its enchantments' `minecraft:attributes`
+    /// effects from `enchantments`). Nothing is allocated when no slot changed.
     pub fn collect_equipment_changes(
         &mut self,
         catalog: &Arc<Catalog>,
         entity: &str,
         equipment: &Equipment,
         items: &Items,
+        enchantments: &Enchantments,
         seed: impl FnOnce() -> Vec<Tag>,
     ) -> Result<()> {
         let item = |slot: usize| equipment.get(slot);
@@ -504,7 +561,7 @@ impl LivingAttributes {
                 worn[slot] = None;
                 continue;
             };
-            apply_item(map, &old, slot, items, false)?;
+            apply_item(map, &old, slot, items, enchantments, false)?;
         }
         for slot in 0..8 {
             if changed & (1 << slot) == 0 {
@@ -514,7 +571,9 @@ impl LivingAttributes {
             let Some(new) = &worn[slot] else {
                 continue;
             };
-            if crate::item_attributes::attribute_modifiers(new, items).is_empty() {
+            if crate::item_attributes::attribute_modifiers(new, items).is_empty()
+                && enchantments.modifier_rows(new).is_empty()
+            {
                 continue;
             }
             if self.map.get().is_none() {
@@ -523,7 +582,7 @@ impl LivingAttributes {
                 self.map.get_or_init(|| Box::new(built));
             }
             if let Some(map) = self.map.get_mut() {
-                apply_item(map, new, slot, items, true)?;
+                apply_item(map, new, slot, items, enchantments, true)?;
             }
         }
         self.worn = Some(worn);
@@ -552,11 +611,14 @@ impl LivingAttributes {
     }
 }
 
+/// `ItemStack.forEachModifier(EquipmentSlot, ...)` of `stack` worn in `slot`,
+/// each modifier put in the map (or, with `present` false, taken out).
 fn apply_item(
     map: &mut Live,
     stack: &ItemStack,
     slot: usize,
     items: &Items,
+    enchantments: &Enchantments,
     present: bool,
 ) -> Result<()> {
     let slot_name = horizon_items::equipment::SLOT_NAMES[slot];
@@ -570,6 +632,25 @@ fn apply_item(
     {
         if modifier_applies(group, slot_name) {
             set_modifier(map, attribute, id, *amount, operation, present)?;
+        }
+    }
+    // `EnchantmentHelper.forEachModifier`: an enchantment whose slot groups
+    // cover the slot (`matchingSlot`) adds each of its `minecraft:attributes`
+    // effects, the effect's id suffixed with the slot
+    // (`EnchantmentAttributeEffect.getModifier`, `idForSlot`). Respiration's
+    // `oxygen_bonus` and Depth Strider's `water_movement_efficiency` reach a
+    // mob this way (horizon-rust/horizon#20780).
+    for row in enchantments.modifier_rows(stack) {
+        if modifier_applies(&row.slot, slot_name) {
+            let id = format!("{}/{slot_name}", row.id);
+            set_modifier(
+                map,
+                &row.attribute,
+                &id,
+                row.amount,
+                &row.operation,
+                present,
+            )?;
         }
     }
     Ok(())

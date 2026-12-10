@@ -1406,11 +1406,7 @@ mod apply_effect_tick_tests {
             fn subscribed(&self) -> &'static [Option<crate::HookId>] {
                 &[Some(crate::HookId::ApplyEffectTick)]
             }
-            fn apply_effect_tick(
-                &self,
-                _: &dyn crate::Host,
-                event: &mut ApplyEffectTickEvent<'_>,
-            ) {
+            fn apply_effect_tick(&self, _: &dyn crate::Host, event: &mut ApplyEffectTickEvent<'_>) {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 self.saw_present
                     .store(event.has_effect(self.present), Ordering::SeqCst);
@@ -1725,6 +1721,23 @@ impl MoveCause {
         Self::ShulkerBox,
         Self::Shulker,
     ];
+}
+
+/// Which check refused a player's move, for the `player_move_check` hook (Paper's
+/// `PlayerFailMoveEvent.FailReason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum MoveFail {
+    /// `moved too quickly!`: the move covers more ground than the packet limit allows
+    /// (`ServerGamePacketListenerImpl.handleMovePlayer`, 100 squared blocks a packet, 300 while
+    /// gliding).
+    TooQuickly,
+    /// `moved wrongly!`: the blocks stopped the move short of where the client claims to be.
+    Wrongly,
+    /// The move would put the player's box into a block it did not already touch
+    /// (`isEntityCollidingWithAnythingNew`): the client is sent back to where it was.
+    ClippedIntoBlock,
 }
 
 /// How a declared attribute's modifier lines read on item tooltips: NeoForge's

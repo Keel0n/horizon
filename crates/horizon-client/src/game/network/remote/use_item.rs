@@ -25,6 +25,13 @@ impl Game<'_> {
         let Some(info) = self.items().get(&held.item).cloned() else {
             return false;
         };
+        // Item.use of an item with none (a fire charge in the air) passes on this client,
+        // so a stack the server then sends replaces the held one.
+        let gliding = self.player.as_ref().is_some_and(|p| p.fall_flying);
+        let unpredicted = !use_ends_click(&info, gliding);
+        if let Some(r) = self.remote.as_mut() {
+            r.unpredicted_use[hand_id(hand) as usize] = unpredicted;
+        }
         // MultiPlayerGameMode.useItem's prediction: an item cooling down
         // passes (its packet still goes).
         let group = horizon_client::cooldowns::group(&held, info.use_cooldown.as_ref());
@@ -40,7 +47,13 @@ impl Game<'_> {
         }
         // Item.use: Equippable.swapWithEquipmentSlot runs on this client too, so
         // the armor slot and the hand change at once (the server confirms).
-        if crate::game::armor_stands::hand_equip_slot(&held, self.items()).is_some()
+        if crate::game::armor_stands::hand_equip_slot(
+            &held,
+            self.items(),
+            &world_stations!(self).enchantments.entity_tags,
+            self.remote.as_ref().map(|r| &*r.builtin),
+        )
+        .is_some()
             && let Some(ends) = self.with_hand(hand, |g| g.equip_use(&held))
         {
             return ends;
@@ -58,6 +71,8 @@ impl Game<'_> {
             }
             // `BucketItem.emptyContents` / evaporate: `playSound(player, …)` on
             // this client; the server leaves the actor out (arismoko/horizon#4684).
+            // A mob bucket's own empty sound is NEUTRAL (`MobBucketItem.playEmptySound`).
+            let contents = horizon_client::items::bucket_contents(&held.item);
             for (pos, sound, volume, pitch) in sounds {
                 let at = [
                     f64::from(pos.x) + 0.5,
@@ -69,9 +84,14 @@ impl Game<'_> {
                 } else {
                     format!("minecraft:{sound}")
                 };
+                let source = contents
+                    .and_then(|(content, empty, _)| {
+                        let mob = content == horizon_world::level::BucketContent::MobWater;
+                        Game::bucket_sound_source(&name, empty, mob)
+                    })
+                    .unwrap_or(mod_api::SoundSource::Blocks);
                 self.play_client_local_sound(
-                    LevelSound::new(&name, at, volume, pitch)
-                        .in_source(mod_api::SoundSource::Blocks),
+                    LevelSound::new(&name, at, volume, pitch).in_source(source),
                 );
             }
             // BucketItem.use's SUCCESS (SwingSource.CLIENT) on this client.
@@ -83,7 +103,7 @@ impl Game<'_> {
         // SpawnEggItem.use on the client succeeds after a SOURCE_ONLY block
         // hit; the server alone tests LiquidBlock and the placement permission.
         if held.item.ends_with("_spawn_egg") {
-            let succeeded = self.spawn_egg_allowed(&held.item) && self.bucket_hit().is_some();
+            let succeeded = self.spawn_egg_allowed(&held) && self.bucket_hit().is_some();
             if succeeded {
                 self.with_hand(hand, Game::swing_arm);
             }
@@ -142,7 +162,6 @@ impl Game<'_> {
         if !self.with_hand(hand, |g| g.remote_start_held_use(&held)) {
             return false;
         }
-        let gliding = self.player.as_ref().is_some_and(|p| p.fall_flying);
         // FireworkRocketItem.use while gliding: SUCCESS (SwingSource.PREDICTED),
         // so startUseItem swings this hand itself; a vanilla server swings it
         // for the other players only.

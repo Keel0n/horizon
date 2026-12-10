@@ -605,6 +605,10 @@ impl Containers<'_> {
         }
         self.can_take(view, slot, stack, face)
     }
+    /// `canTakeItemThroughFace`: a composter's bone meal, a brewing stand's bottle, a mod
+    /// container's outputs, and `AbstractFurnaceBlockEntity.canTakeItemThroughFace`, which lets
+    /// the bottom take from the fuel slot only what `#minecraft:furnace_fuel_bottom_takeable`
+    /// holds (the buckets), so a data pack's edit to the tag counts.
     fn can_take(&self, view: &View, slot: usize, stack: &ItemStack, face: Direction) -> bool {
         if let Kind::Composter(level) = view.kind {
             // OutputContainer.canTakeItemThroughFace.
@@ -619,7 +623,11 @@ impl Containers<'_> {
         view.kind != Kind::Furnace
             || face != Direction::Down
             || slot != 1
-            || matches!(&*stack.item, "minecraft:water_bucket" | "minecraft:bucket")
+            || self
+                .items
+                .item_tags
+                .get("minecraft:furnace_fuel_bottom_takeable")
+                .is_some_and(|m| m.contains(&*stack.item))
     }
     /// `HopperBlockEntity.isFullContainer`.
     /// `AbstractContainerMenu.getRedstoneSignalFromContainer`.
@@ -1220,18 +1228,24 @@ impl Game<'_> {
         }
     }
     /// `HopperBlockEntity.entityInside` for the item entities that moved this
-    /// tick: an item whose box meets `Hopper.SUCK_AABB` runs `tryMoveItems`
-    /// with that item as the pickup, in the entity phase, before the hopper's
-    /// own tick counts its cooldown down.
-    pub(super) fn hoppers_catch_items(&mut self, original_moves: &FxHashMap<u32, Vec3>) {
+    /// tick or ran their tick (`item_ticks`, from `tick_items`, with each
+    /// one's original displacement when it moved): an item whose box meets
+    /// `Hopper.SUCK_AABB` runs `tryMoveItems` with that item as the pickup, in
+    /// the entity phase, before the hopper's own tick counts its cooldown down.
+    pub(super) fn hoppers_catch_items(&mut self, item_ticks: &FxHashMap<u32, Option<Vec3>>) {
         let mut i = 0;
         while i < self.dropped.len() {
             let item = &self.dropped[i];
-            // `ItemEntity.tick` moves 1 of 4 ticks while resting;
-            // `checkInsideBlocks` only follows a move.
-            let moved = item.position != item.previous
-                || item.ticks.wrapping_add(item.id).is_multiple_of(4);
-            if !moved || item.stack.count == 0 {
+            // `ItemEntity.tick` moves 1 of 4 ticks while resting. A resting
+            // item that ran its tick without moving is still inside the
+            // hopper: the parity fuzzer's rows show vanilla catching it then
+            // too (the hopper that unlocks under it reads 7 after the tick,
+            // not the 8 of a block-tick pickup). An item that didn't tick (a
+            // chunk that doesn't tick entities, one that joined during the
+            // entity pass, a tick a mod canceled) is left to the block tick,
+            // whichever of the four ticks its count stopped on.
+            let moved = item.position != item.previous;
+            if item.stack.count == 0 || !(moved || item_ticks.contains_key(&item.id)) {
                 i += 1;
                 continue;
             }
@@ -1239,23 +1253,26 @@ impl Game<'_> {
             let movement = MovementRecord {
                 from: item.previous,
                 to: item.position,
-                original: original_moves.get(&item.id).copied(),
+                original: item_ticks.get(&item.id).copied().flatten(),
             };
             let epsilon = f64::from(1.0e-5_f32);
             let deflation = Vec3::new(epsilon, epsilon, epsilon);
             // Axis segments and the final-box retry share the visited hoppers.
             let mut tried = Vec::new();
             let mut visit = |pos: BlockPos| {
-                let state = self.world.block(pos.x, pos.y, pos.z);
                 // Hopper.SUCK_AABB is tested against the item's actual box,
-                // while the block visitor uses the deflated movement box.
+                // while the block visitor uses the deflated movement box. The
+                // box test comes first: it is the cheap one, and it fails for
+                // every item resting on a plain floor.
                 let suction = Aabb::new(Vec3::new(0.0, 11.0 / 16.0, 0.0), Vec3::new(1.0, 2.0, 1.0))
                     .move_by(Vec3::from_block(pos));
+                if !bounds.intersects(suction) || tried.contains(&pos) {
+                    return true;
+                }
+                let state = self.world.block(pos.x, pos.y, pos.z);
                 if horizon_client::block_entity_types::factory_block(
                     &self.res.facts().get(state).name,
                 ) == "minecraft:hopper"
-                    && bounds.intersects(suction)
-                    && !tried.contains(&pos)
                 {
                     tried.push(pos);
                     return !self.hopper_take_item((pos.x, pos.y, pos.z), i);
@@ -1897,7 +1914,9 @@ impl Game<'_> {
         }
     }
     /// The item half of `HopperBlockEntity.suckInItems` (`getItemsAtAndAbove`):
-    /// adds the item entities that meet the box, until one is taken whole.
+    /// adds the item entities that meet the box, until one is taken whole, in
+    /// `getEntitiesOfClass` order: the sections in their walk order, and each
+    /// section's items in the order they entered it.
     fn suck_item_entities(
         &mut self,
         hopper_pos: Option<Pos>,
@@ -1905,40 +1924,47 @@ impl Game<'_> {
         min: [f64; 3],
         max: [f64; 3],
     ) -> bool {
-        let mut i = 0;
-        while i < self.dropped.len() {
-            let b = self.dropped[i].bounds();
-            let (lo, hi) = (b.min_position(), b.max_position());
-            let inside = lo.x < max[0]
-                && hi.x > min[0]
-                && lo.y < max[1]
-                && hi.y > min[1]
-                && lo.z < max[2]
-                && hi.z > min[2];
-            if inside {
-                let stack = self.dropped[i].stack.clone();
-                let allowed = hopper_pos.is_none_or(|pos| {
-                    self.with_level(|_, level, _| {
-                        level.allow_hopper_pickup_item(
-                            BlockPos::new(pos.0, pos.1, pos.2),
-                            &stack.item,
-                            stack.count,
-                        )
-                    })
-                });
-                if !allowed {
-                    i += 1;
-                    continue;
-                }
-                match self.add_item(None, hopper, stack, None) {
-                    None => {
-                        self.remove_dropped(i);
-                        return true;
-                    }
-                    Some(rest) => self.dropped[i].stack = rest,
-                }
+        let mut meeting: Vec<usize> = (0..self.dropped.len())
+            .filter(|&i| {
+                let b = self.dropped[i].bounds();
+                let (lo, hi) = (b.min_position(), b.max_position());
+                lo.x < max[0]
+                    && hi.x > min[0]
+                    && lo.y < max[1]
+                    && hi.y > min[1]
+                    && lo.z < max[2]
+                    && hi.z > min[2]
+            })
+            .collect();
+        meeting.sort_by_key(|&i| {
+            let item = &self.dropped[i];
+            (
+                super::entity_sections::section_order(item.position),
+                item.section_order,
+            )
+        });
+        // A whole take ends the walk, so the indices stay valid until then.
+        for i in meeting {
+            let stack = self.dropped[i].stack.clone();
+            let allowed = hopper_pos.is_none_or(|pos| {
+                self.with_level(|_, level, _| {
+                    level.allow_hopper_pickup_item(
+                        BlockPos::new(pos.0, pos.1, pos.2),
+                        &stack.item,
+                        stack.count,
+                    )
+                })
+            });
+            if !allowed {
+                continue;
             }
-            i += 1;
+            match self.add_item(None, hopper, stack, None) {
+                None => {
+                    self.remove_dropped(i);
+                    return true;
+                }
+                Some(rest) => self.dropped[i].stack = rest,
+            }
         }
         false
     }
@@ -2349,6 +2375,82 @@ mod brewing_fuel_transfer_tests {
         });
     }
 
+    /// A hopper with a stone item (id 2) resting in its bowl, `ticks` old: with 1, a tick the item
+    /// does not move (1 + 2 is not a multiple of 4); with 2, the one tick of four it moves.
+    fn hopper_under_a_resting_item(game: &mut Game<'_>, ticks: u32) -> Pos {
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        let pos = (8, 64, 8);
+        let hopper = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:hopper")
+            .unwrap();
+        game.world.set(pos.0, pos.1, pos.2, hopper).unwrap();
+        game.hoppers.insert(pos, HopperState::default());
+        game.world
+            .block_entities
+            .insert(pos, BlockEntity::Chest(vec![None; HOPPER_SLOTS]));
+        let at = Vec3::new(8.5, 64.0 + 11.0 / 16.0, 8.5);
+        let mut item =
+            ItemEntity::new(2, ItemStack::new("minecraft:stone", 3), at, Vec3::ZERO, 0.0);
+        item.previous = at;
+        item.on_ground = true;
+        item.ticks = ticks;
+        game.dropped.push(item);
+        pos
+    }
+
+    /// An item resting in the bowl that ran its tick without moving is caught
+    /// in the entity phase all the same: the hopper's own tick then counts
+    /// the new cooldown down to 7 in that tick.
+    #[test]
+    #[ignore = "daily"]
+    fn a_hopper_catches_a_resting_item_on_a_tick_it_does_not_move() {
+        with_game(|game| {
+            let pos = hopper_under_a_resting_item(game, 1);
+            game.hoppers_catch_items(&FxHashMap::from_iter([(2, None)]));
+            assert!(game.dropped.is_empty(), "the resting item was not taken");
+            assert_eq!(game.hoppers[&pos].cooldown, 8);
+            game.tick_hopper(pos);
+            assert_eq!(game.hoppers[&pos].cooldown, 7);
+            let containers = game.containers();
+            let view = containers.view(pos, false).unwrap();
+            assert_eq!(containers.get(&view, 0).unwrap().count, 3);
+        });
+    }
+
+    /// A resting item that did not run its tick (an entity-ticking chunk it is
+    /// not in, a tick a mod canceled) is not caught in the entity phase, also
+    /// when its count stopped on the tick of four it would move: the hopper's
+    /// own tick takes it, and keeps the full cooldown of 8.
+    #[test]
+    #[ignore = "daily"]
+    fn a_hopper_leaves_a_resting_item_that_did_not_tick_to_its_own_tick() {
+        for ticks in [1, 2] {
+            with_game(|game| {
+                let pos = hopper_under_a_resting_item(game, ticks);
+                let cooldown = game.hoppers[&pos].cooldown;
+                game.hoppers_catch_items(&FxHashMap::default());
+                assert_eq!(
+                    game.dropped.len(),
+                    1,
+                    "an item {ticks} ticks old that did not tick was taken"
+                );
+                assert_eq!(game.hoppers[&pos].cooldown, cooldown);
+                game.tick_hopper(pos);
+                assert!(
+                    game.dropped.is_empty(),
+                    "the hopper's own tick did not take it"
+                );
+                assert_eq!(game.hoppers[&pos].cooldown, 8);
+            });
+        }
+    }
+
     #[test]
     #[ignore = "daily"]
     fn an_enabled_hopper_catches_an_item_overlapping_a_disabled_hopper() {
@@ -2359,6 +2461,115 @@ mod brewing_fuel_transfer_tests {
     #[ignore = "daily"]
     fn a_westbound_item_between_hoppers_goes_into_the_east_hopper() {
         check_adjacent_hopper_pickup(true, 9.05);
+    }
+
+    /// A hopper at y 79 reaches from its bowl (section 4) into the block above (section 5).
+    /// Each item is (kind, y); items get ids from 1 and join in this order, then `then`
+    /// runs. Returns the kind the hopper takes.
+    fn hopper_takes_first(items: &[(&str, f64)], then: impl FnOnce(&mut Game<'_>)) -> String {
+        let mut taken = String::new();
+        with_game(|game| {
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            let pos = (8, 79, 8);
+            let hopper = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:hopper")
+                .unwrap();
+            game.world.set(pos.0, pos.1, pos.2, hopper).unwrap();
+            game.world
+                .block_entities
+                .insert(pos, BlockEntity::Chest(vec![None; HOPPER_SLOTS]));
+            for (id, &(kind, y)) in (1..).zip(items) {
+                let at = Vec3::new(8.5, y, 8.5);
+                let mut item = ItemEntity::new(id, ItemStack::new(kind, 3), at, Vec3::ZERO, 0.0);
+                item.no_gravity = true;
+                game.dropped.push(item);
+            }
+            then(game);
+            game.hopper_try_move_items(pos);
+            assert_eq!(game.dropped.len(), items.len() - 1, "one item is taken");
+            let containers = game.containers();
+            let view = containers.view(pos, false).unwrap();
+            taken = containers.get(&view, 0).unwrap().item.to_string();
+        });
+        taken
+    }
+
+    fn set(tag: &mut Tag, key: &str, value: Tag) {
+        let Tag::Compound(tag) = tag else {
+            panic!("an entity's compound")
+        };
+        tag.insert(key.into(), value);
+    }
+
+    /// `/data merge entity` on item `id`, as `edit` changes its saved compound.
+    fn edit_item(game: &mut Game<'_>, id: u32, edit: impl FnOnce(&mut Tag)) {
+        let item = game.dropped.iter().find(|item| item.id == id).unwrap();
+        let mut tag = horizon_client::entity_nbt::item_entity_to_nbt(item, [0, 0, 0, 1], None);
+        edit(&mut tag);
+        game.apply_entity_nbt(crate::game::commands::Target::Item(id), tag)
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_hopper_takes_a_lower_sections_item_before_one_that_joined_first() {
+        let taken = hopper_takes_first(
+            &[("minecraft:stone", 80.5), ("minecraft:dirt", 79.75)],
+            |_| {},
+        );
+        assert_eq!(taken, "minecraft:dirt");
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_hopper_takes_one_sections_items_in_the_order_they_entered_it() {
+        // The first is higher, so this is not the lower one first.
+        let taken = hopper_takes_first(
+            &[("minecraft:stone", 79.9), ("minecraft:dirt", 79.75)],
+            |_| {},
+        );
+        assert_eq!(taken, "minecraft:stone");
+        // It joined first, but `/tp` moved it into the bowl's section after the dirt.
+        let taken = hopper_takes_first(
+            &[("minecraft:stone", 80.5), ("minecraft:dirt", 79.75)],
+            |game| {
+                game.teleport_to_in_level(
+                    crate::game::commands::Target::Item(1),
+                    [8.5, 79.9, 8.5],
+                    None,
+                    [false; 3],
+                    false,
+                )
+            },
+        );
+        assert_eq!(taken, "minecraft:dirt");
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn data_on_an_item_keeps_its_place_in_its_section_unless_it_moves_it_out() {
+        // An edit that leaves it in its section keeps the dirt behind the stone.
+        let taken = hopper_takes_first(
+            &[("minecraft:stone", 79.9), ("minecraft:dirt", 79.75)],
+            |game| edit_item(game, 2, |tag| set(tag, "Age", Tag::Short(7))),
+        );
+        assert_eq!(taken, "minecraft:stone");
+        // A `Pos` into the bowl's section files the stone there after the dirt.
+        let taken = hopper_takes_first(
+            &[("minecraft:stone", 80.5), ("minecraft:dirt", 79.75)],
+            |game| {
+                edit_item(game, 1, |tag| {
+                    let pos = [8.5, 79.9, 8.5].map(|v: f64| Tag::Double(v.to_bits()));
+                    set(tag, "Pos", Tag::List(pos.to_vec()));
+                })
+            },
+        );
+        assert_eq!(taken, "minecraft:dirt");
     }
 
     #[test]
@@ -2399,7 +2610,7 @@ mod brewing_fuel_transfer_tests {
 
             let original_moves = game.tick_items();
             for (id, start, velocity) in cases {
-                assert_eq!(original_moves.get(&id), Some(&velocity));
+                assert_eq!(original_moves.get(&id), Some(&Some(velocity)));
                 let item = game.dropped.iter().find(|item| item.id == id).unwrap();
                 assert_eq!(item.position, start.add_vector(velocity));
             }
@@ -2450,7 +2661,7 @@ mod brewing_fuel_transfer_tests {
             );
             item.previous = Vec3::new(previous_x, 64.7, 8.5);
             let original_moves =
-                FxHashMap::from_iter([(item.id, item.position.subtract(item.previous))]);
+                FxHashMap::from_iter([(item.id, Some(item.position.subtract(item.previous)))]);
             game.dropped.push(item);
             game.hoppers_catch_items(&original_moves);
 
@@ -2550,6 +2761,7 @@ mod item_column_tests {
             ),
             rotation: [0.0, 0.0],
             join: Default::default(),
+            section_order: 0,
             no_gravity: false,
             health: 5,
             fire_ticks: 0,
@@ -3653,6 +3865,56 @@ mod can_take_tests {
         );
     }
 
+    /// `AbstractFurnaceBlockEntity.canTakeItemThroughFace`: the bottom face takes from the fuel
+    /// slot what `#minecraft:furnace_fuel_bottom_takeable` holds, as a data pack leaves it.
+    #[test]
+    #[ignore = "daily"]
+    fn furnace_bottom_takes_fuel_by_the_takeable_tag() {
+        let mut resources = None;
+        let game = server_game(&mut resources);
+        let tag = "minecraft:furnace_fuel_bottom_takeable";
+        let furnace = View {
+            parts: vec![((0, 64, 0), 3)],
+            kind: Kind::Furnace,
+            container: None,
+        };
+        let bucket = ItemStack::new("minecraft:bucket", 1);
+        let water = ItemStack::new("minecraft:water_bucket", 1);
+        let coal = ItemStack::new("minecraft:coal", 1);
+        let takes = |items: &Items, stack: &ItemStack, slot: usize, face: Direction| {
+            Containers {
+                world: &game.world,
+                behaviours: game.res.behaviours(),
+                items,
+                registry: game.pack.assets.registry,
+                brewing: None,
+                mobs: &[],
+            }
+            .can_take(&furnace, slot, stack, face)
+        };
+        let vanilla = game.items();
+        assert!(takes(vanilla, &bucket, 1, Direction::Down));
+        assert!(takes(vanilla, &water, 1, Direction::Down));
+        assert!(!takes(vanilla, &coal, 1, Direction::Down));
+        assert!(
+            takes(vanilla, &coal, 1, Direction::North),
+            "a side takes anything"
+        );
+        assert!(
+            takes(vanilla, &coal, 0, Direction::Down),
+            "the input is not the fuel slot"
+        );
+        // A data pack that swaps the buckets for coal.
+        let mut edited = vanilla.clone();
+        edited.item_tags.insert(
+            tag.to_owned(),
+            std::collections::HashSet::from(["minecraft:coal".to_owned()]),
+        );
+        assert!(takes(&edited, &coal, 1, Direction::Down));
+        assert!(!takes(&edited, &bucket, 1, Direction::Down));
+        assert!(!takes(&edited, &water, 1, Direction::Down));
+    }
+
     /// A non-container block entity above a hopper (such as a sign holding lava)
     /// has no slots, so `view` returns `None`. The hopper does not treat it as a
     /// container, allowing item entities resting on the rim to be picked up.
@@ -3814,8 +4076,10 @@ mod stack_size_tests {
         let mods: Mods = vec![ModEntry::new("testmod", Box::new(TestMod))].into();
         mod_api::testing::with_parts_scope(|| {
             mod_platform::testing::with_mods(mods.clone(), || {
-                let mut game = server_game();
+                // Parts first: the game resolves its own parts table when it is made, and
+                // dispatch reads that table, not one installed after it.
                 install_parts(&mods).unwrap();
+                let mut game = server_game();
                 let pos = (2, 4, 3);
                 let state = game
                     .pack

@@ -228,8 +228,10 @@ impl Game<'_> {
             return Ok(false);
         }
         match key {
-            KeyCode::KeyT | KeyCode::Slash | KeyCode::Enter => {
-                // ChatScreen, over the server's command tree.
+            KeyCode::KeyT | KeyCode::Slash => {
+                // ChatScreen, over the server's command tree. `Gui.handleKeybinds` opens it from
+                // key.chat and key.command only: no vanilla mapping defaults to Enter, and a key
+                // with no mapping reaches here unchanged, so Enter must not open the chat.
                 self.open_chat_method(if key == KeyCode::Slash { "/" } else { "" });
                 // `Minecraft.handleKeybinds` opens it in the call that then
                 // releases an active use (Gui.handleKeybinds runs before the
@@ -365,6 +367,16 @@ impl Game<'_> {
         self.remote_send_carried();
         let dropped =
             horizon_client::items::take_held_drop(&mut self.inventory[self.selected], all, false);
+        if dropped.is_some()
+            && self.creative
+            && let Some(r) = self.remote.as_mut()
+            && let Some(slot) = r.synced.get_mut(self.selected)
+        {
+            // The drop action already tells the server to update this slot; keep it
+            // marked synced so the end-of-tick creative diff does not emit a surplus
+            // SetCreativeModeSlot after movement.
+            *slot = self.inventory[self.selected].clone();
+        }
         self.send_action(if all { 4 } else { 5 });
         if dropped.is_some() {
             self.swing_hand(Hand::Main, SwingAnimation::DEFAULT);
@@ -385,10 +397,12 @@ impl Game<'_> {
     /// The server set inventory `slot` (`shield::OFFHAND_SLOT` for the off
     /// hand), `changed` from the stack this client held there. The stack
     /// that answers a swap (`setItemInHand`) is another object, which the
-    /// hand shows after the swap animation (`hand_stack_replaced`); other
-    /// updates of a hand's slot count as the held stack changing in place,
-    /// as this client doesn't predict every use the way vanilla's does
-    /// (a thrown snowball's stack shrinks only when the server says so).
+    /// hand shows after the swap animation (`hand_stack_replaced`), as is the
+    /// one that follows the use of an item whose `Item.use` vanilla's client
+    /// runs to no effect (a plugin's thrown fire charge). Other updates of a
+    /// hand's slot count as the held stack changing in place, as this client
+    /// doesn't predict every use the way vanilla's does (a thrown snowball's
+    /// stack shrinks only when the server says so).
     pub(super) fn remote_hand_slot_set_body(&mut self, slot: usize, changed: bool) {
         let hand = if slot == super::super::shield::OFFHAND_SLOT {
             1
@@ -397,10 +411,10 @@ impl Game<'_> {
         } else {
             return;
         };
-        let answer = self
-            .remote
-            .as_mut()
-            .is_some_and(|r| std::mem::take(&mut r.swap_answer[hand]));
+        let answer = self.remote.as_mut().is_some_and(|r| {
+            let swap = std::mem::take(&mut r.swap_answer[hand]);
+            std::mem::take(&mut r.unpredicted_use[hand]) || swap
+        });
         if answer && changed {
             self.hand_stack_replaced(slot);
         }

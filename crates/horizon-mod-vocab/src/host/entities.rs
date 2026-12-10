@@ -567,6 +567,28 @@ pub trait EntitiesBackend {
     #[access(WorldOnly)]
     fn entity_is_silent(&self, entity: EntityRef) -> Option<bool>;
     /// Side: server.
+    /// Whether other mobs' target selection may pick the mob (Horizon's own switch, set with
+    /// `set_targetable`; a mob is targetable until a mod says otherwise). None for anything
+    /// but a mob.
+    #[access(WorldOnly)]
+    fn entity_targetable(&self, entity: EntityRef) -> Option<bool>;
+    /// Side: server.
+    /// Whether a mod left a player's lead allowed on the mob (`set_leashable`; true until a mod
+    /// says otherwise). It is the switch only: a species that takes no lead in vanilla stays
+    /// refused whatever it reads. None for anything but a mob.
+    #[access(WorldOnly)]
+    fn entity_leashable(&self, entity: EntityRef) -> Option<bool>;
+    /// Side: server.
+    /// The tracking range, in blocks, a mod gave the mob with `set_tracking_range`. None for a
+    /// mob that has the type's, and for anything but a mob.
+    #[access(WorldOnly)]
+    fn entity_tracking_range(&self, entity: EntityRef) -> Option<f64>;
+    /// Side: server.
+    /// The activation range, in blocks, a mod gave the mob with `set_activation_range`. None for
+    /// a mob that has the setting's, and for anything but a mob.
+    #[access(WorldOnly)]
+    fn entity_activation_range(&self, entity: EntityRef) -> Option<f64>;
+    /// Side: server.
     /// Returns the mob's persistent glowing tag (`Entity.hasGlowingTag`).
     #[access(WorldOnly)]
     fn entity_glowing(&self, entity: EntityRef) -> Option<bool>;
@@ -698,6 +720,91 @@ pub trait EntitiesBackendMut {
         viewer: PlayerRef,
     ) -> Result<bool, EntityVisibilityRefusal>;
     /// Side: server.
+    /// Shows one viewer an entity that exists on that client alone (what a Paper plugin does
+    /// with ProtocolLib's spawn packets): `ClientboundAddEntityPacket` plus the spec's data
+    /// entries, to that player only. The server's level never holds it, so nothing else sees it, it
+    /// has no collision and no AI, and it is not saved. Returns its id on that client, taken from a
+    /// range far above the ids the level hands out (`1 << 30` and up), so it cannot clash with a
+    /// real entity. The client forgets it when the player changes level, respawns or leaves; a
+    /// mod that keeps one spawns it again from its own bookkeeping. A viewer holds at most 4096.
+    /// Refuses with `ClientEntityRefusal`: `Client`, `Stale` (the viewer handle), `NoConnection`
+    /// (a fake viewer), `UnknownKind`, `InvalidData` (a data entry that does not decode, or a
+    /// packet over one frame) and `TooMany`.
+    #[access(WorldOnly)]
+    fn player_spawn_client_entity(
+        &mut self,
+        viewer: PlayerRef,
+        spec: ClientEntitySpec,
+    ) -> Result<i32, ClientEntityRefusal>;
+    /// Side: server.
+    /// Moves a fake entity this viewer holds (`ClientboundTeleportEntityPacket`, to that player
+    /// alone). Refuses like `player_spawn_client_entity`, and with `UnknownEntity` for an id the viewer
+    /// does not hold.
+    #[access(WorldOnly)]
+    fn player_move_client_entity(
+        &mut self,
+        viewer: PlayerRef,
+        id: i32,
+        position: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+    ) -> Result<(), ClientEntityRefusal>;
+    /// Side: server.
+    /// Shows a fake entity's client equipment (`ClientboundSetEquipmentPacket`, to that player
+    /// alone): `stacks[i]` goes in `slots[i]` (`None` empties it). A fake entity has no equipment of its
+    /// own, so a mod that spawns one (a crowd NPC with no server entity) calls this after the spawn.
+    /// Pose, name and other looks are data entries of the spawn spec. Refuses like
+    /// `player_move_client_entity`, with `UnknownEntity` for an id the viewer does not hold and
+    /// `InvalidData` for an empty list, lists of different lengths or a packet over one frame.
+    #[access(WorldOnly)]
+    fn player_set_client_entity_equipment(
+        &mut self,
+        viewer: PlayerRef,
+        id: i32,
+        slots: Vec<EquipmentSlot>,
+        stacks: Vec<Option<ItemStack>>,
+    ) -> Result<(), ClientEntityRefusal>;
+    /// Side: server.
+    /// Turns an entity for one viewer only (`ClientboundMoveEntityPacket.Rot` and
+    /// `ClientboundRotateHeadPacket` to that player): `yaw` and `pitch` are the body's and
+    /// `head_yaw` the head's, in degrees. Nothing is stored on the entity, so everyone else keeps
+    /// seeing its real rotation and the viewer sees the real one again with the entity's next
+    /// rotation update. For a per-player "look at me" NPC. False for a stale entity or viewer, a
+    /// client call, a viewer with no connection, or a value that is not finite.
+    #[access(WorldOnly)]
+    fn entity_set_rotation_for(
+        &mut self,
+        entity: EntityRef,
+        viewer: PlayerRef,
+        yaw: f32,
+        pitch: f32,
+        head_yaw: f32,
+    ) -> bool;
+    /// Side: server.
+    /// Casts a fishing bobber that `entity` owns (a living entity that is not a player, such as a
+    /// mannequin NPC holding a rod), flying with `velocity` in blocks a tick from the entity's eye.
+    /// The bobber is tracked to the players near it with the entity as its owner, so their clients
+    /// draw the line to its hand. It flies, floats on water and rests on blocks as a player's does,
+    /// catches nothing and is not saved. An entity holds one bobber: casting again replaces it.
+    /// Returns the bobber's id on the clients (it is not an `EntityRef`: the level's entity lists do
+    /// not hold it). None for a stale or non-living entity, a player (they cast with their own
+    /// rod), or a non-finite velocity. It is taken away when the entity is gone.
+    #[access(WorldOnly)]
+    fn entity_launch_fishing_hook(&mut self, entity: EntityRef, velocity: [f64; 3]) -> Option<i32>;
+    /// Side: server.
+    /// Takes away the bobber `entity_launch_fishing_hook` cast for the entity. True when there
+    /// was one.
+    #[access(WorldOnly)]
+    fn entity_reel_in_fishing_hook(&mut self, entity: EntityRef) -> bool;
+    /// Side: server.
+    /// Removes a fake entity from the viewer's client (`ClientboundRemoveEntitiesPacket`). Refuses
+    /// like `player_move_client_entity`.
+    #[access(WorldOnly)]
+    fn player_remove_client_entity(
+        &mut self,
+        viewer: PlayerRef,
+        id: i32,
+    ) -> Result<(), ClientEntityRefusal>;
     /// `Entity.resetFallDistance`: how far the entity has fallen is forgotten, so its next
     /// landing hurts it as a step does (a fan's or a launcher's push, a mod's soft block).
     /// Players too, the acting one and guests. False for a stale handle or an entity not in
@@ -1041,6 +1148,39 @@ pub trait EntitiesBackendMut {
     /// False for the other kinds.
     #[access(WorldOnly)]
     fn entity_set_silent(&mut self, entity: EntityRef, silent: bool) -> bool;
+    /// Side: server.
+    /// Takes the mob out of (`false`) or back into every other mob's target selection: the
+    /// nearest-attackable and hurt-by target goals skip it, a target another mob holds on it
+    /// is dropped at its next check, and `mob_set_target` on it is refused as for any invalid
+    /// target. Horizon's own switch, not vanilla's; transient, never saved with the mob.
+    /// Brain-backed species pick targets through their sensors, which this does not reach.
+    /// False for anything but a mob.
+    #[access(WorldOnly)]
+    fn entity_set_targetable(&mut self, entity: EntityRef, targetable: bool) -> bool;
+    /// Side: server.
+    /// Refuses (`false`) or allows again a player's lead on the mob (`Mob.canBeLeashed`'s
+    /// answer to a lead put on by a player). `entity_leash_to` skips `canBeLeashed`, as in
+    /// vanilla, so a mod can still put a lead on a mob it refuses; a lead the mob already
+    /// holds is kept. Allowing it again restores vanilla's rule for the species, it does not
+    /// let a species lead that vanilla refuses. Transient, never saved. False for anything
+    /// but a mob.
+    #[access(WorldOnly)]
+    fn entity_set_leashable(&mut self, entity: EntityRef, leashable: bool) -> bool;
+    /// Side: server.
+    /// Gives the mob its own tracking range in blocks (`None`: the type's again): the
+    /// distance within which a client is sent the mob, still capped by the client's view
+    /// distance and scaled by `entity-broadcast-range-percentage`. Transient, never saved.
+    /// False for a range that is not finite or is negative, and for anything but a mob.
+    #[access(WorldOnly)]
+    fn entity_set_tracking_range(&mut self, entity: EntityRef, blocks: Option<f64>) -> bool;
+    /// Side: server.
+    /// Gives the mob its own activation range in blocks (`None`: the setting's again): the
+    /// distance to the nearest player within which it runs its full AI every tick under
+    /// dynamic activation of brain (`[entities] dab`; with it off every mob runs its AI at any
+    /// distance and the range changes nothing). Transient, never saved. False for a range that
+    /// is not finite or is negative, and for anything but a mob.
+    #[access(WorldOnly)]
+    fn entity_set_activation_range(&mut self, entity: EntityRef, blocks: Option<f64>) -> bool;
     /// Side: server.
     /// Sets the mob's persistent glowing tag (`Entity.setGlowingTag`). Returns false for players and guests.
     #[access(WorldOnly)]

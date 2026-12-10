@@ -41,10 +41,12 @@ impl Game<'_> {
         };
         // PlayerList.respawn builds a new `ServerPlayer`, whose `lastEquipmentItems` starts
         // empty: the mods hear each worn item again from empty (`native_players_equipment`).
+        // Its item cooldowns (an ender pearl's, a disabled shield's) start empty too.
         if let Some(play) = host.play.get_mut(&conn) {
             play.equipment_heard = None;
             play.inventory_heard = None;
             play.level_up_sound = Default::default();
+            play.forget_item_cooldowns();
         }
         // PlayerList.respawn: a server's player comes back in its respawn
         // point's level: the Overworld, where the world spawn and beds are,
@@ -159,6 +161,7 @@ impl Game<'_> {
         // Clone hook, which may have moved it.
         let world_spawn = self.world_spawn_position();
         let clock_rate = self.network_clock_rate();
+        let defer = self.defers_command_tree();
         let ctx = TickCtx {
             world: &mut self.world,
             entities: &[],
@@ -180,8 +183,15 @@ impl Game<'_> {
             streaming: Some(&self.streaming),
         };
         if let Some(host) = self.lan.as_mut() {
-            host.hub.respawn(i, spawn, rotation, &ctx);
+            host.hub.respawn_with(i, spawn, rotation, &ctx, !defer);
         }
+        let Some(i) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
+        else {
+            return;
+        };
         self.bind_player_attachments(conn, false);
         // ServerGamePacketListenerImpl.handleClientCommand: a hardcore world's
         // respawned player only watches.
@@ -218,6 +228,19 @@ impl Game<'_> {
                 });
             }
         }
+        // A deferred tree: the permission nodes are asked with the player in the respawn level and
+        // in its game mode (a hardcore spectator), then its tree is sent; a handler or a game mode
+        // listener may change the guest list, so the index is found again.
+        if defer {
+            self.send_tree_with_fresh_nodes(conn);
+        }
+        let Some(i) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
+        else {
+            return;
+        };
         // PlayerList.respawn: `copyRespawnPosition` hands the new player the
         // old point through `setRespawnPosition`: none, or an Overworld forced
         // point (`spawn`). A point with a block is copied once the block is
@@ -544,6 +567,17 @@ impl Game<'_> {
                 game.award_custom_stat("deaths", 1);
                 game.stats.reset_death_timers();
             });
+            // ServerPlayer.die, after the stats: `clearFire()`,
+            // `setTicksFrozen(0)` and `setSharedFlagOnFire(false)`. The corpse
+            // goes out and thaws, so the next sync sends shared flag 0 and
+            // `DATA_TICKS_FROZEN` cleared to the player and their trackers.
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.guests.update(gi, |g| {
+                    if let Some(m) = g.motion.as_mut() {
+                        put_out_and_thaw(m);
+                    }
+                });
+            }
             // `ServerPlayer.die`'s `broadcastEntityEvent`, after the message,
             // the loot and the experience: Fabric's AFTER_DEATH. The blow is
             // the one `living_death` heard, so a death it cancelled returns
@@ -556,36 +590,33 @@ impl Game<'_> {
         }
     }
 
-    /// `SculkCatalystBlockEntity.CatalystListener`'s trigger on a player's
-    /// death: for the player the dying guest's combat record credits
-    /// (`LivingEntity.getKillCredit`), with the death's `killing_blow`.
+    /// `SculkCatalystBlockEntity.CatalystListener.tryAwardItSpreadsAdvancement`
+    /// on a player's death: for the dying guest's `getLastHurtByMob` when that
+    /// is a player, with the death's `killing_blow`. A tame wolf's last bite
+    /// names the wolf there, so its owner, who holds the player credit
+    /// (`lastHurtByPlayer`), gets nothing.
     pub(super) fn guest_catalyst_trigger(&mut self, gi: usize, conn: u32, at: [f64; 3]) {
         let Some(host) = self.lan.as_ref() else {
             return;
         };
         let now = self.world.game_time;
         let combat = self.guest_combat.get(&conn);
-        let player_credit = combat.and_then(|c| c.player_credit(now));
-        let who = if let Some(credit) = player_credit {
-            self.resolve_player_credit(credit)
-        } else {
-            combat.and_then(|c| c.kill_credit(now)).and_then(|id| {
-                if self.lan_acting.is_none()
-                    && self
-                        .player
-                        .as_ref()
-                        .is_some_and(|p| p.entity_id as u32 == id)
-                {
-                    Some(None)
-                } else {
-                    host.hub
-                        .guests
-                        .iter()
-                        .find(|g| g.entity_id as u32 == id)
-                        .map(|g| Some(g.conn))
-                }
-            })
-        };
+        let who = combat.and_then(|c| c.kill_credit(now)).and_then(|id| {
+            if self.lan_acting.is_none()
+                && self
+                    .player
+                    .as_ref()
+                    .is_some_and(|p| p.entity_id as u32 == id)
+            {
+                Some(None)
+            } else {
+                host.hub
+                    .guests
+                    .iter()
+                    .find(|g| g.entity_id as u32 == id)
+                    .map(|g| Some(g.conn))
+            }
+        });
         let Some(who) = who else { return };
         let (damage, attacker) = combat
             .and_then(|c| c.killing_blow())
@@ -831,3 +862,15 @@ impl Game<'_> {
         text
     }
 }
+
+/// `ServerPlayer.die`'s `clearFire()` and `setTicksFrozen(0)` on a dying
+/// player's body. `Entity.clearFire` keeps a negative count
+/// (`Math.min(0, remainingFireTicks)`); the on-fire flag follows `fire_ticks`.
+fn put_out_and_thaw(m: &mut horizon_client::motion::PlayerMotion) {
+    m.fire_ticks = m.fire_ticks.min(0);
+    m.ticks_frozen = 0;
+}
+
+#[cfg(test)]
+#[path = "tests/death_fire_frost_tests.rs"]
+mod death_fire_frost_tests;

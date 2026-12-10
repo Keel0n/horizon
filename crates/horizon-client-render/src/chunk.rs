@@ -909,7 +909,9 @@ pub struct Chunk {
 impl Chunk {
     /// Sets the block entities of a save snapshot with the store revision of
     /// each (`BlockEntities::revision`), in the same order. A revision says
-    /// the copy is the one the store had then; `None` says nothing.
+    /// the copy is the one the store had then; `None` says nothing. Take
+    /// revisions only from `BlockEntities::revision`, a process-wide counter
+    /// that never repeats, not hand-made values: saves cache tags by them.
     pub fn set_revised_block_entities(
         &mut self,
         entities: Vec<((i32, i32, i32), block_entity::BlockEntity)>,
@@ -1321,10 +1323,7 @@ impl Chunk {
     /// the quart y clamped to the column).
     #[inline(always)]
     pub fn biome(&self, x: i32, y: i32, z: i32) -> u16 {
-        let qy = ((y - self.min_y) >> 2).clamp(0, self.sections.len() as i32 * 4 - 1);
-        self.sections[(qy >> 2) as usize]
-            .biomes
-            .get(((qy & 3) << 4 | ((z & 15) >> 2) << 2 | (x & 15) >> 2) as usize) as u16
+        biome_in_sections(self.min_y, &self.sections, x, y, z)
     }
     /// Sets the biome of one quart cell (`qy` counts from the column's bottom).
     pub fn set_biome_cell(&mut self, qx: i32, qy: i32, qz: i32, biome: u16) {
@@ -1334,6 +1333,21 @@ impl Chunk {
             u32::from(biome),
         );
     }
+}
+
+/// [`Chunk::biome`] over a detached column snapshot.
+#[inline(always)]
+pub(crate) fn biome_in_sections(
+    min_y: i32,
+    sections: &[Arc<Section>],
+    x: i32,
+    y: i32,
+    z: i32,
+) -> u16 {
+    let qy = ((y - min_y) >> 2).clamp(0, sections.len() as i32 * 4 - 1);
+    sections[(qy >> 2) as usize]
+        .biomes
+        .get(((qy & 3) << 4 | ((z & 15) >> 2) << 2 | (x & 15) >> 2) as usize) as u16
 }
 
 /// A proto chunk saved before it became final. Decoration writes into a

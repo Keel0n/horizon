@@ -98,8 +98,16 @@ impl Game<'_> {
             (path, outcome)
         });
         // The renderer's offer can change while the game runs (Vulkan's formats follow desktop
-        // HDR and the window's output), and the frame with it.
-        let request = shader_packs::picked_pack_shape(&self.settings).frame();
+        // HDR and the window's output), and the frame with it. The pick's shape is read as often
+        // as `resolve_path` looks: reading it scans every pack.
+        let request = if picked.is_empty() {
+            shader_packs::PickedPack::default()
+        } else {
+            let settings = &self.settings;
+            self.native_shaders
+                .shape(outcome, || shader_packs::picked_pack_shape(settings))
+        }
+        .frame();
         let wanted = self
             .renderer
             .as_ref()
@@ -159,29 +167,31 @@ impl Game<'_> {
         // LocalPlayer.refreshChatAbilities: the chat shows what the Chat option allows.
         let abilities = self.chat_abilities();
         self.ui.chat.set_abilities(&self.gui.atlas.font, abilities);
-        let render_distance_changed = self.streaming.radius != self.settings.render_distance;
-        self.streaming.radius = self.settings.render_distance;
-        // Options.renderDistance, biomeBlendRadius, ambientOcclusion,
-        // cutoutLeaves, Opaque Ice and the leaf-culling mode:
-        // LevelExtractor.allChanged when they change.
+        let old_radius = self.streaming.radius;
+        // The streaming sweep and LOD plan resize their views around resident terrain.
+        self.streaming.radius =
+            self.streaming_render_distance(self.remote.as_ref().map(|remote| remote.view_distance));
+        // Measured on the effective radius, not on the setting: a server's view distance can cap
+        // it, and then lowering the setting changes nothing that is resident (#19332).
+        let render_distance_changed = old_radius != self.streaming.radius;
+        // These settings change the mesh itself, so resident sections need rebuilding.
         let leaf_culling = self.effective_leaf_culling();
         let (s, st) = (&self.settings, &self.streaming);
-        let reload = render_distance_changed
-            || (
-                s.biome_blend,
-                s.smooth_lighting,
-                s.cutout_leaves,
-                s.better_grass_mode(),
-                s.horizon.opaque_ice,
-                leaf_culling,
-            ) != (
-                st.biome_blend,
-                st.smooth_lighting,
-                st.cutout_leaves,
-                st.better_grass_mode,
-                st.opaque_ice,
-                st.leaf_culling,
-            );
+        let reload = (
+            s.biome_blend,
+            s.smooth_lighting,
+            s.cutout_leaves,
+            s.better_grass_mode(),
+            s.horizon.opaque_ice,
+            leaf_culling,
+        ) != (
+            st.biome_blend,
+            st.smooth_lighting,
+            st.cutout_leaves,
+            st.better_grass_mode,
+            st.opaque_ice,
+            st.leaf_culling,
+        );
         self.streaming.biome_blend = self.settings.biome_blend;
         self.streaming.smooth_lighting = self.settings.smooth_lighting;
         self.streaming.cutout_leaves = self.settings.cutout_leaves;
@@ -190,6 +200,15 @@ impl Game<'_> {
         self.streaming.leaf_culling = leaf_culling;
         if reload {
             self.all_sections_changed();
+        }
+        // A render distance that went down frees the peak view's sections and
+        // meshes: ask every thread's heap to give the memory back now, and
+        // again once the smaller view has settled (`update_world`, #19332).
+        if render_distance_changed && self.settings.render_distance < old_radius {
+            self.release_when_settled = true;
+            // Armed afresh: only the unloads this shrink causes count (`update_world`).
+            self.release_last_unload = None;
+            horizon_threads::release_everywhere();
         }
         self.audio.master = self.settings.master_volume;
         if self.settings.sound_device != self.audio.device() {
@@ -242,6 +261,14 @@ impl Game<'_> {
         } else {
             self.streaming.radius
         }
+    }
+
+    /// The client streams to its chosen distance within the server's one-chunk margin.
+    pub(super) fn streaming_render_distance(&self, server_distance: Option<i32>) -> i32 {
+        let distance = self.settings.render_distance;
+        server_distance.map_or(distance, |server| {
+            distance.min(server.saturating_add(1)).max(2)
+        })
     }
 
     /// `Options.getEffectiveRenderDistance`: the render distance option, capped

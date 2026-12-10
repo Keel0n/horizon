@@ -1711,25 +1711,21 @@ fn read_token_stops_at_a_space_and_is_empty_at_one() {
 }
 
 #[test]
-fn an_ask_server_node_replies_with_the_token_range_when_it_has_no_suggestion_of_its_own() {
-    // The free `id` node: vanilla's identifier parser with `minecraft:ask_server`. It computes
-    // nothing locally, so the range the server sends must still be the token being typed: the
-    // completions a mod adds in `tab_complete` are applied there, not at the start of the line.
+fn an_empty_ask_server_result_keeps_the_request_but_has_no_replacement_range() {
     let mut dispatcher = Dispatcher::new();
     let probe = dispatcher.literal(0, "probe");
     let value = dispatcher.argument(probe, "value", ArgType::Identifier);
     dispatcher.suggests(value, Suggests::AskServer);
     let registries = reg();
-    let typed = "probe ston";
+    let typed = "probe 😀";
     let parse = dispatcher.parse(typed, &registries);
     let (range, list, ask) = dispatcher.client_suggestions_asking(&parse, typed.len(), &registries);
     assert!(ask, "the client asks the server for this node");
     assert!(list.is_empty(), "the identifier itself suggests nothing");
-    assert_eq!(range, (6, typed.len()), "the token, never (0, 0)");
-    // The server answers the same way; its dispatcher has no provider to ask, only its mods.
+    assert_eq!(range, (0, 0));
     let (range, list) = dispatcher.suggestions(&parse, typed.len(), &registries);
     assert!(list.is_empty());
-    assert_eq!(range, (6, typed.len()));
+    assert_eq!(range, (0, 0));
 }
 
 #[test]
@@ -1958,4 +1954,74 @@ fn a_servers_own_profiler_keeps_its_node_and_is_not_horizons() {
         .collect();
     assert_eq!(offered, ["open"]);
     assert!(!vanilla::game_dispatcher().has_horizon_profiler());
+}
+
+/// `warp` (runs), `warp set <amount>` (runs) and `pay <target>` (runs), all open to everyone.
+fn paths_tree() -> Dispatcher {
+    let mut d = Dispatcher::new();
+    let warp = d.literal(0, "warp");
+    d.executes(warp, "warp");
+    let set = d.literal(warp, "set");
+    let amount = d.argument(set, "amount", ArgType::Word);
+    d.executes(amount, "warp_set");
+    let pay = d.literal(0, "pay");
+    let target = d.argument(pay, "target", ArgType::Word);
+    d.executes(target, "pay");
+    d
+}
+
+fn offered_at(tree: &Dispatcher, input: &str) -> Vec<String> {
+    let reg = reg();
+    let parse = tree.parse(input, &reg);
+    tree.client_suggestions(&parse, input.len(), &reg)
+        .1
+        .into_iter()
+        .map(|s| s.text)
+        .collect()
+}
+
+fn child_named(tree: &Dispatcher, parent: usize, name: &str) -> usize {
+    *tree.nodes[parent]
+        .children
+        .iter()
+        .find(|&&child| tree.nodes[child].name() == name)
+        .unwrap()
+}
+
+fn words(path: &[&str]) -> Vec<String> {
+    path.iter().map(|word| (*word).to_owned()).collect()
+}
+
+#[test]
+fn a_refused_path_is_not_suggested_and_a_branch_left_empty_goes_with_it() {
+    let tree = paths_tree();
+    assert_eq!(offered_at(&tree, ""), ["pay", "warp"]);
+    // `pay <target>` is refused: the literal has nothing left below it, so it is not offered.
+    let pruned = tree.without_paths(&[words(&["pay", "target"])]);
+    assert_eq!(offered_at(&pruned, ""), ["warp"]);
+    // The shared tree is not changed.
+    assert_eq!(offered_at(&tree, ""), ["pay", "warp"]);
+}
+
+#[test]
+fn a_refused_end_of_a_prefix_keeps_the_arguments_below_it_and_a_shared_prefix_stays() {
+    let tree = paths_tree();
+    // `warp set <amount>` is refused: `set` has nothing below it, `warp` still runs.
+    let pruned = tree.without_paths(&[words(&["warp", "set", "amount"])]);
+    assert_eq!(offered_at(&pruned, "warp "), Vec::<String>::new());
+    let warp = child_named(&pruned, 0, "warp");
+    assert!(pruned.nodes[warp].command.is_some());
+    // `warp` itself is refused: it stops running but `set <amount>` is still reached through it.
+    let pruned = tree.without_paths(&[words(&["warp"])]);
+    let warp = child_named(&pruned, 0, "warp");
+    assert!(pruned.nodes[warp].command.is_none());
+    assert_eq!(offered_at(&pruned, "warp "), ["set"]);
+}
+
+#[test]
+fn a_missing_path_changes_no_suggestion() {
+    let tree = paths_tree();
+    let pruned = tree.without_paths(&[words(&["nothing"]), words(&["warp", "nothing"])]);
+    assert_eq!(offered_at(&pruned, ""), ["pay", "warp"]);
+    assert_eq!(offered_at(&pruned, "warp "), ["set"]);
 }

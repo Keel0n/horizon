@@ -177,6 +177,9 @@ pub struct SyncData {
     pub commands: Option<super::commands::CommandTree>,
     /// ClientboundUpdateRecipesPacket's payload.
     pub recipes: Vec<u8>,
+    /// A remote player's stonecutter table, made with `recipes`
+    /// (`recipes::remote_stonecutting`).
+    pub stonecutting: std::sync::Arc<[crate::stations::Stonecutting]>,
     pub advancements: super::advancements::ServerAdvancements,
     /// The registry ids of the particle types effects show, looked up once (`effect_meta`).
     effect_particle_ids: std::sync::Mutex<super::effect_meta::ParticleTypeIds>,
@@ -360,6 +363,7 @@ impl SyncData {
             features: Vec::new(),
             commands: None,
             recipes: Vec::new(),
+            stonecutting: Default::default(),
             advancements: super::advancements::ServerAdvancements::load(
                 Path::new(""),
                 &horizon_world::loot::PackOverlay::NONE,
@@ -570,6 +574,8 @@ impl SyncData {
                 }
                 damage_entries = Some(decoded);
             } else if PACK_REGISTRIES.contains(key) {
+                // A pack's filter hides the root's own entries.
+                entries.retain(|((ns, p), _, _)| !overlay.hides(ns, &format!("{path}/{p}.json")));
                 if *key == "minecraft:dimension_type" {
                     mod_dimension_types(
                         horizon_world::worldgen::overrides::mod_dimensions(),
@@ -698,11 +704,12 @@ impl SyncData {
                 super::commands::CommandTree::load(resources)
             }),
             recipes: Vec::new(),
+            stonecutting: Default::default(),
             advancements: match kept.filter(|_| same_files) {
                 Some(kept) => kept.advancements.clone(),
                 None => {
                     let (recipes, groups) = startup::time("sync.network_recipes", || {
-                        super::recipes::network_recipes(
+                        super::recipe_snapshot::network_recipes(
                             resources, overlay, defaults, sources, damage,
                         )
                     })
@@ -722,6 +729,8 @@ impl SyncData {
                 &sources.property_additions,
             )
         });
+        sync.stonecutting =
+            super::recipes::remote_stonecutting(&sync.advancements.recipes, &sync).into();
         Ok(sync)
     }
 
@@ -900,7 +909,10 @@ impl SyncData {
                 Some((ns, path)) => format!("{ns}/{path}"),
                 None => key.clone(),
             };
-            if key != "minecraft:dialog" && overlay.tag_kind(&kind).next().is_none() {
+            if key != "minecraft:dialog"
+                && overlay.hidden.is_empty()
+                && overlay.tag_kind(&kind).next().is_none()
+            {
                 continue;
             }
             Self::merge_registry_tags(tags, root, overlay, builtin, dynamic, key, &kind);
@@ -928,8 +940,13 @@ impl SyncData {
         let mut raw: HashMap<String, TagLayers> = HashMap::new();
         let mut own = BTreeMap::new();
         walk(&root.join("tags").join(kind), &mut own, false);
+        // A pack's filter hides the game's own tag files.
+        let folder = format!("tags/{kind}");
         for (name, value) in own {
-            raw.entry(qualified(&name)).or_default().push(&value);
+            let id = qualified(&name);
+            if !overlay.hides_id(&folder, &id) {
+                raw.entry(id).or_default().push(&value);
+            }
         }
         for (id, packs) in overlay.tag_kind(kind) {
             for bytes in packs {

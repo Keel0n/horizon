@@ -144,17 +144,27 @@ passes on without checking it).
 | Trading, riding, shearing (right-click an entity) | Merchant, Horse | yes | yes | `interact-entity ID` |
 | Horse, llama inventory | Horse | yes | yes | `mount-menu` |
 | Books, lecterns, signs | Book, Sign | yes | yes | `book [next\|back\|take\|done]`, `signedit X Y Z` |
-| Move, look, find a path | (playing) | yes | yes | `move`, `goto`, `look`, `look-at`, `turn`, `jump` |
+| Move, look, find a path | (playing) | yes | yes | `move`, `goto`, `look`, `look-at`, `turn`, `jump`; view-only rendering camera: `camera` |
 | Mine, place, use, attack, hotbar, drop | (playing) | yes | yes | `break`, `place`, `interact`, `use-item`, `attack`, `select`, `drop` |
 | Raw keys and mouse buttons | (all) | yes | yes | `key`, `mouse`, `release` |
 | Controllers | (all) | yes | yes | `pad` |
 | Respawn | Death | yes | yes | `respawn` |
 | Screenshots | (all) | yes | yes | PNG of the next frame, `--offscreen` too |
+| 360-degree capture, no GUI | (playing) | no | yes | `panorama PATH [--size N] [--format cube\|equirect]` |
 | F3 data | F3 | yes | yes | `key f3`; `status` (renderer, chunks, memory) |
 | Waits and events | (all) | yes | yes | `wait`, `wait-for`, `events` |
 | Effects, experience, enchantments, potions, fill | (cheats) | yes | yes | `effect`, `effects`, `xp`, `enchant`, `potion`, `fill` |
 | Benchmarks and frame stats | (all) | yes | yes | `bench`, `stats`, `fly` |
 | Performance captures | `/profiler` | yes | yes | `profile [client\|server] start\|stop\|status\|mark`, `trace`; the file is read with `horizon-perf` or `horizon-perf mcp` ([perf-platform.md](perf-platform.md)), and its slow ring (the last 256 slow frames or ticks) rides in it; none of them is logged |
+
+## View-only camera
+
+`camera pose X Y Z YAW PITCH` draws the world from that position and rotation without moving the
+player entity, changing its input or sending movement packets for it. Only the rendered picture, the
+sound listener and camera-facing billboards follow the pose; chunk streaming and server movement
+validation still follow the player. `camera status` returns the active pose, and `camera off`
+returns to normal control. The coordinates and angles must be finite; pitch clamps to `-90..90`.
+Studio freecam keeps its existing precedence while it is flying.
 
 ## No AI
 
@@ -404,6 +414,30 @@ A recording is one folder, a bundle is that folder plus the logs in one zip:
   `state.jsonl` is the oracle for where the re-run should have ended. A server recording replays
   only `--in-place`, into the same world.
 
+### Panorama: a 360-degree capture that shows only the world
+
+`horizon-ctl panorama PATH [--size N] [--format cube|equirect]` (and the client host's `panorama`
+for mods, [#18680](https://github.com/horizon-rust/horizon/issues/18680)) looks all the way round
+from the player's eye without anyone seeing it happen. The renderer draws the six 90-degree cube
+faces (vanilla's panoramic camera is 90 degrees, `Camera.calculateFov`) as **world views**
+(`gfx/world_views.rs`), one face on each of six frames, so no frame takes six times as long. A
+face is its own camera with its own section list and frustum, so sections behind the player are
+drawn. It goes into a texture that is never presented and is read back with `map_async` (nothing
+waits for the GPU); a worker thread writes the PNGs.
+
+- **World only, by construction.** A world view runs the world pass alone: sky, terrain, entities,
+  block entities. The hand, HUD, open screens, chat, boss bars, titles, the scoreboard, the tab
+  list, F3, vignette and the pumpkin, portal, freeze and nausea overlays, and mod GUI draws are
+  other passes that a world view never runs; the capture does not toggle F1 or touch any setting,
+  so the player's window shows exactly what it showed. (Like every world view it has no sun, moon,
+  stars, clouds, particles or weather yet.)
+- `cube` writes `PATH_south.png`, `_west`, `_north`, `_east`, `_up`, `_down`; `equirect` (the
+  default) writes `PATH`: four faces wide, two tall (at most 8192x4096), the player's heading in the
+  middle column, straight up on the top row. `--size` is a face's side, 16 to 4096 (default 1024).
+- One capture at a time; the six faces share the eye position of the first one. Needs an 8-bit
+  frame (not HDR output) and a world on screen; `--headless` answers as `screenshot` does.
+- It exists only because Agent Control is on: the socket is its only entrance, and the mod host
+  method `panorama` answers `PanoramaRefusal::AgentControlOff` while it is off.
 ### Fixed-clock offscreen export
 
 Start the game with `--offscreen` and enter a world or open a replay.
@@ -423,9 +457,9 @@ writer or manifest publication fails the export after 60 seconds. The final `exp
 that publication could not be confirmed. Pass the last event sequence from before the start to
 `wait-for event export --since SEQ` if the export may finish before the wait starts.
 
-Use `--hold` to wait for `export step N`. You can issue control commands such as `tp` and `look` between
-steps. While a step is queued or an automatic export is running, only read-only commands, `export`,
-and `quit` are accepted. Captures wait for terrain,
+Use `--hold` to wait for `export step N`. You can issue control commands such as `camera`, `tp` and `look`
+between steps. `camera pose` moves only the rendered view; `tp` moves the player entity. While a step is queued or
+an automatic export is running, only read-only commands, `export` and `quit` are accepted. Captures wait for terrain,
 lighting, and uploads to settle, with a 30-second stall limit. For a live world they also wait for the
 server to send the view's remaining columns, even after the view's loading indicator expires. Use
 `--no-settle` to capture immediately.

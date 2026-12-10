@@ -162,6 +162,27 @@ impl Game<'_> {
     pub(super) fn award_custom_stat(&mut self, key: &str, n: i32) {
         namespaced(key, |key| self.award_stat("custom", key, n));
     }
+    /// `IntegratedServer.tickPaused`'s loop: while single player is paused,
+    /// every player still counts "Time with World Open" (`TOTAL_WORLD_TIME`),
+    /// through `awardStat`, so its objectives follow it. `Player.tick`'s other
+    /// counters stop with the players.
+    pub(in crate::game) fn award_paused_world_time(&mut self) {
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let conns: Vec<u32> = host
+            .hub
+            .guests
+            .iter()
+            .filter(|g| g.placed && g.participates_online())
+            .map(|g| g.conn)
+            .collect();
+        for conn in conns {
+            self.as_guest(conn, |game| {
+                game.award_custom_stat("total_world_time", 1);
+            });
+        }
+    }
     /// The per-tick counters (`Player.tick`/`ServerPlayer.tick` awardStat).
     pub(super) fn tick_player_stat_counters(&mut self) {
         self.load_stats();
@@ -174,14 +195,18 @@ impl Game<'_> {
             return;
         };
         let alive = !p.health.dead_or_dying();
-        let crouching = p.pose == horizon_client::pose::Pose::Crouching;
+        // ServerPlayer.doTick awards CROUCH_TIME while `isDiscrete()`, which is
+        // `isShiftKeyDown()`: the held sneak key, not the crouching pose. Sneaking
+        // to descend in flight, in water or while gliding counts; a pose forced
+        // to crouch under a low ceiling with the key up does not.
+        let discrete = p.shift_key_down;
         if !self.lan_acting_fake && !mod_api::__private::listened(mod_api::HookId::PlayerStatAward)
         {
             let mut mask = (1 << 0) | (1 << 1);
             if alive {
                 mask |= 1 << 2;
             }
-            if crouching {
+            if discrete {
                 mask |= 1 << 3;
             }
             if !sleeping {
@@ -196,7 +221,7 @@ impl Game<'_> {
         if alive {
             self.award_custom_stat("time_since_death", 1);
         }
-        if crouching {
+        if discrete {
             self.award_custom_stat("sneak_time", 1);
         }
         // ServerPlayer.doTick: dead or alive, every tick out of bed.
@@ -442,6 +467,40 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// `IntegratedServer.tickPaused`: a paused tick counts Time with World
+    /// Open for every player, and its objective, but not Time Played.
+    #[test]
+    #[ignore = "daily"]
+    fn a_paused_tick_counts_world_time_for_every_player() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.load_scoreboard();
+            assert!(game.score.board.add_objective(
+                "w",
+                "minecraft.custom:minecraft.total_world_time",
+                serde_json::json!("w"),
+                horizon_client::scoreboard::RenderType::Integer,
+                false,
+                None,
+            ));
+            for conn in [12, 13] {
+                game.lan
+                    .as_mut()
+                    .unwrap()
+                    .play
+                    .insert(conn, Default::default());
+            }
+            game.award_paused_world_time();
+            game.award_paused_world_time();
+            for conn in [12, 13] {
+                let play = &game.lan.as_ref().unwrap().play[&conn];
+                assert_eq!(play.stats.get("custom", "minecraft:total_world_time"), 2);
+                assert_eq!(play.stats.get("custom", "minecraft:play_time"), 0);
+                let name = format!("guest{conn}");
+                assert_eq!(game.score.board.score(&name, "w").map(|s| s.value), Some(2));
+            }
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn fake_players_do_not_advance_phantom_rng() {

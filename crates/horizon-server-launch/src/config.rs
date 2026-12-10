@@ -8,6 +8,7 @@ use horizon_platform::java_properties::{Properties, date_string, now_millis};
 use horizon_platform::server_files::biome_regions::BiomeRegions;
 #[cfg(test)]
 use horizon_platform::server_files::biome_regions::MissingRegions;
+use horizon_platform::server_files::mod_http::ModHttp;
 use horizon_platform::server_files::properties::{
     DIFFICULTIES, GAME_MODES, ServerProperties, SystemEntropy,
 };
@@ -40,7 +41,7 @@ max_viewed_ticking_chunks = 441             # of them, ticking (one player's sim
 max_viewed_loaded_chunks_per_level = 16384  # the same for all players together, per level
 max_viewed_ticking_chunks_per_level = 3528  # ticking, all players together, per level
 admin_feedback_to_ops = true # operators see each other's commands ([name: ...], vanilla); false: only the log
-accept_older_clients = false # true: 26.2 clients join too, their packets translated (docs/hosting.md)
+accept_older_clients = false # true: clients of 1.20.5 to 26.2 join and play too, their packets translated (docs/hosting.md)
 
 [world]
 name = "world"               # the world folder
@@ -96,7 +97,7 @@ events = ["chat", "join", "leave", "death"]   # what is posted; "kick" too if yo
 enabled = true               # false pauses it and keeps the webhook
 
 # Horizon's anticheat (docs/anticheat.md) is on: `combat` drops attacks no vanilla client sends and
-# `ground` the false ground claims of a no-fall or a walk on water; both kick, and ban at the second kick.
+# `ground` the false ground claims of a no-fall or a walk on water; both kick, and neither bans unless ban_after is set.
 # timer and prediction only write logs/anticheat.log until they're trusted. To change it:
 # [anticheat]
 # enabled = true             # false: the server checks only what vanilla's checks
@@ -109,14 +110,6 @@ enabled = true               # false pauses it and keeps the webhook
 # kick = 20
 # decay = 0.02               # violation level lost each second
 # ban_after = 0              # the kick (counting this check's earlier ones) that bans instead; 0: never
-
-# The chat filter (docs/chat-filter.md) is on: a message, sign, anvil name or book title with a hate slur reaches
-# nobody, the sender is told, and logs/chat-filter.log keeps it for operators. To change it:
-# [chat_filter]
-# enabled = true             # false: players' text goes out as they wrote it
-# mute_after = 2             # the hit (within window_minutes) that mutes for mute_minutes; 0: never
-# tempban_after = 3          # the hit that bans for tempban_hours; 0: never
-# words_file = ""            # your own list, in the format of the built-in one; "": the built-in list
 
 # Fights follow 26.3's rules. For 1.8.9's (no attack cooldown or sweep, 1.8 weapon damage; docs/pvp.md):
 # [combat]
@@ -135,6 +128,14 @@ enabled = true               # false pauses it and keeps the webhook
 # villager_lobotomize = true
 # villager_lobotomize_check_interval = 100   # ticks between rechecks of whether a villager can move
 # max_collisions = 8
+
+# A mod may fetch a URL (`http_get`) only when its own manifest asks for it AND its table here lists the host.
+# Nothing is allowed by default. One table per mod id; a host is `name` (port 80 or 443) or `name:port`:
+# [mod_http.some_mod]
+# hosts = ["api.example.com", "status.example.com:8443"]
+# local_hosts = ["nas.lan:8080"]   # names that may resolve to a local address (a name in hosts may not)
+# max_body_kib = 1024        # the longest response body, 1 to 8192
+# timeout_seconds = 10       # the longest a request may take, 1 to 30
 "##;
 
 /// Each typed setting: its section, its name, and the vanilla key it writes.
@@ -225,9 +226,14 @@ pub struct Config {
     /// The game reads this section itself (docs/anticheat.md); written only when it isn't the default.
     #[serde(default, skip_serializing_if = "anticheat_default")]
     pub anticheat: horizon_anticheat::Config,
-    /// The game reads this section itself (docs/chat-filter.md); written only when it isn't the default.
-    #[serde(default, skip_serializing_if = "chat_filter_default")]
-    pub chat_filter: horizon_chat_filter::Config,
+    /// The removed built-in filter's section: the game still reads its word list for mods'
+    /// `text_allowed` (docs/mutes.md), so it is kept as written, also when the file is written anew.
+    #[serde(
+        default,
+        rename = "chat_filter",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub removed_filter: Option<toml::Table>,
     /// The game reads this section itself (docs/hosting.md); written only when it allows a start.
     #[serde(default, skip_serializing_if = "MissingMods::is_default")]
     pub missing_mods: MissingMods,
@@ -244,6 +250,10 @@ pub struct Config {
     /// `[entities]` (docs/server.md): mob settings passed to the game; written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Entities::is_default")]
     pub entities: Entities,
+    /// `[mod_http.<mod id>]` (docs/modding/src/how-to/world/http-requests.md): the hosts a mod may reach with
+    /// `http_get`; the game enforces it. Written only when a mod has a table.
+    #[serde(default, skip_serializing_if = "ModHttp::is_default")]
+    pub mod_http: ModHttp,
     /// `[proxy]` (docs/hosting.md): the supervisor owns the public port and the game listens behind it;
     /// written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Proxy::is_default")]
@@ -352,11 +362,6 @@ impl MissingMods {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
-}
-
-/// The game reads this section itself too (docs/chat-filter.md).
-fn chat_filter_default(c: &horizon_chat_filter::Config) -> bool {
-    *c == horizon_chat_filter::Config::default()
 }
 
 fn anticheat_default(c: &horizon_anticheat::Config) -> bool {
@@ -848,22 +853,28 @@ impl Config {
         }
         self.discord.check()?;
         self.anticheat.check()?;
-        self.chat_filter.check()?;
         self.prune_chunks.check()?;
         self.entities.check()?;
+        self.mod_http.check()?;
         if !(1..=3600).contains(&self.proxy.hold_seconds) {
             return Err("proxy.hold_seconds must be from 1 to 3600".into());
         }
         if self.proxy.enabled && self.proxy.game_port == self.server.port {
             return Err("proxy.game_port is server.port: the game listens behind the proxy, on its own port".into());
         }
-        // The game opens these as given, appending player text or rewriting them, so they stay
-        // in the server folder: not absolute, not up a level, no drive (`C:x`) on Windows.
+        // The game opens these as given, reading them, appending player text or rewriting them,
+        // so they stay in the server folder: not absolute, not up a level, no drive (`C:x`) on
+        // Windows.
+        let words_file = self
+            .removed_filter
+            .as_ref()
+            .and_then(|section| section.get("words_file"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default();
         for (what, path) in [
-            ("chat_filter.log", &self.chat_filter.log),
-            ("chat_filter.words_file", &self.chat_filter.words_file),
-            ("anticheat.log", &self.anticheat.log),
-            ("anticheat.strikes", &self.anticheat.strikes),
+            ("chat_filter.words_file", words_file),
+            ("anticheat.log", self.anticheat.log.as_str()),
+            ("anticheat.strikes", self.anticheat.strikes.as_str()),
         ] {
             let p = Path::new(path);
             if p.is_absolute()
@@ -1110,6 +1121,7 @@ pub fn render(config: &Config) -> String {
         "combat",
         "biome_regions",
         "entities",
+        "mod_http",
         "proxy",
     ] {
         if let Some(settings) = table.get(section) {
@@ -1773,23 +1785,21 @@ level-type = "minecraft:amplified"
     }
 
     #[test]
-    fn the_chat_filter_is_on_unless_its_section_turns_it_off() {
-        assert!(Config::default().chat_filter.enabled);
-        assert!(!TEMPLATE.lines().any(|l| l.trim() == "[chat_filter]"));
-        let text =
-            format!("{TEMPLATE}\n[chat_filter]\nmute_after = 3\nwords_file = \"slurs.txt\"\n");
+    fn an_old_filter_section_does_not_stop_the_start_and_is_written_back() {
+        let text = format!("{TEMPLATE}\n[chat_filter]\nmute_after = 3\nwords_file = \"a.txt\"\n");
         let c = Config::parse(&text).unwrap();
-        assert_eq!(c.chat_filter.mute_after, 3);
-        assert_eq!(Config::parse(&render(&c)).unwrap(), c);
-        // The game reads the same section from the same file.
-        assert_eq!(
-            horizon_chat_filter::Config::from_server_toml(&text).unwrap(),
-            c.chat_filter
+        // The game still reads its word list for `text_allowed`: a rewrite keeps the section.
+        let written = render(&c);
+        assert!(written.contains("words_file = \"a.txt\""), "{written}");
+        assert!(Config::parse(&written).is_ok());
+        // The game reads that list: it stays in the server folder.
+        let outside = format!(
+            "{TEMPLATE}
+[chat_filter]
+words_file = \"../a.txt\"
+"
         );
-        let off = Config::parse(&format!("{TEMPLATE}\n[chat_filter]\nenabled = false\n")).unwrap();
-        assert!(!off.chat_filter.enabled);
-        assert_eq!(Config::parse(&render(&off)).unwrap(), off);
-        assert!(Config::parse("[chat_filter]\nmute = 2\n").is_err());
+        assert!(Config::parse(&outside).is_err());
     }
 
     #[test]
@@ -1812,6 +1822,32 @@ level-type = "minecraft:amplified"
         assert_eq!(Config::parse(&render(&c)).unwrap(), c);
         assert!(Config::parse("[anticheat]\nenable = true\n").is_err());
         assert!(Config::parse("[anticheat.timer]\nalert = -1\n").is_err());
+    }
+
+    #[test]
+    fn mod_http_allows_nothing_unless_a_mod_has_a_table() {
+        assert!(Config::default().mod_http.is_default());
+        assert!(!TEMPLATE.lines().any(|l| l.starts_with("[mod_http")));
+        let on = Config::parse(&format!(
+            "{TEMPLATE}\n[mod_http.audit]\nhosts = [\"api.example.com\", \"[::1]:8080\"]\nlocal_hosts = [\"nas.lan\"]\ntimeout_seconds = 5\n"
+        ))
+        .unwrap();
+        let rule = on.mod_http.rule("audit").unwrap();
+        assert_eq!(rule.hosts.len(), 2);
+        assert_eq!(rule.local_hosts, ["nas.lan"]);
+        assert_eq!(rule.timeout_seconds, 5);
+        assert_eq!(Config::parse(&render(&on)).unwrap(), on);
+        let off = render(&Config::default());
+        assert!(!off.lines().any(|l| l.starts_with("[mod_http")), "{off}");
+        for bad in [
+            "[mod_http.audit]\nhost = []\n",
+            "[mod_http.audit]\nhosts = [\"*.example.com\"]\n",
+            "[mod_http.audit]\nlocal_hosts = [\"http://nas.lan\"]\n",
+            "[mod_http.audit]\nmax_body_kib = 9000\n",
+            "[mod_http.Audit]\nhosts = []\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -2238,8 +2274,6 @@ level-type = "minecraft:amplified"
             "C:\\Users\\mc\\x.log",
         ] {
             for set in [
-                |c: &mut Config, p: &str| c.chat_filter.log = p.into(),
-                |c: &mut Config, p: &str| c.chat_filter.words_file = p.into(),
                 |c: &mut Config, p: &str| c.anticheat.log = p.into(),
                 |c: &mut Config, p: &str| c.anticheat.strikes = p.into(),
             ] {
@@ -2250,7 +2284,7 @@ level-type = "minecraft:amplified"
             }
         }
         let mut c = Config::default();
-        c.chat_filter.log = "logs/chat-filter.log".into();
+        c.anticheat.log = "logs/anticheat.log".into();
         c.anticheat.strikes = String::new();
         c.check().unwrap();
     }

@@ -162,6 +162,7 @@ impl Game<'_> {
             brewing: &self.stations().brewing,
             banners: &self.stations().banners,
             station_recipes: &self.stations().recipes,
+            stonecutting: self.recipe_ui.server_properties.stonecutting.as_ref(),
             enchantments: &self.stations().enchantments,
             names: &self.pack.names,
             trade: None,
@@ -214,6 +215,9 @@ impl Game<'_> {
             limited_crafting: host.hub.limited_crafting,
             can_equip: Some(&parts),
             known_recipes: Some(&host.hub.guests[gi].recipe_book),
+            // A remote guest's client lists the packet's stonecutter
+            // choices; the integrated server's owner, the window's own.
+            stonecutting: host.hub.stonecutter_table(host.hub.guests[gi].uuid),
             ..self.menu_env()
         };
         let limits = host.hub.guests[gi]
@@ -626,7 +630,10 @@ impl Game<'_> {
                     taken,
                 );
             }
-            self.award_furnace_recipes(pos, at);
+            let recipes = self.award_furnace_recipes(pos, at);
+            if !recipes.is_empty() {
+                self.as_guest(conn, |g| g.award_furnace_used_recipes(pos, &recipes));
+            }
         }
         // Slot.setChanged on a changed container slot: BlockEntity.setChanged,
         // so the chunk is saved and comparators read the block again.
@@ -1499,12 +1506,16 @@ impl Game<'_> {
             .iter()
             .filter_map(|(c, p)| p.crafting.table.as_ref().map(|t| (*c, t.0, t.3)))
             .filter(|&(c, window, pos)| {
-                host.hub.guests.iter().find(|g| g.conn == c).is_some_and(|g| {
-                    host.hub.here(g)
-                        && !self
-                            .portable_station_valid(g, window)
-                            .unwrap_or_else(|| self.lan_table_valid(g, pos))
-                })
+                host.hub
+                    .guests
+                    .iter()
+                    .find(|g| g.conn == c)
+                    .is_some_and(|g| {
+                        host.hub.here(g)
+                            && !self
+                                .portable_station_valid(g, window)
+                                .unwrap_or_else(|| self.lan_table_valid(g, pos))
+                    })
             })
             .map(|(c, window, _)| (c, window))
             .collect();
@@ -1517,9 +1528,6 @@ impl Game<'_> {
                 conn,
                 &C::ContainerClose(play::ContainerClose { container: window }),
             );
-            if let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) {
-                self.guest_carried_back(gi);
-            }
         }
     }
 
@@ -1600,10 +1608,6 @@ impl Game<'_> {
         host.hub.guests.update(gi, |g| g.inventory_told());
     }
 
-    /// `AbstractContainerMenu.removed` of a crafting menu: the closed window
-    /// (`window`; None closes the table whichever it is, and 0 the inventory
-    /// menu) gives its grid back to the inventory, what doesn't fit is
-    /// dropped. False when no such window is open.
     /// The open crafting table's own slots (result and grid) before the
     /// player's inventory, if the guest has one open.
     pub(super) fn lan_crafting_table_own_slots(&self, conn: u32) -> Option<usize> {
@@ -1618,22 +1622,22 @@ impl Game<'_> {
         Some(menu.slot_count() - 36)
     }
 
+    /// `AbstractContainerMenu.removed` of a crafting menu: the closed window
+    /// (`window`; None closes the table whichever it is, and 0 the inventory
+    /// menu) gives the cursor stack, then its grid, back to the inventory;
+    /// what doesn't fit is dropped. False when no such window is open.
     pub(super) fn lan_crafting_closed(&mut self, conn: u32, window: Option<i32>) -> bool {
         let closed = self.lan_crafting_removed(conn, window, MenuRemoval::Live);
         if closed && window != Some(0) {
-            if let Some(gi) = self
-                .lan
-                .as_ref()
-                .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
-            {
-                self.guest_carried_back(gi);
-            }
             self.player_menu_closing(conn);
         }
         closed
     }
 
-    /// Remove only input slots; disconnected players drop their inputs.
+    /// `InventoryMenu.removed` / `CraftingMenu.removed`: `super.removed` puts the
+    /// cursor stack back first, then `clearContainer` the grid, so the cursor
+    /// stack takes the earlier free slot. Disconnected players drop their inputs
+    /// (their cursor stack is dropped before this).
     pub(super) fn lan_crafting_removed(
         &mut self,
         conn: u32,
@@ -1673,6 +1677,9 @@ impl Game<'_> {
                 None => return false,
             }
         };
+        if removal == MenuRemoval::Live {
+            self.guest_carried_back(gi);
+        }
         if !grid.is_empty() {
             match removal {
                 MenuRemoval::Live => self.lan_place_back(gi, grid),
@@ -2276,6 +2283,10 @@ mod lending_tests;
 #[cfg(test)]
 #[path = "lan_crafting/stonecutter_stat_tests.rs"]
 mod stonecutter_stat_tests;
+
+#[cfg(test)]
+#[path = "lan_crafting/furnace_take_tests.rs"]
+mod furnace_take_tests;
 
 #[cfg(test)]
 mod empty_ingredient_placement_tests {

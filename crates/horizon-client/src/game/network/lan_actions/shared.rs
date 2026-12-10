@@ -43,15 +43,20 @@ pub(in crate::game) struct GuestPlay {
     swing: horizon_client::first_person::SwingState,
     /// The block being dug and the face the client aimed at.
     digging: Option<([i32; 3], [i32; 3])>,
-    /// The server tick the digging started (ServerPlayerGameMode.destroyProgressStart).
+    /// `ServerPlayerGameMode.gameTicks`: the ticks this player's game mode has run, counted from
+    /// its join or its last respawn (a new `ServerPlayerGameMode`), not the server's clock.
+    pub(super) game_ticks: u64,
+    /// The `game_ticks` the digging started on (ServerPlayerGameMode.destroyProgressStart).
     dig_start: u64,
     /// The block that clock is for (ServerPlayerGameMode.destroyPos). A START is the only writer
     /// that names one (death, a new ServerPlayerGameMode, clears it), so an abort, or a STOP that
     /// arrives out of reach, leaves it: the STOP of a dig resumed on the same block is still
     /// measured from the first START's ticks (arismoko/horizon#4124).
     destroy_pos: Option<[i32; 3]>,
-    /// A block the client stopped digging before the server's time was up: it breaks once
-    /// its progress since `dig_start` is complete (ServerPlayerGameMode.hasDelayedDestroy).
+    /// A block the client stopped digging before the server's time was up, and the dig's
+    /// `dig_start` (ServerPlayerGameMode.hasDelayedDestroy, delayedDestroyPos, delayedTickStart).
+    /// 26.3 measures its progress from that start tick itself, not from the ticks since
+    /// (`guest_delayed_destroy`).
     delayed: Option<([i32; 3], u64)>,
     last_progress: i32,
     /// Swings the guest's actions started this tick, for the players around
@@ -127,7 +132,8 @@ pub(super) struct GuestCommand {
 pub(super) enum TurnRefused {
     /// No guest has that `conn` at that place in the list, or it has no body.
     Gone,
-    /// The guest is already taking a turn: its record holds an outer player's state.
+    /// The guest is already taking a turn: its record holds an outer player's state. Or a turn
+    /// of theirs was interrupted inside a swap: it holds another player's (`leave_guest`).
     Nested,
 }
 
@@ -231,7 +237,8 @@ pub(super) struct GuestSwap {
     cooldown_events: Vec<(std::sync::Arc<str>, i32)>,
     /// The player-source sounds queued for that guest.
     player_sounds: Vec<(String, [f64; 3], f32, f32)>,
-    block_sounds: Vec<(String, [f64; 3], f32, f32)>,
+    /// The `Level.playSound(player, …)` sounds queued for that guest, with their source.
+    level_sounds: Vec<(String, [f64; 3], f32, f32, mod_api::SoundSource)>,
     /// The host's count of swings started, kept while the guest acts.
     swings: u32,
     /// How many projectiles there were: those added since are the guest's.
@@ -241,6 +248,13 @@ pub(super) struct GuestSwap {
 }
 
 impl GuestPlay {
+    /// `PlayerList.respawn`: the new `ServerPlayer` starts with an empty `ItemCooldowns`
+    /// (`Player.<init>`, `createItemCooldowns`), which `ServerPlayer.restoreFrom` never copies.
+    pub(in crate::game) fn forget_item_cooldowns(&mut self) {
+        self.cooldowns = Default::default();
+        self.shield_cooldown = 0;
+    }
+
     /// The guest's `Player.attackStrengthTicker` outside its turn.
     pub(in crate::game) fn attack_ticks(&self) -> u32 {
         self.attack_ticks
@@ -365,10 +379,7 @@ pub(super) fn built_bodies(guests: &GuestList) -> (u64, HubBodies) {
 
 /// The cached bodies, if they were built for these guests as they are laid out, else bodies
 /// built afresh from the guests.
-pub(super) fn bodies_of(
-    guests: &GuestList,
-    cache: Option<&(u64, HubBodies)>,
-) -> HubBodies {
+pub(super) fn bodies_of(guests: &GuestList, cache: Option<&(u64, HubBodies)>) -> HubBodies {
     match cache {
         Some((built_for, bodies)) if *built_for == guests.layout() => bodies.clone(),
         _ => shared(guests.simulation_iter().map(building_player)),
@@ -423,10 +434,7 @@ thread_local! {
 
 /// Test only: the refresh of every body, whatever was written.
 #[cfg(test)]
-fn refresh_every_guest(
-    guests: &GuestList,
-    (built_for, bodies): &(u64, HubBodies),
-) {
+fn refresh_every_guest(guests: &GuestList, (built_for, bodies): &(u64, HubBodies)) {
     if *built_for == guests.layout() {
         for (cell, g) in bodies.iter().zip(guests.simulation_iter()) {
             cell.set(building_player(g));
@@ -1004,6 +1012,69 @@ mod tests {
                     .sum::<u32>(),
                 8
             );
+        });
+    }
+
+    /// `InventoryMenu.removed` and `CraftingMenu.removed` run `super.removed` (the
+    /// cursor stack back) before `clearContainer` (the grid back), so in an empty
+    /// inventory the cursor stack takes the first slot and the grid the second.
+    #[test]
+    #[ignore = "daily"]
+    fn closing_a_crafting_grid_puts_the_cursor_stack_back_first() {
+        use horizon_client::{chunk::Chunk, items::ItemStack};
+        use horizon_protocol::packets::play::{ContainerClose, Serverbound};
+        use std::sync::Arc;
+        super::super::native_guest_turn_tests::with_guests(|game| {
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let table = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:crafting_table")
+                .unwrap();
+            game.world.set(1, 64, 1, table).unwrap();
+            let log = ItemStack::new("minecraft:oak_log", 1);
+            let cobblestone = ItemStack::new("minecraft:cobblestone", 1);
+            let mut placed = Vec::new();
+            for table_window in [false, true] {
+                game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+                    guest.inventory.iter_mut().for_each(|slot| *slot = None);
+                    guest.selected = 0;
+                });
+                let window = if table_window {
+                    game.lan_open_crafting(12, [1, 64, 1]);
+                    let crafting = &mut game
+                        .lan
+                        .as_mut()
+                        .unwrap()
+                        .menus
+                        .get_mut(&12)
+                        .unwrap()
+                        .crafting;
+                    let (window, _, menu, _) = crafting.table.as_mut().unwrap();
+                    menu.load_slot(1, Some(log.clone()));
+                    *window
+                } else {
+                    game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+                        guest.craft_grid[0] = Some(log.clone());
+                    });
+                    0
+                };
+                game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+                    guest.carried = Some(cobblestone.clone());
+                });
+                game.lan_guest_packet(
+                    12,
+                    Serverbound::ContainerClose(ContainerClose { container: window }),
+                );
+                let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+                assert_eq!(guest.carried, None);
+                placed.push((guest.inventory[0].clone(), guest.inventory[1].clone()));
+            }
+            let expected = (Some(cobblestone.clone()), Some(log.clone()));
+            assert_eq!(placed, vec![expected.clone(), expected]);
         });
     }
 
@@ -3402,6 +3473,10 @@ mod menu_still_valid_tests;
 #[cfg(test)]
 #[path = "tests/projectile_lifecycle_tests.rs"]
 mod projectile_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "tests/respawn_cooldown_tests.rs"]
+mod respawn_cooldown_tests;
 
 #[cfg(test)]
 #[path = "tests/spin_target_tests.rs"]

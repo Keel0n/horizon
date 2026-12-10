@@ -136,6 +136,17 @@ pub trait ClientSession {
         )
     }
     /// Side: client.
+    /// The local player's fishing hook: its position and whether a fish is biting. What
+    /// this client tracks; None outside a logged-in client world or when no hook is out.
+    /// Sends nothing.
+    fn client_fishing_hook(&self) -> Option<ClientFishingHook> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_fishing_hook",
+            "client_fishing_hook",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
     /// Existing local frame counters; None outside a logged-in client world.
     /// This read collects no history and sends nothing anywhere.
     fn client_frame_stats(&self) -> Option<ClientFrameStats> {
@@ -214,6 +225,41 @@ pub trait Commands {
         )
     }
     /// Side: server.
+    /// Side: server.
+    /// Keeps the source of the mod command whose `run_mod_command` listener is running, so the
+    /// mod can answer it after the command has returned (`reply_later`): a long job's result, an
+    /// answer that needs a tick or a thread's work. Paper's `CommandSender` object that a plugin
+    /// keeps and writes to from a task. `None` outside a `run_mod_command` listener, and where
+    /// there is no source to answer: the source is kept as the command stood, its silence
+    /// (`execute ... run` under a silenced source) included. One handle may answer many times.
+    fn detach_reply(&mut self) -> Option<CommandReplyHandle> {
+        crate::world::phase::unprovided(
+            "Commands::detach_reply",
+            "detach_reply",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
+    /// Side: server.
+    /// Answers the source `handle` kept with `line`, as `feedback` would have inside the command,
+    /// by what the source is: the console and its log (a dedicated server's console prints it),
+    /// the player's chat, or a command block's or minecart's last output. A silenced source, a
+    /// command block that is gone or one that does not track output take the line and drop it, as
+    /// vanilla's sources do; so does a player's source while `send_command_feedback` is off.
+    /// Refuses with `CommandReplyRefusal::Unknown` for a handle the game did not give out or
+    /// has let go, `SourceGone` for a player who has left, and `BadText` for text deeper than
+    /// 512 component nodes; nothing is delivered then.
+    fn reply_later(
+        &mut self,
+        handle: CommandReplyHandle,
+        line: Text,
+    ) -> Result<(), CommandReplyRefusal> {
+        crate::world::phase::unprovided(
+            "Commands::reply_later",
+            "reply_later",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
+    /// Side: server.
     /// The command `label` names (Paper's `Server.getCommandMap().getCommand(label)`), a leading
     /// slash dropped: a usage a native mod registered (`register_commands`), else vanilla's root
     /// command, an alias resolved to its target (`tp` gives `teleport`, with `aliases` naming
@@ -253,9 +299,10 @@ pub trait Levels {
 /// The messages service, reached through its host.
 pub trait Messages {
     /// Side: server.
-    /// Whether the server's chat filter (`server.toml` `[chat_filter]`)
-    /// lets `text` through: true without a filter, None inside a player's
-    /// hook (where the server is out of reach).
+    /// Whether the server's word list (`server.toml` `[chat_filter]`, on by
+    /// default on a dedicated server) lets `text` through: true without one,
+    /// None inside a player's hook (where the server is out of reach). Horizon
+    /// filters no chat with it: the chat-guard server mod filters chat.
     fn text_allowed(&self, text: &str) -> Option<bool> {
         crate::world::phase::unprovided(
             "Messages::text_allowed",

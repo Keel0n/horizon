@@ -28,6 +28,7 @@ mod developer_play;
 mod export_page;
 mod frame;
 mod game_tools;
+mod gamepad;
 mod github_mods_page;
 mod glass_account;
 mod glass_home;
@@ -77,6 +78,7 @@ mod new_instance;
 mod notes_cache;
 mod owner_page;
 mod packs_page;
+mod pad_nav;
 mod partner;
 mod perf;
 mod picture_cache;
@@ -319,6 +321,8 @@ struct Launcher {
     /// The install bar's previous and current fraction, so it moves rather than jumps.
     bar: (f32, f32),
     releases: Load<Vec<Release>>,
+    /// "Horizon's update list is N days old", when the releases list is (`dist::stale_notice`).
+    stale_list: Option<String>,
     installed: Vec<String>,
     installing: Option<(String, f32)>,
     /// The versions being deleted on background threads. Each is already out of `installed`, so
