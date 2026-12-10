@@ -22,6 +22,7 @@ Every command `horizon-ctl` takes, its MCP tool in `horizon-ctl mcp` (the launch
 | `save` | `save` | Save the world | none |
 | `quit` | `quit` | Save and exit the game | none |
 | `screenshot PATH` | `screenshot` | Write the next rendered frame as a PNG | none |
+| `panorama PATH [--size N] [--format cube\|equirect]` | `panorama` | Write a 360-degree capture of the world, without any GUI, as one equirectangular PNG or six cube-face PNGs | `path` (string, required): the PNG to write (cube: the name the faces' names are added to)<br>`--size` (integer): a cube face's side in pixels, 16 to 4096 (default 1024)<br>`--format` (cube, equirect): equirect: one picture (default); cube: six faces |
 
 ## Observe (JSON state)
 
@@ -51,6 +52,7 @@ Every command `horizon-ctl` takes, its MCP tool in `horizon-ctl mcp` (the launch
 | `jump` | `jump` | Jump once and reply when landed | none |
 | `look YAW PITCH` | `look` | Set the view direction in degrees | `yaw` (number, required): yaw in degrees<br>`pitch` (number, required): pitch in degrees (-90 up .. 90 down) |
 | `turn DYAW DPITCH [--over S]` | `turn` | Rotate the view by an amount | `dyaw` (number, required): yaw change in degrees<br>`dpitch` (number, required): pitch change in degrees<br>`--over` (number): turn with mouse motion spread over this many seconds (eased), as a player would |
+| `camera pose X Y Z YAW PITCH \| camera off \| camera status` | `camera` | Draw the world from a view-only camera pose | `action` (pose, off, status, required): pose, off or status<br>`x` (number): camera X for pose<br>`y` (number): camera Y for pose<br>`z` (number): camera Z for pose<br>`yaw` (number): camera yaw for pose<br>`pitch` (number): camera pitch for pose |
 | `mouse-move DX DY` | `mouse_move` | Move the mouse: relative motion that turns the view like a player's mouse | `dx` (number, required): horizontal motion (positive turns right)<br>`dy` (number, required): vertical motion (positive looks down) |
 | `look-at X Y Z \| look-at block X Y Z [FACE] \| look-at entity ID  [--over S]` | `look_at` | Turn to face a point, a block (a visible face of it) or an entity | `x` (number, required): X coordinate<br>`y` (number, required): Y coordinate<br>`z` (number, required): Z coordinate<br>`--over` (number): turn with mouse motion spread over this many seconds (eased), as a player would |
 | `look-at-block X Y Z [FACE] [--over S]` | `look_at_block` | Aim the crosshair at a block (same as look-at block) | `x` (integer, required): block X<br>`y` (integer, required): block Y<br>`z` (integer, required): block Z<br>`face` (down, up, north, south, west, east): which face to aim at<br>`--over` (number): turn with mouse motion spread over this many seconds (eased), as a player would |
@@ -199,7 +201,7 @@ The reply fields of the commands described so far (more follow, a group at a tim
 | `lod` | object | far terrain: distances, tiles, quads and sampling progress |
 | `renderer` | object, null | GPU, driver, backend, size, draw counts and GPU memory; null without a renderer |
 | `display` | object, null | the monitor: width, height, scale, refresh_hz; null without a window |
-| `server` | object, null | the connected server's address, name and state; null when not connected |
+| `server` | object, null | the connected server's address, name and state (status is connection or terrain-loading text, empty once the client has sent its loaded packet); null when not connected |
 
 ### `hello`
 

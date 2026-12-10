@@ -706,10 +706,16 @@ fn horizon_block_pbr_present() -> bool {
     return textureDimensions(horizon_pbr_normals).x > 1u;
 }
 fn horizon_block_pbr_size() -> vec2<f32> {
-    return vec2<f32>(textureDimensions(horizon_pbr_normals).xy);
+    return vec2<f32>(f32(textureDimensions(horizon_pbr_normals).x));
 }
 fn horizon_block_pbr(uv: vec2<f32>, layer: u32, lod: f32, map: u32) -> vec4<f32> {
-    if !horizon_block_pbr_present() || layer >= textureNumLayers(horizon_pbr_normals) {
+    // Past the device's layers per array the arrays stand one under the other, a sprite's
+    // height each (gfx.rs `native_pbr_maps`): layer l is array l / layers' row.
+    let dims = textureDimensions(horizon_pbr_normals);
+    let per = textureNumLayers(horizon_pbr_normals);
+    let stack = max(dims.y / max(dims.x, 1u), 1u);
+    let array = layer / per;
+    if !horizon_block_pbr_present() || array >= stack {
         return select(vec4<f32>(0.5, 0.5, 1.0, 1.0), vec4<f32>(0.0), map == 1u);
     }
     let s = ",
@@ -721,10 +727,19 @@ fn horizon_block_pbr(uv: vec2<f32>, layer: u32, lod: f32, map: u32) -> vec4<f32>
             ").x)
         / f32(textureDimensions(horizon_pbr_normals).x);
     let l = max(lod - log2(scale), 0.0);
-    if map == 0u {
-        return textureSampleLevel(horizon_pbr_normals, s, uv, i32(layer), l);
+    var at = uv;
+    if stack > 1u {
+        // Within the sprite's row, half a texel of the level read from its edges, so the
+        // filter never reaches the row next to it: clamped there, as the sampler's
+        // ClampToEdge clamps one array.
+        let h = 0.5 / max(f32(dims.x) * exp2(-ceil(l)), 1.0);
+        at.y = (f32(array) + clamp(at.y, h, 1.0 - h)) / f32(stack);
     }
-    return textureSampleLevel(horizon_pbr_specular, s, uv, i32(layer), l);
+    let i = i32(layer % per);
+    if map == 0u {
+        return textureSampleLevel(horizon_pbr_normals, s, at, i, l);
+    }
+    return textureSampleLevel(horizon_pbr_specular, s, at, i, l);
 }
 "
         )
@@ -1633,7 +1648,7 @@ struct HorizonEntityIn {
     let input = EntityInput(horizon_decode_rgba(in.albedo), horizon_decode_rgba(in.tint),
         horizon_decode_rgba(in.overlay), horizon_decode(in.lightmap), horizon_decode(vec3<f32>(in.shade)).x,
         in.world, in.full_light != 0u, horizon_entity_normal(in.world), in.kind, vec3<f32>(0.0),
-        in.translucent != 0u, in.light, in.uv, in.position.xy / frame.resolution@light_source@);
+        in.translucent != 0u, in.light, in.uv, in.position.xy / frame.resolution@entity_material@@light_source@);
     return horizon_encode_rgba(entity(input).color);
 }
 ";
@@ -1742,7 +1757,7 @@ impl StageKind {
         );
         self.prelude_rays(
             tracing, rays, false, false, false, false, false, false, false, false, false, false,
-            false, false,
+            false, false, false,
         )
     }
 
@@ -1774,6 +1789,7 @@ impl StageKind {
         shaded: bool,
         moon_phase: bool,
         light_source: bool,
+        entity_material: bool,
         full_lightmap: bool,
         jitter: bool,
         lit: bool,
@@ -1802,7 +1818,13 @@ impl StageKind {
             out += &crate::kept::reasons_wgsl();
         }
         let terrain = self.terrain();
-        out += &crate::inputs::declared(self.input(), light_source, lit, shaded && terrain);
+        out += &crate::inputs::declared(
+            self.input(),
+            entity_material,
+            light_source,
+            lit,
+            shaded && terrain,
+        );
         if matches!(self, StageKind::Material | StageKind::Entity) {
             out += &SURFACE.wgsl();
         }
@@ -2373,6 +2395,22 @@ pub fn names_jitter(pack: &Pack) -> bool {
     files_name(pack, &["jitter", "previous_jitter"])
 }
 
+/// Whether the files of `pack` name `entity_material`: only then does `EntityInput` have it
+/// (`inputs::ENTITY_MATERIAL`).
+pub fn names_entity_material(pack: &Pack) -> bool {
+    files_name(pack, &[crate::inputs::ENTITY_MATERIAL.name])
+}
+
+/// Where the entity stage's constructor of `EntityInput` takes `entity_material` in a pack that
+/// names it, before `LIGHT_SOURCE_ARGUMENT`.
+pub const ENTITY_MATERIAL_ARGUMENT: &str = "@entity_material@";
+
+/// `entries` with `ENTITY_MATERIAL_ARGUMENT` filled in with `argument` (after a comma) for a pack
+/// that names the field, removed for one that doesn't (`None`).
+pub fn entity_material_entries(entries: &str, argument: Option<&str>) -> String {
+    entries.replace(ENTITY_MATERIAL_ARGUMENT, argument.unwrap_or_default())
+}
+
 /// Where an entry point's constructor of `MaterialInput` or `EntityInput` takes its
 /// `inputs::light_source` fields in a pack that names them, before `SHADED_TINT_ARGUMENT`.
 pub const LIGHT_SOURCE_ARGUMENT: &str = "@light_source@";
@@ -2473,6 +2511,7 @@ pub(crate) fn compose_traced(
     let shaded = names_shaded_tint(pack);
     let moon_phase = names_moon_phase(pack);
     let light = names_light_source(pack);
+    let entity_material = names_entity_material(pack);
     let full_lightmap = names_full_lightmap(pack);
     let jitter = names_jitter(pack);
     let lit = names_lit_tint(pack);
@@ -2492,6 +2531,7 @@ pub(crate) fn compose_traced(
         shaded,
         moon_phase,
         light,
+        entity_material,
         full_lightmap,
         jitter,
         lit,
@@ -2532,7 +2572,8 @@ pub(crate) fn compose_traced(
     let entries = |text: &str| {
         let stub = light.then(|| light_source_stub(kind));
         let lit = lit_entries(&shaded_entries(text, shaded), lit.then_some(LIT_TINT_STUB));
-        light_source_entries(&lit, stub)
+        let material = entity_material_entries(&lit, entity_material.then_some(", 0u"));
+        light_source_entries(&material, stub)
     };
     if kind == StageKind::Material && m.displacement.is_some() {
         push(

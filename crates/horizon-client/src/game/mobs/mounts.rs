@@ -190,7 +190,10 @@ impl Game<'_> {
                 if &*saddle.item != "minecraft:saddle" || self.kept_on(&saddle) {
                     return None;
                 }
-                (horizon_items::equipment::SADDLE, "minecraft:item.saddle.unequip")
+                (
+                    horizon_items::equipment::SADDLE,
+                    "minecraft:item.saddle.unequip",
+                )
             }
         };
         self.shear_equipment(index, slot, sound);
@@ -199,7 +202,10 @@ impl Game<'_> {
     /// `EnchantmentHelper.has(stack, PREVENT_ARMOR_CHANGE)` for a survival
     /// player: `attemptToShearEquipment` leaves such an item on.
     pub(super) fn kept_on(&self, stack: &ItemStack) -> bool {
-        !self.creative && world_stations!(self).enchantments.prevents_armor_change(stack)
+        !self.creative
+            && world_stations!(self)
+                .enchantments
+                .prevents_armor_change(stack)
     }
     /// `Mob.shearItem` on mob `index`'s `slot` (BODY or SADDLE), then
     /// `attemptToShearEquipment`'s `playSound(equippable.shearingSound())`:
@@ -208,7 +214,7 @@ impl Game<'_> {
     /// (unturned) and `player_sheared_equipment` triggers.
     pub(super) fn shear_equipment(&mut self, index: usize, slot: usize, sound: &str) {
         let m = &self.mobs[index];
-        let (id, silent, at) = (m.id, m.silent, m.position);
+        let (id, silent, at, source) = (m.id, m.silent, m.position, m.sound_source());
         let offset = horizon_client::mobs::riders::average_attachment(m);
         let stack = if slot == horizon_items::equipment::SADDLE {
             m.saddle_item()
@@ -233,9 +239,10 @@ impl Game<'_> {
         );
         let target = self.mob_entity(&self.mobs[index]);
         self.trigger_item_entity("minecraft:player_sheared_equipment", &stack, &target);
-        // Entity.playSound: nothing from a silent mob.
+        // Entity.playSound: on the mob's own source, nothing from a silent mob.
         if !silent {
-            self.audio.play(sound, Some([at.x, at.y, at.z]), 1.0, 1.0);
+            self.audio
+                .play_on(source.index(), sound, Some([at.x, at.y, at.z]), 1.0, 1.0);
         }
     }
     /// `Pig` / `Strider.mobInteract`: saddle an adult, or ride a saddled one.
@@ -248,6 +255,10 @@ impl Game<'_> {
         let at = m.center();
         if item == "minecraft:saddle" && !m.extra.saddled() {
             m.set_saddle(held.map(|s| ItemStack { count: 1, ..s }));
+            horizon_client::mobs::finalize::guarantee_equipped_drop(
+                m,
+                horizon_items::equipment::SADDLE,
+            );
             let sound = if m.species() == Species::Strider {
                 "minecraft:entity.strider.saddle"
             } else {
@@ -430,6 +441,10 @@ impl Game<'_> {
         let tamed = m.extra.tame;
         let sound = if item == "minecraft:saddle" && tamed && !m.extra.saddled() && !baby {
             m.set_saddle(held.map(|s| ItemStack { count: 1, ..s }));
+            horizon_client::mobs::finalize::guarantee_equipped_drop(
+                m,
+                horizon_items::equipment::SADDLE,
+            );
             // Camel.getSaddleSound (the equip sound of a camel's saddle).
             Some(match species {
                 Species::Camel => "minecraft:entity.camel.saddle",
@@ -444,6 +459,10 @@ impl Game<'_> {
         {
             m.extra
                 .set_body_stack(held.map(|s| ItemStack { count: 1, ..s }));
+            horizon_client::mobs::finalize::guarantee_equipped_drop(
+                m,
+                horizon_items::equipment::BODY,
+            );
             Some("minecraft:entity.horse.armor")
         } else if item == "minecraft:chest"
             && matches!(species, Species::Donkey | Species::Mule)
@@ -483,7 +502,9 @@ impl Game<'_> {
             let feet = [m.position.x, m.position.y, m.position.z];
             if !silent {
                 match seed {
-                    Some(seed) => self.audio.play_seeded(sound, Some(feet), 1.0, pitch, seed),
+                    Some(seed) => self
+                        .audio
+                        .play_seeded(sound, Some(feet), 1.0, pitch, seed, None),
                     None => self.audio.play(sound, Some(feet), 1.0, pitch),
                 }
             }
@@ -831,6 +852,52 @@ impl Game<'_> {
         };
         dismount_location(mount, &rider, &GameDismountWorld(self))
     }
+    /// `AbstractBoat.getDismountLocationForPassenger` for a player in `p` facing `yaw`,
+    /// and the pose of `Player.getDismountPoses` they take there.
+    pub(super) fn boat_player_dismount(
+        &self,
+        boat: &super::boats::Boat,
+        yaw: f32,
+        p: &PlayerMotion,
+    ) -> (Vec3, Option<Pose>) {
+        let rider = Rider {
+            yaw,
+            width: p.dimensions.width,
+            poses: rider_poses(p),
+            main_arm_left: self.settings.main_hand_left,
+        };
+        boat_dismount_location(
+            boat.position,
+            boat.bounds(),
+            &rider,
+            &GameDismountWorld(self),
+        )
+    }
+    /// `AbstractBoat.getDismountLocationForPassenger` for a mob rider: standing only
+    /// (`LivingEntity.getDismountPoses`), in its own box.
+    pub(super) fn boat_mob_dismount(&self, boat: &super::boats::Boat, m: &Mob) -> Vec3 {
+        let (width, height) = (m.width(), m.height());
+        let rider = Rider {
+            yaw: m.yaw,
+            width,
+            poses: vec![(
+                Pose::Standing,
+                Dimensions {
+                    width,
+                    height,
+                    eye_height: height * 0.85,
+                },
+            )],
+            main_arm_left: false,
+        };
+        boat_dismount_location(
+            boat.position,
+            boat.bounds(),
+            &rider,
+            &GameDismountWorld(self),
+        )
+        .0
+    }
 
     /// The same player search when the mount is lent out during a mob tick.
     pub(super) fn player_dismount_from_lent_mob(
@@ -853,11 +920,11 @@ impl Game<'_> {
         yaw: f32,
         p: &PlayerMotion,
     ) -> Option<Vec3> {
-        if let Some(i) = self.boats.iter().position(|b| b.id == vehicle) {
-            return Some(self.boat_player_dismount_target(i, yaw));
+        if let Some(b) = self.boats.iter().find(|b| b.id == vehicle) {
+            return Some(self.boat_player_dismount(b, yaw, p).0);
         }
         if let Some(i) = self.carts.iter().position(|c| c.id == vehicle) {
-            return Some(self.cart_player_dismount_target(i));
+            return Some(self.cart_player_dismount(i, &rider_poses(p)).0);
         }
         let mount = self.mobs.iter().find(|m| m.id == vehicle)?;
         if mount.species() == Species::HappyGhast {
@@ -1150,7 +1217,7 @@ struct Rider {
 /// `Player.getDismountPoses`: standing, crouching, then crawling.
 const DISMOUNT_POSES: [Pose; 3] = [Pose::Standing, Pose::Crouching, Pose::Swimming];
 /// The rider's box in each dismount pose, at their `minecraft:scale`.
-fn rider_poses(p: &PlayerMotion) -> Vec<(Pose, Dimensions)> {
+pub(super) fn rider_poses(p: &PlayerMotion) -> Vec<(Pose, Dimensions)> {
     // EntityDimensions.scale: every player pose scales alike, so the
     // standing width gives the scale without a mutable attribute lookup.
     let scale = p.dimensions.width / Pose::Standing.dimensions(1.0).width;
@@ -1163,6 +1230,8 @@ fn rider_poses(p: &PlayerMotion) -> Vec<(Pose, Dimensions)> {
 trait DismountWorld {
     /// `getFluidState(pos).is(FluidTags.LAVA)`.
     fn lava(&self, p: [i32; 3]) -> bool;
+    /// `Level.isWaterAt(pos)`: `getFluidState(pos).is(FluidTags.WATER)`.
+    fn water(&self, p: [i32; 3]) -> bool;
     /// `BlockGetter.getBlockFloorHeight(pos)`.
     fn floor_height(&self, p: [i32; 3]) -> f64;
     /// `DismountHelper.canDismountTo(level, passenger, box)`.
@@ -1173,6 +1242,10 @@ impl DismountWorld for GameDismountWorld<'_, '_> {
     fn lava(&self, p: [i32; 3]) -> bool {
         let g = self.0;
         g.res.facts().get(g.world.block(p[0], p[1], p[2])).fluid == Fluid::Lava
+    }
+    fn water(&self, p: [i32; 3]) -> bool {
+        let g = self.0;
+        g.res.facts().get(g.world.block(p[0], p[1], p[2])).fluid == Fluid::Water
     }
     fn floor_height(&self, p: [i32; 3]) -> f64 {
         let shape = self.0.block_collision_shape(p);
@@ -1324,6 +1397,45 @@ fn animal_dismount_location(
         ),
         None,
     )
+}
+/// `AbstractBoat.getDismountLocationForPassenger`: out of the boat's box
+/// along the rider's facing, onto the floor of the block at the boat's top or
+/// of the one below it (a slab's or carpet's top, a fence's 1.5), in the first
+/// of the rider's dismount poses that fits there; on top of the boat when the
+/// block below that spot is water or nothing fits.
+fn boat_dismount_location(
+    position: Vec3,
+    bounds: Aabb,
+    rider: &Rider,
+    world: &impl DismountWorld,
+) -> (Vec3, Option<Pose>) {
+    // this.getBbWidth() * Mth.SQRT_OF_TWO, a float product widened to double.
+    let vehicle = f64::from(super::boats::WIDTH as f32 * std::f32::consts::SQRT_2);
+    let direction = escape_vector(vehicle, f64::from(rider.width), rider.yaw);
+    let (x, z) = (position.x + direction.x, position.z + direction.z);
+    let top = bounds.max_position().y;
+    // BlockPos.containing(targetX, getBoundingBox().maxY, targetZ) and below().
+    let target = [x.floor() as i32, top.floor() as i32, z.floor() as i32];
+    let below = [target[0], target[1] - 1, target[2]];
+    if !world.water(below) {
+        let mut targets = Vec::with_capacity(2);
+        for p in [target, below] {
+            let floor = world.floor_height(p);
+            // DismountHelper.isBlockFloorValid.
+            if !floor.is_infinite() && floor < 1.0 {
+                targets.push(Vec3::new(x, f64::from(p[1]) + floor, z));
+            }
+        }
+        for (pose, dimensions) in &rider.poses {
+            for &at in &targets {
+                if world.can_dismount_to(dimensions.bounds(at)) {
+                    return (at, Some(*pose));
+                }
+            }
+        }
+    }
+    // Entity.getDismountLocationForPassenger: on top of the boat's box.
+    (Vec3::new(position.x, top, position.z), None)
 }
 /// `Entity.getCollisionHorizontalEscapeVector`: out of the vehicle's box
 /// along `yaw`, to the edge of the square it spans.
@@ -1739,6 +1851,9 @@ mod tests {
     impl DismountWorld for Sea {
         fn lava(&self, p: [i32; 3]) -> bool {
             p[1] <= 30 && !self.solid(p)
+        }
+        fn water(&self, _: [i32; 3]) -> bool {
+            false
         }
         fn floor_height(&self, p: [i32; 3]) -> f64 {
             if self.solid(p) {

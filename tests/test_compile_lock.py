@@ -858,30 +858,7 @@ class CompileLockTests(unittest.TestCase):
 
         def load(name):
             return yaml.safe_load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
-        game = load("game-build.yml")
-        self.assertEqual(game["env"]["HORIZON_COMPILE_LOCK_ROLE"], "build")  # vanilla-data.sh's preparer build too
-        jobs = game["jobs"]
-        # Each Mac cargo compile is its step's entry process (exec), in the turn: the preparer, the game, xtask.
-        wrapped = "exec bash tools/ci/compile-lock.sh build -- cargo build --release --locked -p horizon-prepare"
-        steps = [step.get("run", "") for step in jobs["exporters"]["steps"]]
-        self.assertTrue(any(run.rstrip().endswith(wrapped) for run in steps))
-        compiles = [run for run in steps if "cargo build" in run]
-        self.assertEqual(len(compiles), 1, "no other cargo build in exporters")
-        build = {step.get("name"): step for step in jobs["build"]["steps"]}
-        game_build = build["Build the official game, horizon-ctl, horizon-prepare and horizon-server"]["run"]
-        self.assertIn('if [ -f tools/ci/compile-lock.sh ]; then lock="bash tools/ci/compile-lock.sh build --"',
-                      game_build)
-        self.assertIn('if [ "${{ matrix.mac }}" = true ]; then', game_build)
-        self.assertIn("exec $lock cargo build --release --locked", game_build)
-        xtask = build["The packaging tool, compiled in its turn"]
-        self.assertEqual(xtask["if"], "matrix.mac")
-        self.assertTrue(xtask["run"].rstrip().endswith("exec bash tools/ci/compile-lock.sh build -- cargo build "
-                                                       "--locked -p xtask"))
-        names = list(build)
-        self.assertLess(names.index("The packaging tool, compiled in its turn"), names.index("Package"))
-        # Room for the job's 60 min of waiting: 150 min for exporters, 180 for the Mac build legs.
-        self.assertEqual(jobs["exporters"]["timeout-minutes"], 150)
-        self.assertTrue(jobs["build"]["timeout-minutes"].startswith("${{ matrix.mac && 180 ||"))
+        # The game's builds run on GitHub's runners since the Mac mini left (2026-12), where no turn is taken.
         main = load("parity-main.yml")["jobs"]["parity-main"]
         # 20 min of waiting and the 240 min prebuild limit (tools/parity.py) leave setup and the harnesses 100.
         self.assertEqual(main["timeout-minutes"], 360)
@@ -892,12 +869,14 @@ class CompileLockTests(unittest.TestCase):
         self.assertEqual(verdict["env"]["HORIZON_COMPILE_LOCK_ROLE"], "off")
         parity = [step.get("run", "") for step in load("parity.yml")["jobs"]["parity"]["steps"]]
         self.assertEqual(len([run for run in parity if run.startswith("exec python3 tools/parity.py")]), 2)
-        # The launcher's Mac leg on main: tests and launcher in one turn, before the steps that run them; branch
-        # builds (GitHub's Macs) never run it.
+        # The launcher builds both targets in one turn on the Mac mini, before running the tests.
+        # GitHub-hosted Mac jobs use separate build and test steps.
         launcher = load("launcher.yml")["jobs"]["build"]
         names = [step.get("name") for step in launcher["steps"]]
         turn = launcher["steps"][names.index("The launcher and its tests, compiled in their turn")]
-        self.assertEqual(turn["if"], "matrix.mac && needs.decide.outputs.main == 'true'")
+        self.assertEqual(turn["if"],
+                         "matrix.mac && needs.decide.outputs.main == 'true'"
+                         " && needs.decide.outputs.hosted_macos != 'true'")
         self.assertIn("exec bash ../tools/ci/compile-lock.sh build -- bash -c \"$compile\"", turn["run"])
         self.assertIn("cargo test --release --locked --no-run", turn["run"])
         self.assertLess(names.index("The launcher and its tests, compiled in their turn"),

@@ -27,9 +27,9 @@ ban_after = 0              # the kick (counting this check's earlier ones) that 
 
 | Check | Acts by default | Thresholds once trusted (`setback`, `alert`, `kick`) |
 |---|---|---|
-| `combat` | yes: 2, 5, 20, and `ban_after = 2` (the first kick warns, the second bans) | |
+| `combat` | yes: 2, 5, 20 (it kicks; it bans only with a `ban_after` set) | |
 | `timer` | no, logs only | 2, 5, 20 |
-| `ground` | yes: 10, 15, 30, and `ban_after = 2`. On the official server's first two hours (67 players, log only), every player not flying or walking on water peaked at level 7; those who were, at 113 to 3749 | |
+| `ground` | yes: 10, 15, 30 (it kicks; it bans only with a `ban_after` set). On the official server's first two hours (67 players, log only), every player not flying or walking on water peaked at level 7; those who were, at 113 to 3749 | |
 | `prediction` | no, logs only | 5, 15, 60 |
 
 It lives in the server for now, in its own crate (`horizon-anticheat`) plus one file of the hub
@@ -55,9 +55,14 @@ A check's kicks are counted for each player, across sessions and restarts (`stri
 `anticheat-strikes.json`). The kick that reaches the check's `ban_after` bans instead: the player goes
 into `banned-players.json` as `/ban` puts them, with "Horizon anticheat" as the source and "Horizon
 anticheat: <check>" as the reason, and is sent away with vanilla's ban message. A ban starts the count
-again, so a player an operator pardons (`/pardon`) is kicked once more before another ban. By default
-`combat` and `ground` ban at the second kick (`ban_after = 2`), `timer` and `prediction` never do; `ban_after = 0`
-turns a check's bans off.
+again, so a player an operator pardons (`/pardon`) is kicked once more before another ban. By default no
+check bans (`ban_after = 0`); `ban_after = 2` on a check bans at its second kick.
+
+The server replaces the strikes file only after writing and flushing a complete new copy in the
+same directory, preserving symlink targets and file permissions. A missing file starts an empty
+history; an unreadable or invalid file writes a warning to the server log and keeps counts in
+memory without overwriting the file on disk. A failed save writes a warning and leaves the last
+complete file in place. Set `strikes = ""` to keep counts only until the server stops.
 
 A kick or a ban is always told, even below `alert`: a warning in the console, the log line (with what the check
 saw) unless `log = ""`, and a line in the chat of the online operators (`alert_level`) unless `alerts = false`, so
@@ -90,6 +95,25 @@ there.
 
 More checks (aim, world, anti-xray) come in their own pull requests; this table lists the
 ones in this version.
+
+## Flag windows
+
+The flag-window recorder keeps the seconds of a player's movement around each flag, so later builds can be
+played against them. It comes in a later pull request; its settings are read already, and it is off by
+default:
+
+```toml
+[anticheat.recorder]
+enabled = false
+dir = "anticheat-windows"   # relative to the server's folder
+before_seconds = 30         # kept before a flag
+after_seconds = 10          # recorded after it; a flag in an open window extends it...
+max_seconds = 120           # ...to at most this long
+sample_rate = 0.01          # share of player-minutes of clean play written too
+min_free_gb = 5             # no window written with less disk free
+max_mb_per_day = 500        # nor once the day's windows reach this
+retention_days = 14         # older windows are deleted
+```
 
 ## Writing a check
 

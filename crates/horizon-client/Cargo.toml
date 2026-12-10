@@ -46,8 +46,8 @@ horizon-server-files = { path = "../horizon-server-files" }
 horizon-java-properties = { path = "../horizon-java-properties" }
 # The dedicated server's anticheat, off unless server.toml's [anticheat] turns it on (docs/anticheat.md).
 horizon-anticheat = { path = "../horizon-anticheat" }
-# The dedicated server's chat filter: [chat_filter], the slur list, mutes (docs/chat-filter.md);
-# `entry` installs it into the engine's hook (`horizon_server_files::chat_guard`).
+# The word list behind `text_allowed` only: [chat_filter] and the slur list's matcher; `entry` installs
+# it into the engine's hook (`horizon_server_files::chat_guard`). Chat itself is the chat-guard mod's.
 horizon-chat-filter = { path = "../horizon-chat-filter" }
 # Shader packs: reading them and turning their GLSL into naga modules.
 horizon-shaders = { path = "../horizon-shaders" }
@@ -82,7 +82,6 @@ ab_glyph = "0.2.32"
 log = "0.4"
 chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
-horizon-theme = { path = "../horizon-theme" }
 # Machine and process probes for benchmark and dedicated-server performance reports.
 horizon-system = { path = "../horizon-system" }
 # Opt-in data collection: the game keeps, the launcher sends (docs/telemetry.md). The
@@ -182,13 +181,14 @@ path = "tests/it/main.rs"
 workspace = true
 
 [dev-dependencies]
+socket2 = "0.5"
 horizon-client-core = { path = "../horizon-client-core", features = ["test-language-publication"] }
 horizon-client-lib = { path = "../horizon-client-lib", default-features = false, features = ["test-payload-probe", "test-publication-scope", "test-residency-observer"] }
 horizon-mod-wasm = { path = "../horizon-mod-wasm", features = ["runtime-fixture", "listener-fixture", "test-copy-probe"] }
 wat = "1.261"
 tempfile = "3"
 horizon-mod-runtime = { path = "../horizon-mod-runtime", features = ["test-work-count"] }
-horizon-threads = { path = "../horizon-threads", features = ["test-allocation-count"] }
+horizon-threads = { path = "../horizon-threads", features = ["test-allocation-count", "test-game-dir"] }
 mod_platform = { package = "horizon-mod-api", path = "../horizon-mod-api", features = ["testing"] }
 mod_api = { package = "horizon-mod-vocab", path = "../horizon-mod-vocab", features = ["testing"] }
 horizon-client-render = { path = "../horizon-client-render", features = ["test-support"] }

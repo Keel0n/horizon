@@ -70,6 +70,10 @@ use {
 
 pub const VERSION_NAME: &str = horizon_core::VANILLA_VERSION;
 
+mod block_entity_cache;
+pub use block_entity_cache::BlockEntityCache;
+#[cfg(test)]
+mod block_entity_cache_tests;
 #[cfg(test)]
 mod compression_bench;
 mod compression_pool;
@@ -88,17 +92,37 @@ pub fn chunks_with_block_entities<'a, N: std::hash::BuildHasher>(
     entities: &HashMap<(i32, i32, i32), crate::containers::BlockEntity>,
     names: &HashMap<(i32, i32, i32), Tag, N>,
 ) -> Vec<Chunk> {
+    snapshot(chunks, entities, names, |_| None)
+}
+/// [`chunks_with_block_entities`] from the world's store, with the revision of
+/// each block entity, so a `SaveDir` can reuse the tag it saved for one that has
+/// not changed since.
+pub fn chunks_with_revised_block_entities<'a, N: std::hash::BuildHasher>(
+    chunks: impl IntoIterator<Item = &'a Arc<Chunk>>,
+    entities: &crate::block_entities::BlockEntities,
+    names: &HashMap<(i32, i32, i32), Tag, N>,
+) -> Vec<Chunk> {
+    snapshot(chunks, entities, names, |p| entities.revision(p))
+}
+fn snapshot<'a, N: std::hash::BuildHasher>(
+    chunks: impl IntoIterator<Item = &'a Arc<Chunk>>,
+    entities: &HashMap<(i32, i32, i32), crate::containers::BlockEntity>,
+    names: &HashMap<(i32, i32, i32), Tag, N>,
+    revision: impl Fn(&(i32, i32, i32)) -> Option<u64>,
+) -> Vec<Chunk> {
     let chunks: Vec<_> = chunks.into_iter().collect();
     if chunks.is_empty() {
         return Vec::new();
     }
     if chunks.len() == 1 {
         let mut c = (**chunks[0]).clone();
-        c.block_entities = entities
+        let copies: Vec<_> = entities
             .iter()
             .filter(|(p, _)| p.0 >> 4 == c.x && p.2 >> 4 == c.z)
             .map(|(p, e)| (*p, e.clone()))
             .collect();
+        let revisions: Vec<_> = copies.iter().map(|(p, _)| revision(p)).collect();
+        c.set_revised_block_entities(copies, revisions);
         c.block_names = names
             .iter()
             .filter(|(p, _)| p.0 >> 4 == c.x && p.2 >> 4 == c.z)
@@ -128,7 +152,8 @@ pub fn chunks_with_block_entities<'a, N: std::hash::BuildHasher>(
         .map(|chunk| {
             let mut c = (**chunk).clone();
             let (entities, names) = &grouped[&(c.x, c.z)];
-            c.block_entities = entities.iter().map(|(p, e)| (**p, (*e).clone())).collect();
+            let copies = entities.iter().map(|(p, e)| (**p, (*e).clone())).collect();
+            c.set_revised_block_entities(copies, entities.iter().map(|(p, _)| revision(p)));
             c.block_names = names.iter().map(|(p, n)| (**p, (*n).clone())).collect();
             c
         })
@@ -142,6 +167,23 @@ pub use horizon_client_core::nbt_value::{float, number, text};
 pub(crate) fn put(tag: &mut Tag, key: &str, value: Tag) {
     if let Tag::Compound(map) = tag {
         map.insert(key.into(), value);
+    }
+}
+/// `LivingEntity`'s save keys for its impulse context: the grace time before the
+/// context may end, and the impact point fall damage is measured from.
+pub const IMPULSE_GRACE_KEY: &str = "current_impulse_context_reset_grace_time";
+pub const IMPACT_POS_KEY: &str = "current_explosion_impact_pos";
+/// `LivingEntity.readAdditionalSaveData`: `getIntOr(IMPULSE_GRACE_KEY, 0)` and
+/// `read(IMPACT_POS_KEY, Vec3.CODEC).orElse(null)`, from a saved player compound.
+pub fn saved_impulse(tag: Option<&Tag>) -> horizon_world::living_fall::ImpulseContext {
+    let tag = tag.filter(|t| matches!(t, Tag::Compound(_)));
+    horizon_world::living_fall::ImpulseContext {
+        reset_grace_time: tag
+            .and_then(|t| number(t.get(IMPULSE_GRACE_KEY)))
+            .unwrap_or(0) as i32,
+        impact_position: tag
+            .and_then(|t| read_doubles::<3>(t.get(IMPACT_POS_KEY)))
+            .map(|[x, y, z]| horizon_core::geometry::Vec3::new(x, y, z)),
     }
 }
 fn compound_or_empty(tag: Option<Tag>) -> Tag {
@@ -182,8 +224,56 @@ impl Drop for SessionLock {
     /// alone keeps the lock while any copy of the descriptor lives on, such as
     /// the one a process spawned on another thread holds until its `exec`.
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = unlock(&self.0);
     }
+}
+/// The lock vanilla's `DirectoryLock` takes, `FileChannel.tryLock()`, is a POSIX
+/// record lock (`fcntl`) on Unix. Rust's `File::try_lock` is `flock`, which Linux
+/// keeps apart from it: a world open in vanilla would open in Horizon and the
+/// reverse (#20841). Linux's open file description lock conflicts with Java's,
+/// and unlike a plain `fcntl` lock it belongs to the opened file, not the
+/// process, so a second [`SessionLock::acquire`] or an [`SessionLock::is_locked`]
+/// probe in this process still sees it, and closing the probe doesn't drop it.
+/// The `flock` is taken too, on the same descriptor: a Horizon built before this
+/// takes only that one, and the OFD lock alone would not see it.
+#[cfg(target_os = "linux")]
+fn whole_file_lock(file: &fs::File, kind: nix::libc::c_int) -> nix::Result<()> {
+    use nix::fcntl::{FcntlArg, fcntl};
+    use nix::libc;
+    let whole = libc::flock {
+        l_type: kind as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    fcntl(file, FcntlArg::F_OFD_SETLK(&whole)).map(drop)
+}
+#[cfg(target_os = "linux")]
+fn try_lock(file: &fs::File) -> std::result::Result<(), fs::TryLockError> {
+    use nix::errno::Errno;
+    match whole_file_lock(file, nix::libc::F_WRLCK) {
+        Ok(()) => {}
+        Err(Errno::EAGAIN | Errno::EACCES) => return Err(fs::TryLockError::WouldBlock),
+        Err(e) => return Err(fs::TryLockError::Error(e.into())),
+    }
+    file.try_lock().inspect_err(|_| {
+        let _ = whole_file_lock(file, nix::libc::F_UNLCK);
+    })
+}
+#[cfg(target_os = "linux")]
+fn unlock(file: &fs::File) -> std::io::Result<()> {
+    let ofd = whole_file_lock(file, nix::libc::F_UNLCK);
+    file.unlock()?;
+    Ok(ofd?)
+}
+#[cfg(not(target_os = "linux"))]
+fn try_lock(file: &fs::File) -> std::result::Result<(), fs::TryLockError> {
+    file.try_lock()
+}
+#[cfg(not(target_os = "linux"))]
+fn unlock(file: &fs::File) -> std::io::Result<()> {
+    file.unlock()
 }
 impl SessionLock {
     pub fn acquire(world: &Path) -> Result<Self> {
@@ -194,7 +284,7 @@ impl SessionLock {
             .create(true)
             .truncate(false)
             .open(world.join("session.lock"))?;
-        file.try_lock()
+        try_lock(&file)
             .map_err(|_| format!("{} is already open in another instance", world.display()))?;
         file.set_len(0)?;
         file.write_all(&[0x26, 0x03])?;
@@ -212,12 +302,12 @@ impl SessionLock {
             Ok(file) => file,
             Err(e) => return e.kind() == std::io::ErrorKind::PermissionDenied,
         };
-        match file.try_lock() {
+        match try_lock(&file) {
             Err(fs::TryLockError::WouldBlock) => true,
             Err(_) => false,
             // Take the probe's own lock back at once, as `SessionLock` does on drop.
             Ok(()) => {
-                let _ = file.unlock();
+                let _ = unlock(&file);
                 false
             }
         }
@@ -241,12 +331,9 @@ pub fn upgrade_older_world_with(
     world: &Path,
     progress: &horizon_world::datafix::progress::UpgradeProgress,
 ) -> Result<()> {
-    let Some(root) = read_dat(&world.join("level.dat")) else {
+    let Some(version) = saved_data_version(world) else {
         return Ok(());
     };
-    let version = root.get("Data").map_or(i64::from(DATA_VERSION), |d| {
-        number(d.get("DataVersion")).unwrap_or(-1) // saves of 1.8 and before have none
-    });
     if version >= i64::from(DATA_VERSION) {
         return Ok(());
     }
@@ -262,6 +349,17 @@ pub fn upgrade_older_world_with(
     horizon_world::datafix::files::upgrade_world_with(world, progress)
         .map_err(|e| format!("upgrading {}: {e}", world.display()))?;
     Ok(())
+}
+/// Whether opening the world needs the data-fixer upgrade path. Saves of 1.8 and before have no
+/// DataVersion, which counts as an upgrade that currently fails with the supported-version error.
+pub fn needs_world_upgrade(world: &Path) -> bool {
+    saved_data_version(world).is_some_and(|version| version < i64::from(DATA_VERSION))
+}
+fn saved_data_version(world: &Path) -> Option<i64> {
+    let root = read_dat(&world.join("level.dat"))?;
+    Some(root.get("Data").map_or(i64::from(DATA_VERSION), |d| {
+        number(d.get("DataVersion")).unwrap_or(-1) // saves of 1.8 and before have none
+    }))
 }
 /// Whether opening the world runs file fixes, which vanilla asks for a backup
 /// first (`BackupStatus.FILE_FIXING_REQUIRED`). Saves of 1.8 and before have no
@@ -1440,9 +1538,9 @@ fn encode_saved(
     tables: Option<&SaveTables>,
     shape: LevelShape,
     blending: Option<&BlendingData>,
-    palette_cache: Option<&Arc<SavedPaletteBudget>>,
+    caches: SaveCaches<'_>,
 ) -> NamedTag {
-    let mut root = encode_with_palette_cache(chunk, registry, biomes, tables, shape, palette_cache);
+    let mut root = encode_with_palette_cache(chunk, registry, biomes, tables, shape, caches);
     if let Some(data) = blending {
         put_calculated_blending(&mut root, data);
     }
@@ -1482,7 +1580,69 @@ pub fn encode_with(
     tables: Option<&SaveTables>,
     shape: LevelShape,
 ) -> NamedTag {
-    encode_with_palette_cache(chunk, registry, biomes, tables, shape, None)
+    encode_with_palette_cache(
+        chunk,
+        registry,
+        biomes,
+        tables,
+        shape,
+        SaveCaches::default(),
+    )
+}
+
+/// The caches a `SaveDir` lends its chunk encoder; none for a one-off encode.
+#[derive(Clone, Copy, Default)]
+struct SaveCaches<'a> {
+    palettes: Option<&'a Arc<SavedPaletteBudget>>,
+    block_entities: Option<&'a block_entity_cache::BlockEntityCache>,
+}
+
+/// A modelled block entity as a chunk save writes it, before the per-save
+/// overlays: its encoding with `name`, over the `source` it was loaded with.
+fn saved_block_entity(
+    p: (i32, i32, i32),
+    e: &crate::containers::BlockEntity,
+    block: &str,
+    name: Option<&Tag>,
+    source: Option<&Tag>,
+) -> Tag {
+    let mut current = block_entity_encode::encode(p, e, block);
+    if let Some(name) = name
+        && let Tag::Compound(map) = &mut current
+    {
+        map.insert("CustomName".into(), name.clone());
+    }
+    let source = source
+        .filter(|tag| crate::block_entity_nbt::id(tag) == crate::block_entity_nbt::id(&current));
+    let merged = match source {
+        Some(original) => {
+            let loaded = decode_block_entity(original).map_or_else(
+                || current.clone(),
+                |(q, e)| {
+                    let mut loaded = block_entity_encode::encode(q, &e, block);
+                    if !matches!(
+                        e,
+                        crate::containers::BlockEntity::Banner(_)
+                            | crate::containers::BlockEntity::Sign(_)
+                            | crate::containers::BlockEntity::Mod(_)
+                    ) && let Some(name) = original
+                        .get("CustomName")
+                        .and_then(crate::block_entity_nbt::component)
+                        && let Tag::Compound(map) = &mut loaded
+                    {
+                        // BaseContainerBlockEntity.loadAdditional: the
+                        // external name is also part of the loaded model.
+                        // Its removal must win over the source overlay.
+                        map.insert("CustomName".into(), name);
+                    }
+                    loaded
+                },
+            );
+            merge_block_entity(original, &loaded, &current)
+        }
+        None => current,
+    };
+    crate::block_entity_nbt::canonical(&merged).unwrap_or(merged)
 }
 
 fn encode_with_palette_cache(
@@ -1491,8 +1651,86 @@ fn encode_with_palette_cache(
     biomes: &Biomes,
     tables: Option<&SaveTables>,
     shape: LevelShape,
-    palette_cache: Option<&Arc<SavedPaletteBudget>>,
+    caches: SaveCaches<'_>,
 ) -> NamedTag {
+    let sections = encode_sections(chunk, registry, biomes, tables, shape, caches.palettes);
+    encode_root(
+        chunk,
+        sections,
+        registry,
+        tables,
+        shape,
+        true,
+        caches.block_entities,
+    )
+}
+
+/// The chunk NBT of [`encode_with`] without sections, heightmaps or saved tick lists.
+/// A backend that stores sections and ticks in its own format keeps this beside them.
+pub fn encode_rest(
+    chunk: &Chunk,
+    registry: &BlockRegistry,
+    _biomes: &Biomes,
+    tables: Option<&SaveTables>,
+    shape: LevelShape,
+) -> NamedTag {
+    encode_root(chunk, Vec::new(), registry, tables, shape, false, None)
+}
+
+/// [`encode_rest`] with the old chunk's calculated blending data, as [`encode_saved`] does.
+pub fn encode_rest_saved(
+    chunk: &Chunk,
+    registry: &BlockRegistry,
+    _biomes: &Biomes,
+    tables: Option<&SaveTables>,
+    shape: LevelShape,
+    blending: Option<&BlendingData>,
+) -> NamedTag {
+    encode_rest_with_cache(chunk, registry, tables, shape, blending, None)
+}
+
+impl BlockEntityCache {
+    /// Encode native rest NBT, reusing tags for matching block entity revisions.
+    pub fn encode_rest_saved(
+        &self,
+        chunk: &Chunk,
+        context: &BackendContext<'_>,
+        blending: Option<&BlendingData>,
+    ) -> NamedTag {
+        encode_rest_with_cache(
+            chunk,
+            context.registry,
+            context.tables,
+            context.shape,
+            blending,
+            Some(self),
+        )
+    }
+}
+
+fn encode_rest_with_cache(
+    chunk: &Chunk,
+    registry: &BlockRegistry,
+    tables: Option<&SaveTables>,
+    shape: LevelShape,
+    blending: Option<&BlendingData>,
+    cache: Option<&BlockEntityCache>,
+) -> NamedTag {
+    let mut root = encode_root(chunk, Vec::new(), registry, tables, shape, false, cache);
+    if let Some(data) = blending {
+        put_calculated_blending(&mut root, data);
+    }
+    root
+}
+
+fn encode_sections(
+    chunk: &Chunk,
+    registry: &BlockRegistry,
+    biomes: &Biomes,
+    tables: Option<&SaveTables>,
+    shape: LevelShape,
+    palette_cache: Option<&Arc<SavedPaletteBudget>>,
+) -> Vec<Tag> {
     let sky_light = shape.sky_light;
     let mut sections = Vec::new();
     // Sky layers below the highest section with light other than 15 are
@@ -1525,6 +1763,18 @@ fn encode_with_palette_cache(
         }
         sections.push(Tag::compound(entries));
     }
+    sections
+}
+
+fn encode_root(
+    chunk: &Chunk,
+    sections: Vec<Tag>,
+    registry: &BlockRegistry,
+    tables: Option<&SaveTables>,
+    shape: LevelShape,
+    lists: bool,
+    block_entity_cache: Option<&block_entity_cache::BlockEntityCache>,
+) -> NamedTag {
     let extras = chunk.saved.as_deref();
     let block_name = |p: &(i32, i32, i32)| -> String {
         registry
@@ -1534,55 +1784,37 @@ fn encode_with_palette_cache(
     let mut block_entities: Vec<Tag> = chunk
         .block_entities
         .iter()
+        .enumerate()
         // A mod block entity a native mod is ticking right now
         // (`tick_mod_block_entity`): its data is out of the world.
-        .filter(|(_, e)| !block_entity_placeholder(e))
-        .map(|(p, e)| {
+        .filter(|(_, (_, e))| !block_entity_placeholder(e))
+        .map(|(index, (p, e))| {
             let block = block_name(p);
-            let mut current = block_entity_encode::encode(*p, e, &block);
-            if let Some((_, name)) = chunk.block_names.iter().find(|(q, _)| q == p)
-                && let Tag::Compound(map) = &mut current
-            {
-                map.insert("CustomName".into(), name.clone());
-            }
+            let name = chunk
+                .block_names
+                .iter()
+                .find(|(q, _)| q == p)
+                .map(|(_, n)| n);
             let source = extras
                 .and_then(|x| x.block_entity_sources.iter().find(|(q, _)| q == p))
-                .map(|(_, tag)| tag)
-                .filter(|tag| {
-                    crate::block_entity_nbt::id(tag) == crate::block_entity_nbt::id(&current)
-                });
-            let merged = match source {
-                Some(original) => {
-                    let loaded = decode_block_entity(original).map_or_else(
-                        || current.clone(),
-                        |(q, e)| {
-                            let mut loaded = block_entity_encode::encode(q, &e, &block);
-                            if !matches!(
-                                e,
-                                crate::containers::BlockEntity::Banner(_)
-                                    | crate::containers::BlockEntity::Sign(_)
-                                    | crate::containers::BlockEntity::Mod(_)
-                            ) && let Some(name) = original
-                                .get("CustomName")
-                                .and_then(crate::block_entity_nbt::component)
-                                && let Tag::Compound(map) = &mut loaded
-                            {
-                                // BaseContainerBlockEntity.loadAdditional: the
-                                // external name is also part of the loaded model.
-                                // Its removal must win over the source overlay.
-                                map.insert("CustomName".into(), name);
-                            }
-                            loaded
-                        },
-                    );
-                    merge_block_entity(original, &loaded, &current)
-                }
-                None => current,
+                .map(|(_, tag)| tag);
+            let inputs = block_entity_cache::Inputs {
+                block: &block,
+                name,
+                source,
             };
-            let mut saved = crate::block_entity_nbt::canonical(&merged).unwrap_or(merged);
-            if let Some(limit) = extras
-                .and_then(|x| x.block_entity_sources.iter().find(|(q, _)| q == p))
-                .and_then(|(_, tag)| tag.get("horizon:stack_limit"))
+            let reuse = block_entity_cache
+                .zip(chunk.block_entity_revision(index))
+                .filter(|_| block_entity_cache::eligible(e));
+            let cached = reuse.and_then(|(cache, revision)| cache.get(*p, revision, &inputs));
+            let mut saved = cached.unwrap_or_else(|| {
+                let saved = saved_block_entity(*p, e, &block, name, source);
+                match reuse {
+                    Some((cache, revision)) => cache.put(*p, revision, &inputs, saved),
+                    None => saved,
+                }
+            });
+            if let Some(limit) = source.and_then(|tag| tag.get("horizon:stack_limit"))
                 && let Tag::Compound(map) = &mut saved
             {
                 map.insert("horizon:stack_limit".into(), limit.clone());
@@ -1701,7 +1933,7 @@ fn encode_with_palette_cache(
         map.entry("PostProcessing".into())
             .or_insert_with(|| Tag::List(vec![Tag::List(Vec::new()); shape.section_count()]));
     }
-    if let Some(t) = tables {
+    if let Some(t) = tables.filter(|_| lists) {
         put(&mut root, "Heightmaps", heightmaps(chunk, t, shape));
         let names = |k: u32| t.block_names.get(k as usize).cloned();
         let (blocks, fluids) = extras.map_or((&[][..], &[][..]), |e| {
@@ -1779,19 +2011,7 @@ fn decode_column(
         return None;
     };
     let mut chunk = Chunk::with_layout(*x, *z, layout);
-    // structures.References: structure id -> packed start chunk positions.
-    if let Some(Tag::Compound(refs)) = tag.get("structures").and_then(|s| s.get("References")) {
-        for (id, v) in refs {
-            if let Tag::LongArray(starts) = v {
-                let id: Arc<str> = Arc::from(id.to_string_lossy());
-                for &p in starts {
-                    chunk
-                        .structure_refs
-                        .push((id.clone(), (p as i32, (p >> 32) as i32)));
-                }
-            }
-        }
-    }
+    decode_structure_refs(tag, &mut chunk);
     let air = registry.default_state("minecraft:air")?.0;
     let Some(Tag::List(sections)) = tag.get("sections") else {
         return Some(chunk);
@@ -1850,6 +2070,45 @@ fn decode_column(
             }
         }
     }
+    decode_after_sections(root, &mut chunk, registry, tables);
+    Some(chunk)
+}
+
+fn decode_structure_refs(tag: &Tag, chunk: &mut Chunk) {
+    if let Some(Tag::Compound(refs)) = tag.get("structures").and_then(|s| s.get("References")) {
+        for (id, v) in refs {
+            if let Tag::LongArray(starts) = v {
+                let id: Arc<str> = Arc::from(id.to_string_lossy());
+                for &p in starts {
+                    chunk
+                        .structure_refs
+                        .push((id.clone(), (p as i32, (p >> 32) as i32)));
+                }
+            }
+        }
+    }
+}
+
+/// Decode the part [`encode_rest`] saves into a chunk whose sections are ready.
+/// To decode saved ticks as well, restore their lists to `root` first.
+pub fn decode_rest(
+    root: &NamedTag,
+    chunk: &mut Chunk,
+    registry: &BlockRegistry,
+    tables: Option<&SaveTables>,
+) {
+    decode_structure_refs(&root.tag, chunk);
+    decode_after_sections(root, chunk, registry, tables);
+}
+
+fn decode_after_sections(
+    root: &NamedTag,
+    chunk: &mut Chunk,
+    registry: &BlockRegistry,
+    tables: Option<&SaveTables>,
+) {
+    let tag = &root.tag;
+    let (x, z) = (chunk.x, chunk.z);
     let mut extras = ChunkExtras {
         last_update: number(tag.get("LastUpdate")).unwrap_or(0),
         ..ChunkExtras::default()
@@ -1886,7 +2145,7 @@ fn decode_column(
                 );
             }
             let e = &entry;
-            if let Some(at) = block_entity_order::saved_at(e, [*x, *z]) {
+            if let Some(at) = block_entity_order::saved_at(e, [x, z]) {
                 extras.block_entity_order.push(at);
             }
             let int = |k: &str| number(e.get(k)).map(|v| v as i32);
@@ -1935,6 +2194,41 @@ fn decode_column(
             }
         }
     }
+    // A pre-mod save has the vanilla states but no holder records at these positions.
+    // Decode the ordinary saved entities first; only create the missing holders.
+    use crate::block_entity_types::{WATER_CAULDRON, type_for};
+    if let Some(kind) = type_for(WATER_CAULDRON) {
+        let is_cauldron = |id| {
+            registry
+                .state(horizon_world::registry::BlockStateId(id))
+                .is_some_and(|state| state.name == WATER_CAULDRON)
+        };
+        let layout = chunk.layout();
+        for (sy, section) in chunk.sections.iter().enumerate() {
+            if !section.blocks.maybe_has(is_cauldron) {
+                continue;
+            }
+            let mut states = [0; 4096];
+            section.unpack(&mut states);
+            for (n, &state) in (0_i32..).zip(&states) {
+                if !is_cauldron(state) {
+                    continue;
+                }
+                let pos = (
+                    chunk.x * 16 + (n & 15),
+                    layout.min_y() + sy as i32 * 16 + (n >> 8),
+                    chunk.z * 16 + ((n >> 4) & 15),
+                );
+                if !chunk.block_entities.iter().any(|(at, _)| *at == pos) {
+                    use crate::containers::{BlockEntity, ModBlockEntity};
+                    let entity = ModBlockEntity::new(kind.to_owned(), Default::default());
+                    chunk
+                        .block_entities
+                        .push((pos, BlockEntity::Mod(Box::new(entity))));
+                }
+            }
+        }
+    }
     if let Tag::Compound(map) = tag {
         if let Ok(Some(data)) = attachment_compound(map.get(&ATTACHMENTS_KEY.into())) {
             extras.attachments =
@@ -1947,13 +2241,12 @@ fn decode_column(
             .collect();
     }
     if let Some(t) = tables {
-        extras.block_ticks = read_ticks(tag.get("block_ticks"), (*x, *z), |n| {
+        extras.block_ticks = read_ticks(tag.get("block_ticks"), (x, z), |n| {
             t.block_ids.get(n).map(|&i| u32::from(i))
         });
-        extras.fluid_ticks = read_ticks(tag.get("fluid_ticks"), (*x, *z), fluid_id);
+        extras.fluid_ticks = read_ticks(tag.get("fluid_ticks"), (x, z), fluid_id);
     }
     chunk.saved = Some(Arc::new(extras));
-    Some(chunk)
 }
 
 pub fn encode_proto(
@@ -2253,8 +2546,43 @@ fn write_region_records(
     root: &Path,
     cache: &RegionCache,
     folder: &str,
+    backend: Option<&dyn Backend>,
     records: &[((i32, i32), &Record)],
 ) -> Result<()> {
+    if let Some(backend) = backend {
+        let tags: Vec<_> = records
+            .iter()
+            .map(|(_, record)| match record {
+                Record::Chunk(..) | Record::Delete => None,
+                _ => record.tag(),
+            })
+            .collect();
+        let mut backend_records = Vec::with_capacity(records.len());
+        for ((key, record), tag) in records.iter().zip(&tags) {
+            let record = match record {
+                Record::Chunk(chunk, encoding, blending) => {
+                    encoding.biomes.ensure_saveable()?;
+                    BackendRecord::Chunk(
+                        chunk,
+                        BackendContext {
+                            registry: encoding.registry,
+                            biomes: &encoding.biomes,
+                            tables: encoding.tables.as_deref(),
+                            shape: encoding.shape,
+                        },
+                        blending.as_deref(),
+                    )
+                }
+                Record::Delete => BackendRecord::Delete,
+                Record::Tag(_) | Record::Proto(..) | Record::Poi(..) => match tag {
+                    Some(tag) => BackendRecord::Tag(tag),
+                    None => BackendRecord::Delete,
+                },
+            };
+            backend_records.push((*key, record));
+        }
+        return backend.write(folder, &backend_records);
+    }
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as u32);
@@ -2364,6 +2692,7 @@ struct Encoding {
     tables: Option<Arc<SaveTables>>,
     shape: LevelShape,
     section_palettes: Option<Arc<SavedPaletteBudget>>,
+    block_entities: Option<Arc<block_entity_cache::BlockEntityCache>>,
 }
 impl Record {
     fn tag(&self) -> Option<Arc<NamedTag>> {
@@ -2376,7 +2705,10 @@ impl Record {
                 e.tables.as_deref(),
                 e.shape,
                 blending.as_deref(),
-                e.section_palettes.as_ref(),
+                SaveCaches {
+                    palettes: e.section_palettes.as_ref(),
+                    block_entities: e.block_entities.as_deref(),
+                },
             ))),
             Record::Proto(p, e) => Some(Arc::new(encode_proto(
                 p,
@@ -2392,19 +2724,124 @@ impl Record {
         }
     }
 }
+
+/// Context a backend needs to decode or encode a full chunk.
+pub struct BackendContext<'a> {
+    pub registry: &'a BlockRegistry,
+    pub biomes: &'a Biomes,
+    pub tables: Option<&'a SaveTables>,
+    pub shape: LevelShape,
+}
+
+/// A record handed to a [`Backend`].
+pub enum BackendRecord<'a> {
+    /// A full chunk and the old-world blending data captured when it was saved.
+    Chunk(&'a Chunk, BackendContext<'a>, Option<&'a BlendingData>),
+    /// A complete vanilla NBT record, including proto chunks and synchronous saves.
+    Tag(&'a NamedTag),
+    Delete,
+}
+
+/// A saved chunk returned by a [`Backend`].
+pub enum BackendChunk {
+    /// A full chunk in the current version, including its saved light.
+    Chunk(Box<Chunk>),
+    /// A chunk record in vanilla NBT form.
+    Tag(NamedTag),
+}
+
+/// Replace the region-file storage for a dimension (`region`, `entities`, and `poi`).
+/// `SaveDir` still owns its write queue, writer thread, pending records, POI merge, and
+/// NBT data fixes. `carrier_store`, `horizon-server prune`, the world upgrader, and
+/// `intern_saved_fluids` still assume region files; PR 5 will route those paths.
+pub trait Backend: Send + Sync {
+    /// The saved chunk in native or complete NBT form, or `None` if absent.
+    fn load_chunk(
+        &self,
+        x: i32,
+        z: i32,
+        context: &BackendContext<'_>,
+    ) -> Result<Option<BackendChunk>>;
+    /// A record as NBT. For a native chunk this is its rest data ([`encode_rest`]), with an
+    /// empty `sections` list and without heightmaps or saved ticks, as saved: readers of
+    /// single fields need its `DataVersion`, `Status`, `blending_data` and
+    /// `structures.starts` (old-chunk detection, structure lookups). Other records are full
+    /// region-file NBT.
+    fn read_tag(&self, folder: &str, x: i32, z: i32) -> Result<Option<NamedTag>>;
+    /// Write records and make them durable before returning.
+    fn write(&self, folder: &str, records: &[((i32, i32), BackendRecord<'_>)]) -> Result<()>;
+    /// Chunk coordinates saved in region `rx rz`.
+    fn region_chunks(&self, rx: i32, rz: i32) -> Result<Vec<(i32, i32)>>;
+}
+
+/// Chooses a dimension folder's [`Backend`]: `Ok(None)` keeps its region files. An error
+/// means the folder is on a store that could not be opened.
+///
+/// [`SaveDir::new`] can run more than once for the same folder while another `SaveDir` of
+/// it is alive (the saved portal ticket probe, then the level itself), so a factory that
+/// locks its store must hand out the store it already opened rather than open it again.
+pub type BackendFactory =
+    Box<dyn Fn(&Path, LevelShape) -> Result<Option<Arc<dyn Backend>>> + Send + Sync>;
+static BACKEND_FACTORY: OnceLock<BackendFactory> = OnceLock::new();
+
+/// The backend a factory's answer gives `root`. A store that could not be opened becomes
+/// one that fails every call rather than the folder falling back to region files, so
+/// nothing is written over it. Its chunks then read as absent ([`SaveDir::load`]), so a
+/// level opened on it generates terrain it cannot save: the code that opens a world on a
+/// store has to check that the store opens before it opens the level.
+fn chosen_backend(
+    root: &Path,
+    chosen: Result<Option<Arc<dyn Backend>>>,
+) -> Option<Arc<dyn Backend>> {
+    match chosen {
+        Ok(backend) => backend,
+        Err(e) => {
+            let reason = format!(
+                "the chunk store of {} could not be opened: {e}",
+                root.display()
+            );
+            log::error!("Horizon: {reason}");
+            Some(Arc::new(Unavailable(reason)))
+        }
+    }
+}
+
+/// The backend of a folder whose store could not be opened: every call fails with why.
+struct Unavailable(String);
+impl Backend for Unavailable {
+    fn load_chunk(&self, _: i32, _: i32, _: &BackendContext<'_>) -> Result<Option<BackendChunk>> {
+        Err(self.0.clone().into())
+    }
+    fn read_tag(&self, _: &str, _: i32, _: i32) -> Result<Option<NamedTag>> {
+        Err(self.0.clone().into())
+    }
+    fn write(&self, _: &str, _: &[((i32, i32), BackendRecord<'_>)]) -> Result<()> {
+        Err(self.0.clone().into())
+    }
+    fn region_chunks(&self, _: i32, _: i32) -> Result<Vec<(i32, i32)>> {
+        Err(self.0.clone().into())
+    }
+}
+
+/// Register the factory used by [`SaveDir::new`]. It can be set once before a world opens.
+pub fn set_backend_factory(factory: BackendFactory) -> bool {
+    BACKEND_FACTORY.set(factory).is_ok()
+}
+
 /// A queued POI record as it is written: claims kept from the saved one, and
 /// a chunk that lost its last POI gets an empty one, as vanilla trusts a
 /// saved section. None when the chunk never had any.
 fn resolve_poi(
     root: &Path,
     cache: &RegionCache,
+    backend: Option<&dyn Backend>,
     (x, z): (i32, i32),
     record: &Record,
 ) -> Option<Record> {
     let Record::Poi(chunk, tables, professions) = record else {
         return Some(record.clone());
     };
-    let old = read_region_record(root, cache, "poi", x, z)
+    let old = read_region_record(root, cache, backend, "poi", x, z)
         .and_then(|old| {
             old.map(|mut old| {
                 upgrade_record(Folder::Poi, &mut old, || None)?;
@@ -2430,10 +2867,14 @@ fn resolve_poi(
 fn read_region_record(
     root: &Path,
     cache: &RegionCache,
+    backend: Option<&dyn Backend>,
     folder: &str,
     x: i32,
     z: i32,
 ) -> Result<Option<NamedTag>> {
+    if let Some(backend) = backend {
+        return backend.read_tag(folder, x, z);
+    }
     let key = (x >> 5, z >> 5);
     let path = region_path(root, folder, key.0, key.1);
     let Some(region) = cached_region(cache, key, &path, false)? else {
@@ -2547,6 +2988,8 @@ impl Folder {
 /// read lazily by worker threads.
 pub struct SaveDir {
     pub root: PathBuf,
+    /// This dimension's region-file replacement, when selected by the factory.
+    backend: Option<Arc<dyn Backend>>,
     regions: Arc<RegionCache>,
     entity_regions: Arc<RegionCache>,
     poi_regions: Arc<RegionCache>,
@@ -2574,6 +3017,8 @@ pub struct SaveDir {
     /// on resident sections. Its own until [`Self::share_section_palettes`]
     /// joins it to another level's folder of the same world.
     section_palettes: Arc<SavedPaletteBudget>,
+    /// Lazy cache of the block entity tags saved here, by store revision.
+    block_entities: Arc<block_entity_cache::BlockEntityCache>,
 }
 fn intern_saved_fluids(root: &NamedTag) {
     if let Some(Tag::List(entities)) = root.tag.get("block_entities") {
@@ -2710,7 +3155,25 @@ impl SaveDir {
 
     /// The saves of a level of `shape` at `root` (its dimension folder).
     pub fn new(root: PathBuf, shape: LevelShape) -> Self {
+        let backend = BACKEND_FACTORY
+            .get()
+            .and_then(|factory| chosen_backend(&root, factory(&root, shape)));
+        Self::with_optional_backend(root, shape, backend)
+    }
+
+    /// Construct a save folder with a specific backend, mainly for isolated tests.
+    /// Production registration should use [`set_backend_factory`].
+    pub fn with_backend(root: PathBuf, shape: LevelShape, backend: Arc<dyn Backend>) -> Self {
+        Self::with_optional_backend(root, shape, Some(backend))
+    }
+
+    fn with_optional_backend(
+        root: PathBuf,
+        shape: LevelShape,
+        backend: Option<Arc<dyn Backend>>,
+    ) -> Self {
         Self {
+            backend,
             root,
             regions: Default::default(),
             entity_regions: Default::default(),
@@ -2728,6 +3191,7 @@ impl SaveDir {
             datafix_context: OnceLock::new(),
             blending_lookup: OnceLock::new(),
             section_palettes: section_nbt::new_budget(),
+            block_entities: Arc::default(),
         }
     }
     /// Mark this as a server-owned world save, not a remote cache.
@@ -2925,11 +3389,20 @@ impl SaveDir {
     /// before DataVersion 4997, or with `blending_data`.
     pub fn old_chunk_bits(&self, rx: i32, rz: i32) -> [u64; 16] {
         let mut bits = [0u64; 16];
-        let Ok(region) = RegionFile::open(self.region_path("region", rx, rz)) else {
-            return bits;
+        let present: Vec<ChunkPos> = match &self.backend {
+            Some(backend) => backend
+                .region_chunks(rx, rz)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(x, z)| ChunkPos::new(x, z))
+                .collect(),
+            None => {
+                let Ok(region) = RegionFile::open(self.region_path("region", rx, rz)) else {
+                    return bits;
+                };
+                region.chunks().map(|(pos, _)| pos).collect()
+            }
         };
-        let present: Vec<ChunkPos> = region.chunks().map(|(pos, _)| pos).collect();
-        drop(region);
         for pos in present {
             // `IOWorker` reads the record as saved, before any upgrade.
             let Some(root) = self.read_record_raw("region", pos.x, pos.z) else {
@@ -2997,18 +3470,20 @@ impl SaveDir {
             Folder::Entities => &self.entity_regions,
             Folder::Poi => &self.poi_regions,
         };
-        read_region_record(&self.root, cache, folder, x, z)
+        read_region_record(&self.root, cache, self.backend.as_deref(), folder, x, z)
             .inspect(|record| {
-                if self.trusted_fluid_load
-                    && folder == "region"
-                    && let Some(root) = record
-                {
-                    intern_saved_fluids(root);
+                if let Some(root) = record {
+                    self.intern_record_fluids(folder, root);
                 }
             })
             .map_err(|e| {
                 crate::chunk_io::report_load_failure(&self.root, x, z, &e);
             })
+    }
+    fn intern_record_fluids(&self, folder: &str, root: &NamedTag) {
+        if self.trusted_fluid_load && folder == "region" {
+            intern_saved_fluids(root);
+        }
     }
     /// A record brought to the current version (`upgrade_record`); `Err` when that failed.
     fn try_read_record(
@@ -3051,8 +3526,21 @@ impl SaveDir {
         registry: &BlockRegistry,
         biomes: &Biomes,
     ) -> std::result::Result<Option<Chunk>, ()> {
-        let Some(root) = self.try_read_record("region", x, z)? else {
-            return Ok(None);
+        let root = if let Some(backend) = &self.backend {
+            match self
+                .backend_chunk(backend.as_ref(), x, z, registry, biomes, false)
+                .map_err(|e| {
+                    crate::chunk_io::report_load_failure(&self.root, x, z, &e);
+                })? {
+                Some(BackendChunk::Chunk(chunk)) => return Ok(Some(*chunk)),
+                Some(BackendChunk::Tag(root)) => root,
+                None => return Ok(None),
+            }
+        } else {
+            let Some(root) = self.try_read_record("region", x, z)? else {
+                return Ok(None);
+            };
+            root
         };
         let tables = self.tables.get().map(|t| &**t);
         let Some(mut chunk) = decode_with(&root, registry, biomes, tables, self.shape.column())
@@ -3063,6 +3551,55 @@ impl SaveDir {
         chunk.entities = horizon_world::chunk::legacy_entities(&root.tag);
         Ok(Some(chunk))
     }
+    /// Read a pending snapshot instead of consulting the backend if a write is queued.
+    fn backend_chunk(
+        &self,
+        backend: &dyn Backend,
+        x: i32,
+        z: i32,
+        registry: &BlockRegistry,
+        biomes: &Biomes,
+        far: bool,
+    ) -> Result<Option<BackendChunk>> {
+        let pending = self
+            .pending
+            .lock()
+            .map_err(|_| "pending writes poisoned")?
+            .get(&(Folder::Region, x, z))
+            .map(|(_, record)| record.clone());
+        if let Some(record) = pending {
+            return Ok(record.tag().map(|tag| BackendChunk::Tag((*tag).clone())));
+        }
+        let context = BackendContext {
+            registry,
+            biomes,
+            tables: self.tables.get().map(|tables| &**tables),
+            shape: self.shape,
+        };
+        let mut chunk = backend.load_chunk(x, z, &context)?;
+        if let Some(BackendChunk::Tag(root)) = &mut chunk {
+            if !far {
+                self.intern_record_fluids("region", root);
+            }
+            self.upgrade_record(Folder::Region, root)?;
+        }
+        Ok(chunk)
+    }
+
+    fn far_chunk(
+        &self,
+        x: i32,
+        z: i32,
+        registry: &BlockRegistry,
+        biomes: &Biomes,
+    ) -> Option<BackendChunk> {
+        match &self.backend {
+            Some(backend) => self
+                .backend_chunk(backend.as_ref(), x, z, registry, biomes, true)
+                .ok()?,
+            None => self.far_record(x, z).map(BackendChunk::Tag),
+        }
+    }
     /// A saved full chunk read for a player's far ring (`lan::far`), as `load` but past the gameplay
     /// region cache (`far_record`).
     pub fn load_far(
@@ -3072,7 +3609,10 @@ impl SaveDir {
         registry: &BlockRegistry,
         biomes: &Biomes,
     ) -> Option<Chunk> {
-        let root = self.far_record(x, z)?;
+        let root = match self.far_chunk(x, z, registry, biomes)? {
+            BackendChunk::Chunk(chunk) => return chunk.light_loaded.then_some(*chunk),
+            BackendChunk::Tag(root) => root,
+        };
         let tables = self.tables.get().map(|t| &**t);
         let mut chunk = decode_with(&root, registry, biomes, tables, self.shape.column())?;
         load_light(&root.tag, &mut chunk, self.shape.sky_light);
@@ -3109,6 +3649,7 @@ impl SaveDir {
             tables: self.tables.get().cloned(),
             shape: self.shape,
             section_palettes: None,
+            block_entities: None,
         });
         let records = protos
             .into_iter()
@@ -3153,7 +3694,10 @@ impl SaveDir {
                         tables,
                         self.shape,
                         blending.as_deref(),
-                        Some(&self.section_palettes),
+                        SaveCaches {
+                            palettes: Some(&self.section_palettes),
+                            block_entities: Some(&self.block_entities),
+                        },
                     )),
                 )
             })
@@ -3208,6 +3752,108 @@ impl SaveDir {
     /// Write the entity chunks (`EntityStorage`): an empty list deletes it.
     pub fn save_entities(&self, chunks: Vec<((i32, i32), Vec<Tag>)>) -> Result<()> {
         self.write_entities(chunks, true)
+    }
+    /// Erase the saved chunks `chunks` from the region, entity and point-of-interest files, on the
+    /// writer thread: returns before the files change, and loads see the chunks gone meanwhile (the
+    /// pending write answers them). The caller keeps loaded chunks out of the list.
+    pub fn delete_chunks(&self, chunks: &[(i32, i32)]) -> Result<()> {
+        for folder in ["region", "entities", "poi"] {
+            let records = chunks.iter().map(|&key| (key, None)).collect();
+            self.write_records(folder, records, false)?;
+        }
+        Ok(())
+    }
+    /// When the saved chunk `x, z` was last written to its region file, in seconds since the Unix
+    /// epoch, from the region header. A write waiting for the writer reads as now, an erase waiting
+    /// for it as no chunk; `None` for a chunk the file does not hold.
+    pub fn saved_chunk_modified(&self, x: i32, z: i32) -> Option<i64> {
+        let pending = self
+            .pending
+            .lock()
+            .ok()?
+            .get(&(Folder::Region, x, z))
+            .map(|(_, record)| !matches!(record, Record::Delete));
+        match pending {
+            Some(true) => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                return now.ok().map(|d| d.as_secs() as i64);
+            }
+            Some(false) => return None,
+            None => {}
+        }
+        let key = (x >> 5, z >> 5);
+        let path = self.region_path("region", key.0, key.1);
+        let region = cached_region(&self.regions, key, &path, false).ok()??;
+        let region = region.lock().ok()?;
+        region.timestamp(ChunkPos::new(x, z)).map(i64::from)
+    }
+    /// Whether the save holds the chunk `x, z` as a finished chunk (`Status` full), not one still
+    /// being built. Reads the one record, so it is not free: for a single chunk on a request.
+    pub fn saved_chunk_is_full(&self, x: i32, z: i32) -> bool {
+        let pending = self
+            .pending
+            .lock()
+            .ok()
+            .and_then(|p| p.get(&(Folder::Region, x, z)).map(|(_, r)| r.clone()));
+        match pending {
+            Some(Record::Chunk(..)) => return true,
+            Some(Record::Delete | Record::Proto(..) | Record::Poi(..)) => return false,
+            Some(Record::Tag(_)) | None => {}
+        }
+        match self.try_read_record_raw("region", x, z) {
+            Ok(Some(root)) => {
+                !text(root.tag.get("Status")).is_some_and(|s| s != "minecraft:full" && s != "full")
+            }
+            _ => false,
+        }
+    }
+    /// Copy the region, entity and point-of-interest files that hold any of `chunks`, and the
+    /// `.mcc` files of those chunks, into `backups/delete_chunks/<stamp>/<folder>/` of this
+    /// dimension folder, after the writer has put everything queued on disk. The copy is
+    /// refused whole when `chunks` span more than `max_regions` regions. Returns how many
+    /// files were copied.
+    pub fn back_up_chunks(
+        &self,
+        chunks: &[(i32, i32)],
+        stamp: u64,
+        max_regions: usize,
+    ) -> Result<usize> {
+        let regions: std::collections::BTreeSet<(i32, i32)> =
+            chunks.iter().map(|&(x, z)| (x >> 5, z >> 5)).collect();
+        if regions.len() > max_regions {
+            return Err(format!(
+                "{} regions, more than {max_regions} for one backup",
+                regions.len()
+            )
+            .into());
+        }
+        self.flush()?;
+        let base = self.root.join("backups").join("delete_chunks");
+        let mut target = base.join(stamp.to_string());
+        let mut n = 0;
+        while target.exists() {
+            n += 1;
+            target = base.join(format!("{stamp}-{n}"));
+        }
+        let mut copied = 0;
+        for folder in ["region", "entities", "poi"] {
+            let mut files: Vec<PathBuf> = regions
+                .iter()
+                .map(|&(rx, rz)| self.region_path(folder, rx, rz))
+                .collect();
+            files.extend(chunks.iter().map(|&(x, z)| {
+                self.region_path(folder, 0, 0)
+                    .with_file_name(format!("c.{x}.{z}.mcc"))
+            }));
+            for file in files.into_iter().filter(|f| f.is_file()) {
+                let dir = target.join(folder);
+                fs::create_dir_all(&dir)?;
+                let name = file.file_name().ok_or("a region file without a name")?;
+                fs::copy(&file, dir.join(name))?;
+                copied += 1;
+            }
+        }
+        Ok(copied)
     }
     /// `save_entities` on the writer thread.
     pub fn save_entities_later(&self, chunks: Vec<((i32, i32), Vec<Tag>)>) -> Result<()> {
@@ -3334,7 +3980,7 @@ fn restore_level_dat(dir: &Path) {
 }
 /// `PlayerDataStorage.backup`: a player file that fails to load is copied to
 /// `<uuid>_corrupted_<time>.dat` before it is written over.
-fn back_up_unreadable_player(path: &Path) {
+pub(crate) fn back_up_unreadable_player(path: &Path) {
     if path.is_file()
         && read_dat(path).is_none()
         && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
@@ -3768,7 +4414,7 @@ pub struct Level {
     /// 151 body and 152 saddle (`BODY_SLOT`).
     pub inventory: Vec<(u8, String, u32, u32)>,
     /// Extra item components of `inventory` entries, by slot.
-    pub inventory_components: HashMap<u8, Box<crate::item_data::StackData>>,
+    pub inventory_components: HashMap<u8, std::sync::Arc<crate::item_data::StackData>>,
     /// Player.XpSeed: the enchanting table seed.
     pub xp_seed: i32,
     /// ServerPlayer.seenCredits: the end poem has been shown.
@@ -3825,9 +4471,10 @@ pub struct Level {
     /// `LivingEntity.addAdditionalSaveData`'s `FallFlying`: the player was
     /// gliding (shared flag 7), so the glide goes on after the load.
     pub fall_flying: bool,
-    /// Current body's save projection. None before a live body supplies it;
-    /// retained raw data stays intact until then.
-    pub player_impulse_grace: Option<i32>,
+    /// Current body's save projection: its impulse context (the grace time and the
+    /// wind charge's impact point). None before a live body supplies it; retained raw
+    /// data stays intact until then.
+    pub player_impulse: Option<horizon_world::living_fall::ImpulseContext>,
     pub player_fall_particles: Option<bool>,
     pub food_exhaustion: f32,
     pub food_tick_timer: i32,
@@ -4112,7 +4759,7 @@ impl Level {
         Some(level)
     }
     pub fn read_player(&mut self, p: &Tag) {
-        self.player_impulse_grace = None;
+        self.player_impulse = None;
         self.player_fall_particles = None;
         let n = |k: &str| number(p.get(k));
         let f = |k: &str| float(p.get(k));
@@ -4347,11 +4994,23 @@ impl Level {
                 .or_insert(Tag::Float(0.1f32.to_bits()));
             map.entry("flying".into()).or_insert(Tag::Byte(0));
         }
-        let impulse_grace = self
-            .player_impulse_grace
-            .map(Tag::Int)
-            .or_else(|| p.get("current_impulse_context_reset_grace_time").cloned())
-            .unwrap_or(Tag::Int(0));
+        // LivingEntity.addAdditionalSaveData: `putInt(IMPULSE_GRACE_KEY, ...)` and
+        // `storeNullable(IMPACT_POS_KEY, Vec3.CODEC, currentImpulseImpactPos)`. A body's
+        // context replaces the file's; a point the body no longer has leaves the key out.
+        let impulse_grace = match self.player_impulse {
+            Some(impulse) => {
+                match impulse.impact_position {
+                    Some(at) => put(&mut p, IMPACT_POS_KEY, doubles(&[at.x, at.y, at.z])),
+                    None => {
+                        if let Tag::Compound(map) = &mut p {
+                            map.remove(&JavaString::from(IMPACT_POS_KEY));
+                        }
+                    }
+                }
+                Tag::Int(impulse.reset_grace_time)
+            }
+            None => p.get(IMPULSE_GRACE_KEY).cloned().unwrap_or(Tag::Int(0)),
+        };
         let fall_particles = self
             .player_fall_particles
             .map(|v| Tag::Byte(i8::from(v)))
@@ -4375,7 +5034,7 @@ impl Level {
                 "Brain",
                 Tag::compound([("memories", Tag::Compound(Default::default()))]),
             ),
-            ("current_impulse_context_reset_grace_time", impulse_grace),
+            (IMPULSE_GRACE_KEY, impulse_grace),
             ("spawn_extra_particles_on_fall", fall_particles),
             ("AbsorptionAmount", Tag::Float(self.absorption.to_bits())),
             ("foodLevel", Tag::Int(self.food)),
@@ -5238,7 +5897,16 @@ impl SaveDir {
         assets: &crate::assets::Assets,
         biomes: &Biomes,
     ) -> Option<LodSurfaces> {
-        let root = self.far_record(x, z)?;
+        let root = match self.far_chunk(x, z, assets.registry, biomes)? {
+            BackendChunk::Chunk(chunk) => encode_with(
+                &chunk,
+                assets.registry,
+                biomes,
+                self.tables.get().map(|tables| &**tables),
+                self.shape,
+            ),
+            BackendChunk::Tag(root) => root,
+        };
         // Proto saves may still be missing decoration from their neighbors.
         if text(root.tag.get("Status"))
             .is_some_and(|status| status != "minecraft:full" && status != "full")
@@ -5308,6 +5976,9 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
     }
     fn prepare_loaded(&self, worker: &mut G::Worker, chunk: &Chunk) {
         self.inner.prepare_loaded(worker, chunk);
+    }
+    fn forget_kept_starts(&self) {
+        self.inner.forget_kept_starts();
     }
     fn all_idle(&self) {
         self.inner.all_idle();
@@ -5477,6 +6148,8 @@ fn effect_details(e: &crate::effects::SavedEffect) -> Vec<(&'static str, Tag)> {
     details
 }
 
+#[cfg(test)]
+mod backend_tests;
 #[cfg(test)]
 mod tests;
 

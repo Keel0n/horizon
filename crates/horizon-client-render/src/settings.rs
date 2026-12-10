@@ -88,11 +88,13 @@ pub fn sound_source(event: &str) -> usize {
         index("record")
     } else if matches!(
         e,
-        "item.honeycomb.wax_on" | "item.bone_meal.use" | "item.book.put"
+        "item.honeycomb.wax_on" | "item.bone_meal.use" | "item.book.put" | "item.book.page_turn"
     ) {
         // Vanilla plays these on SoundSource.BLOCKS at every call site:
         // HoneycombItem.java:83,88,104, CopperGolem.java:233,
         // DispenseItemBehavior.java:357, LevelEventHandler.java:285 and LecternBlock.java:137.
+        // The page turn is LevelEventHandler's 1043, a lectern's page; the book
+        // screen's own button names the UI source (`PageButton.playDownSound`).
         index("block")
     } else if e.starts_with("music.") {
         index("music")
@@ -791,7 +793,19 @@ impl Settings {
         next.keys.set("key.emote", self.keys.get("key.emote"));
         next.keys
             .set("key.fullbright", self.keys.get("key.fullbright"));
+        next.keys.sync_action_bindings();
         Ok(next)
+    }
+    /// `KeyMapping.setKey` on the live options: a `keybind` text component shows the key
+    /// from now on (`key_display::display_name`).
+    pub fn bind_key(&mut self, name: &str, key: &str) {
+        self.keys.set(name, key);
+        self.keys.sync_action_bindings();
+    }
+    /// The key bindings screen's Reset All: every mapping back to its default.
+    pub fn reset_bindings(&mut self) {
+        self.keys.reset_all();
+        self.keys.sync_action_bindings();
     }
     /// The `options.txt` text (Options.save).
     pub fn serialize(&self) -> String {
@@ -1070,7 +1084,7 @@ mod tests {
         assert_eq!(super::sound_source("minecraft:item.bottle.empty"), 4);
         assert_eq!(super::sound_source("item.bottle.empty"), 4);
         // Another `item.*` sound still follows the family rule.
-        assert_eq!(super::sound_source("minecraft:item.book.page_turn"), 7);
+        assert_eq!(super::sound_source("minecraft:item.trident.throw"), 7);
     }
 
     /// `Equippable.shearingSound` for a llama carpet is played by `Mob.playSound`
@@ -1082,7 +1096,7 @@ mod tests {
             6
         );
         assert_eq!(super::sound_source("item.llama_carpet.unequip"), 6);
-        assert_eq!(super::sound_source("minecraft:item.book.page_turn"), 7);
+        assert_eq!(super::sound_source("minecraft:item.trident.throw"), 7);
     }
 
     /// These item id events play on SoundSource.BLOCKS in pinned vanilla 26.3.
@@ -1092,6 +1106,7 @@ mod tests {
             "item.honeycomb.wax_on",
             "item.bone_meal.use",
             "item.book.put",
+            "item.book.page_turn",
         ] {
             assert_eq!(sound_source(event), 4, "{event}");
         }

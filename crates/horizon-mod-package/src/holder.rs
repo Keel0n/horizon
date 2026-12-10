@@ -12,6 +12,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 pub const ENV: &str = "HORIZON_RUNTIME_HOLDER";
@@ -20,6 +21,13 @@ pub const ENTRY: &str = "HORIZON_RUNTIME_ENTRY";
 // comparisons to several immediate constants (notably on Apple Silicon).
 #[used]
 pub static CAPABILITY: [u8; 26] = *b"horizon-private-holder-v2;";
+static LAUNCHER_DOWNLOAD: OnceLock<&'static str> = OnceLock::new();
+/// The page where a player gets the newest launcher, named when the game refuses a folder the
+/// launcher never registered. The product gives it (docs/layers.md#built-in-addresses); without
+/// it the refusal names no site. A second call keeps the first page.
+pub fn set_launcher_download(page: &'static str) {
+    let _ = LAUNCHER_DOWNLOAD.set(page);
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Tree {
@@ -90,8 +98,10 @@ impl Snapshot {
         })
     }
 }
+/// `data` is the folder whose `run-leases` registry `registry` opened, named in refusals.
 fn acquire_snapshots(
     registry: &std::sync::Arc<Registry>,
+    data: &Path,
     snapshots: &[Snapshot],
 ) -> io::Result<Vec<Claim>> {
     let claims = snapshots
@@ -100,12 +110,20 @@ fn acquire_snapshots(
             registry
                 .lock(&snapshot.directory, LockMode::Shared)
                 .map_err(|error| match error {
-                    // Usually the game was started without the launcher's Play (a shortcut, or
-                    // the executable under versions/), so the launcher never registered it.
+                    // The launcher never registered it: a launcher from before Windows runtime
+                    // slots were registered (0.2.69 and older), or a start without its Play
+                    // (a shortcut, or the executable under versions/).
                     crate::runtime_leases::Error::Io(error)
                         if error.kind() == io::ErrorKind::NotFound =>
                     {
-                        refusal(io::ErrorKind::NotFound, unregistered(&snapshot.tree.path))
+                        refusal(
+                            io::ErrorKind::NotFound,
+                            unregistered(
+                                &snapshot.tree.path,
+                                data,
+                                LAUNCHER_DOWNLOAD.get().copied(),
+                            ),
+                        )
                     }
                     crate::runtime_leases::Error::Busy => {
                         refusal(io::ErrorKind::WouldBlock, busy(Some(&snapshot.tree.path)))
@@ -199,7 +217,7 @@ impl Entry {
             .iter()
             .map(Tree::snapshot)
             .collect::<io::Result<Vec<_>>>()?;
-        let claims = acquire_snapshots(&registry, &snapshots)?;
+        let claims = acquire_snapshots(&registry, &self.data, &snapshots)?;
         self.check_image(&std::env::current_exe()?)?;
         Ok(Acquired {
             _record: None,
@@ -258,7 +276,10 @@ fn run(encoded: OsString, claims: &mut Option<Acquired>) -> io::Result<ExitStatu
     drop(channel);
     let mut command = request.program.command()?;
     command.env(ENTRY, request.record.encode()?);
-    command.status()
+    command.status().map_err(|error| {
+        let program = Path::new(&request.program.executable).display();
+        io::Error::new(error.kind(), format!("cannot start {program}: {error}"))
+    })
 }
 /// Retain the contiguous capability marker without entering private holder mode.
 #[inline(never)]
@@ -276,6 +297,12 @@ pub fn enter() {
     };
     let mut claims = None;
     let result = run(encoded, &mut claims);
+    // The launcher shows the run's last line beside the exit code: without this one, a refusal
+    // here, such as a wrapper that can't start, left only "exit status: 78".
+    if let Err(error) = &result {
+        use io::Write;
+        let _ = writeln!(io::stderr(), "Horizon: {error}");
+    }
     // These claims are deliberately still owned when ExitProcess/exit closes the process.
     std::process::exit(result.map_or(78, |status| status.code().unwrap_or(1)));
 }
@@ -303,10 +330,16 @@ fn shown(path: &Path) -> String {
     text.strip_prefix(r"\\?\")
         .map_or_else(|| text.clone(), str::to_owned)
 }
-fn unregistered(path: &Path) -> String {
+fn unregistered(path: &Path, data: &Path, download: Option<&str>) -> String {
+    let update = download.map_or_else(
+        || "update it".to_owned(),
+        |page| format!("install it from {page}"),
+    );
     format!(
-        "{} isn't registered by the launcher. Start Horizon with the launcher's Play button.",
-        shown(path)
+        "{} isn't registered in {}. If your launcher isn't the newest, {update}, then start \
+         Horizon with its Play button.",
+        shown(path),
+        shown(&data.join("run-leases"))
     )
 }
 fn busy(path: Option<&Path>) -> String {

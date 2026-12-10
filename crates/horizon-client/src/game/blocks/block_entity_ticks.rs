@@ -437,6 +437,7 @@ impl Game<'_> {
                     this.pack.assets.registry,
                     this.world.block(pos.0, pos.1, pos.2),
                 );
+            let timer = crate::game::native_profile_session::block_entity_timer();
             match kind {
                 // A mod block's template ticker (a furnace burning its fuel and input) is the
                 // template's own: it waits while the block's mod is off. The slots still run.
@@ -471,6 +472,12 @@ impl Game<'_> {
                     }
                 }
             }
+            crate::game::native_profile_session::block_entity_done(
+                timer,
+                || this.world.block_entities.get(&pos).map_or("", ticker_name),
+                this.dim.id(),
+                chunk,
+            );
             slot.after(&mut BlockEntityTick {
                 game: this,
                 pos,
@@ -528,12 +535,14 @@ impl Game<'_> {
             {
                 continue;
             }
-            let tick = self
-                .be_anims
-                .shulkers
-                .get_mut(&pos)
-                .map(|shulker| shulker.tick(pos, facing));
-            let Some(tick) = tick else { continue };
+            let Some(shulker) = self.be_anims.shulkers.get_mut(&pos) else {
+                continue;
+            };
+            let tick = shulker.tick(pos, facing);
+            if tick.neighbor_updates != 0 {
+                // The neighbour updates need the collision shape for this tick.
+                self.world.shulkers.insert(pos, shulker.clone());
+            }
             // `ShulkerBoxBlockEntity.doNeighborUpdates` at the start and the
             // end of an opening or closing lid: the box's collision shape
             // moved, so the neighbours' shapes and their redstone updates run.

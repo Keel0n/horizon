@@ -10,7 +10,7 @@ use horizon_client::{
     mobs::{Damage, Mob, Species, Who, stuck::Stuck},
     motion::MotionEvent,
     particles::{ParticleOptions, ParticleType},
-    text::Text,
+    text::{ClickEvent, Style, Text},
 };
 use horizon_core::random::RandomSource;
 
@@ -117,6 +117,14 @@ pub(super) struct CombatTracker {
     /// `hurtOrSimulate` was true), so its shooter, when another player, is
     /// sent the arrow-hit ding (`projectile_hits_player`).
     pub(super) arrow_hurt_player: bool,
+    /// The hit on the player now is an attack's, so a landed hit runs its
+    /// post-attack effects (the player's Thorns on the attacker). Vanilla
+    /// calls `EnchantmentHelper.doPostAttackEffects` from the attacks
+    /// (`Mob.doHurtTarget`, `AbstractArrow.onHitEntity`, the fireballs,
+    /// `EvokerFangs.dealDamageTo`...), never from `hurtServer`: a sonic boom,
+    /// `/damage`, a ravager's roar, a pufferfish or a snowball leave it unset.
+    /// `hurt_player_from` takes it.
+    pub(super) post_attack: bool,
     /// The hit on the player now runs its post-attack effects (thorns) only
     /// if the player lives through it (`WitherSkull.onHitEntity`).
     pub(super) post_attack_if_alive: bool,
@@ -126,7 +134,7 @@ pub(super) struct CombatTracker {
     pub(super) melee_mob: Option<u32>,
     /// The attack event handled last hurt its target (`doHurtTarget` returned
     /// true). The events of one blow read it: `Zombie.doHurtTarget` burns only
-    /// once `super.doHurtTarget` did (`MobEvent::ZombieIgnite` follows the
+    /// once `super.doHurtTarget` did (`MobEvent::IgniteIfHit` follows the
     /// attack it rides).
     pub(super) hit_landed: bool,
     /// A firework rocket's burst is hurting the player now: the rocket is
@@ -419,8 +427,7 @@ impl Game<'_> {
                 let uuid = self.lan.as_ref().and_then(|host| {
                     host.hub
                         .guests
-                        .iter()
-                        .find(|g| g.entity_id as u32 == id)
+                        .find_entity(id as i32, |_| true)
                         .map(|g| g.uuid)
                 });
                 if let Some(uuid) = uuid {
@@ -697,10 +704,11 @@ impl Game<'_> {
                 let at = knock.fall_location.unwrap_or("generic");
                 return Text::translate(&format!("death.fell.accident.{at}"), &[me]);
             }
-            // CombatTracker.getMessageForAssistedFall: the attacker's item
-            // with a custom name gets the `.item` message.
+            // CombatTracker.getFallMessage compares display names: the attacker
+            // is the killer when the two names are equal, so two unnamed
+            // zombies are the same attacker.
             let (key, args) = match (&knock.attacker, &killer) {
-                (Some(a), k) if k.as_ref().is_none_or(|k| k.0 != a.0) => {
+                (Some(a), k) if k.as_ref().is_none_or(|k| k.1 != a.1) => {
                     horizon_client::scoreboard::death_message_args(
                         "death.fell.assist",
                         &me,
@@ -708,6 +716,8 @@ impl Game<'_> {
                         self.entry_item(knock).as_ref(),
                     )
                 }
+                // CombatTracker.getMessageForAssistedFall: the attacker's item
+                // with a custom name gets the `.item` message.
                 (_, Some(k)) => horizon_client::scoreboard::death_message_args(
                     "death.fell.finish",
                     &me,
@@ -720,9 +730,18 @@ impl Game<'_> {
         }
         let key = format!("death.attack.{}", def.0);
         if def.1 == "intentional_game_design" {
+            // CombatTracker.INTENTIONAL_GAME_DESIGN_STYLE: the bracketed link
+            // opens the bug tracker and shows its id.
             let link = Text::literal("[")
                 .append(Text::translate(&format!("{key}.link"), &[]))
-                .append(Text::literal("]"));
+                .append(Text::literal("]"))
+                .with_style(&Style {
+                    click: Some(ClickEvent::OpenUrl(
+                        "https://bugs.mojang.com/browse/MCPE-28723".into(),
+                    )),
+                    hover: Some(std::sync::Arc::new(Text::literal("MCPE-28723"))),
+                    ..Style::default()
+                });
             return Text::translate(&format!("{key}.message"), &[me, link]);
         }
         // `getLocalizedDeathMessage`: the causing entity's name, or the
@@ -854,6 +873,7 @@ impl Game<'_> {
                 let direct = match e.source.kind {
                     _ if attacker.is_some() => None,
                     DamageKind::Arrow => Some(Text::translate("entity.minecraft.arrow", &[])),
+                    DamageKind::Trident => Some(Text::translate("entity.minecraft.trident", &[])),
                     DamageKind::Fireworks => {
                         Some(Text::translate("entity.minecraft.firework_rocket", &[]))
                     }
@@ -1010,6 +1030,7 @@ impl Game<'_> {
         };
         let landed = match target {
             Who::Player => {
+                self.combat.post_attack = true;
                 self.hurt_player_from(amount, Some(from), "minecraft:mob_attack", Some(mob), false)
             }
             Who::Mob(id) => self.mob_attacks_mob(id, amount, source),
@@ -1286,3 +1307,10 @@ mod zombie_ignite_tests;
 #[cfg(test)]
 #[path = "combat/bee_sting_tests.rs"]
 mod bee_sting_tests;
+
+#[cfg(test)]
+#[path = "combat/death_message_tests.rs"]
+mod death_message_tests;
+#[cfg(test)]
+#[path = "combat/mob_weapon_hit_tests.rs"]
+mod mob_weapon_hit_tests;

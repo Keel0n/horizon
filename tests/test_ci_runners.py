@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -28,9 +29,38 @@ FORK_GUARD = "github.event.pull_request.head.repo.full_name == github.repository
 VERIFY_PARTS = ("verify-scope", "verify-tree", "verify-lint", "verify-server", "verify-launcher", "verify-test",
                 "verify-mod-api")
 WINDOWS_WASM_JOB = "verify-windows-wasm-cache"
-VERIFY_NEEDS = (*VERIFY_PARTS, WINDOWS_WASM_JOB)
+# native-clippy runs on hosted Windows/macOS, so verify judges it alongside the pooled parts above.
+VERIFY_NEEDS = (*VERIFY_PARTS, WINDOWS_WASM_JOB, "native-clippy")
 # On Windows the bash on PATH is Git's; a bare "bash" there would be WSL's (tests/test_pr_ready.py).
 BASH = shutil.which("bash")
+
+
+def bash_at_least(major: int, minor: int) -> bool:
+    """Whether the bash on PATH is this version or later. `set -u` treats an empty array as unbound before 4.4, and
+    macOS ships 3.2; the plan step expands one."""
+    if not BASH:
+        return False
+    result = subprocess.run([BASH, "-c", 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"'],
+                            capture_output=True, text=True)
+    try:
+        return tuple(int(part) for part in result.stdout.strip().split(".")) >= (major, minor)
+    except ValueError:
+        return False
+
+
+def gnu_date() -> bool:
+    """Whether the spacing step's `date -u -d` reads its stamps: BSD's (macOS's) date takes no -d, and BusyBox's
+    takes `@0` but not the `YYYY-MM-DDTHH:MM:SSZ` stamps the step reads. Probed in the bash the test runs it under,
+    whose PATH is where the step's `date` comes from."""
+    if not BASH:
+        return False
+    try:
+        return subprocess.run([BASH, "-c", "date -u -d 2000-01-01T00:00:00Z +%s"],
+                              capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
 # verify's parts: our checks runners only with SELF_HOSTED_CI=all, Blacksmith's otherwise.
 ONLY_WITH_ALL = re.compile(r"^\$\{\{ vars\.SELF_HOSTED_CI == 'all' && fromJSON\('\[\"self-hosted\", \"linux\", "
                            r"\"horizon-checks\"\]'\) \|\| 'blacksmith-\d+vcpu-ubuntu-2404' \}\}$")
@@ -382,6 +412,7 @@ class HostedParityTests(unittest.TestCase):
             self.assertEqual(Path(f"{out}.home").read_text(), "")
             self.assertFalse(marker.exists())
 
+    @unittest.skipUnless(BASH, "needs bash")
     def test_the_plans_key_values_are_checked_before_they_name_anything(self):
         # They come from the tested tree (the plan job): the step's own check, run with good and bad values.
         script = self.step("Cache keys")["run"].split("\nh() {", 1)[0]
@@ -538,6 +569,7 @@ class HostedParityTests(unittest.TestCase):
             self.assertNotIn("concurrency", job, name)
 
     @unittest.skipUnless(BASH, "needs bash")
+    @unittest.skipUnless(bash_at_least(4, 4), "the plan step expands an empty array under set -u: needs bash 4.4")
     def test_a_push_plans_every_harness_and_tests_its_own_commit(self):
         # The plan step's selection, with tools/parity_plan.py replaced by a stub that prints its arguments.
         run = self.step("The harnesses, in shards by probe", self.plan)["run"].split("\npython3 - <<'EOF'", 1)[0]
@@ -685,6 +717,8 @@ class HostedParityTests(unittest.TestCase):
             (folder / ".local/parity-runner/state.json").write_text(json.dumps({"harnesses": records}))
             env = {"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
                    "RUNNER_TEMP": str(folder), "HARNESSES": "food light sculk crafter", "SHARD": "3"}
+            if "TZ" in os.environ:
+                env["TZ"] = os.environ["TZ"]
             subprocess.run([sys.executable, "-c", program], cwd=folder, env=env, check=True)
             written = json.loads((folder / "parity-hosted-logs/results-3.json").read_text())
             self.assertEqual(written, {"food": {"status": "pass", "retried": True},
@@ -717,6 +751,8 @@ class HostedParityTests(unittest.TestCase):
         self.assertEqual(marker["if"], "steps.spacing.outputs.marker == 'true'")
 
     @unittest.skipUnless(BASH, "needs bash")
+    @unittest.skipUnless(gnu_date(), "the spacing step reads stamps with GNU date -d, which BSD's date lacks and "
+                                     "BusyBox's cannot parse")
     def test_a_push_runs_in_full_only_three_hours_after_the_last_full_push(self):
         step = self.step("Whether this run is due", self.workflow["jobs"]["spacing"]["steps"])
         run = step["run"]
@@ -805,9 +841,9 @@ class VerifyGateTests(unittest.TestCase):
     """verify, the check main requires, when verify-scope leaves a part out (#18843): a part left out passes, and one
     that failed, was cancelled or was never decided for fails."""
 
-    PASSED = {"SCOPE": "success", "TREE": "success", "LINT": "success", "SERVER": "success", "LAUNCHER": "success",
-              "TEST": "success", "MODAPI": "success", "EVENT": "pull_request", "RUST_ANSWER": "true",
-              "LAUNCHER_ANSWER": "true", "MODAPI_ANSWER": "true",
+    PASSED = {"SCOPE": "success", "TREE": "success", "LINT": "success", "NATIVE": "success", "SERVER": "success",
+              "LAUNCHER": "success", "TEST": "success", "MODAPI": "success", "EVENT": "pull_request",
+              "RUST_ANSWER": "true", "LAUNCHER_ANSWER": "true", "MODAPI_ANSWER": "true",
               "WINDOWS_WASM_CACHE": "success", "WINDOWS_WASM_CACHE_ANSWER": "true"}
     # Each part verify-scope can leave out: its result's variable, its job, the answer that decides it, that answer's
     # output, and whether the merge queue leaves the part out too.
@@ -822,7 +858,7 @@ class VerifyGateTests(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
         import yaml
         cls.jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"]
-        (cls.gate,) = cls.jobs["verify"]["steps"]
+        (cls.gate,) = [step for step in cls.jobs["verify"]["steps"] if step.get("id") == "verify-parts"]
         (cls.answers,) = [step for step in cls.jobs["verify-scope"]["steps"] if step.get("id") == "answers"]
 
     def bash(self, script, env):
@@ -840,7 +876,8 @@ class VerifyGateTests(unittest.TestCase):
         # Without always() a failed or skipped part would skip verify, which GitHub counts as passed.
         self.assertEqual(self.jobs["verify"]["if"], "always()")
         for name, part in [("SCOPE", "verify-scope"), ("TREE", "verify-tree"), ("LINT", "verify-lint"),
-                           ("SERVER", "verify-server"), ("LAUNCHER", "verify-launcher"), ("TEST", "verify-test"),
+                           ("NATIVE", "native-clippy"), ("SERVER", "verify-server"),
+                           ("LAUNCHER", "verify-launcher"), ("TEST", "verify-test"),
                            ("MODAPI", "verify-mod-api"), ("WINDOWS_WASM_CACHE", WINDOWS_WASM_JOB)]:
             self.assertEqual(self.gate["env"][name], "${{ needs.%s.result }}" % part)
         self.assertEqual(self.gate["env"]["EVENT"], "${{ github.event_name }}")
@@ -937,8 +974,8 @@ class VerifyGateTests(unittest.TestCase):
             with self.subTest(part=name):
                 self.assertTrue(self.passes(**{name: "skipped", answer: "false"}))
         # All of them at once: a pull request that changes only documentation.
-        self.assertTrue(self.passes(LINT="skipped", SERVER="skipped", LAUNCHER="skipped", TEST="skipped",
-                                    MODAPI="skipped", RUST_ANSWER="false", LAUNCHER_ANSWER="false",
+        self.assertTrue(self.passes(LINT="skipped", NATIVE="skipped", SERVER="skipped", LAUNCHER="skipped",
+                                    TEST="skipped", MODAPI="skipped", RUST_ANSWER="false", LAUNCHER_ANSWER="false",
                                     MODAPI_ANSWER="false", WINDOWS_WASM_CACHE="skipped",
                                     WINDOWS_WASM_CACHE_ANSWER="false"))
 
@@ -981,7 +1018,8 @@ class VerifyGateTests(unittest.TestCase):
                                                  MODAPI_ANSWER=""))
 
     def test_the_merge_queue_shape_passes(self):
-        self.assertTrue(self.passes(EVENT="merge_group", LINT="skipped", SERVER="skipped", LAUNCHER="skipped"))
+        self.assertTrue(self.passes(EVENT="merge_group", LINT="skipped", NATIVE="skipped", SERVER="skipped",
+                                    LAUNCHER="skipped"))
 
     def test_the_merge_queue_still_runs_the_rust_tests_and_mod_api(self):
         # Their `if`s don't leave the merge queue out and verify-scope answers true there, so a skip is no decision.
@@ -1128,6 +1166,71 @@ class TryRunTests(unittest.TestCase):
         self.assertIn("retention-days: 3", block)
         # Not the workflow's actions: read.
         self.assertIn("    permissions:\n      contents: read\n", block)
+
+
+class NativeClippyTests(unittest.TestCase):
+    """native-clippy lints the platform-specific crates on hosted Windows and macOS. It follows verify-lint's Rust
+    answer, and the required verify aggregate judges it like the other parts that may be left out."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
+        import yaml
+        cls.jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"]
+
+    def test_native_lint_coverage_and_host_isolation(self):
+        # The workflow is a machine-consumed contract: both platforms must check every requested crate.
+        workflow = dict(jobs((WORKFLOWS / "ci.yml").read_text()))
+        native = workflow["native-clippy"]
+        parsed = self.jobs["native-clippy"]
+        # verify-scope decides once; verify-lint passes its answer on to the dependent native job.
+        self.assertEqual(self.jobs["verify-lint"]["outputs"], {"rust": "${{ needs.verify-scope.outputs.rust }}"})
+        self.assertNotIn("outputs:", workflow["verify"])
+        self.assertIn("needs: verify-lint", native)
+        self.assertIn("if: needs.verify-lint.outputs.rust != 'false'", native)
+        self.assertEqual(parsed["runs-on"], "${{ matrix.os }}")
+        self.assertEqual(set(parsed["strategy"]["matrix"]["os"]), {"windows-latest", "macos-latest"})
+        self.assertIn("contents: read", native)
+        self.assertIn("persist-credentials: false", native)
+        self.assertNotRegex(native, r":\s*write|secrets\.|self-hosted")
+        lint = next(step["run"] for step in parsed["steps"] if step.get("name") == "Lint the server build and "
+                    "platform-specific crates")
+        command = shlex.split(lint)
+        packages = {command[i + 1] for i, arg in enumerate(command) if arg == "-p"}
+        self.assertEqual(packages, {"horizon-client", "horizon-threads", "horizon-perf-format",
+                                    "horizon-perf-share", "horizon-server"})
+        for flag in ("--all-targets", "--locked", "--no-default-features"):
+            self.assertIn(flag, command)
+        self.assertEqual(command[-3:], ["--", "-D", "warnings"])
+
+    def test_verify_judges_native_lint(self):
+        # The required aggregate fails on a failed or cancelled native job, and passes a skipped one only where its
+        # own gate could have left it out: a documentation-only pull request or the merge queue.
+        verify = self.jobs["verify"]
+        self.assertIn("native-clippy", verify["needs"])
+        gate = verify["steps"][0]
+        self.assertEqual(gate["env"]["NATIVE"], "${{ needs.native-clippy.result }}")
+        base = {"SCOPE": "success", "TREE": "success", "LINT": "success", "NATIVE": "success",
+                "SERVER": "success", "LAUNCHER": "success", "TEST": "success", "MODAPI": "success",
+                "EVENT": "pull_request", "RUST_ANSWER": "true", "LAUNCHER_ANSWER": "true",
+                "MODAPI_ANSWER": "true", "WINDOWS_WASM_CACHE": "success", "WINDOWS_WASM_CACHE_ANSWER": "true"}
+        if not BASH:
+            self.skipTest("no bash")
+
+        def passes(**changes):
+            return subprocess.run([BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", gate["run"]],
+                                  env={**os.environ, **base, **changes}, capture_output=True, text=True).returncode == 0
+
+        self.assertTrue(passes())
+        for result in ("failure", "cancelled"):
+            with self.subTest(result=result):
+                self.assertFalse(passes(NATIVE=result))
+                self.assertFalse(passes(NATIVE=result, EVENT="merge_group"))
+        self.assertTrue(passes(NATIVE="skipped", RUST_ANSWER="false"))
+        self.assertTrue(passes(NATIVE="skipped", EVENT="merge_group", LINT="skipped", SERVER="skipped",
+                               LAUNCHER="skipped"))
+        self.assertFalse(passes(NATIVE="skipped"))
+        self.assertFalse(passes(NATIVE="skipped", RUST_ANSWER="FALSE"))
 
 
 if __name__ == "__main__":

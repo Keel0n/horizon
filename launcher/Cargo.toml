@@ -10,7 +10,7 @@ description = "Downloads, prepares and starts Horizon builds"
 [dependencies]
 horizon-addresses = { path = "../crates/horizon-addresses" }
 # Reads the object members out of the mods' rlibs for the API route's C link (`native_mods/api_route.rs`).
-object = { version = "0.39", default-features = false, features = ["read_core", "archive", "pe", "std"] }
+object = { version = "0.39", default-features = false, features = ["read_core", "archive", "elf", "pe", "std"] }
 # The catalog and mod-owned trait injections share their generation rules.
 # GPUI Fast (longbridge/gpui-fast): Zed's GPUI with retained views and cached scroll layers, under
 # its own name. wgpu renders on Linux, not blade (#3812).
@@ -29,6 +29,10 @@ sha1 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "time", "macros", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "stream"] }
 futures-util = "0.3"
+# A controller drives the launcher (`gamepad.rs`): the gilrs the game reads controllers with, and
+# the channel that hands its presses to the window (already in the lockfile through gpui).
+gilrs = "0.11"
+async-channel = "2"
 httpdate = "1"
 # The mod browser checks Modrinth's SHA-512 before a pack reaches the game folder (browser/download.rs).
 sha2 = "0.10"
@@ -131,6 +135,11 @@ gpui = { package = "gpui-fast", version = "0.1.13", features = ["test-support"] 
 
 [profile.release]
 strip = true
+
+# Debug builds keep line tables only: enough for a backtrace to name a file and line, without the
+# type and variable debug info that made the launcher's dev artifacts several times larger.
+[profile.dev]
+debug = "line-tables-only"
 
 # The scenery's pixel loops (blurring a sky, baking the frosted plates) are optimised in debug
 # builds too: unoptimised, one Blur step took 0.7-1 s and one Glass step 70 ms.

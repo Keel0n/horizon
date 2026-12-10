@@ -66,6 +66,7 @@ fn quick_play_server(saves: &std::path::Path, address: &str, name: String) -> Pe
         cookies: None,
         lan: false,
         realm: false,
+        quick_play: true,
     }
 }
 
@@ -274,6 +275,7 @@ impl StartupMenu {
                 cookies: None,
                 lan,
                 realm,
+                quick_play: false,
             },
             _ => return,
         };
@@ -593,6 +595,12 @@ impl Loading {
             match event {
                 // No world debug list exists before Game construction.
                 Event::DebugEntriesChanged => {}
+                Event::GraphicsBenchmark(action) => {
+                    if super::graphics_tuning::action(action, &mut self.settings) {
+                        self.save_menu_settings();
+                        self.apply_menu_settings();
+                    }
+                }
                 Event::Changed => {
                     self.save_menu_settings();
                     self.settings.keys.sync_action_bindings();
@@ -1157,20 +1165,16 @@ impl Loading {
             }
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::ModifiersChanged(modifiers) => self.menu.modifiers = modifiers.state(),
-            // `PackSelectionScreen.onFilesDrop`: a pack dropped on the window
-            // joins the Create New World screen's data packs.
+            // `PackSelectionScreen.onFilesDrop`: a drop on the Resource Packs or
+            // Data Packs screen; every other screen ignores it.
             WindowEvent::DroppedFile(path) => {
                 let batch = HudBatch::new(self.menu_size(), self.settings.gui_scale_inputs());
-                let handled = self.menu.options_open
-                    && self.gui.as_ref().is_some_and(|gui| {
-                        self.menu.options.drop_resource_pack(
-                            path.clone(),
-                            &gui.atlas,
-                            (batch.width, batch.height),
-                        )
-                    });
-                if !handled && let Some(title) = &mut self.menu.title {
-                    title.drop_file(path);
+                if self.menu.options_open
+                    && let Some(gui) = &self.gui
+                {
+                    self.menu
+                        .options
+                        .drop_pack(path, &gui.atlas, (batch.width, batch.height));
                 }
             }
             WindowEvent::Focused(false) => {
@@ -1373,12 +1377,13 @@ impl Loading {
             }
         }
         if self.menu.pending.is_some() {
-            horizon_client::level_loading::draw_loading_overlay(
+            Game::draw_native_loading_overlay(
                 batch,
                 &gui.atlas,
                 self.progress.line(),
                 self.progress.fraction(),
                 self.settings.file.bool("darkMojangStudiosBackground"),
+                mod_api::LoadingOverlayPhase::Startup,
             );
             let (bars, lines) = super::startup_progress::shown();
             horizon_client::level_loading::draw_mod_progress(batch, &gui.atlas, &bars, &lines);
@@ -1394,6 +1399,9 @@ impl Loading {
                 self.menu.win = None;
             }
         } else if self.menu.options_open {
+            self.menu
+                .options
+                .set_graphics_benchmark(super::graphics_tuning::view(&self.settings));
             let pack = (self.renderer.as_ref()).and_then(|r| r.native_pack_name());
             if self.settings.running_pack.as_deref() != pack {
                 self.settings.running_pack = pack.map(str::to_owned);

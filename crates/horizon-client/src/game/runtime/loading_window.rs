@@ -98,7 +98,7 @@ pub(super) fn build_renderer(
         .collect();
     renderer
         .hud
-        .set_text_shader(&renderer.device, atlas.text_shaders.gui.as_deref());
+        .set_text_shaders(&renderer.device, &atlas.text_shaders);
     renderer
         .hud
         .set_gui_shader(&renderer.device, atlas.gui_shader.as_deref());
@@ -127,6 +127,20 @@ pub(super) fn build_renderer(
         let r = atlas.sprites.get(name)?;
         Some([r.u0, r.v0, r.u1, r.v1])
     })?;
+    // After the last fallible step: the item renderer is shared with the renderer this one
+    // replaces, so a failed build must leave its GUI item state alone.
+    let model_lights = horizon_client::item_render::gui::items_flat_lights();
+    let block_lights = horizon_client::item_render::gui::items_3d_lights();
+    pack.item_renderer.install_core_gui(|sheet| {
+        renderer.set_core_model_shaders(
+            atlas,
+            sheet,
+            [
+                [model_lights.0, model_lights.1],
+                [block_lights.0, block_lights.1],
+            ],
+        )
+    });
     Ok(renderer)
 }
 
@@ -443,7 +457,7 @@ pub(super) fn start_game<'a>(
                 game.options.server.clone().unwrap_or_default(),
                 game.options.player_name(),
             );
-            game.connect_server(&address, &name)?;
+            game.connect_quick_play(&address, &name)?;
             if let Some(report) = std::env::var_os("HORIZON_NET_REPORT") {
                 game.run_net_harness(report.as_ref())?;
                 return Ok(None);
@@ -452,11 +466,15 @@ pub(super) fn start_game<'a>(
         Some(folder) => {
             let (seed, creative) = (game.options.seed, game.options.creative);
             if std::env::var_os("HORIZON_COMMAND_SCRIPT").is_some() {
-                // The loaded-command fixture pins the server's valid minimum.
-                // Client options reject simulationDistance2 (their UI starts at5),
-                // so an options.txt value cannot establish this prerequisite.
-                if std::env::var_os("HORIZON_HARNESS_LOADED_FIXTURE").is_some() {
-                    game.settings.simulation_distance = 2;
+                // The command oracle gives its stand-in player temporary DRAGON tickets
+                // for only a 5x5 area. Keep the native harness at that same radius: the
+                // player's normal simulation distance would tick unrelated generated
+                // chunks and let their scheduled ticks consume the level random.
+                if let Some(distance) = std::env::var_os("HORIZON_COMMAND_SIMULATION_DISTANCE")
+                    .and_then(|value| value.to_str()?.parse().ok())
+                {
+                    game.settings.simulation_distance = distance;
+                    game.command_harness_scheduled_tick_range = true;
                 }
                 // Headless, but with the same server and memory connection as play.
                 game.open_integrated(&folder, None, Some(seed), creative, None)?;

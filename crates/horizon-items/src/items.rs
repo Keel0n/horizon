@@ -438,13 +438,35 @@ impl BlocksAttacks {
         })
     }
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ItemStack {
     pub item: Arc<str>,
     pub count: u32,
     pub damage: u32,
-    /// Components beyond count and damage (see `item_data`); None when default.
-    pub extra: Option<Box<crate::item_data::StackData>>,
+    /// Components beyond count and damage (see `item_data`); None when default. Shared between a stack and its
+    /// clones until one of them is written (`data_mut`, `Arc::make_mut`): a clone costs a count, and a stack
+    /// compares equal to its clone by the pointer ([`ItemStack::same_extra`]).
+    pub extra: Option<Arc<crate::item_data::StackData>>,
+}
+/// Field by field, with the components compared by pointer first.
+impl PartialEq for ItemStack {
+    fn eq(&self, other: &Self) -> bool {
+        self.item == other.item
+            && self.count == other.count
+            && self.damage == other.damage
+            && self.same_extra(other)
+    }
+}
+impl ItemStack {
+    /// Whether the two stacks' components are equal (both none, or equal `StackData`). Components that are the
+    /// same allocation (a clone not written since) are equal without a look at them.
+    pub fn same_extra(&self, other: &Self) -> bool {
+        match (&self.extra, &other.extra) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || **a == **b,
+            _ => false,
+        }
+    }
 }
 impl std::hash::Hash for ItemStack {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -505,7 +527,8 @@ fn custom_data_tags(value: &Value) -> Option<Vec<horizon_core::nbt::Tag>> {
 
 #[derive(Clone)]
 pub struct Items {
-    pub items: HashMap<Arc<str>, ItemInfo>,
+    /// Immutable item definitions shared by local and server tag views.
+    pub items: Arc<HashMap<Arc<str>, ItemInfo>>,
     /// Shared Block.getItem snapshot, including blocks sharing another block's item.
     pub block_items: Arc<HashMap<String, String>>,
     /// Registry snapshot used to validate ingredient component payloads.
@@ -532,6 +555,9 @@ pub struct Items {
     pub block_tag_order: HashMap<String, Vec<String>>,
     /// Fluid tags in the same order.
     pub fluid_tag_order: HashMap<String, Vec<String>>,
+    /// Entity type tag name -> member type ids, a world's data packs' over the game's own
+    /// (`TagLoader.loadTagsForExistingRegistries`): what `Entity.is(TagKey)` reads.
+    pub entity_type_tags: Arc<HashMap<String, HashSet<String>>>,
     loot: Arc<horizon_world::loot::LootTables>,
     /// `Registries.PREDICATE`: what a table's string condition names, which a
     /// pack replaces or adds to (`LootItemCondition.CODEC`).
@@ -594,6 +620,8 @@ pub struct Instrument {
     pub use_duration: f32,
     /// How far it carries, in blocks (`range / 16` is its volume).
     pub range: f32,
+    /// Durability the horn loses each time it plays (`Instrument.durabilityDamage`).
+    pub durability_damage: i32,
 }
 impl Instrument {
     /// `InstrumentItem.getUseDuration`: `Mth.floor(useDuration * 20)`.
@@ -636,7 +664,9 @@ pub fn inline_instrument(stack: &ItemStack) -> Option<&horizon_core::nbt::Tag> {
     }
 }
 /// `Instrument.DIRECT_CODEC`: a `sound_event` that is an id or `{sound_id}`,
-/// `use_duration` and `range`.
+/// `use_duration`, `range` and `durability_damage`, clamped to 0 when negative
+/// and 0 when the instrument leaves it out, as the built-in goat horn
+/// instruments do.
 fn parse_instrument(v: &Value) -> Instrument {
     let sound = match &v["sound_event"] {
         Value::String(s) => s.clone(),
@@ -646,6 +676,10 @@ fn parse_instrument(v: &Value) -> Instrument {
         sound,
         use_duration: v["use_duration"].as_f64().unwrap_or(0.0) as f32,
         range: v["range"].as_f64().unwrap_or(0.0) as f32,
+        durability_damage: v["durability_damage"]
+            .as_i64()
+            .unwrap_or(0)
+            .clamp(0, i32::MAX as i64) as i32,
     }
 }
 #[path = "condition_files.rs"]
@@ -711,8 +745,18 @@ pub(crate) fn load_tag_lists(
     let mut raw: HashMap<String, TagLayers> = HashMap::new();
     /// Through `json_folder`: from the prepared data file, and read once for
     /// the tables a load builds from the same tags.
-    fn walk(dir: &Path, namespace: &str, raw: &mut HashMap<String, TagLayers>) -> Result<()> {
+    fn walk(
+        dir: &Path,
+        namespace: &str,
+        kind: &str,
+        overlay: &PackOverlay,
+        raw: &mut HashMap<String, TagLayers>,
+    ) -> Result<()> {
         for file in &horizon_world::json_folder::read(dir)?.files {
+            // A pack's filter hides the game's own tag file.
+            if overlay.hides(namespace, &format!("tags/{kind}/{}.json", file.name)) {
+                continue;
+            }
             let v: Value = serde_json::from_slice(file.bytes()?)?;
             raw.insert(
                 format!("{namespace}:{}", file.name),
@@ -725,7 +769,7 @@ pub(crate) fn load_tag_lists(
     for namespace in crate::content_namespaces::tag_namespaces(root) {
         let dir = root.join(format!("data/{namespace}/tags/{kind}"));
         if dir.exists() {
-            walk(&dir, &namespace, &mut raw)?;
+            walk(&dir, &namespace, kind, overlay, &mut raw)?;
         }
     }
     // The packs' entries join the game's own, in pack order; a `replace`
@@ -742,7 +786,52 @@ pub(crate) fn load_tag_lists(
             raw.entry(id.to_owned()).or_default().push(&v);
         }
     }
-    Ok(TagLayers::resolve_all(raw))
+    let known = frozen_registry_ids(root, kind);
+    Ok(TagLayers::resolve_all(raw, |id| {
+        known.as_ref().is_none_or(|ids| ids.contains(id))
+    }))
+}
+/// The ids of the built-in registry `kind`'s tags name, which a tag's
+/// elements are checked against (`ElementLookup.fromFrozenRegistry`): the
+/// blocks, items and fluids of `command-registries.json`, which content mods'
+/// join, and the entity types of `entity-types.json`, which holds the mods'
+/// too. None for a data-driven registry, or a root without the export: then
+/// every element is taken.
+fn frozen_registry_ids(root: &Path, kind: &str) -> Option<HashSet<String>> {
+    let qualify = |id: &str| {
+        if id.contains(':') {
+            id.to_owned()
+        } else {
+            format!("minecraft:{id}")
+        }
+    };
+    if kind == "entity_type"
+        && let Ok(bytes) = fs::read(root.join("entity-types.json"))
+    {
+        let rows: HashMap<String, serde::de::IgnoredAny> = serde_json::from_slice(&bytes)
+            .inspect_err(|e| log::warn!("Horizon: entity-types.json is unreadable: {e}"))
+            .ok()?;
+        return Some(rows.keys().map(|id| qualify(id)).collect());
+    }
+    if !matches!(kind, "block" | "item" | "fluid" | "entity_type") {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct Export<'a> {
+        #[serde(borrow, default)]
+        by_registry: HashMap<String, &'a serde_json::value::RawValue>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Ids {
+        ids: Vec<String>,
+    }
+    let bytes = fs::read(root.join("command-registries.json")).ok()?;
+    let export: Export = serde_json::from_slice(&bytes)
+        .inspect_err(|e| log::warn!("Horizon: command-registries.json is unreadable: {e}"))
+        .ok()?;
+    let ids: Ids =
+        serde_json::from_str(export.by_registry.get(&format!("minecraft:{kind}"))?.get()).ok()?;
+    Some(ids.ids.iter().map(|id| qualify(id)).collect())
 }
 /// An entity type id or `#tag` as the set of entity type ids it names.
 fn entity_spec(tags: &HashMap<String, HashSet<String>>, spec: &str) -> HashSet<String> {
@@ -871,8 +960,7 @@ impl Items {
                     let state = registry
                         .default_state(&block)
                         .ok_or_else(|| format!("{item}: block {block:?} is not a block"))?;
-                    let info = items
-                        .items
+                    let info = Arc::make_mut(&mut items.items)
                         .get_mut(item.as_str())
                         .ok_or_else(|| format!("{item}: not an item"))?;
                     info.block = Some(state);
@@ -1149,7 +1237,7 @@ impl Items {
             root, overlay, defaults,
         )?);
         Ok(Self {
-            items,
+            items: Arc::new(items),
             block_items: Default::default(),
             component_registry: ingredient_defaults::component_registry(
                 root,
@@ -1166,6 +1254,7 @@ impl Items {
             item_tag_order: load_tag_lists(root, "item", overlay)?,
             block_tag_order: load_tag_lists(root, "block", overlay)?,
             fluid_tag_order: load_tag_lists(root, "fluid", overlay)?,
+            entity_type_tags: Arc::new(entity_tags),
             loot,
             predicates: Arc::new(predicates),
             songs: load_songs(root, overlay),
@@ -1219,7 +1308,7 @@ impl Items {
     /// A table with nothing in it: the tags a client was sent go in with `set_tags`.
     pub fn empty() -> Self {
         Self {
-            items: HashMap::new(),
+            items: Default::default(),
             block_items: Default::default(),
             component_registry: Default::default(),
             component_defaults: Default::default(),
@@ -1232,6 +1321,7 @@ impl Items {
             item_tag_order: HashMap::new(),
             block_tag_order: HashMap::new(),
             fluid_tag_order: HashMap::new(),
+            entity_type_tags: Default::default(),
             loot: Default::default(),
             predicates: Default::default(),
             songs: HashMap::new(),
@@ -1267,6 +1357,13 @@ impl Items {
     /// Whether `block` is in the block tag `tag` (`minecraft:fire`, no `#`).
     pub fn block_in_tag(&self, tag: &str, block: &str) -> bool {
         self.block_tags.get(tag).is_some_and(|s| s.contains(block))
+    }
+    /// Whether the entity type `entity` is in the entity type tag `tag` (`minecraft:undead`, no
+    /// `#`): `EntityType.is(TagKey)`, with a world's data packs' tags.
+    pub fn entity_type_in_tag(&self, tag: &str, entity: &str) -> bool {
+        self.entity_type_tags
+            .get(tag)
+            .is_some_and(|s| s.contains(entity))
     }
     /// Whether `fluid` is in the fluid tag `tag` (`minecraft:water`, no `#`): `FluidState.is(TagKey)`.
     pub fn fluid_in_tag(&self, tag: &str, fluid: &str) -> bool {
@@ -3323,6 +3420,28 @@ mod tests {
     use horizon_core::random::LegacyRandom;
     use serde_json::json;
 
+    /// `Instrument.DIRECT_CODEC` reads `durability_damage` as a non-negative
+    /// int that defaults to 0: the built-in instruments leave it out, and a
+    /// datapack's or an inline instrument sets how much a horn wears per use.
+    #[test]
+    fn an_instrument_durability_damage_is_a_non_negative_int() {
+        let instrument = |durability_damage: Option<i32>| {
+            let mut value = json!({
+                "sound_event": "minecraft:item.goat_horn.sound.0",
+                "use_duration": 1.0,
+                "range": 64.0,
+            });
+            if let Some(damage) = durability_damage {
+                value["durability_damage"] = json!(damage);
+            }
+            parse_instrument(&value).durability_damage
+        };
+        assert_eq!(instrument(None), 0);
+        assert_eq!(instrument(Some(3)), 3);
+        // NON_NEGATIVE_INT: a negative value never wears a horn.
+        assert_eq!(instrument(Some(-3)), 0);
+    }
+
     /// The ids `/loot ... loot <id>` takes: a content mod's table in the
     /// root and a world pack's table over it.
     #[test]
@@ -3489,6 +3608,7 @@ mod tests {
         let on = PackOverlay {
             files: &files,
             conditions: &enabled,
+            hidden: &[],
         };
         for kind in ["jukebox_song", "instrument", "enchantment"] {
             assert!(data_files(&root, kind, &off).is_empty());
@@ -3599,6 +3719,42 @@ mod tests {
                 "tag conditions do not skip layers"
             );
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A pack's `filter` hides the root's own tag file: only the pack's
+    /// entries are left, as if the pack had `"replace": true`.
+    #[test]
+    fn a_pack_filter_hides_the_roots_tag_file() {
+        let root = std::env::temp_dir().join(format!("horizon-tag-filter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data/minecraft/tags/item")).unwrap();
+        fs::write(
+            root.join("data/minecraft/tags/item/logs.json"),
+            json!({"values": ["minecraft:oak_log"]}).to_string(),
+        )
+        .unwrap();
+        let filter = horizon_world::pack_filter::PackFilter::from_meta(
+            "file/test",
+            &json!({"filter": {"block": [{"namespace": "minecraft", "path": "^tags/item/"}]}}),
+        )
+        .unwrap();
+        let files = [(
+            "tags/minecraft:item/logs".to_owned(),
+            vec![
+                json!({"values": ["minecraft:stone"]})
+                    .to_string()
+                    .into_bytes(),
+            ],
+        )];
+        let hidden = [filter];
+        let overlay = PackOverlay {
+            files: &files,
+            hidden: &hidden,
+            ..PackOverlay::NONE
+        };
+        let loaded = load_tag_lists(&root, "item", &overlay).unwrap();
+        assert_eq!(loaded["minecraft:logs"], ["minecraft:stone"]);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3921,7 +4077,7 @@ mod tests {
             ("minecraft:ender_pearl", 16),
             ("minecraft:diamond_sword", 1),
         ] {
-            items.items.insert(
+            Arc::make_mut(&mut items.items).insert(
                 Arc::from(id),
                 ItemInfo {
                     id: Arc::from(id),
@@ -5524,5 +5680,102 @@ mod villager_food_tests {
         });
         assert_eq!(answers(&vanilla), [Some(4), Some(0), None]);
         assert_eq!(answers(&starved), [Some(0), Some(0), None]);
+    }
+}
+
+/// A stack's components are shared with its clones until one is written, and stacks compare as they did before they
+/// were shared.
+#[cfg(test)]
+mod shared_extra_tests {
+    use super::*;
+    use horizon_core::nbt::Tag;
+
+    fn enchanted(item: &str, level: u32) -> ItemStack {
+        let mut stack = ItemStack::new(item, 1);
+        stack
+            .data_mut()
+            .enchantments
+            .push((Arc::from("minecraft:protection"), level));
+        stack.data_mut().set_other(
+            "minecraft:death_protection",
+            Some(Tag::Compound(Default::default())),
+        );
+        stack
+    }
+
+    /// The answer of the field-by-field comparison the stacks had before their components were shared.
+    fn by_fields(a: &ItemStack, b: &ItemStack) -> bool {
+        a.item == b.item && a.count == b.count && a.damage == b.damage && a.data() == b.data()
+    }
+
+    #[test]
+    fn a_clone_shares_its_components_until_one_of_them_is_written() {
+        let stack = enchanted("minecraft:diamond_chestplate", 4);
+        let mut clone = stack.clone();
+        assert!(Arc::ptr_eq(
+            stack.extra.as_ref().unwrap(),
+            clone.extra.as_ref().unwrap()
+        ));
+        assert_eq!(stack, clone);
+        // Wear and count are outside the components: still shared, still the same components.
+        clone.damage = 12;
+        clone.count = 2;
+        assert!(Arc::ptr_eq(
+            stack.extra.as_ref().unwrap(),
+            clone.extra.as_ref().unwrap()
+        ));
+        assert!(stack.same_extra(&clone));
+        assert!(stack.matches_ignoring_damage(&{
+            let mut worn = stack.clone();
+            worn.damage = 9;
+            worn
+        }));
+        // A write to the clone copies: the stack keeps what it had.
+        clone.data_mut().enchantments[0].1 = 3;
+        assert!(!Arc::ptr_eq(
+            stack.extra.as_ref().unwrap(),
+            clone.extra.as_ref().unwrap()
+        ));
+        assert_eq!(stack.data().unwrap().enchantments[0].1, 4);
+        assert_eq!(clone.data().unwrap().enchantments[0].1, 3);
+        assert_ne!(stack, clone);
+    }
+
+    #[test]
+    fn stacks_compare_as_field_by_field() {
+        let base = enchanted("minecraft:diamond_chestplate", 4);
+        let mut worn = base.clone();
+        worn.damage = 30;
+        let mut bigger = base.clone();
+        bigger.count = 2;
+        let mut rewritten = base.clone();
+        rewritten.data_mut().enchantments[0].1 = 5;
+        // Equal components that are not the same allocation.
+        let twin = enchanted("minecraft:diamond_chestplate", 4);
+        let plain = ItemStack::new("minecraft:diamond_chestplate", 1);
+        let other_item = enchanted("minecraft:iron_chestplate", 4);
+        let stacks = [
+            &base,
+            &worn,
+            &bigger,
+            &rewritten,
+            &twin,
+            &plain,
+            &other_item,
+        ];
+        for a in stacks {
+            for b in stacks {
+                assert_eq!(a == b, by_fields(a, b));
+                assert_eq!(
+                    a.matches_ignoring_damage(b),
+                    a.count == b.count && a.item == b.item && a.data() == b.data()
+                );
+            }
+        }
+        assert!(!Arc::ptr_eq(
+            base.extra.as_ref().unwrap(),
+            twin.extra.as_ref().unwrap()
+        ));
+        assert_eq!(base, twin);
     }
 }

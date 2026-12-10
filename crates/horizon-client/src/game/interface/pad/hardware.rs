@@ -6,6 +6,7 @@ use super::{
     super::{Game, Screen},
     Connection, PadEvent, Pads,
 };
+use crate::game::crossbow::DEFAULT_CROSSBOW_CHARGE_TICKS;
 use horizon_client::controller_ui::Device;
 use horizon_client::gamepad::{self, Button, GlyphStyle, PadState, Rumble, TriggerFeel};
 use horizon_dualsense::xbox;
@@ -266,11 +267,7 @@ fn xbox_steps(
     impulse_strength: f32,
 ) -> Vec<(xbox::Motors, Duration)> {
     let triggers = |pulse: gamepad::Pulse| {
-        if impulse {
-            pulse.triggers
-        } else {
-            [0.0; 2]
-        }
+        if impulse { pulse.triggers } else { [0.0; 2] }
     };
     if let Rumble::Hurt(_) = rumble
         && let Some(p) = rumble.pulse()
@@ -920,7 +917,13 @@ impl Game<'_> {
                     TriggerFeel::Draw(ticks as f32 / 10.0)
                 }
                 Some(s) if &*s.item == "minecraft:crossbow" => {
-                    TriggerFeel::Draw(ticks as f32 / Self::charge_ticks(s).max(1) as f32)
+                    let duration = self
+                        .player
+                        .as_ref()
+                        .map_or(DEFAULT_CROSSBOW_CHARGE_TICKS, |p| {
+                            self.crossbow_charge_preview(s, &p.random)
+                        });
+                    TriggerFeel::Draw(ticks as f32 / duration as f32)
                 }
                 Some(s) if self.blocks_attacks(s).is_some() => TriggerFeel::Brace,
                 _ => TriggerFeel::Free,

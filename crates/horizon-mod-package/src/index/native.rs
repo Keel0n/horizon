@@ -41,7 +41,23 @@ fn sdk_path(package: &str) -> String {
 /// one code, each with its own reason: the git form the path form replaced, a version alone (which
 /// Cargo would resolve from crates.io), any other source selector, and a path elsewhere.
 pub fn sdk_source(key: &str, package: &str, value: &toml::Value) -> Result<(), String> {
-    let path = sdk_path(package);
+    sdk_source_at(Path::new(""), key, package, value)
+}
+
+/// [`sdk_source`] for a crate at `relative` inside the mod (empty for its root crate): a local
+/// crate names the same SDK copy, so its path climbs back to the mod's root first
+/// (`../../.horizon/sdk/api/crates/horizon-mod-api` from `src/helper`).
+pub fn sdk_source_at(
+    relative: &Path,
+    key: &str,
+    package: &str,
+    value: &toml::Value,
+) -> Result<(), String> {
+    let path = format!(
+        "{}{}",
+        "../".repeat(relative.components().count()),
+        sdk_path(package)
+    );
     let why = if value.get("git").is_some() {
         "the SDK is no longer named by git".to_owned()
     } else if let Some(selector) = [
@@ -158,6 +174,7 @@ pub fn changes_game(
             r#loop,
             world_control: _,
             level_reset: _,
+            http: _,
         } = native;
         for (empty, table) in [
             (mixin.is_empty(), "[[native.mixin]]"),
@@ -257,9 +274,14 @@ pub struct Bundle {
 
 impl Bundle {
     pub fn read(path: &Path) -> Result<Self, String> {
+        Self::read_with(path, crate::manifest::Rules::Current)
+    }
+
+    /// [`Self::read`] under `rules`.
+    pub fn read_with(path: &Path, rules: crate::manifest::Rules) -> Result<Self, String> {
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
         let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-        let package = crate::Package::read_zip(&mut zip)?;
+        let package = crate::Package::read_zip_with(&mut zip, rules)?;
         if !package.is_native() {
             return Err("not a native package".into());
         }

@@ -47,7 +47,15 @@ pub(super) fn set_up_surface(
         )
         .ok_or("surface has no supported configuration")?;
     config.format = surface_format(&caps.formats, config.format);
-    config.view_formats = vec![config.format.remove_srgb_suffix()];
+    let supports_view_formats = adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
+    config.view_formats = if supports_view_formats {
+        vec![config.format.remove_srgb_suffix()]
+    } else {
+        Vec::new()
+    };
     // Screenshots copy the presented frame back from the swapchain, frame
     // generation's present thread copies its frames in.
     if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
@@ -65,6 +73,7 @@ pub(super) fn set_up_surface(
                 wgpu::PresentMode::Fifo
             }
         });
+    config.desired_maximum_frame_latency = super::output_apply::frame_latency(config.present_mode);
     if log_step {
         log_configured(&config, Some("device ready; "));
     }
@@ -94,8 +103,12 @@ pub(super) fn log_configured(config: &wgpu::SurfaceConfiguration, start: Option<
         return;
     }
     let line = format!(
-        "configuring the surface ({}x{} {:?}, {:?})",
-        config.width, config.height, config.format, config.present_mode
+        "configuring the surface ({}x{} {:?}, {:?}, {} frames ahead)",
+        config.width,
+        config.height,
+        config.format,
+        config.present_mode,
+        config.desired_maximum_frame_latency
     );
     match start {
         Some(lead) => startup_step(format_args!("{lead}{line}")),

@@ -102,7 +102,7 @@ Apache-2.0; both licenses are in that folder
 ## naga
 
 `third_party/naga` is [naga](https://github.com/gfx-rs/wgpu) 30.0.1 by the gfx-rs developers, with
-fixes to its GLSL frontend that shader packs need, each applied in the commit that needed it. It is licensed under MIT or Apache-2.0; both licenses
+fixes to its GLSL frontend and dead override branch pruning in its pipeline-constants pass, each applied in the commit that needed it. It is licensed under MIT or Apache-2.0; both licenses
 are in that folder (`LICENSE.MIT`, `LICENSE.APACHE`).
 
 The GLSL frontend also resets the common type for each comma-separated declarator so one
@@ -117,6 +117,9 @@ The shared interpolation defaults also compile with `glsl-in` alone, without nee
 SPIR-V or WGSL frontend to enable them.
 The HLSL backend's texture-sampling offset cast preserves the offset's scalar or vector width,
 including `int` for 1D and `int3` for 3D textures instead of always using `int2`.
+The SPIR-V backend leaves out the counter and exit it adds to every loop (`force_loop_bounding`) where
+`back/bounded_loop.rs`, a module of Horizon's, proves that the loop ends by itself: a local integer
+counter that only the loop's own step changes, compared with a bound it cannot wrap past.
 
 ## DirectX Shader Compiler
 

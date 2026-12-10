@@ -71,7 +71,25 @@ pub(super) fn touching_orbs(
 }
 
 impl Game<'_> {
-    pub(super) fn tick_items(&mut self) -> FxHashMap<u32, Vec3> {
+    /// `Player.aiStep`'s `pickupArea`, shared by item and orb pickup:
+    /// standing, the player's box inflated by (1, 0.5, 1); riding, the union
+    /// with the vehicle's box inflated by (1, 0, 1).
+    fn pickup_area(&self, p: &horizon_client::motion::PlayerMotion) -> Aabb {
+        let w = f64::from(p.dimensions.width) / 2.0;
+        let own = Aabb::new(
+            Vec3::new(p.position.x - w, p.position.y, p.position.z - w),
+            Vec3::new(
+                p.position.x + w,
+                p.position.y + f64::from(p.dimensions.height),
+                p.position.z + w,
+            ),
+        );
+        match self.riding_box() {
+            Some(vehicle) => own.union_bounds(vehicle).inflate(Vec3::new(1.0, 0.0, 1.0)),
+            None => own.inflate(Vec3::new(1.0, 0.5, 1.0)),
+        }
+    }
+    pub(super) fn tick_items(&mut self) -> FxHashMap<u32, Option<Vec3>> {
         let mut round = self.item_update_round();
         let original_moves = self.tick_dropped_items(&mut round);
         horizon_threads::work::clear_work();
@@ -91,11 +109,12 @@ impl Game<'_> {
     pub(super) fn joined_during_entity_pass(&self, id: u32) -> bool {
         id > self.ticked_entities_through || self.contact_drops.contains(&id)
     }
-    /// Return the original physics displacements for the hopper pass after the item tick.
+    /// Return, for the hopper pass after the item tick, every item that ran its tick, with its
+    /// original physics displacement when it moved.
     pub(super) fn tick_dropped_items(
         &mut self,
         round: &mut native_ticks::TickRound,
-    ) -> FxHashMap<u32, Vec3> {
+    ) -> FxHashMap<u32, Option<Vec3>> {
         let mut items = self.dropped.lift();
         let mut original_moves = FxHashMap::default();
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
@@ -110,8 +129,13 @@ impl Game<'_> {
             horizon_client::entities::ObstacleGrid::new(self.item_entity_collisions());
         let mut nearby = Vec::new();
         let mut bubble_tops = Vec::new();
+        let each_item = round.each("minecraft:item");
+        let update_hook = each_item
+            && merging
+            && mod_api::__private::has_part_hook(mod_api::HookId::OnEntityItemUpdate);
         let mut moves = ahead::Moves::work_out(self, &items, &obstacles, round, |item| {
-            !self.joined_during_entity_pass(item.id)
+            !each_item
+                && !self.joined_during_entity_pass(item.id)
                 && ticking(
                     item.position.x.floor() as i32,
                     item.position.z.floor() as i32,
@@ -121,7 +145,8 @@ impl Game<'_> {
         // where it lay, for adding to the level once its own tick is done.
         let mut destroyed: Vec<(ItemStack, Vec3)> = Vec::new();
         let item_type = horizon_threads::work::entity_id("minecraft:item");
-        for i in 0..items.len() {
+        let original_len = items.len();
+        for i in 0..original_len {
             horizon_threads::work::set_entity(item_type);
             if removed[i] {
                 // Merged into an earlier item before its own tick: it never ticked.
@@ -139,6 +164,54 @@ impl Game<'_> {
             ) || round.canceled(items[i].id)
                 || round.halted(items[i].id)
             {
+                continue;
+            }
+            let tick_item_id = items[i].id;
+            macro_rules! finish_each_item {
+                () => {
+                    if each_item {
+                        self.put_back_dropped(items);
+                        self.native_entity_tick_post(self.dim.id(), tick_item_id, "minecraft:item");
+                        items = self.dropped.lift();
+                        if items.len() > removed.len() {
+                            removed.resize(items.len(), false);
+                        }
+                    }
+                };
+            }
+            if each_item {
+                self.put_back_dropped(items);
+                let mut canceled = false;
+                self.native_entity_tick_pre(
+                    self.dim.id(),
+                    tick_item_id,
+                    "minecraft:item",
+                    &mut canceled,
+                );
+                let halted = !canceled
+                    && update_hook
+                    && self
+                        .dropped
+                        .iter()
+                        .position(|it| it.id == tick_item_id)
+                        .is_some_and(|idx| self.item_update_halts(idx));
+                if halted {
+                    self.native_entity_tick_post(self.dim.id(), tick_item_id, "minecraft:item");
+                }
+                items = self.dropped.lift();
+                if items.len() > removed.len() {
+                    removed.resize(items.len(), false);
+                }
+                if canceled || halted || i >= items.len() || items[i].id != tick_item_id {
+                    continue;
+                }
+            }
+            // `ItemEntity.tick` first discards an entity whose stack has gone
+            // empty, before it moves, ages or merges.
+            if items[i].stack.is_empty() {
+                removed[i] = true;
+                cells.remove(i, items[i].position);
+                finish_each_item!();
                 continue;
             }
             self.tick_saved_invulnerable_time(items[i].id);
@@ -209,11 +282,13 @@ impl Game<'_> {
                 removed[i] = true;
                 cells.remove(i, item.previous);
                 destroyed.extend(burning.spilled.into_iter().map(|s| (s, start)));
+                finish_each_item!();
                 continue;
             }
             if discarded {
                 removed[i] = true;
                 cells.remove(i, item.previous);
+                finish_each_item!();
                 continue;
             }
             if merging && !no_physics {
@@ -227,6 +302,9 @@ impl Game<'_> {
                 );
             }
             cells.moved(i, item.previous, item.position);
+            // `Entity.setPosRaw`'s `onMove`: a move into another section files the item
+            // there after the items already in it (a hopper's pickup order).
+            item.moved_from(item.previous);
             // Entity.handleOnAboveBubbleColumn: the server sends the particles of
             // the surface of a bubble column the item is at the top of.
             if merging {
@@ -253,6 +331,7 @@ impl Game<'_> {
                 if !live {
                     removed[i] = true;
                     cells.remove(i, to);
+                    finish_each_item!();
                     continue;
                 }
             }
@@ -302,6 +381,7 @@ impl Game<'_> {
                     removed[i] = true;
                     cells.remove(i, at);
                     destroyed.extend(environment.spilled.into_iter().map(|s| (s, at)));
+                    finish_each_item!();
                     continue;
                 }
             }
@@ -328,7 +408,7 @@ impl Game<'_> {
                 );
             }
             let item = &mut items[i];
-            let mut alive = alive || (item.age < 6000 && item.position.y >= void);
+            let mut alive = alive || (!item.expired(merging) && item.position.y >= void);
             if merging && !removed[i] && item.age >= 6000 && item.position.y >= void {
                 let mut extra_life = 0;
                 self.native_item_expire(item.id, &item.stack, &mut extra_life);
@@ -347,11 +427,13 @@ impl Game<'_> {
             if !alive || removed[i] {
                 removed[i] = true;
                 cells.remove(i, item.position);
+                finish_each_item!();
                 continue;
             }
-            if merging && let Some(original) = original {
+            if merging {
                 original_moves.insert(item.id, original);
             }
+            finish_each_item!();
         }
         for pos in bubble_tops {
             self.bubble_column_particles(pos);
@@ -368,19 +450,9 @@ impl Game<'_> {
             self.spawn_destroyed_contents(destroyed);
             return original_moves;
         }
-        let w = f64::from(p.dimensions.width) / 2.0;
-        let (min, max) = (
-            [
-                p.position.x - w - 1.0,
-                p.position.y - 0.5,
-                p.position.z - w - 1.0,
-            ],
-            [
-                p.position.x + w + 1.0,
-                p.position.y + f64::from(p.dimensions.height) + 0.5,
-                p.position.z + w + 1.0,
-            ],
-        );
+        let area = self.pickup_area(p);
+        let (lo, hi) = (area.min_position(), area.max_position());
+        let (min, max) = ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
         let feet = [p.position.x, p.position.y, p.position.z];
         let own = self.level.ensure_player_uuid();
         self.native_player_pickups(&mut items, (min, max), feet, own);
@@ -648,21 +720,7 @@ impl Game<'_> {
         // Player.aiStep: standing, the pickup area is the player's box
         // inflated by (1, 0.5, 1); riding, the union with the vehicle's box
         // inflated by (1, 0, 1).
-        let bounds = player.map(|p| {
-            let w = f64::from(p.dimensions.width) / 2.0;
-            let own = Aabb::new(
-                Vec3::new(p.position.x - w, p.position.y, p.position.z - w),
-                Vec3::new(
-                    p.position.x + w,
-                    p.position.y + f64::from(p.dimensions.height),
-                    p.position.z + w,
-                ),
-            );
-            match self.riding_box() {
-                Some(vehicle) => own.union_bounds(vehicle).inflate(Vec3::new(1.0, 0.0, 1.0)),
-                None => own.inflate(Vec3::new(1.0, 0.5, 1.0)),
-            }
-        });
+        let bounds = player.map(|p| self.pickup_area(p));
         let mut orbs = self.orbs.lift();
         #[cfg(test)]
         crate::game::entity::taken_pass_tests::after_take(self);
@@ -832,7 +890,7 @@ impl Game<'_> {
         &mut self,
         item: &str,
         damage: u32,
-        extra: Option<Box<horizon_client::item_data::StackData>>,
+        extra: Option<std::sync::Arc<horizon_client::item_data::StackData>>,
         at: [f64; 3],
     ) {
         let eye = self.eye_position().unwrap_or([
@@ -855,7 +913,11 @@ impl Game<'_> {
         }
         let (velocity, pitch) = match self.player.as_mut() {
             Some(player) => flash_draws(&mut player.random, self.yaw, self.pitch),
-            None => flash_draws(&mut horizon_client::random_source::entity(), self.yaw, self.pitch),
+            None => flash_draws(
+                &mut horizon_client::random_source::entity(),
+                self.yaw,
+                self.pitch,
+            ),
         };
         let stack = ItemStack {
             item: item.into(),
@@ -1014,25 +1076,53 @@ impl Game<'_> {
         Some(item.id)
     }
 
-    /// `FurnaceResultSlot.checkTakeAchievements`: the player took from the output of the
-    /// furnace at `pos`, which pops the experience of what it made at them
-    /// (`awardUsedRecipesAndPopExperience`) and forgets it.
-    pub(super) fn award_furnace_recipes(&mut self, pos: (i32, i32, i32), at: [f64; 3]) {
+    /// `AbstractFurnaceBlockEntity.awardUsedRecipesAndPopExperience`'s first half
+    /// (`getRecipesToAwardAndPopExperience`), from `FurnaceResultSlot.checkTakeAchievements`:
+    /// the player took from the output of the furnace at `pos`, which pops the experience of
+    /// what it made at them and forgets it. Returns the recipes it paid for, which
+    /// [`Self::award_furnace_used_recipes`] then awards as the player who took.
+    #[must_use]
+    pub(super) fn award_furnace_recipes(
+        &mut self,
+        pos: (i32, i32, i32),
+        at: [f64; 3],
+    ) -> Vec<String> {
         let used = match self.world.block_entities.get_mut(&pos) {
             Some(BlockEntity::Furnace(f)) => {
                 let used = f.recipe_experience(world_recipes!(self));
                 f.recipes_used.clear();
                 used
             }
-            _ => return,
+            _ => return Vec::new(),
         };
-        for (count, experience) in used {
+        let mut awarded = Vec::with_capacity(used.len());
+        for (id, count, experience) in used {
             let xp = horizon_client::containers::create_experience(
                 count,
                 experience,
                 &mut self.world.random,
             );
             self.spawn_orbs(at, xp);
+            awarded.push(id);
+        }
+        awarded
+    }
+
+    /// `AbstractFurnaceBlockEntity.awardUsedRecipesAndPopExperience`'s second half, for the
+    /// acting player: `ServerPlayer.awardRecipes` (the recipe book, its toast and
+    /// `recipe_unlocked`), then `triggerRecipeCrafted` for each recipe with the furnace's
+    /// three items as they are after the take.
+    pub(super) fn award_furnace_used_recipes(&mut self, pos: (i32, i32, i32), recipes: &[String]) {
+        if recipes.is_empty() {
+            return;
+        }
+        let items = match self.world.block_entities.get(&pos) {
+            Some(BlockEntity::Furnace(f)) => f.items.to_vec(),
+            _ => return,
+        };
+        self.award_recipes(recipes);
+        for recipe in recipes {
+            self.trigger_recipe_crafted(recipe, &items);
         }
     }
 }
@@ -1084,6 +1174,35 @@ mod destroyed_contents_tests {
         // The spill leaves the level's random alone.
         assert_eq!(game.world.random.next_double(), level.next_double());
         assert_eq!(game.world.random.next_double(), level.next_double());
+    }
+
+    /// `ItemEntity.tick`'s first line: an entity whose stack has gone empty is
+    /// discarded before it moves or ages (a save or a mod can leave one).
+    #[test]
+    #[ignore = "daily"]
+    fn an_empty_item_stack_is_discarded_before_it_ticks() {
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.build_registries();
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        game.player = Some(
+            horizon_client::motion::PlayerMotion::new(
+                game.motion,
+                horizon_core::geometry::Vec3::new(8.5, 70.0, 8.5),
+            )
+            .unwrap(),
+        );
+        game.update_chunk_tickets();
+        game.spawn_item_own(ItemStack::new("minecraft:stone", 0), [8.5, 70.0, 8.5], 0);
+        game.ticked_entities_through = u32::MAX;
+        game.tick_items();
+        assert!(
+            game.dropped.is_empty(),
+            "the empty stack left before its tick"
+        );
     }
 
     /// The damage command is one of those callers: killing a shulker box item
@@ -1179,11 +1298,14 @@ mod escape_tests {
 }
 
 #[cfg(test)]
-#[path = "tests/item_cactus_damage_tests.rs"]
-mod item_cactus_damage_tests;
+#[path = "tests/death_drop_position_tests.rs"]
+mod death_drop_position_tests;
 #[cfg(test)]
 #[path = "tests/give_fake_item_tests.rs"]
 mod give_fake_item_tests;
+#[cfg(test)]
+#[path = "tests/item_cactus_damage_tests.rs"]
+mod item_cactus_damage_tests;
 #[cfg(test)]
 #[path = "tests/item_rain_fire_tests.rs"]
 mod item_rain_fire_tests;
@@ -1284,5 +1406,43 @@ mod orb_pickup_tests {
             game.player.as_mut().unwrap().random.next_int(),
             -1_690_734_402
         );
+    }
+}
+
+#[cfg(test)]
+mod pickup_area_tests {
+    use crate::game::game_tests::tests::server_game;
+    use horizon_core::geometry::Vec3;
+
+    /// `Player.aiStep`: riding, an item beside the mount is inside the pickup
+    /// area (the union with the vehicle's box, inflated by (1, 0, 1)); standing,
+    /// the same spot is outside the player's box inflated by (1, 0.5, 1).
+    #[test]
+    #[ignore = "daily"]
+    fn an_item_beside_the_mount_is_in_reach_only_while_riding() {
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        let feet = Vec3::new(8.5, 70.0, 8.5);
+        game.player = Some(horizon_client::motion::PlayerMotion::new(game.motion, feet).unwrap());
+        assert!(game.run_command("summon horse 8.5 70 8.5 {NoAI:1b,Silent:1b}"));
+        let horse = game
+            .mobs
+            .iter()
+            .find(|m| &*m.kind.id == "minecraft:horse")
+            .unwrap()
+            .id;
+        // The horse is 1.3965 wide, so its box starts at x 7.80: riding reaches
+        // x 6.80, standing (the player is 0.6 wide) only x 7.2.
+        let beside = Vec3::new(7.0, 70.5, 8.5);
+        let player = game.player.clone().unwrap();
+        assert!(!game.pickup_area(&player).contains(beside));
+        game.riding = Some(horse);
+        assert!(game.pickup_area(&player).contains(beside));
     }
 }

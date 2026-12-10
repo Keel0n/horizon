@@ -1,6 +1,6 @@
 //! Commands from the control socket (`horizon-ctl`), run on the game thread.
 use super::event_loop::EventLoopCtl;
-use super::{Game, Screen};
+use super::{Game, Screen, editor_overlay::EditorOverlay};
 use horizon_client::gfx::pack_timing;
 use horizon_client::held::Source;
 use horizon_client::{Result, items::ItemStack};
@@ -14,7 +14,7 @@ use winit::{event::MouseButton, keyboard::KeyCode};
 
 /// The control protocol's version (`docs/api/stability.md`): before 1.0 an
 /// addition makes the next patch and a breaking change the next line.
-const PROTOCOL: &str = "0.1.1";
+const PROTOCOL: &str = "0.1.2";
 
 /// The command groups the game serves, as `help` chains them: what `hello` reports as its features.
 const FEATURES: &[&str] = &[
@@ -54,6 +54,7 @@ const HELP: &[&str] = &[
     "fill X1 Y1 Z1 X2 Y2 Z2 BLOCK   set a box of loaded blocks",
     "resume                         leave the pause menu",
     "screenshot PATH                write the next frame as PNG",
+    "panorama PATH [--size N] [--format cube|equirect]  360-degree capture of the world (no HUD) over six frames, as PNG(s)",
     "export start|step|stop|status  capture offscreen on a fixed clock (horizon-ctl export --help)",
     "screenshot-sequence FRAMES STEP_MS PATH|cancel  a shader pack's first frames on a set clock (HORIZON_STILL), the last as PNG",
     "chat TEXT                      send a chat line or /command as if typed",
@@ -65,6 +66,7 @@ const HELP: &[&str] = &[
     "narration                      the narrator's status and the last messages it was asked to say",
     "bench SECONDS [raw]            reset stats, wait, then reply with the summary (raw: every frame time too)",
     "fly X1 Y1 Z1 X2 Y2 Z2 SECONDS [PITCH [raw]]  fly the camera along a line at constant speed, then reply with the frame summary (raw: every frame time too)",
+    "camera pose X Y Z YAW PITCH | camera off | camera status  draw the world from a view-only camera pose without moving the player",
     "open WORLD [SEED] [creative]   open or create a world from the title screen",
     "save                           save the world",
     "save-all                       save the world, rewriting every resident chunk",
@@ -75,6 +77,44 @@ const HELP: &[&str] = &[
     "credits [poem] [SCROLL]        roll the credits (with the end poem), or hold them SCROLL pixels in",
     "quit                           save and exit",
 ];
+
+/// A view-only camera pose from the control socket (`camera pose`). The player, their input,
+/// movement packets and where chunks stream from stay unchanged; only the rendered view follows it.
+#[derive(Clone, Copy)]
+pub struct ControlCamera {
+    pub position: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+fn parse_control_camera(words: &[&str]) -> Result<ControlCamera> {
+    if words.len() != 7 {
+        return Err("usage: camera pose X Y Z YAW PITCH".into());
+    }
+    let number = |i: usize| words[i].parse::<f64>();
+    let x = number(2)?;
+    let y = number(3)?;
+    let z = number(4)?;
+    let yaw = number(5)? as f32;
+    let pitch = number(6)? as f32;
+    if ![x, y, z].iter().all(|v| v.is_finite()) || !yaw.is_finite() || !pitch.is_finite() {
+        return Err("camera pose values must be finite".into());
+    }
+    Ok(ControlCamera {
+        position: Vec3::new(x, y, z),
+        yaw,
+        pitch: pitch.clamp(-90.0, 90.0),
+    })
+}
+
+fn control_camera_json(camera: Option<ControlCamera>) -> Value {
+    json!({
+        "active": camera.is_some(),
+        "position": camera.map(|c| [c.position.x, c.position.y, c.position.z]),
+        "yaw": camera.map(|c| c.yaw),
+        "pitch": camera.map(|c| c.pitch),
+    })
+}
 
 /// A straight camera path at constant speed, for repeatable benchmarks: the
 /// player is placed on it every frame, facing along it.
@@ -324,12 +364,11 @@ impl Game<'_> {
     /// Nothing here is a key — the caller drops control characters. `Err` when
     /// no text box of the screen takes them.
     pub(super) fn type_chars_into_screen(&mut self, text: &str) -> Result<()> {
-        if self.book.is_some() {
-            self.book_type(text);
-            return Ok(());
-        }
-        if self.sign_edit.is_some() {
-            self.sign_input(None, Some(text));
+        if let Some(editor) = self.active_editor_overlay() {
+            match editor {
+                EditorOverlay::Book => self.book_type(text),
+                EditorOverlay::Sign => self.sign_input(None, Some(text)),
+            }
             return Ok(());
         }
         // The title's screens: the world name, the seed, a server's address.
@@ -532,6 +571,48 @@ impl Game<'_> {
                 .chain(super::studio::HELP)
                 .collect::<Vec<_>>() }))),
             "setblock" | "fill" | "particle" | "signedit" => self.render_command(&words),
+            "benchmark-fixture"
+                if matches!(
+                    self.options.benchmark.as_deref(),
+                    Some("autotune-quick" | "autotune-thorough")
+                ) =>
+            {
+                match words.get(1).copied() {
+                    Some("pack") => {
+                        use horizon_client::benchmark::{
+                            AUTOTUNE_PACK_BLOCK, autotune_pack_loaded,
+                        };
+                        let pack_loaded = self
+                            .pack
+                            .assets
+                            .registry
+                            .default_state(AUTOTUNE_PACK_BLOCK)
+                            .is_some_and(|state| autotune_pack_loaded(&self.pack.render, state));
+                        Ok(Some(json!({ "pack_loaded": pack_loaded })))
+                    }
+                    Some("weather") => Ok(Some(
+                        json!({ "rain_level": self.world.weather.rain_level.1 }),
+                    )),
+                    Some("particle") if words.get(2) == Some(&"campfire_signal_smoke") => {
+                        // The render command's live count excludes the pending queue until
+                        // the next particle tick. For campfire smoke every successful
+                        // creation enters that queue, so count just this burst.
+                        let made = |game: &Self| {
+                            game.particles
+                                .made()
+                                .get("campfire_signal_smoke")
+                                .copied()
+                                .unwrap_or(0)
+                        };
+                        let before = made(self);
+                        let _ = self.render_command(&words[1..])?;
+                        Ok(Some(json!({ "queued": made(self) - before })))
+                    }
+                    _ => {
+                        Err("benchmark-fixture pack|weather|particle campfire_signal_smoke".into())
+                    }
+                }
+            }
             "section-draws" => {
                 let r = self.renderer.as_mut().ok_or("no renderer")?;
                 match words.get(1).copied() {
@@ -708,10 +789,10 @@ impl Game<'_> {
                     }
                     return Ok(Some(if let Some(server) = &self.integrated {
                         server
-                            .call(move |g| g.in_owner_level(move |g| g.blocks_json(lo, hi)))
+                            .call(move |g| g.in_owner_level(move |g| g.server_blocks_json(lo, hi)))
                             .ok_or(super::integrated::NO_ANSWER)?
                     } else {
-                        self.blocks_json(lo, hi)
+                        self.server_blocks_json(lo, hi)
                     }));
                 }
                 let value = if let Some(server) = &self.integrated {
@@ -808,32 +889,6 @@ impl Game<'_> {
                 self.require_world()?;
                 // KeyboardHandler.keyPress: the open screen's narration hears it.
                 super::narrator::narrate_key(&mut self.narration, key, arg(2)? != "up");
-                // The sign editor takes raw presses (Enter, arrows, Backspace, Escape).
-                if self.sign_edit.is_some() {
-                    if arg(2)? != "up" {
-                        self.sign_input(Some(key), None);
-                    }
-                    return ok();
-                }
-                // A held edit modifier (`key super down`) and A/C/V/X: the
-                // open book's Select All, Copy, Paste or Cut.
-                if self.book.is_some() && arg(2)? != "up" {
-                    let held = |k: [KeyCode; 2]| k.iter().any(|k| self.keys.raw(k));
-                    let edit = if cfg!(target_os = "macos") {
-                        held([KeyCode::SuperLeft, KeyCode::SuperRight])
-                    } else {
-                        held([KeyCode::ControlLeft, KeyCode::ControlRight])
-                    };
-                    let name = arg(1)?;
-                    let letter = name.chars().next().filter(|_| name.len() == 1);
-                    let shift = held([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-                    if let Some(shortcut) =
-                        horizon_client::clipboard::edit_shortcut(letter, edit, shift, false)
-                    {
-                        self.book_shortcut(shortcut);
-                        return ok();
-                    }
-                }
                 // KeyboardHandler.keyPress: the debug keys see the physical key first.
                 let physical = key;
                 {
@@ -856,6 +911,37 @@ impl Game<'_> {
                     }
                 }
                 let action = arg(2)?;
+                if let Some(editor) = self.active_editor_overlay() {
+                    if action == "up" {
+                        self.screen_key_released(key);
+                        return ok();
+                    }
+                    let screenshot = action != "repeat" && self.screenshot_shortcut(key, false);
+                    if !screenshot && !self.screen_key_pressed(key, action == "repeat") {
+                        // A held edit modifier and A/C/V/X on a book.
+                        let name = arg(1)?;
+                        let letter = name.chars().next().filter(|_| name.len() == 1);
+                        let shortcut = horizon_client::clipboard::edit_shortcut(
+                            letter,
+                            self.has_control_down_with_quirk(),
+                            self.has_shift_down(),
+                            false,
+                        );
+                        if let (EditorOverlay::Book, Some(shortcut)) = (editor, shortcut) {
+                            self.book_shortcut(shortcut);
+                        } else {
+                            self.editor_input(editor, Some(key), None);
+                        }
+                    }
+                    if action == "tap" {
+                        self.physical_keys.remove(&key);
+                        self.debug_key(key, horizon_client::debug_keys::KeyAction::Release);
+                        if self.active_editor_overlay().is_some() {
+                            self.screen_key_released(key);
+                        }
+                    }
+                    return ok();
+                }
                 // ScreenEvent.KeyPressed.Pre: the open screen hears of the
                 // press before it acts on it. A cancelled press goes no further.
                 if action != "up" && self.screen_key_pressed(physical, action == "repeat") {
@@ -1208,6 +1294,11 @@ impl Game<'_> {
                 )?;
                 Ok(None)
             }
+            "panorama" => {
+                let args = line.trim_start().strip_prefix("panorama").unwrap_or("");
+                self.panorama_command(args, reply)?;
+                Ok(None)
+            }
             "chat" => {
                 let text = line.trim_start().strip_prefix("chat").unwrap_or("").trim();
                 if self.remote.is_some() {
@@ -1342,6 +1433,20 @@ impl Game<'_> {
                 ));
                 Ok(None)
             }
+            "camera" => match words.get(1).copied() {
+                Some("pose") => {
+                    self.control_camera = Some(parse_control_camera(&words)?);
+                    ok()
+                }
+                Some("off") if words.len() == 2 => {
+                    self.control_camera = None;
+                    ok()
+                }
+                Some("status") if words.len() == 2 => {
+                    Ok(Some(control_camera_json(self.control_camera)))
+                }
+                _ => Err("usage: camera pose X Y Z YAW PITCH | camera off | camera status".into()),
+            },
             "fly" => {
                 self.require_world()?;
                 if self.flight.is_some() || self.pending_bench.is_some() {
@@ -1541,6 +1646,7 @@ impl Game<'_> {
             Screen::ServerLinks => "server-links",
             Screen::ConfirmLink => "confirm-link",
             Screen::DialogWarning => "dialog-warning",
+            Screen::DemoIntro => "demo-intro",
             Screen::CommandBlock => "command-block",
             Screen::BlockEditor => "block-editor",
             Screen::Win => "win",
@@ -1988,6 +2094,29 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "daily"]
+    fn benchmark_smoke_counts_each_burst_before_the_particle_tick() {
+        struct NoLoop;
+        impl EventLoopCtl for NoLoop {
+            fn exit(&self) {}
+            fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
+        }
+
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.options.benchmark = Some("autotune-quick".into());
+            game.particles.clear();
+            let (reply, _) = std::sync::mpsc::channel();
+            let command =
+                "benchmark-fixture particle campfire_signal_smoke -1100.5 117 -373 3 1 4 96";
+            for _ in 0..2 {
+                let response = game.control_command(command, &reply, &NoLoop).unwrap();
+                assert_eq!(response, Some(json!({ "queued": 96 })));
+                assert!(game.particles.is_empty(), "nothing has drained the queue");
+            }
+        });
+    }
+
+    #[test]
     fn the_title_takes_text_only_on_its_own_screens() {
         assert!(title_owns_text(&Screen::Playing, true));
         assert!(!title_owns_text(&Screen::Playing, false));
@@ -2078,6 +2207,85 @@ mod tests {
         );
         assert_eq!(gpu_pass_switches(None, (true, true)).unwrap(), (true, true));
         assert!(gpu_pass_switches(Some("nope"), (false, false)).is_err());
+    }
+
+    #[test]
+    fn camera_pose_parses_finite_values_and_clamps_pitch() {
+        let camera =
+            parse_control_camera(&["camera", "pose", "10.5", "64", "-2.25", "123", "-135"])
+                .unwrap();
+        assert_eq!(camera.position, Vec3::new(10.5, 64.0, -2.25));
+        assert_eq!(camera.yaw, 123.0);
+        assert_eq!(camera.pitch, -90.0);
+    }
+
+    #[test]
+    fn camera_pose_rejects_non_finite_values() {
+        for value in ["NaN", "inf", "-inf"] {
+            assert!(
+                parse_control_camera(&["camera", "pose", value, "64", "0", "0", "0",]).is_err(),
+                "{value}"
+            );
+        }
+        assert!(
+            parse_control_camera(&["camera", "pose", "0", "64", "0", "0"]).is_err(),
+            "a missing pitch is an error"
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn camera_commands_pose_status_and_turn_off_the_control_camera() {
+        struct NoLoop;
+        impl EventLoopCtl for NoLoop {
+            fn exit(&self) {}
+            fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
+        }
+
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let (reply, _) = std::sync::mpsc::channel();
+            let status = game
+                .control_command("camera status", &reply, &NoLoop)
+                .unwrap()
+                .unwrap();
+            assert_eq!(status["active"], false);
+            assert!(status["position"].is_null());
+            assert!(status["yaw"].is_null());
+            assert!(status["pitch"].is_null());
+
+            let response = game
+                .control_command("camera pose 12 70 -8 42 -12", &reply, &NoLoop)
+                .unwrap();
+            assert_eq!(response, Some(json!({ "ok": true })));
+            let camera = game.control_camera.unwrap();
+            assert_eq!(camera.position, Vec3::new(12.0, 70.0, -8.0));
+            assert_eq!(camera.yaw, 42.0);
+            assert_eq!(camera.pitch, -12.0);
+
+            let error = game
+                .control_command("camera pose NaN 70 -8 42 -12", &reply, &NoLoop)
+                .unwrap_err();
+            assert!(error.to_string().contains("finite"), "{error}");
+            let after = game.control_camera.unwrap();
+            assert_eq!(
+                (after.position, after.yaw, after.pitch),
+                (camera.position, camera.yaw, camera.pitch),
+                "a rejected pose leaves the active camera unchanged"
+            );
+
+            let status = game
+                .control_command("camera status", &reply, &NoLoop)
+                .unwrap()
+                .unwrap();
+            assert_eq!(status["active"], true);
+            assert_eq!(status["position"], json!([12.0, 70.0, -8.0]));
+            assert_eq!(status["yaw"], json!(42.0));
+            assert_eq!(status["pitch"], json!(-12.0));
+
+            let response = game.control_command("camera off", &reply, &NoLoop).unwrap();
+            assert_eq!(response, Some(json!({ "ok": true })));
+            assert!(game.control_camera.is_none());
+        });
     }
 
     #[test]

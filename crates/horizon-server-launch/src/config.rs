@@ -8,11 +8,12 @@ use horizon_platform::java_properties::{Properties, date_string, now_millis};
 use horizon_platform::server_files::biome_regions::BiomeRegions;
 #[cfg(test)]
 use horizon_platform::server_files::biome_regions::MissingRegions;
+use horizon_platform::server_files::mod_http::ModHttp;
 use horizon_platform::server_files::properties::{
     DIFFICULTIES, GAME_MODES, ServerProperties, SystemEntropy,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, io, path::Path};
 
 pub const FILE: &str = "server.toml";
 
@@ -40,7 +41,7 @@ max_viewed_ticking_chunks = 441             # of them, ticking (one player's sim
 max_viewed_loaded_chunks_per_level = 16384  # the same for all players together, per level
 max_viewed_ticking_chunks_per_level = 3528  # ticking, all players together, per level
 admin_feedback_to_ops = true # operators see each other's commands ([name: ...], vanilla); false: only the log
-accept_older_clients = false # true: 26.2 clients join too, their packets translated (docs/hosting.md)
+accept_older_clients = false # true: clients of 1.20.5 to 26.2 join and play too, their packets translated (docs/hosting.md)
 
 [world]
 name = "world"               # the world folder
@@ -48,6 +49,9 @@ seed = ""                    # empty: a random seed on the first start
 game_mode = "survival"       # survival, creative, adventure or spectator
 difficulty = "easy"          # peaceful, easy, normal or hard
 hardcore = false             # one life: a player who dies becomes a spectator
+level_type = "minecraft:normal" # a new world's preset: minecraft:flat, large_biomes, amplified, single_biome_surface
+generator_settings = "{}"    # a JSON object; minecraft:flat reads its layers and biome from it
+generate_structures = true   # villages, temples, strongholds and the like in a new world
 
 # Any other server.properties key, spelled as vanilla spells it, for example:
 # spawn-protection = 16
@@ -93,7 +97,7 @@ events = ["chat", "join", "leave", "death"]   # what is posted; "kick" too if yo
 enabled = true               # false pauses it and keeps the webhook
 
 # Horizon's anticheat (docs/anticheat.md) is on: `combat` drops attacks no vanilla client sends and
-# `ground` the false ground claims of a no-fall or a walk on water; both kick, and ban at the second kick.
+# `ground` the false ground claims of a no-fall or a walk on water; both kick, and neither bans unless ban_after is set.
 # timer and prediction only write logs/anticheat.log until they're trusted. To change it:
 # [anticheat]
 # enabled = true             # false: the server checks only what vanilla's checks
@@ -106,14 +110,6 @@ enabled = true               # false pauses it and keeps the webhook
 # kick = 20
 # decay = 0.02               # violation level lost each second
 # ban_after = 0              # the kick (counting this check's earlier ones) that bans instead; 0: never
-
-# The chat filter (docs/chat-filter.md) is on: a message, sign, anvil name or book title with a hate slur reaches
-# nobody, the sender is told, and logs/chat-filter.log keeps it for operators. To change it:
-# [chat_filter]
-# enabled = true             # false: players' text goes out as they wrote it
-# mute_after = 2             # the hit (within window_minutes) that mutes for mute_minutes; 0: never
-# tempban_after = 3          # the hit that bans for tempban_hours; 0: never
-# words_file = ""            # your own list, in the format of the built-in one; "": the built-in list
 
 # Fights follow 26.3's rules. For 1.8.9's (no attack cooldown or sweep, 1.8 weapon damage; docs/pvp.md):
 # [combat]
@@ -132,10 +128,18 @@ enabled = true               # false pauses it and keeps the webhook
 # villager_lobotomize = true
 # villager_lobotomize_check_interval = 100   # ticks between rechecks of whether a villager can move
 # max_collisions = 8
+
+# A mod may fetch a URL (`http_get`) only when its own manifest asks for it AND its table here lists the host.
+# Nothing is allowed by default. One table per mod id; a host is `name` (port 80 or 443) or `name:port`:
+# [mod_http.some_mod]
+# hosts = ["api.example.com", "status.example.com:8443"]
+# local_hosts = ["nas.lan:8080"]   # names that may resolve to a local address (a name in hosts may not)
+# max_body_kib = 1024        # the longest response body, 1 to 8192
+# timeout_seconds = 10       # the longest a request may take, 1 to 30
 "##;
 
 /// Each typed setting: its section, its name, and the vanilla key it writes.
-pub const TYPED: [(&str, &str, &str); 21] = [
+pub const TYPED: [(&str, &str, &str); 24] = [
     ("server", "motd", "motd"),
     ("server", "port", "server-port"),
     ("server", "bind", "server-ip"),
@@ -181,6 +185,17 @@ pub const TYPED: [(&str, &str, &str); 21] = [
     ("world", "game_mode", "gamemode"),
     ("world", "difficulty", "difficulty"),
     ("world", "hardcore", "hardcore"),
+    ("world", "level_type", "level-type"),
+    ("world", "generator_settings", "generator-settings"),
+    ("world", "generate_structures", "generate-structures"),
+];
+
+/// The typed settings a `server.toml` from before they were typed sets under `[properties]`: there, and not
+/// in `[world]`, they are taken as the typed setting rather than refused ([`Config::parse`]).
+const ONCE_UNTYPED: [(&str, &str); 3] = [
+    ("level_type", "level-type"),
+    ("generator_settings", "generator-settings"),
+    ("generate_structures", "generate-structures"),
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -211,9 +226,14 @@ pub struct Config {
     /// The game reads this section itself (docs/anticheat.md); written only when it isn't the default.
     #[serde(default, skip_serializing_if = "anticheat_default")]
     pub anticheat: horizon_anticheat::Config,
-    /// The game reads this section itself (docs/chat-filter.md); written only when it isn't the default.
-    #[serde(default, skip_serializing_if = "chat_filter_default")]
-    pub chat_filter: horizon_chat_filter::Config,
+    /// The removed built-in filter's section: the game still reads its word list for mods'
+    /// `text_allowed` (docs/mutes.md), so it is kept as written, also when the file is written anew.
+    #[serde(
+        default,
+        rename = "chat_filter",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub removed_filter: Option<toml::Table>,
     /// The game reads this section itself (docs/hosting.md); written only when it allows a start.
     #[serde(default, skip_serializing_if = "MissingMods::is_default")]
     pub missing_mods: MissingMods,
@@ -230,6 +250,10 @@ pub struct Config {
     /// `[entities]` (docs/server.md): mob settings passed to the game; written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Entities::is_default")]
     pub entities: Entities,
+    /// `[mod_http.<mod id>]` (docs/modding/src/how-to/world/http-requests.md): the hosts a mod may reach with
+    /// `http_get`; the game enforces it. Written only when a mod has a table.
+    #[serde(default, skip_serializing_if = "ModHttp::is_default")]
+    pub mod_http: ModHttp,
     /// `[proxy]` (docs/hosting.md): the supervisor owns the public port and the game listens behind it;
     /// written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Proxy::is_default")]
@@ -340,11 +364,6 @@ impl MissingMods {
     }
 }
 
-/// The game reads this section itself too (docs/chat-filter.md).
-fn chat_filter_default(c: &horizon_chat_filter::Config) -> bool {
-    *c == horizon_chat_filter::Config::default()
-}
-
 fn anticheat_default(c: &horizon_anticheat::Config) -> bool {
     *c == horizon_anticheat::Config::default()
 }
@@ -438,6 +457,12 @@ pub struct World {
     pub game_mode: String,
     pub difficulty: String,
     pub hardcore: bool,
+    /// The world preset a new world is made with (`level-type`); vanilla lower-cases it, and an id it
+    /// doesn't know makes a `minecraft:normal` world with a warning.
+    pub level_type: String,
+    /// `generator-settings`: a JSON object, which only `minecraft:flat` reads.
+    pub generator_settings: String,
+    pub generate_structures: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -753,6 +778,9 @@ impl Default for World {
             game_mode: "survival".into(),
             difficulty: "easy".into(),
             hardcore: false,
+            level_type: "minecraft:normal".into(),
+            generator_settings: "{}".into(),
+            generate_structures: true,
         }
     }
 }
@@ -792,9 +820,36 @@ fn text_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::E
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let config: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut config: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        config.adopt_once_untyped(text);
         config.check()?;
         Ok(config)
+    }
+
+    /// A setting of [`ONCE_UNTYPED`] that `[properties]` sets and `[world]` doesn't: the typed setting, so a
+    /// `server.toml` written before it was typed still starts. Set in both, it stays in `[properties]` and
+    /// [`Config::check`] refuses it.
+    fn adopt_once_untyped(&mut self, text: &str) {
+        let written: toml::Table = toml::from_str(text).unwrap_or_default();
+        let in_world = |field: &str| {
+            written
+                .get("world")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|w| w.contains_key(field))
+        };
+        let mut world = toml::Table::try_from(&self.world).expect("[world] is a table");
+        for (field, key) in ONCE_UNTYPED {
+            let Some(value) = self.properties.get(key).filter(|_| !in_world(field)) else {
+                continue;
+            };
+            if let Some(typed) = typed_value(&property_text(value), &world[field]) {
+                world.insert(field.into(), typed);
+                self.properties.remove(key);
+            }
+        }
+        if let Ok(adopted) = world.try_into() {
+            self.world = adopted;
+        }
     }
 
     pub fn load(dir: &Path) -> Result<Self, String> {
@@ -833,6 +888,15 @@ impl Config {
                 w.name
             ));
         }
+        // Read as the game reads it, so a value the game would refuse at its start is refused here.
+        let mut settings = Properties::default();
+        settings.put("generator-settings", w.generator_settings.clone());
+        ServerProperties::new(settings, &mut SystemEntropy::default()).map_err(|e| {
+            format!(
+                "world.generator_settings is {:?}: it must be a JSON object ({e})",
+                w.generator_settings
+            )
+        })?;
         self.backups.interval()?;
         self.panel.address()?;
         self.api.check()?;
@@ -842,22 +906,28 @@ impl Config {
         }
         self.discord.check()?;
         self.anticheat.check()?;
-        self.chat_filter.check()?;
         self.prune_chunks.check()?;
         self.entities.check()?;
+        self.mod_http.check()?;
         if !(1..=3600).contains(&self.proxy.hold_seconds) {
             return Err("proxy.hold_seconds must be from 1 to 3600".into());
         }
         if self.proxy.enabled && self.proxy.game_port == self.server.port {
             return Err("proxy.game_port is server.port: the game listens behind the proxy, on its own port".into());
         }
-        // The game opens these as given, appending player text or rewriting them, so they stay
-        // in the server folder: not absolute, not up a level, no drive (`C:x`) on Windows.
+        // The game opens these as given, reading them, appending player text or rewriting them,
+        // so they stay in the server folder: not absolute, not up a level, no drive (`C:x`) on
+        // Windows.
+        let words_file = self
+            .removed_filter
+            .as_ref()
+            .and_then(|section| section.get("words_file"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default();
         for (what, path) in [
-            ("chat_filter.log", &self.chat_filter.log),
-            ("chat_filter.words_file", &self.chat_filter.words_file),
-            ("anticheat.log", &self.anticheat.log),
-            ("anticheat.strikes", &self.anticheat.strikes),
+            ("chat_filter.words_file", words_file),
+            ("anticheat.log", self.anticheat.log.as_str()),
+            ("anticheat.strikes", self.anticheat.strikes.as_str()),
         ] {
             let p = Path::new(path);
             if p.is_absolute()
@@ -920,6 +990,20 @@ impl Config {
                 ((*key).to_owned(), property_text(&table[*section][*field]))
             })
             .collect();
+        // As the game stores them when it starts (lower-cased, the JSON compact), so its rewrite of
+        // server.properties is no change for `sync_back` to copy into server.toml.
+        const STORED: [&str; 2] = ["level-type", "generator-settings"];
+        let mut world = Properties::default();
+        for (key, value) in out.iter().filter(|(k, _)| STORED.contains(&k.as_str())) {
+            world.put(key, value.clone());
+        }
+        if let Ok(read) = ServerProperties::new(world, &mut SystemEntropy::default()) {
+            for (key, value) in out.iter_mut().filter(|(k, _)| STORED.contains(&k.as_str())) {
+                if let Some(stored) = read.raw.get(key) {
+                    *value = stored.to_owned();
+                }
+            }
+        }
         out.extend(
             self.properties
                 .iter()
@@ -1090,6 +1174,7 @@ pub fn render(config: &Config) -> String {
         "combat",
         "biome_regions",
         "entities",
+        "mod_http",
         "proxy",
     ] {
         if let Some(settings) = table.get(section) {
@@ -1223,44 +1308,80 @@ fn replace_with(path: &Path, text: &str, mut before_publish: impl FnMut()) -> st
     }
 }
 
-/// Puts the staged file `tmp` at `path` only if nothing is there yet: `Ok(false)` when something
-/// is, and `tmp` is left for the caller to remove. A hard link fails when its name exists, where a
-/// rename would replace it. A file system without hard links gets the file created at `path` only
-/// if it is absent (`create_new`) and `tmp`'s text copied into it, so nothing there is replaced.
-fn publish_new(tmp: &Path, path: &Path) -> std::io::Result<bool> {
-    match std::fs::hard_link(tmp, path) {
+/// Publishes the complete staged file at `path` only if the name is free. If a file appeared
+/// there, returns `Ok(false)` and leaves `tmp` for the caller to remove.
+fn publish_new(tmp: &Path, path: &Path) -> io::Result<bool> {
+    let link_error = match std::fs::hard_link(tmp, path) {
         Ok(()) => {
             let _ = std::fs::remove_file(tmp);
-            Ok(true)
+            return Ok(true);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(_) => {
-            let mut file = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-                Err(e) => return Err(e),
-            };
-            let copied = std::fs::File::open(tmp)
-                .and_then(|mut src| std::io::copy(&mut src, &mut file))
-                .and_then(|_| file.sync_all());
-            drop(file);
-            match copied {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(tmp);
-                    Ok(true)
-                }
-                // Only the file this call created is removed.
-                Err(e) => {
-                    let _ = std::fs::remove_file(path);
-                    Err(e)
-                }
-            }
+        Err(e) => e,
+    };
+    if link_error.kind() == io::ErrorKind::AlreadyExists {
+        return Ok(false);
+    }
+
+    // Some filesystems lack hard links. The fallback must still introduce the complete file in
+    // one step, since even a briefly empty server.toml can be read as defaults.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let published = rename_new(tmp, path);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let published: io::Result<()> = Err(link_error);
+
+    match published {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, tmp, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
+}
+
+/// Moves between two names in the same directory, including on filesystems without hard links.
+#[cfg(windows)]
+fn rename_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let from = windows_rename_path(tmp)?;
+    let to = windows_rename_path(path)?;
+    // SAFETY: both buffers are NUL-terminated and live for the call. Zero flags forbid
+    // replacement and cross-volume copying.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_rename_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Foundation::MAX_PATH;
+
+    // Canonicalization can require access to every ancestor on an SMB share, even when a rename
+    // in the target directory is permitted. Resolve the path lexically instead.
+    let path = std::path::absolute(path)?;
+    let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // The legacy limit counts the terminating NUL. Existing verbatim paths already bypass it.
+    if wide.len() >= MAX_PATH as usize
+        && let Some(Component::Prefix(prefix)) = path.components().next()
+    {
+        match prefix.kind() {
+            Prefix::Disk(_) => drop(wide.splice(..0, r"\\?\".encode_utf16())),
+            Prefix::UNC(..) => drop(wide.splice(..2, r"\\?\UNC\".encode_utf16())),
+            _ => {}
         }
     }
+    wide.push(0);
+    Ok(wide)
 }
 
 /// Sets one typed setting in `server.toml` (`whitelist on`), keeping the owner's comments.
@@ -1295,8 +1416,23 @@ fn load_properties(path: &Path, bytes: &[u8]) -> Result<Properties, String> {
         .map_err(|(e, line)| format!("{}, line {line}: {e}", path.display()))
 }
 
-/// Sets one value in a TOML document, keeping the comment after the old value.
+/// Sets one value in a TOML document, keeping the comment after the old value. A [`ONCE_UNTYPED`] setting
+/// that `[world]` doesn't hold yet moves there: its `[properties]` key goes, or the document would set it
+/// twice. Set in both places already, both stay and [`Config::parse`] refuses the document.
 fn set(doc: &mut toml_edit::DocumentMut, section: &str, key: &str, value: &toml::Value) {
+    let in_section = doc
+        .get(section)
+        .and_then(toml_edit::Item::as_table_like)
+        .is_some_and(|t| t.contains_key(key));
+    if section == "world"
+        && !in_section
+        && let Some((_, untyped)) = ONCE_UNTYPED.iter().find(|(field, _)| *field == key)
+        && let Some(properties) = doc
+            .get_mut("properties")
+            .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        properties.remove(untyped);
+    }
     let Some(table) = doc
         .entry(section)
         .or_insert_with(toml_edit::table)
@@ -1421,6 +1557,81 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn exclusive_rename_publishes_the_staged_file_without_clobbering() {
+        let dir = std::env::temp_dir().join(format!("horizon-rename-new-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let staged = dir.join("staged.tmp");
+        let path = dir.join(FILE);
+        let first = b"[server]\nport = 25570\n";
+        let second = b"[server]\nport = 25571\n";
+
+        std::fs::write(&staged, first).unwrap();
+        rename_new(&staged, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert!(!staged.try_exists().unwrap());
+
+        std::fs::write(&staged, second).unwrap();
+        let error = rename_new(&staged, &path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert_eq!(std::fs::read(&staged).unwrap(), second);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rename_paths_support_long_drive_and_unc_paths() {
+        let suffix = format!("{}server.toml", r"directory\".repeat(30));
+        for (path, expected) in [
+            (r"C:\", r"\\?\C:\"),
+            (r"\\server\share\", r"\\?\UNC\server\share\"),
+            (r"\\?\UNC\server\share\", r"\\?\UNC\server\share\"),
+        ] {
+            let path = format!("{path}{suffix}");
+            let expected: Vec<_> = format!("{expected}{suffix}")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            assert_eq!(windows_rename_path(Path::new(&path)).unwrap(), expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_publication_never_exposes_the_destination() {
+        use rustix::fs::inotify;
+        use std::mem::MaybeUninit;
+
+        let dir =
+            std::env::temp_dir().join(format!("horizon-publish-failure-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let watch = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
+        inotify::add_watch(
+            &watch,
+            &dir,
+            inotify::WatchFlags::CREATE | inotify::WatchFlags::MOVED_TO,
+        )
+        .unwrap();
+
+        // A missing staged file forces both the hard link and the fallback to fail.
+        let path = dir.join(FILE);
+        let error = publish_new(&dir.join("missing.tmp"), &path).unwrap_err();
+        let mut buffer = [MaybeUninit::uninit(); 256];
+        let mut events = inotify::Reader::new(&watch, &mut buffer);
+        let event = events.next();
+        std::fs::remove_dir(&dir).unwrap();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        // A directory listing alone misses a file briefly created and then removed on error.
+        assert!(
+            matches!(event, Err(rustix::io::Errno::WOULDBLOCK)),
+            "{event:?}"
+        );
+    }
+
     /// `server.toml` is checked as `config set` checks `backups.keep`: 0 would make the supervisor delete
     /// every automatic backup (the one it just made too), so it is refused with the same range.
     #[test]
@@ -1485,6 +1696,93 @@ keep = {keep}
         assert!(interval("6é").is_err());
         assert!(interval("é").is_err());
         assert!(interval(&format!("{}d", u64::MAX)).is_err());
+    }
+
+    /// `level-type`, `generator-settings` and `generate-structures` are typed `[world]` keys, written as the game
+    /// stores them (lower-cased, the JSON compact), so its rewrite of server.properties changes nothing.
+    #[test]
+    fn a_new_worlds_preset_is_typed_and_written_as_the_game_stores_it() {
+        let config = Config::parse(
+            r#"[world]
+level_type = "Minecraft:Flat"
+generator_settings = '{ "layers": [ { "block": "minecraft:stone", "height": 1 } ] }'
+generate_structures = false
+"#,
+        )
+        .unwrap();
+        let written = config.vanilla();
+        let value = |key: &str| {
+            written
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(value("level-type"), Some("minecraft:flat"));
+        assert_eq!(
+            value("generator-settings"),
+            Some(r#"{"layers":[{"block":"minecraft:stone","height":1}]}"#)
+        );
+        assert_eq!(value("generate-structures"), Some("false"));
+        // What the game refuses at its start is refused here.
+        let err = Config::parse("[world]\ngenerator_settings = \"[1]\"\n").unwrap_err();
+        assert!(err.contains("world.generator_settings"), "got {err:?}");
+    }
+
+    /// A `server.toml` from before these keys were typed sets them under `[properties]`: it still starts, with
+    /// the value as the typed key's. Set in both places, the `[properties]` one is refused as for any typed key.
+    #[test]
+    fn a_preset_set_under_properties_before_it_was_typed_is_taken() {
+        let config = Config::parse(
+            r#"[properties]
+level-type = "minecraft:amplified"
+generate-structures = false
+spawn-protection = 0
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.world.level_type, "minecraft:amplified");
+        assert!(!config.world.generate_structures);
+        assert_eq!(
+            config.properties.keys().collect::<Vec<_>>(),
+            ["spawn-protection"]
+        );
+        let err = Config::parse(
+            r#"[world]
+level_type = "minecraft:flat"
+[properties]
+level-type = "minecraft:amplified"
+"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "[properties] sets level-type: set world.level_type instead"
+        );
+    }
+
+    /// `config set` (and the API, and `sync_back`) on a `server.toml` that sets the preset the old way, under
+    /// `[properties]`: the setting moves to `[world]` with the new value, instead of the file setting it twice.
+    #[test]
+    fn setting_a_preset_set_under_properties_moves_it_to_world() {
+        let dir = std::env::temp_dir().join(format!("horizon-server-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(FILE),
+            "[properties]\nlevel-type = \"minecraft:flat\"\nspawn-protection = 0\n",
+        )
+        .unwrap();
+        let amplified = toml::Value::String("minecraft:amplified".into());
+        update(&dir, "world", "level_type", amplified).unwrap();
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.world.level_type, "minecraft:amplified");
+        assert!(!text.contains("level-type"), "{text}");
+        assert_eq!(
+            config.properties.keys().collect::<Vec<_>>(),
+            ["spawn-protection"]
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1584,23 +1882,21 @@ keep = {keep}
     }
 
     #[test]
-    fn the_chat_filter_is_on_unless_its_section_turns_it_off() {
-        assert!(Config::default().chat_filter.enabled);
-        assert!(!TEMPLATE.lines().any(|l| l.trim() == "[chat_filter]"));
-        let text =
-            format!("{TEMPLATE}\n[chat_filter]\nmute_after = 3\nwords_file = \"slurs.txt\"\n");
+    fn an_old_filter_section_does_not_stop_the_start_and_is_written_back() {
+        let text = format!("{TEMPLATE}\n[chat_filter]\nmute_after = 3\nwords_file = \"a.txt\"\n");
         let c = Config::parse(&text).unwrap();
-        assert_eq!(c.chat_filter.mute_after, 3);
-        assert_eq!(Config::parse(&render(&c)).unwrap(), c);
-        // The game reads the same section from the same file.
-        assert_eq!(
-            horizon_chat_filter::Config::from_server_toml(&text).unwrap(),
-            c.chat_filter
+        // The game still reads its word list for `text_allowed`: a rewrite keeps the section.
+        let written = render(&c);
+        assert!(written.contains("words_file = \"a.txt\""), "{written}");
+        assert!(Config::parse(&written).is_ok());
+        // The game reads that list: it stays in the server folder.
+        let outside = format!(
+            "{TEMPLATE}
+[chat_filter]
+words_file = \"../a.txt\"
+"
         );
-        let off = Config::parse(&format!("{TEMPLATE}\n[chat_filter]\nenabled = false\n")).unwrap();
-        assert!(!off.chat_filter.enabled);
-        assert_eq!(Config::parse(&render(&off)).unwrap(), off);
-        assert!(Config::parse("[chat_filter]\nmute = 2\n").is_err());
+        assert!(Config::parse(&outside).is_err());
     }
 
     #[test]
@@ -1623,6 +1919,32 @@ keep = {keep}
         assert_eq!(Config::parse(&render(&c)).unwrap(), c);
         assert!(Config::parse("[anticheat]\nenable = true\n").is_err());
         assert!(Config::parse("[anticheat.timer]\nalert = -1\n").is_err());
+    }
+
+    #[test]
+    fn mod_http_allows_nothing_unless_a_mod_has_a_table() {
+        assert!(Config::default().mod_http.is_default());
+        assert!(!TEMPLATE.lines().any(|l| l.starts_with("[mod_http")));
+        let on = Config::parse(&format!(
+            "{TEMPLATE}\n[mod_http.audit]\nhosts = [\"api.example.com\", \"[::1]:8080\"]\nlocal_hosts = [\"nas.lan\"]\ntimeout_seconds = 5\n"
+        ))
+        .unwrap();
+        let rule = on.mod_http.rule("audit").unwrap();
+        assert_eq!(rule.hosts.len(), 2);
+        assert_eq!(rule.local_hosts, ["nas.lan"]);
+        assert_eq!(rule.timeout_seconds, 5);
+        assert_eq!(Config::parse(&render(&on)).unwrap(), on);
+        let off = render(&Config::default());
+        assert!(!off.lines().any(|l| l.starts_with("[mod_http")), "{off}");
+        for bad in [
+            "[mod_http.audit]\nhost = []\n",
+            "[mod_http.audit]\nhosts = [\"*.example.com\"]\n",
+            "[mod_http.audit]\nlocal_hosts = [\"http://nas.lan\"]\n",
+            "[mod_http.audit]\nmax_body_kib = 9000\n",
+            "[mod_http.Audit]\nhosts = []\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -2049,8 +2371,6 @@ keep = {keep}
             "C:\\Users\\mc\\x.log",
         ] {
             for set in [
-                |c: &mut Config, p: &str| c.chat_filter.log = p.into(),
-                |c: &mut Config, p: &str| c.chat_filter.words_file = p.into(),
                 |c: &mut Config, p: &str| c.anticheat.log = p.into(),
                 |c: &mut Config, p: &str| c.anticheat.strikes = p.into(),
             ] {
@@ -2061,7 +2381,7 @@ keep = {keep}
             }
         }
         let mut c = Config::default();
-        c.chat_filter.log = "logs/chat-filter.log".into();
+        c.anticheat.log = "logs/anticheat.log".into();
         c.anticheat.strikes = String::new();
         c.check().unwrap();
     }

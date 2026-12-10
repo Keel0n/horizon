@@ -1,6 +1,7 @@
 //! Abilities, pushing, and ticking the server's entities on the client.
 
 use super::*;
+use crate::game::crossbow::DEFAULT_CROSSBOW_CHARGE_TICKS;
 
 impl Game<'_> {
     /// The last `ClientboundPlayerAbilities` the server sent, on a client.
@@ -181,7 +182,9 @@ impl Game<'_> {
                 };
                 m.extra
                     .slot_stack(using_slot)
-                    .map_or(25, |stack| Self::charge_ticks(stack).max(1)) as i32
+                    .map_or(DEFAULT_CROSSBOW_CHARGE_TICKS, |stack| {
+                        self.crossbow_charge_preview(stack, &m.random)
+                    })
             });
             self.mobs[i].extra.held_arm_pose = poses;
             if let Some(duration) = charge_duration {
@@ -367,6 +370,20 @@ impl Game<'_> {
         } else {
             Vec::new()
         };
+        // `BodyRotationControl.notCarryingMobPassengers`: the passengers that are a `Mob`, for
+        // the vehicles whose first passenger (`SetPassengers`) is one of them.
+        let mob_passengers: std::collections::HashSet<u32> =
+            self.remote.as_ref().map_or_else(Default::default, |r| {
+                self.mobs
+                    .iter()
+                    .filter(|m| {
+                        m.extra.mount.is_some()
+                            && horizon_client::mobs::riders::is_mob(m)
+                            && !r.level_players.contains_key(&(m.id as i32))
+                    })
+                    .map(|m| m.id)
+                    .collect()
+            });
         let Some(r) = self.remote.as_mut() else {
             return;
         };
@@ -578,7 +595,15 @@ impl Game<'_> {
                     m.previous_head_pitch = 0.0;
                 }
             } else if m.alive() {
+                m.ai.body.mob_passenger = m
+                    .extra
+                    .rider
+                    .is_some_and(|rider| mob_passengers.contains(&rider));
                 m.body_rotation_tick();
+                // A mannequin's swim amount and wings, from its synched pose.
+                if &*m.kind.id == "minecraft:mannequin" {
+                    m.tick_avatar_pose(m.fluids.in_water);
+                }
             }
             // Squid.aiStep; WalkAnimationState.update from the horizontal distance.
             horizon_client::mobs::aquatic::squid_client_step(m, &mut mob_fx);

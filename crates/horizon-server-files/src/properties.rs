@@ -58,6 +58,10 @@ pub struct ServerProperties {
     pub spawn_protection: i32,
     pub op_permission_level: i32,
     pub function_permission_level: i32,
+    /// Id of the permission handler a mod provides (`permission-handler`); empty selects the
+    /// default handler. An id no mod provides is logged, and every permission query then returns
+    /// `HandlerFailed` and every command usage that asks a node is refused.
+    pub permission_handler: String,
     pub max_tick_time: i64,
     pub max_chained_neighbor_updates: i32,
     pub rate_limit: i32,
@@ -248,12 +252,20 @@ impl Reader {
 }
 
 impl ServerProperties {
-    /// DedicatedServerProperties.fromFile; a file that cannot be read is an
-    /// empty set (Settings.loadFromFile logs and continues).
+    /// `DedicatedServerProperties.fromFile`; unlike vanilla's `Settings.loadFromFile`,
+    /// only a missing file is empty. Do not let callers store defaults over unreadable settings.
     pub fn from_file(path: &std::path::Path, entropy: &mut dyn Entropy) -> Result<Self, String> {
         let p = match std::fs::read(path) {
             Ok(bytes) => Properties::load_file(&bytes).map_err(|e| e.to_string())?,
-            Err(_) => Properties::default(),
+            // `read` also returns NotFound for a dangling link; renaming over it would lose it.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(path)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Properties::default()
+            }
+            Err(e) => return Err(format!("Failed to read {}: {e}", path.display())),
         };
         Self::new(p, entropy)
     }
@@ -315,6 +327,9 @@ impl ServerProperties {
         let spawn_protection = r.int("spawn-protection", 16);
         let op_permission_level = r.permission("op-permission-level", 4);
         let function_permission_level = r.permission("function-permission-level", 2);
+        // Horizon's own key: read, and kept in the file only when it is there (vanilla writes
+        // 71 lines, and an unset handler adds none).
+        let permission_handler = r.raw("permission-handler").unwrap_or_default();
         let max_tick_time = r.long("max-tick-time", 60_000);
         let max_chained_neighbor_updates = r.int("max-chained-neighbor-updates", 1_000_000);
         let rate_limit = r.int("rate-limit", 0);
@@ -439,6 +454,7 @@ impl ServerProperties {
             spawn_protection,
             op_permission_level,
             function_permission_level,
+            permission_handler,
             max_tick_time,
             max_chained_neighbor_updates,
             rate_limit,
@@ -637,7 +653,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("server.properties");
-        let props = ServerProperties::new(Properties::default(), &mut Fixed).unwrap();
+        let props = ServerProperties::from_file(&path, &mut Fixed).unwrap();
         props.store(&path).unwrap();
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
@@ -726,9 +742,22 @@ mod tests {
         assert!(secret.bytes().all(|b| b.is_ascii_alphanumeric()));
         assert!(stored.contains(&format!("\nmanagement-server-secret={secret}\n")));
         assert!(stored.ends_with("\nview-distance=10\nwhite-list=true\n"));
+        // Vanilla's 71 lines: Horizon's `permission-handler` is written only when it is set.
+        assert!(!stored.contains("permission-handler"));
         assert_eq!(stored.lines().count(), 71);
         assert!(p.random_seed);
         assert_eq!(p.seed, 7);
+    }
+    /// A set `permission-handler` is read and kept in the file; an absent one stays absent.
+    #[test]
+    fn a_set_permission_handler_is_read_and_kept() {
+        let mut raw = Properties::default();
+        raw.put("permission-handler", "garden.policy".into());
+        let p = ServerProperties::new(raw, &mut Fixed).unwrap();
+        assert_eq!(p.permission_handler, "garden.policy");
+        let stored = p.stored(0).replace(line_separator(), "\n");
+        assert!(stored.contains("\npermission-handler=garden.policy\n"));
+        assert_eq!(stored.lines().count(), 72);
     }
     #[test]
     fn parses_like_vanilla() {

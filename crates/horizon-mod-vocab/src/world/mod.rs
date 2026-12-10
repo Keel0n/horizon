@@ -1,17 +1,18 @@
 //! Levels, chunks, dimensions, spawning, fluids as world state and the vocabulary the world speaks.
 
 pub(crate) mod advancement_progress;
+pub(crate) mod bans;
+pub(crate) mod block_change_cause;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
 pub mod biome;
+pub(crate) mod biome_fill_refusal;
 pub(crate) mod biome_key;
 pub(crate) mod biome_modifier;
 pub(crate) mod biome_region;
 pub(crate) mod biome_source;
 pub(crate) mod chunk_generator;
-pub(crate) mod biome_fill_refusal;
 pub(crate) mod chunk_refusal;
-pub(crate) mod feature_refusal;
 pub(crate) mod clock_adjustment;
 pub(crate) mod criteria;
 pub(crate) mod custom_spawners;
@@ -24,10 +25,17 @@ pub(crate) mod diagnostics;
 pub(crate) mod dimension;
 pub(crate) mod dimension_transition;
 pub(crate) mod explosion_settings;
+pub(crate) mod feature_refusal;
 pub(crate) mod game_rule_value;
+pub(crate) mod generate_refusal;
+pub(crate) mod item_use_refusal;
+pub(crate) mod profiling;
+pub(crate) mod regen_refusal;
+pub(crate) mod structure_refusal;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
 pub mod ground;
+pub(crate) mod http;
 pub(crate) mod inside_write;
 pub(crate) mod landing_write;
 pub(crate) mod level_write_error;

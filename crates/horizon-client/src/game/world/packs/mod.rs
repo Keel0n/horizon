@@ -170,25 +170,13 @@ pub(super) fn import_resource_packs(
     paths: &[PathBuf],
     additional: &[Pack],
 ) {
-    let dir = packs_dir();
-    let mut failed = false;
-    for path in paths {
-        match packs::copy_pack(path, &dir) {
-            Ok(()) => log::info!("Horizon: added resource pack {}", path.display()),
-            Err(error) => {
-                log::warn!(
-                    "Horizon: could not copy resource pack {}: {error}",
-                    path.display()
-                );
-                failed = true;
-            }
-        }
+    let outcome = packs::import_dropped(paths, &packs_dir(), &packs::DirectoryValidator::game());
+    // `onFilesDrop` reloads only when it copied something.
+    if outcome.copied {
+        ui.update_pack_infos(pack_infos(vanilla, server, additional));
+        ui.pack_configs = pack_configs(vanilla);
     }
-    ui.update_pack_infos(pack_infos(vanilla, server, additional));
-    ui.pack_configs = pack_configs(vanilla);
-    if failed {
-        ui.resource_error = Some(Text::translate("pack.copyFailure", &[]).plain());
-    }
+    ui.show_drop_outcome(&outcome);
 }
 /// The player changed Pack Options: `chosen` replaces their choices for `entries`, kept in
 /// `polytone-configs.json`.
@@ -207,16 +195,11 @@ pub(super) fn save_pack_options(
 impl Game<'_> {
     pub(super) fn drop_pack_file(&mut self, path: &Path) {
         let size = self.gui_size();
-        let handled = self.screen == super::Screen::Options
-            && self
-                .ui
+        // `Screen.onFilesDrop` does nothing but on a pack screen.
+        if self.screen == super::Screen::Options {
+            self.ui
                 .options
-                .drop_resource_pack(path.to_path_buf(), &self.gui.atlas, size);
-        if !handled
-            && self.title_input_active()
-            && let Some(title) = &mut self.title
-        {
-            title.drop_file(path.to_path_buf());
+                .drop_pack(path.to_path_buf(), &self.gui.atlas, size);
         }
     }
     pub(super) fn resource_pack_infos(&mut self) -> Vec<PackInfo> {
@@ -558,6 +541,9 @@ impl Game<'_> {
             .extras
             .skip_modded_splashes_if_vanilla_modified;
         self.gui = gui.with_splashes(&self.pack.source, &self.vanilla_root(), skip);
+        // Client mods' dynamic textures keep their names and places in the new atlas's page,
+        // and their kept pixels upload with the next frame: no mod uploads them again.
+        self.dynamic_textures.rebind(&mut self.gui.atlas);
         self.standalone_geometry = standalone_geometry;
         self.instance_groups.borrow_mut().clear();
         // The new atlas's skin and map slots are blank: players and maps
@@ -902,6 +888,13 @@ pub(super) fn reload_files(
 ) -> ReloadFiles {
     let mut selected = std::collections::BTreeMap::new();
     for pack in packs {
+        // `FallbackResourceManager.listResources`: a pack's filter drops the
+        // lower packs' files it matches.
+        if top == "data"
+            && let Some(filter) = pack.filter()
+        {
+            selected.retain(|_, (_, file): &mut (&DataPack, String)| !filter.hides_file(file));
+        }
         for file in pack.list_under(top, &[converter.directory()]) {
             if let Some(id) = file
                 .strip_prefix(&format!("{top}/"))

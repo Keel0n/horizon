@@ -84,7 +84,7 @@ net/minecraft/client/color/item/Potion#calculate	port	crates/horizon-assets/src/
 net/minecraft/client/color/item/TeamColor#calculate	port	crates/horizon-assets/src/item_model.rs::Resolve::tint
 ClientAvatarState.moveCloak	port	crates/horizon-client-render/src/camera.rs::AvatarBob::tick	the cloak point eases a quarter of the way to the player each tick, or jumps to it from 10 blocks away; the cape layer leans from it
 ClientMannequin.registerOverrides	skip:other		client-side constructor override; Horizon creates mannequins from the species table
-ClientMannequin.tick	missing		minor: unsure: the mannequin avatar state (walk bob, cloak) is not ticked; skins come from skins.rs
+ClientMannequin.tick	port	crates/horizon-client/src/mobs.rs::Mob::tick_avatar_pose	the avatar state (walk bob, cloak), wings and swim amount from the synched pose, run for a mannequin by the client's entity tick
 AbstractSelectionList.getRowLeft	port	crates/horizon-client-render/src/pack_screen.rs::List::row_left
 CycleButton.setValue	skip:ui		widgets read the settings each frame; no separate value setter
 CreateFlatWorldScreen.DetailsList.LayerEntry.getNarration	skip:ui		screen-reader text
@@ -117,6 +117,7 @@ LocalPlayer.sendChanges	port	crates/horizon-client/src/game/network/remote/playe
 LocalPlayer.getCurrentMood	inline	crates/horizon-client/src/ambience.rs::Ambience::tick_biome	gap: minor: moodiness is built here; no getter is exposed
 LocalPlayer.sendIsSprintingIfNeeded	inline	crates/horizon-client/src/game/network/remote/player_state.rs::Game::remote_send_state_body	sprint start and stop commands
 LocalPlayer.closeContainer	port	crates/horizon-client/src/game/network/remote/menus.rs::Game::remote_close_container_body
+LocalPlayer.clientSideCloseContainer	port	crates/horizon-client/src/game/network/remote/menus.rs::Game::remote_client_side_close_container	Player.closeContainer, then Gui.setScreen(null): each open screen's removed, a dying player's new DeathScreen
 LocalPlayer.isSuppressingSlidingDownLadder	port	crates/horizon-client/src/motion.rs::MotionWorld::suppressing_ladder_slide	gap: minor: sneak only; vanilla also requires not flying
 LocalPlayer.canSpawnSprintParticle	port	crates/horizon-client/src/game/interface/client_ambient.rs::Game::sprint_dust	gap: minor: the test there is Entity.canSpawnSprintParticle's (sprinting, not spectator, not crouching, alive, out of water and lava) without the !abilities.flying LocalPlayer adds
 LocalPlayer.sendRidingJump	port	crates/horizon-client/src/game/network/remote_vehicles.rs::riding_jump	START_RIDING_JUMP carrying the jump scale

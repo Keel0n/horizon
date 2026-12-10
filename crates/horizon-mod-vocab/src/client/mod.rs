@@ -9,8 +9,10 @@ pub(crate) mod client_reload;
 pub(crate) mod client_session;
 pub(crate) mod closing_save;
 pub(crate) mod debug_entries;
+pub(crate) mod dynamic_texture;
 pub(crate) mod entity_layers;
 pub(crate) mod entity_renderers;
+pub(crate) mod equipment_render;
 pub(crate) mod export;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
@@ -37,6 +39,7 @@ pub mod hud_mode;
 pub(crate) mod input_glyph;
 pub(crate) mod key_mapping;
 pub(crate) mod keyframe_animation;
+pub(crate) mod loading_overlay;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
 pub mod mesher;
@@ -48,6 +51,7 @@ pub(crate) mod model_loader;
 pub mod music;
 pub(crate) mod narration;
 pub(crate) mod pack_finders;
+pub(crate) mod panorama;
 pub(crate) mod particle_keys;
 pub(crate) mod particle_providers;
 mod particle_stacks;
@@ -58,6 +62,8 @@ pub mod particles;
 #[doc(hidden)]
 pub mod player_chat;
 pub(crate) mod posed_parts;
+pub(crate) mod recording;
+pub(crate) mod recordings;
 pub(crate) mod render_pipeline;
 pub(crate) mod replay;
 pub(crate) mod scene;

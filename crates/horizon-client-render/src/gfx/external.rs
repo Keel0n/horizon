@@ -413,6 +413,9 @@ pub struct EntityLayers<'a> {
     /// `[entity] surface = true`: the surface target both pipelines write beside the colour,
     /// the one the material stage's solid terrain writes.
     pub surface: Option<&'a wgpu::TextureView>,
+    /// The stage names `EntityInput.entity_material`: both pipelines read the entity buffer's
+    /// per-quad ids at `native_entity::QUADS_GROUP` (`EntityQuads`).
+    pub materials: bool,
 }
 
 /// A section the grid may draw from this frame: its arena page, the base vertex of its solid
@@ -428,12 +431,14 @@ pub struct Near<'a> {
 }
 
 /// Sets the pipeline of the entity stream's ordinary quads, or of the `retained` block
-/// entities: the `stage`'s with the pack's frame at its group, else Horizon's `own`.
+/// entities: the `stage`'s with the pack's frame at its group (and the per-quad ids, `quads`,
+/// where it reads them), else Horizon's `own`.
 pub(super) fn set_entity_pipeline(
     pass: &mut wgpu::RenderPass<'_>,
     stage: Option<EntityLayers<'_>>,
     own: &wgpu::RenderPipeline,
     retained: bool,
+    quads: Option<&wgpu::BindGroup>,
 ) {
     let Some(stage) = stage else {
         return pass.set_pipeline(own);
@@ -444,6 +449,11 @@ pub(super) fn set_entity_pipeline(
         stage.entities
     });
     pass.set_bind_group(GROUP, stage.frame, &[]);
+    if stage.materials
+        && let Some(quads) = quads
+    {
+        pass.set_bind_group(super::native_entity::QUADS_GROUP, quads, &[]);
+    }
 }
 
 /// What the shadow camera sees of the terrain, for the game's draw lists: its view and
@@ -537,6 +547,33 @@ pub(super) fn shadow_box(view: &ShadowView) -> Frustum {
         planes[5] = Vec4::W;
     }
     Frustum { planes }
+}
+
+/// Where a section comes in the shadow pass's draw order, nearest the light first: a key that
+/// sorts as the height of its camera-relative `origin` along `light` (the direction toward the
+/// light) does with `f32::total_cmp`, highest first. Worked out once a section, where comparing
+/// heights worked them out again at every comparison.
+fn shadow_order(origin: [f32; 3], light: Vec3) -> u64 {
+    let bits = Vec3::from(origin).dot(light).to_bits();
+    // `total_cmp`'s order as unsigned integers (negatives below positives, each by magnitude),
+    // then turned around so that the highest comes first.
+    let ascending = if bits & 0x8000_0000 != 0 {
+        !bits
+    } else {
+        bits | 0x8000_0000
+    };
+    u64::from(!ascending)
+}
+
+/// Puts a shadow pass's `sections` in its draw order, nearest the light first, so that the
+/// depth test rejects what lies under them: highest along `light` first (`shadow_order`, worked
+/// out once a section into `distance`, which nothing reads of them after), those level with
+/// each other by key. They come in any order (`Resident::visible_unsorted`).
+pub(super) fn sort_shadow_sections(sections: &mut [super::resident::Visible], light: Vec3) {
+    for s in &mut *sections {
+        s.distance = shadow_order(s.origin, light);
+    }
+    sections.sort_unstable_by_key(|s| (s.distance, s.key));
 }
 
 /// The runs of a section's solid quads the shadow pass draws: every face within the unculled

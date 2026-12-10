@@ -56,6 +56,8 @@ pub struct ItemQuad {
     /// or UV3 for a special model).
     pub foil_uv: [[f32; 2]; 4],
     /// Standard GUI glint uses the vanilla items atlas; CIT keeps sprite-local UVs.
+    /// On an unenchanted GUI model this is instead the optional `core/item` UV
+    /// in the same stitched sheet.
     pub gui_glint_uv: Option<[[f32; 2]; 4]>,
     pub normal: Vec3,
     pub color: u32,
@@ -568,6 +570,14 @@ fn submit_quads(
         FoilType::Standard => Foil::Standard,
         FoilType::Special => Foil::Special,
     };
+    let gui_core =
+        display == DisplayContext::Gui && foil == Foil::None && renderer.core_gui_enabled();
+    let core_atlas = gui_core.then(|| {
+        renderer
+            .core_gui_atlas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
     let mut normals = FaceNormals::new(m);
     // Quads of one layer mostly share a sprite: look its rect and its
     // translucency up once.
@@ -633,16 +643,21 @@ fn submit_quads(
             pos,
             uv,
             foil_uv: q.uv,
-            gui_glint_uv: atlas
-                .as_ref()
-                .and_then(|atlas| match last_glint {
+            gui_glint_uv: (atlas.is_some() || core_atlas.is_some())
+                .then(|| match last_glint {
                     Some((sprite, rect)) if sprite == q.material.sprite => rect,
                     _ => {
-                        let rect = atlas.get(sprite_name(&q.material.sprite)).copied();
+                        let name = sprite_name(&q.material.sprite);
+                        let rect = match (&core_atlas, &atlas) {
+                            (Some(core_atlas), _) => core_atlas.get(name).copied(),
+                            (None, Some(atlas)) => atlas.get(name).copied(),
+                            (None, None) => None,
+                        };
                         last_glint = Some((&q.material.sprite, rect));
                         rect
                     }
                 })
+                .flatten()
                 .map(|r| {
                     q.uv.map(|[u, v]| [r.u0 + (r.u1 - r.u0) * u, r.v0 + (r.v1 - r.v0) * v])
                 }),
@@ -915,6 +930,8 @@ pub struct ItemRenderer {
     /// without rules.
     pub cit: Option<cit::CitModels>,
     glint_atlas: Mutex<HashMap<String, Rect>>,
+    core_gui_atlas: Mutex<HashMap<String, Rect>>,
+    core_gui: std::sync::atomic::AtomicBool,
 }
 
 /// Every `items/**/*.json` client item definition, by identifier. Through
@@ -964,6 +981,29 @@ impl ItemRenderer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = sprites;
         Ok(())
+    }
+
+    /// Install the GPU-side GUI item material atlas derived from the baked item sprites.
+    pub fn install_core_gui(
+        &self,
+        install: impl FnOnce(&HashMap<String, Rect>) -> HashMap<String, Rect>,
+    ) {
+        let atlas = self
+            .glint_atlas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let installed = install(&atlas);
+        let enabled = !installed.is_empty();
+        *self
+            .core_gui_atlas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = installed;
+        self.core_gui
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn core_gui_enabled(&self) -> bool {
+        self.core_gui.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Load item definitions, item prototypes (`items.json`), every model,
@@ -1076,6 +1116,8 @@ impl ItemRenderer {
         let static_items: FxHashSet<String> = models.static_item_ids().into_iter().collect();
         Ok(Self {
             glint_atlas: Mutex::default(),
+            core_gui_atlas: Mutex::default(),
+            core_gui: Default::default(),
             item_ids,
             models,
             library,
@@ -1326,13 +1368,14 @@ impl ItemRenderer {
         base: &str,
         parts: &[horizon_assets::item_model::SpecialPart],
     ) -> PreparedParts {
-        let part = |model: &str, tints, pose| {
+        let part = |model: &str, tints, pose, item_transform| {
             let entry = self.bake_entry(model);
             PreparedPart {
                 extents: entry.extents,
                 geometry: entry.model,
                 tints,
                 pose,
+                item_transform,
             }
         };
         let parts = match parts.iter().find(|p| !self.library.resolves(&p.model)) {
@@ -1342,18 +1385,20 @@ impl ItemRenderer {
                     MISSING_MODEL,
                     Vec::new(),
                     horizon_assets::math::Mat4::IDENTITY,
+                    None,
                 )]
             }
             None => parts
                 .iter()
-                .map(|p| part(&p.model, p.tints.clone(), p.pose))
+                .map(|p| part(&p.model, p.tints.clone(), p.pose, p.item_transform.clone()))
                 .collect(),
         };
         let base = self.bake(base);
         PreparedParts(Arc::new(PreparedSpecial { base, parts }))
     }
     /// The layers of a prepared answer (`LayerContent::Parts`), one for each part: the part's own
-    /// model's quads, posed under the layer's transform, with the base model's display transform,
+    /// model's quads, posed under the layer's transform, with the part's own item display
+    /// transform when set or the base model's display transform otherwise, and the base model's
     /// particle and GUI light.
     fn push_parts(
         &self,
@@ -1370,11 +1415,20 @@ impl ItemRenderer {
         for part in &prepared.parts {
             // Under `applyTransform`'s half-block offset, so a part's pose is about the model's
             // corner, as its elements are.
+            let local = transform.mul(&part.pose);
+            let matrix = match part.item_transform.as_ref() {
+                Some(item_transform) => horizon_assets::item_bake::item_transform_matrix(
+                    Some(item_transform),
+                    display.left_hand(),
+                )
+                .mul(&local),
+                None => base.layer_matrix(display, &local),
+            };
             layers.push(LayerRender {
                 geometry: LayerGeometry::Quads(part.geometry.clone()),
                 tints: part.tints.clone(),
                 foil,
-                matrix: glam_matrix(&base.layer_matrix(display, &transform.mul(&part.pose))),
+                matrix: glam_matrix(&matrix),
                 uses_block_light: base.uses_block_light,
                 particle: sprite_name(&base.particle.sprite).to_owned(),
                 extents: part.extents.clone(),
@@ -1574,6 +1628,7 @@ struct PreparedPart {
     extents: Arc<Vec<Vec3>>,
     tints: Vec<i32>,
     pose: horizon_assets::math::Mat4,
+    item_transform: Option<horizon_assets::model::ItemTransform>,
 }
 /// Says once per model id that a mod's special model renderer drew a model the packs don't have.
 fn warn_unknown_part_once(model: &str) {
@@ -1619,6 +1674,24 @@ pub fn stack_view(stack: &crate::items::ItemStack) -> StackView {
             };
         }
     }
+    view
+}
+
+thread_local! {
+    /// The views [`stack_view_shared`] kept.
+    static KEPT_VIEWS: std::cell::RefCell<crate::stack_memo::StackMemo<std::sync::Arc<StackView>>> =
+        const { std::cell::RefCell::new(crate::stack_memo::StackMemo::new()) };
+}
+/// [`stack_view`] for a stack of content seen before: the view built then, shared.
+/// A hit asks for the view of the held weapon five times (its attack range, its enchantments, its damage type, its
+/// piercing component) and every player of a side with the same kit holds the same one; building a view encodes the whole stack to NBT
+/// and then to JSON, so the answer is kept with the stack it came from (`stack_memo`, every field compared).
+pub fn stack_view_shared(stack: &crate::items::ItemStack) -> std::sync::Arc<StackView> {
+    if let Some(view) = KEPT_VIEWS.with(|kept| kept.borrow().get(stack, |_| true)) {
+        return view;
+    }
+    let view = std::sync::Arc::new(stack_view(stack));
+    KEPT_VIEWS.with(|kept| kept.borrow_mut().put(stack, std::sync::Arc::clone(&view)));
     view
 }
 

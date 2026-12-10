@@ -64,6 +64,14 @@ impl EffectInstance {
         self.show_icon = visible;
         self
     }
+    /// `MobEffectInstance.withScaledDuration`: a copy (`setDetailsFrom`: duration,
+    /// amplifier and the three flags, not the hidden chain) lasting
+    /// [`scaled_duration`].
+    pub fn with_scaled_duration(mut self, scale: f32) -> Self {
+        self.duration = scaled_duration(self.duration, scale);
+        self.hidden = None;
+        self
+    }
     fn infinite(&self) -> bool {
         self.duration == -1
     }
@@ -529,25 +537,27 @@ impl PlayerEffects {
         let effects = potion
             .and_then(potions::potion)
             .map_or(&[][..], |d| d.effects);
-        Self::contents_effects(effects, scale)
+        Self::contents_effects(
+            effects
+                .iter()
+                .map(|(id, duration, amp)| EffectInstance::new(id, *duration, *amp)),
+            scale,
+        )
     }
-    /// `PotionContents.forEachEffect`'s effects, as `potion_effects`.
+    /// `PotionContents.forEachEffect`: an instant effect acts at once, every
+    /// other one is added as `MobEffectInstance.withScaledDuration`'s copy, with
+    /// the instance's ambient, particle and icon flags.
     pub fn contents_effects(
-        effects: &[(&'static str, i32, i32)],
+        effects: impl IntoIterator<Item = EffectInstance>,
         scale: f32,
     ) -> (Vec<EffectInstance>, Vec<EffectAction>) {
         let mut lasting = Vec::new();
         let mut now = Vec::new();
-        for (id, duration, amp) in effects {
-            let id = potions::effect(id).map_or("speed", |e| e.id);
-            if potions::effect(id).is_some_and(|e| e.instant) {
-                now.extend(instant(id, *amp, 1.0));
+        for effect in effects {
+            if potions::effect(effect.id).is_some_and(|e| e.instant) {
+                now.extend(instant(effect.id, effect.amplifier, 1.0));
             } else {
-                lasting.push(EffectInstance::new(
-                    id,
-                    scaled_duration(*duration, scale),
-                    *amp,
-                ));
+                lasting.push(effect.with_scaled_duration(scale));
             }
         }
         (lasting, now)
@@ -579,17 +589,20 @@ impl PlayerEffects {
         }
         out
     }
-    /// `Player.getDestroySpeed` effect factors (haste/conduit, mining fatigue).
-    pub fn mining_speed_factor(&self) -> f32 {
-        let mut f = 1.0;
+    /// `Player.getDestroySpeed`'s haste factor: `1 + (amplifier + 1) * 0.2`
+    /// for the higher of haste and conduit power
+    /// (`MobEffectUtil.getDigSpeedAmplification`), 1 without either.
+    pub fn haste_mining_factor(&self) -> f32 {
         let haste = self.amplifier("haste").max(self.amplifier("conduit_power"));
-        if let Some(a) = haste {
-            f *= 1.0 + (a + 1) as f32 * 0.2;
-        }
-        if let Some(a) = self.amplifier("mining_fatigue") {
-            f *= horizon_core::jmath::pow(0.3, f64::from(a + 1)) as f32;
-        }
-        f
+        haste.map_or(1.0, |a| 1.0 + (a + 1) as f32 * 0.2)
+    }
+    /// `Player.getDestroySpeed`'s mining fatigue scale:
+    /// `(float) Math.pow(0.3, amplifier + 1)`, 1 without it. Vanilla applies it
+    /// to the speed after the haste factor, not multiplied into it.
+    pub fn mining_fatigue_scale(&self) -> f32 {
+        self.amplifier("mining_fatigue").map_or(1.0, |a| {
+            horizon_core::jmath::pow(0.3, f64::from(a + 1)) as f32
+        })
     }
 }
 /// Effect and equipment facts the movement and damage kernels query.
@@ -974,7 +987,7 @@ mod tests {
         assert_eq!(lasting.len(), 2);
         let mut fx = PlayerEffects::default();
         fx.add(EffectInstance::new("haste", 100, 1));
-        assert!((fx.mining_speed_factor() - 1.4).abs() < 1e-6);
+        assert!((fx.haste_mining_factor() - 1.4).abs() < 1e-6);
         assert_eq!(fx.modifiers().len(), 1);
     }
 

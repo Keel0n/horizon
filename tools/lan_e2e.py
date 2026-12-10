@@ -7472,6 +7472,54 @@ def check_raid_captain_fields(host, guest, out):
             game('command', command='gamemode survival')
 
 
+def reset_for_case(host, guest, name):
+    """Restore both players to a clean, live state at their join spots facing each other."""
+    # Cases assert their own deaths, menus and held actions before returning.
+    # Do not let those states, dimension changes or position drift turn later independent cases into false failures.
+    for game in (host, guest):
+        game.raw('release')
+        back_to_game(game)
+        state = game('state')
+        assert state.get('player') is not None, f'{game.name} lost its session before {name}: {state}'
+        if state.get('screen') == 'dead' or state['player']['health'] <= 0:
+            respawn_when_ready(game)
+            state = game.until(lambda: game('state'),
+                               lambda s: s.get('screen') == 'playing' and s['player']['health'] > 0,
+                               ticks=40)
+        x, y, z = game.joined_at
+        dim = getattr(game, 'joined_dimension', None) or 'minecraft:overworld'
+        if state.get('dimension') and state.get('dimension') != dim:
+            game('command', command=f'execute in {dim} run tp @s {x} {y} {z}')
+            landed = wait_dimension(game, dim, 200)
+            assert landed.get('dimension') == dim, (
+                f'{game.name} stayed in {landed.get("dimension")} instead of {dim} before {name}'
+            )
+        else:
+            game('command', command=f'tp @s {x} {y} {z}')
+    guest.wait(5)
+    face_each_other(host, guest)
+
+
+def run_checks(host, guest, out, checks, check_fns=None):
+    fns = CHECK_FNS if check_fns is None else check_fns
+    results = {}
+    for name in checks:
+        try:
+            reset_for_case(host, guest, name)
+            detail = fns[name](host, guest, out)
+            skipped = isinstance(detail, str) and detail.startswith('skipped')
+            results[name] = {'pass': not skipped, 'skipped': skipped, 'detail': detail}
+        except Exception as e:
+            results[name] = {'pass': False, 'detail': repr(e)}
+            for g in (host, guest):
+                try:
+                    back_to_game(g)
+                except Exception:
+                    pass
+        print(f'[lan] {name}: {"PASS" if results[name]["pass"] else "FAIL"} {results[name]["detail"]}')
+    return results
+
+
 def run(ctl, out, resources, checks):
     host, guest = Game('host', ctl, resources), Game('guest', ctl, resources)
     # A headless run (HORIZON_E2E_HEADLESS, or a Linux without vscreen) has no focused window to draw
@@ -7510,31 +7558,12 @@ def run(ctl, out, resources, checks):
         guest.wait(40)
         # Where each joined, before anything moves them (check_spawned).
         host.joined_at, guest.joined_at = pos_of(host), pos_of(guest)
+        host.joined_dimension = host('state').get('dimension') or 'minecraft:overworld'
+        guest.joined_dimension = guest('state').get('dimension') or 'minecraft:overworld'
         face_each_other(host, guest)
         host.shot(out, 'joined')
         guest.shot(out, 'joined')
-        for name in checks:
-            try:
-                # Cases assert their own deaths, menus and held actions before returning.
-                # Do not let those states turn later independent cases into false failures.
-                for game in (host, guest):
-                    game.raw('release')
-                    back_to_game(game)
-                    state = game('state')
-                    assert state.get('player') is not None, f'{game.name} lost its session before {name}: {state}'
-                    if state.get('screen') == 'dead' or state['player']['health'] <= 0:
-                        game.raw('respawn')
-                        game.until(lambda: game('state'),
-                                   lambda s: s.get('screen') == 'playing' and s['player']['health'] > 0,
-                                   ticks=40)
-                detail = CHECK_FNS[name](host, guest, out)
-                skipped = isinstance(detail, str) and detail.startswith('skipped')
-                results[name] = {'pass': not skipped, 'skipped': skipped, 'detail': detail}
-            except (Failed, AssertionError, StopIteration, KeyError, TypeError, IndexError) as e:
-                results[name] = {'pass': False, 'detail': repr(e)}
-                for g in (host, guest):
-                    back_to_game(g)
-            print(f'[lan] {name}: {"PASS" if results[name]["pass"] else "FAIL"} {results[name]["detail"]}')
+        results = run_checks(host, guest, out, checks)
     finally:
         logs = {g.name: g.close() for g in (guest, host)}
         for name, text in logs.items():
@@ -10116,6 +10145,79 @@ def check_cart_portal_rider(host, guest, out):
 
 CHECKS += ['cart_portal_rider']
 CHECK_FNS.update(cart_portal_rider=check_cart_portal_rider)
+
+
+def check_boat_end_portal(host, guest, out):
+    """#17485: a mounted boat falling faster than its box is tall must sweep the End portal."""
+    home = 'execute in minecraft:overworld run'
+    tag = 'boat_end_portal'
+    result = {}
+    spots = apart(host, guest)
+    for label, player, other in (('host', host, guest), ('guest', guest, host)):
+        x, ground, z = spots[label]
+        y, portal_y = 220, 183
+        for cmd in (
+            f'fill {x - 2} {y - 1} {z - 1} {x + 2} {y - 1} {z + 4} packed_ice',
+            f'fill {x - 2} {portal_y - 3} {z - 1} {x + 2} {portal_y - 3} {z + 26} stone',
+            # At this height the boat falls from y=183.88 to y=182.16 in one tick.
+            # Neither endpoint overlaps the portal's 6/16..12/16 inside shape.
+            f'fill {x - 2} {portal_y} {z + 5} {x + 2} {portal_y} {z + 26} end_portal',
+            f'tp @s {x + 0.5} {y} {z + 0.5} 0 0',
+            f'summon oak_boat {x + 0.5} {y} {z + 2.5} {{Tags:["{tag}"]}}',
+        ):
+            player('command', command=cmd)
+        player.wait(25)
+        try:
+            assert player.raw('block', x, portal_y, z + 5)['block'] == 'minecraft:end_portal'
+            boat = board(player, 'oak_boat', (x + 0.5, y, z + 2.5))
+
+            def boat_status():
+                status = player('status')
+                at = next((o['position'] for o in status['objects'] if o['id'] == boat['id']), None)
+                return status.get('riding'), at
+
+            player.raw('key', 'w', 'down')
+            try:
+                # Paddle off the runway, then coast through the portal below it.
+                for _ in range(60):
+                    player.wait(2)
+                    if player('state').get('dimension') == END:
+                        break
+                    _, at = boat_status()
+                    if at is not None and at[2] > z + 6:
+                        break
+                else:
+                    raise AssertionError(f'{label}: boat did not leave the runway: {boat_status()}')
+            finally:
+                player.raw('key', 'w', 'up')
+
+            there = wait_dimension(player, END, 600)
+            assert there.get('dimension') == END, f'{label}: boat did not enter the End: {boat_status()}'
+            for _ in range(30):
+                player.wait(20)
+                riding, at = boat_status()
+                if riding == boat['id'] and at is not None:
+                    break
+            assert riding == boat['id'] and at is not None, f'{label}: lost boat {boat["id"]} in the End'
+            rider = pos_of(player)
+            assert math.dist(at, rider) < 3, f'{label}: boat is not under its rider: {at}, {rider}'
+            assert other('state').get('dimension') == OVERWORLD
+            player.shot(out, 'boat-end-portal')
+            result[label] = {'riding': riding, 'boat': at, 'player': rider}
+        finally:
+            back_to_game(player)
+            player('command', command=f'kill @e[tag={tag}]')
+            player('command', command=f'{home} kill @e[tag={tag}]')
+            for level, last_z in ((y - 1, z + 4), (portal_y, z + 26), (portal_y - 3, z + 26)):
+                player('command', command=f'{home} fill {x - 2} {level} {z - 1} {x + 2} {level} {last_z} air')
+            player('command', command=f'{home} tp @s {x + 0.5} {ground} {z + 0.5}')
+            wait_dimension(player, OVERWORLD, 600)
+            player.wait(20)
+    return result
+
+
+CHECKS += ['boat_end_portal']
+CHECK_FNS.update(boat_end_portal=check_boat_end_portal)
 
 
 def check_recipe_removal(host, guest, out):

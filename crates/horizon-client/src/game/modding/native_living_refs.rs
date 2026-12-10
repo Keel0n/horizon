@@ -358,7 +358,7 @@ impl Game<'_> {
                     .map(attribute_modifiers);
             }
             Target::Dragon(id) => {
-                let d = self.dragon.as_ref().filter(|d| d.id == id)?;
+                let d = self.dragon.get(id)?;
                 return d
                     .live
                     .modifiers(catalog, "minecraft:ender_dragon", name, Vec::new)
@@ -414,7 +414,7 @@ impl Game<'_> {
                     .read(catalog, "minecraft:armor_stand", name, kind, Vec::new);
             }
             Target::Dragon(id) => {
-                let d = self.dragon.as_ref().filter(|d| d.id == id)?;
+                let d = self.dragon.get(id)?;
                 return d
                     .live
                     .read(catalog, "minecraft:ender_dragon", name, kind, Vec::new);
@@ -492,25 +492,21 @@ impl Game<'_> {
         }
     }
 
-    /// `LivingEntity.canBreatheUnderwater`: the species' own breath — a
-    /// fish's, an axolotl's, a construct's (`breathes_water`, the
-    /// `#can_breathe_under_water` tag); a player answers false (no player
-    /// kind is in the tag). The tag read only, not the whole drown
+    /// `LivingEntity.canBreatheUnderwater`: the world's
+    /// `#can_breathe_under_water` tag, a data pack's changes included — a
+    /// fish, an axolotl, a construct by default; a player is in it only when a
+    /// pack adds `minecraft:player`. The tag read only, not the whole drown
     /// decision: the air tick itself also keeps the air up behind Water
     /// Breathing, the conduit's power and a player's invulnerability,
     /// which this read does not carry. None for a stale handle, an armor
     /// stand or the dragon.
     pub(super) fn living_can_breathe_underwater(&self, living: LivingRef) -> Option<bool> {
         match self.native_living_read_target(living)? {
-            Target::Mob(id) => Some(
-                self.mobs
-                    .iter()
-                    .find(|m| m.id == id && !m.removed)?
-                    .kind
-                    .flags
-                    .breathes_water,
-            ),
-            Target::Player | Target::Guest(_) => Some(false),
+            Target::Mob(id) => Some(horizon_client::mobs::ai::type_breathes_under_water(
+                &self.mobs.iter().find(|m| m.id == id && !m.removed)?.kind,
+                self.entity_type_tags(),
+            )),
+            Target::Player | Target::Guest(_) => Some(self.player_breathes_under_water()),
             _ => None,
         }
     }
@@ -1134,7 +1130,7 @@ impl Game<'_> {
                     a.first_tick,
                 )
             }),
-            Target::Dragon(id) => self.dragon.as_ref().filter(|d| d.id == id).map(|d| {
+            Target::Dragon(id) => self.dragon.get(id).map(|d| {
                 (
                     d.equipment.get(slot as usize).cloned(),
                     d.position,
@@ -3151,4 +3147,3 @@ mod set_tamed_tests {
         });
     }
 }
-

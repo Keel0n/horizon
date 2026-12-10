@@ -44,7 +44,8 @@ fn shaded_table(s: &Struct) -> String {
     input_table(s, true)
 }
 
-/// `table` with the rows of the fields a pack's files may add (`inputs::light_source`,
+/// `table` with the rows of the fields a pack's files may add (`inputs::ENTITY_MATERIAL` in
+/// `EntityInput`, `inputs::light_source`,
 /// `LIT_TINT` in `MaterialInput`, then `SHADED_TINT` where `shaded`), in the order the struct
 /// has them.
 fn input_table(s: &Struct, shaded: bool) -> String {
@@ -52,8 +53,10 @@ fn input_table(s: &Struct, shaded: bool) -> String {
     out.pop();
     let lit = (s.name == MATERIAL_INPUT.name).then_some(&LIT_TINT);
     let shaded = shaded.then_some(&SHADED_TINT);
-    for f in crate::inputs::light_source(s)
-        .iter()
+    let material = (s.name == "EntityInput").then_some(&crate::inputs::ENTITY_MATERIAL);
+    for f in material
+        .into_iter()
+        .chain(crate::inputs::light_source(s))
         .chain(lit)
         .chain(shaded)
     {
@@ -718,6 +721,9 @@ pub fn markdown() -> String {
          R-relative kept textures: an `output` takes its `scale`² (1, 0.25 or 0.0625), an R-relative kept texture its two\n  \
          versions at their size, `2 × scale² × bytes a texel / 8` (`rgba16float` at scale 0.5 takes 0.5, `r32uint` at\n  \
          scale 1 takes 1, `rgba32float` at scale 1 takes 4).\n\
+         - The device: each pass binds the earlier `output`s beside the frame's textures, so a device's sampled textures a\n  \
+         stage can refuse a chain the check passes (sixteen `output`s and the final pass take 23 where a device may give\n  \
+         16); the game then refuses the pack with the device's error.\n\
          - {} KiB per WGSL file, {} MiB per pack.\n\
          - Per stage: {MAX_EXPRESSIONS} naga expressions over all its functions, {MAX_TEXTURE_READS} texture reads (samples,\n  \
          gathers and loads, the prelude's included).\n\n\

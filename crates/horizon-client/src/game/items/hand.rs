@@ -153,7 +153,7 @@ impl Game<'_> {
     /// A stack's `minecraft:attack_range` component, falling back to the spear's
     /// default reach (`spear::REACH`) for spear items unless explicitly removed.
     fn attack_range_component(&self, stack: &ItemStack) -> Option<serde_json::Value> {
-        let view_stack = horizon_client::item_render::stack_view(stack);
+        let view_stack = horizon_client::item_render::stack_view_shared(stack);
         let view = self.pack.item_renderer.models.components_view(&view_stack);
         if let Some(val) = view.get("minecraft:attack_range") {
             return Some(val.clone());
@@ -203,7 +203,7 @@ impl Game<'_> {
             self.pack
                 .item_renderer
                 .models
-                .components_view(&horizon_client::item_render::stack_view(stack))
+                .components_view(&horizon_client::item_render::stack_view_shared(stack))
                 .get("minecraft:attack_range")
                 .cloned()
         });
@@ -544,7 +544,8 @@ impl Game<'_> {
             } else {
                 0.0
             },
-            effects: self.potions.effects.mining_speed_factor(),
+            haste: self.potions.effects.haste_mining_factor(),
+            mining_fatigue: self.potions.effects.mining_fatigue_scale(),
             block_break_speed,
             submerged_mining_speed: self
                 .mining_eyes_in_water()

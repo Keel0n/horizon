@@ -27,7 +27,10 @@
 //! An entity added inside one goes at an abort, one removed is only marked until the root
 //! commit, and mods hear of joins and leaves at the root commit (`transactions/entities.rs`).
 use super::{BlockEntity, BlockStateId, Game, machines::HopperState};
+use horizon_client::block_entity_anim::EndGateway;
+use horizon_client::fast_hash::FxHashMap;
 use horizon_client::{items::ItemStack, world::BlockEntityExtras};
+use horizon_client_render::block_entities::TickerRegistration;
 use horizon_mod_runtime::attachments::{Attachments, Holder};
 use mod_api::{Transaction, TransactionLifecycle, TransactionSeal};
 use std::collections::HashMap;
@@ -100,6 +103,10 @@ pub(super) struct Level {
     /// The block entities this transaction removed (`journal_remove_block_entity`): an abort
     /// puts them back as `block_entities` keeps them.
     removed_block_entities: std::collections::HashSet<Pos>,
+    /// The positions where a block write this transaction doesn't keep put another block
+    /// (`LevelRef::set_block` stores at once): an abort leaves the block and a block entity that
+    /// write made there.
+    unjournaled_blocks: std::collections::HashSet<Pos>,
     /// Each item slot (block entity, slot) a slot-only write changed, as it was before this
     /// transaction first wrote it, for a block entity not kept whole in `block_entities`: a
     /// move through a container keeps the slot it touches, not the entity's whole saved data.
@@ -186,12 +193,21 @@ struct Kept {
     name: Option<horizon_core::nbt::Tag>,
     /// The container lock and loot table roll kept beside the model.
     extras: BlockEntityExtras,
+    /// An end gateway's beam age and teleport cooldown, kept beside the model
+    /// (`BeAnims::gateway_servers`).
+    gateway: Option<EndGateway>,
+    /// Its ticker as it stood, for an abort to put back.
+    ticker: TickerRegistration,
+    /// The block state at its position: an abort puts the block entity back only over the
+    /// same block.
+    block: BlockStateId,
 }
 
 impl Kept {
     fn capture(
         world: &horizon_client::world::World,
         hoppers: &HashMap<Pos, HopperState>,
+        gateways: &FxHashMap<[i32; 3], EndGateway>,
         pos: Pos,
     ) -> Self {
         Self {
@@ -201,6 +217,9 @@ impl Kept {
             hopper: hoppers.get(&pos).copied(),
             name: world.block_names.get(&pos).cloned(),
             extras: world.block_entity_extras(pos),
+            gateway: gateways.get(&[pos.0, pos.1, pos.2]).copied(),
+            ticker: world.block_entities.ticker_registration(&pos),
+            block: world.block(pos.0, pos.1, pos.2),
         }
     }
 }
@@ -262,20 +281,25 @@ pub(super) enum After {
     FluidEffects(Box<super::world_fluids::FluidEffects>),
     /// `BlockEntity.setChanged`.
     Changed(Pos),
+    /// A water-cauldron holder's new update tag, not sent until its contents commit.
+    CauldronData(Pos),
     /// A provider's answer changed here (`level_invalidate_capabilities`): the capability
     /// generation moves on.
     Capabilities(Pos),
 
     /// `ServerLevel.destroyBlockProgress`: breaker id, position, stage. Sent once, at the root commit.
     BreakProgress(i32, [i32; 3], i32),
-    /// The block's new state, set with its updates (`Level.setBlock`, `UPDATE_ALL`).
-    Block(Pos),
+    /// The block's new state, set with its updates (`Level.setBlock`).
+    Block(Pos, i32),
     /// Save, remesh and resend a changed biome column.
     Biome((i32, i32)),
     /// Deferred interaction effects, replayed in the same root-commit order.
     Effect(DeferredEffect),
     /// `Block.popResource`.
     Drop([i32; 3], ItemStack),
+    /// The equipment attribute modifiers of the player with this UUID, after a write in place
+    /// that skipped `onEquipItem` (`update_inventory_slot`).
+    PlayerEquipment(u128),
     /// `Player.drop(stack, false)` by the player with this UUID: what no longer fits.
     PlayerDrop(u128, ItemStack),
     GivePickup(u128, ItemStack),
@@ -311,11 +335,13 @@ pub(super) enum DeferredEffect {
         item: std::sync::Arc<str>,
         amount: i32,
     },
+    /// `level.playSound(null, pos, sound, source, volume, pitch)`.
     Sound {
         sound: &'static str,
         at: [f64; 3],
         volume: f32,
         pitch: f32,
+        source: mod_api::SoundSource,
     },
 }
 
@@ -495,6 +521,7 @@ impl Game<'_> {
                 outer
                     .removed_block_entities
                     .extend(level.removed_block_entities);
+                outer.unjournaled_blocks.extend(level.unjournaled_blocks);
                 for (pos, state) in level.blocks {
                     outer.blocks.entry(pos).or_insert(state);
                 }
@@ -655,26 +682,52 @@ impl Game<'_> {
         let Some(level) = self.transactions.last_mut() else {
             return;
         };
-        level
-            .block_entities
-            .entry(pos)
-            .or_insert_with(|| Kept::capture(&self.world, &self.hoppers, pos));
+        level.block_entities.entry(pos).or_insert_with(|| {
+            Kept::capture(
+                &self.world,
+                &self.hoppers,
+                &self.be_anims.gateway_servers,
+                pos,
+            )
+        });
     }
     /// Puts back the block entity at `pos` that a transaction removed, as `kept` holds it, with
-    /// its generation, where none stands there now.
+    /// its generation and ticker, where none stands there now.
     fn restore_removed_block_entity(&mut self, pos: Pos, kept: &Kept) {
-        let Some(entity) = &kept.entity else {
+        let (Some(entity), Some(generation)) = (&kept.entity, kept.generation) else {
             return;
         };
         if self.world.block_entities.get(&pos).is_some() {
             return;
         }
-        self.world.block_entities.insert(pos, entity.clone());
-        if let Some(generation) = kept.generation {
-            self.world
-                .block_entities
-                .restore_generation(pos, generation);
-            self.world.block_entities.reattach_retired(pos, generation);
+        self.world
+            .block_entities
+            .restore_removed(pos, entity.clone(), generation, kept.ticker);
+        self.world.block_entities.reattach_retired(pos, generation);
+    }
+    /// Whether `a` and `b` are states of one block (`BlockState.is(Block)`).
+    fn same_block(&self, a: BlockStateId, b: BlockStateId) -> bool {
+        let registry = &self.pack.assets.registry;
+        a == b
+            || matches!(
+                (registry.state(a), registry.state(b)),
+                (Some(a), Some(b)) if a.name == b.name
+            )
+    }
+    /// Notes that a block write the open transaction doesn't keep put another block at `pos`.
+    /// A write that changes only the state's properties (a chest turned) keeps the block, and
+    /// an abort still puts back the block entity the transaction removed there.
+    pub(in crate::game) fn note_unjournaled_block(
+        &mut self,
+        pos: [i32; 3],
+        before: BlockStateId,
+        after: BlockStateId,
+    ) {
+        if self.same_block(before, after) {
+            return;
+        }
+        if let Some(level) = self.transactions.last_mut() {
+            level.unjournaled_blocks.insert((pos[0], pos[1], pos[2]));
         }
     }
     /// Removes the block entity at `pos`, kept whole by the open transaction, which puts it back
@@ -910,14 +963,42 @@ impl Game<'_> {
     /// state, and set with its updates at the root commit; otherwise at once
     /// (`Level.setBlock`).
     pub(super) fn journal_set_block(&mut self, pos: [i32; 3], state: BlockStateId) -> bool {
+        self.journal_set_block_with_flags(pos, state, horizon_world::level::flags::UPDATE_ALL)
+    }
+
+    pub(super) fn journal_set_block_with_flags(
+        &mut self,
+        pos: [i32; 3],
+        state: BlockStateId,
+        flags: i32,
+    ) -> bool {
         let Some(level) = self.transactions.last_mut() else {
-            return self.level_set(pos, state).is_ok();
+            return self.level_set_with_flags(pos, state, flags).is_ok();
         };
         let key = (pos[0], pos[1], pos[2]);
         let old = self.world.block(pos[0], pos[1], pos[2]);
+        if !self.world.set_stored(pos[0], pos[1], pos[2], state) {
+            return false;
+        }
         level.blocks.entry(key).or_insert(old);
-        level.after.push(After::Block(key));
-        self.world.set_stored(pos[0], pos[1], pos[2], state)
+        level.after.push(After::Block(key, flags));
+        use horizon_client::block_entity_types::{WATER_CAULDRON, type_for};
+        if old != state && type_for(WATER_CAULDRON).is_some() {
+            let facts = self.res.facts();
+            let was = facts.get(old).name.as_ref();
+            let now = facts.get(state).name.as_ref();
+            if was == "minecraft:cauldron" && now == WATER_CAULDRON {
+                self.journal_block_entity(key);
+                if let Some(entity) = self.new_block_entity_for_state(state) {
+                    self.world.block_entities.insert(key, entity);
+                }
+            } else if was == WATER_CAULDRON && now != WATER_CAULDRON {
+                self.journal_remove_block_entity(key);
+                self.world.block_names.remove(&key);
+                self.world.forget_block_entity_source(key);
+            }
+        }
+        true
     }
     /// Keep the original cell without publishing the tentative write.
     pub(in crate::game) fn journal_biome(&mut self, pos: [i32; 3], old: u16) {
@@ -959,6 +1040,7 @@ impl Game<'_> {
             After::Composter(effects) => self.commit_composter_effects(effects),
             After::FluidWrite(written) => self.commit_fluid_write(*written),
             After::FluidEffects(effects) => self.commit_fluid_effects(*effects),
+            After::CauldronData(pos) => self.mark_block_entity_updated(pos),
             After::Changed(pos) => self.container_changed(pos),
             After::Capabilities(pos) => self.world.capability_generations.invalidate(pos),
 
@@ -989,10 +1071,13 @@ impl Game<'_> {
                     at,
                     volume,
                     pitch,
-                } => self.audio.play(sound, Some(at), volume, pitch),
+                    source,
+                } => self
+                    .audio
+                    .play_on(source.index(), sound, Some(at), volume, pitch),
             },
             // Only reached through a root commit, which sets the block itself.
-            After::Block(_) => {}
+            After::Block(..) => {}
             After::Drop(pos, stack) => {
                 self.spawn_item(stack, pos.map(|p| f64::from(p) + 0.5), [0.0; 3], 10);
             }
@@ -1012,6 +1097,9 @@ impl Game<'_> {
                     g.player_equipped(&slot, stack.as_ref());
                     g.apply_equipment();
                 });
+            }
+            After::PlayerEquipment(uuid) => {
+                self.native_as_player(uuid, |g| g.apply_equipment());
             }
             After::PlayerDrop(uuid, stack) => {
                 // A player who left meanwhile drops nothing; their inventory had changed for good.
@@ -1047,14 +1135,23 @@ impl Game<'_> {
     fn root_commit(&mut self, level: Level) {
         let mut told = std::collections::HashSet::new();
         let mut biome_columns = std::collections::HashSet::new();
+        let mut cauldron_data = std::collections::HashSet::new();
+        let mut block_flags: std::collections::HashMap<Pos, i32> = std::collections::HashMap::new();
+        for after in &level.after {
+            if let After::Block(pos, flags) = *after {
+                *block_flags.entry(pos).or_insert(0) |= flags;
+            }
+        }
         for after in level.after {
             match after {
                 // Each storage tells the world once, after every write.
                 After::Changed(pos) if !told.insert(Ok(pos)) => {}
-                After::Block(pos) => {
+                After::CauldronData(pos) if !cauldron_data.insert(pos) => {}
+                After::Block(pos, flags) => {
                     if !told.insert(Err(pos)) {
                         continue;
                     }
+                    let flags = block_flags.get(&pos).copied().unwrap_or(flags);
                     let now = self.world.block(pos.0, pos.1, pos.2);
                     let was = level.blocks[&pos];
                     // A block entity the transaction removed comes back where a later write
@@ -1069,7 +1166,7 @@ impl Game<'_> {
                     if now != was {
                         // The stored state back, so the one real write sees the change.
                         self.world.set_stored(pos.0, pos.1, pos.2, was);
-                        let _ = self.level_set([pos.0, pos.1, pos.2], now);
+                        let _ = self.level_set_with_flags([pos.0, pos.1, pos.2], now, flags);
                     }
                 }
                 After::Biome(key) if !biome_columns.insert(key) => {}
@@ -1139,6 +1236,23 @@ impl Game<'_> {
         }
 
         for (pos, kept) in level.block_entities {
+            // A block write the transaction doesn't keep (`LevelRef::set_block` stores at once)
+            // put another block there: the old block entity and what it kept stay gone, as
+            // vanilla's `setBlock` drops a block entity its new block can't hold.
+            let block = match level.blocks.get(&pos) {
+                Some(&kept_block) => kept_block,
+                None => self.world.block(pos.0, pos.1, pos.2),
+            };
+            if kept.entity.is_some() && !self.same_block(kept.block, block) {
+                continue;
+            }
+            // Another block entity than the kept one, where such a write replaced the block (stone,
+            // then a chest again), is that write's: it and its own side data stay.
+            if level.unjournaled_blocks.contains(&pos)
+                && self.world.block_entities.generation(&pos) != kept.generation
+            {
+                continue;
+            }
             match (&kept.entity, self.world.block_entities.get_mut(&pos)) {
                 (Some(entity), Some(now)) => {
                     *now = entity.clone();
@@ -1149,6 +1263,9 @@ impl Game<'_> {
                 // One this transaction removed comes back.
                 (Some(_), None) if level.removed_block_entities.contains(&pos) => {
                     self.restore_removed_block_entity(pos, &kept);
+                }
+                (None, Some(_)) => {
+                    self.world.block_entities.remove(&pos);
                 }
                 _ => {}
             }
@@ -1163,6 +1280,11 @@ impl Game<'_> {
             match kept.hopper {
                 Some(hopper) => self.hoppers.insert(pos, hopper),
                 None => self.hoppers.remove(&pos),
+            };
+            let at = [pos.0, pos.1, pos.2];
+            match kept.gateway {
+                Some(gateway) => self.be_anims.gateway_servers.insert(at, gateway),
+                None => self.be_anims.gateway_servers.remove(&at),
             };
         }
         // After the whole entities: a slot kept here was kept before any whole capture of its

@@ -22,6 +22,9 @@ mod players;
 mod position_args;
 pub(super) mod pregen;
 mod profiles;
+/// A dedicated server with two operators online, for the console's tests.
+#[cfg(test)]
+pub(in crate::game) use profiles::save_all_command_tests::{server_with_two_operators, world};
 mod raid;
 mod selector_bounds;
 mod summon;
@@ -30,6 +33,7 @@ mod terrain_cmds;
 mod test_locate;
 mod test_runs;
 mod text_commands;
+mod tp_motion;
 mod world_cmds;
 
 use super::{Dim, Game, Screen, chat::PLAYER_NAME, vehicle_teleport::TeleportMotion};
@@ -479,8 +483,7 @@ impl Game<'_> {
         let line = Text::translate("chat.type.admin", &[who, message])
             .with_color(text::GRAY)
             .italic();
-        self.admin_feedback
-            .push((line, to_operators, to_console));
+        self.admin_feedback.push((line, to_operators, to_console));
     }
     /// What a guest's `/save-all` reports once their turn ends, read while the
     /// source that ran it is current: `CommandSourceStack.sendSuccess` and
@@ -620,6 +623,7 @@ impl Game<'_> {
                 Text::translate("entity.minecraft.falling_block_type", &[block])
             }
             Target::Mob(id) => self.mob_command_name(id),
+            Target::Dragon(id) => self.dragon_command_name(id),
             other => {
                 // Entity.getDisplayName: the CustomName component, else the type.
                 // An ominous item spawner keeps its compound in its own `raw`.
@@ -1202,7 +1206,13 @@ impl Game<'_> {
     fn cmd_help(&mut self, ctx: &Context) -> R<i32> {
         horizon_gameplay::commands::help::help(self, ctx)
     }
-    pub(super) fn set_game_mode(&mut self, mut mode: GameMode) -> bool {
+    #[allow(dead_code)]
+    pub(super) fn set_game_mode(&mut self, mode: GameMode) -> bool {
+        self.set_game_mode_because(mode, "unknown")
+    }
+    /// `set_game_mode` that tells `player_game_mode_cause` why (`command`, `switcher`, `plugin`,
+    /// `hardcore_death` or `unknown`) once the change is applied.
+    pub(super) fn set_game_mode_because(&mut self, mut mode: GameMode, cause: &str) -> bool {
         if self.mode == mode {
             return false;
         }
@@ -1215,8 +1225,18 @@ impl Game<'_> {
                 return false;
             }
         }
+        let from = self.mode;
         self.set_mode(mode);
-
+        if let Some(uuid) = self.lan_acting_uuid {
+            let name = self.acting_player_name().to_owned();
+            self.native_player_game_mode_cause(mod_api::__private::PlayerGameModeCauseCall {
+                player: uuid,
+                name: &name,
+                from,
+                to: mode,
+                cause,
+            });
+        }
         true
     }
     fn cmd_gamemode(&mut self, ctx: &Context) -> R<i32> {
@@ -1239,7 +1259,7 @@ impl Game<'_> {
                     .rules
                     .bool_at(horizon_client::gamerules::vanilla::SEND_COMMAND_FEEDBACK);
             let changed = self.for_player(t, |g| {
-                if !g.set_game_mode(mode) {
+                if !g.set_game_mode_because(mode, "command") {
                     return false;
                 }
                 if told {
@@ -1455,7 +1475,7 @@ impl Game<'_> {
             target_entity_mut!(g, t, e => *e.velocity_mut() = Vec3::ZERO);
             // The dragon's flight builds on the motion it carries.
             if let Target::Dragon(id) = t
-                && let Some(d) = g.dragon.as_mut().filter(|d| d.id == id)
+                && let Some(d) = g.dragon.get_mut(id)
             {
                 d.teleport_motion([false; 3]);
             }
@@ -1572,6 +1592,17 @@ impl Game<'_> {
                 });
             }
             Target::Player => {
+                let from = self
+                    .player
+                    .as_ref()
+                    .map(|p| [p.position.x, p.position.y, p.position.z]);
+                // ServerPlayer.teleportTo wakes a sleeper before the move
+                // (`stopSleepInBed(true, true)`), which stands them beside the bed
+                // and tells their client where they are before the teleport does.
+                // A relative destination then moves from where they got up:
+                // `Entity.teleportSetPosition` reads `PositionMoveRotation.of(this)`
+                // after the wake.
+                let v = self.tp_wake(v, relative);
                 // ServerPlayer.teleport: removeVehicle before placing the player.
                 self.stop_riding();
                 // A server's player teleported within their level is placed at once;
@@ -1579,10 +1610,6 @@ impl Game<'_> {
                 if let Some(conn) = self.lan_acting {
                     self.hold_for_chunks(conn, v);
                 }
-                let from = self
-                    .player
-                    .as_ref()
-                    .map(|p| [p.position.x, p.position.y, p.position.z]);
                 if let Some(p) = self.player.as_mut() {
                     p.position = v;
                     p.velocity = teleport_velocity(p.velocity, relative, p.fall_flying);
@@ -1617,7 +1644,9 @@ impl Game<'_> {
                             uuid,
                             name,
                             from,
-                            to: pos,
+                            // Where the teleport placed them: a wake moves a
+                            // relative destination off the command's own.
+                            to: [v.x, v.y, v.z],
                             dimension: self.dim.id().to_owned(),
                         });
                 }
@@ -1655,7 +1684,7 @@ impl Game<'_> {
             }
             Target::Item(id) => {
                 if let Some(i) = self.dropped.iter_mut().find(|i| i.id == id) {
-                    i.position = v;
+                    i.set_position(v);
                     i.previous = v;
                     if let Some(r) = rotation {
                         Entity::set_rotation(i, r);
@@ -1747,7 +1776,7 @@ impl Game<'_> {
                 }
             }
             Target::Dragon(id) => {
-                if let Some(d) = self.dragon.as_mut().filter(|d| d.id == id) {
+                if let Some(d) = self.dragon.get_mut(id) {
                     d.position = v;
                     d.previous = v;
                 }
@@ -1834,7 +1863,7 @@ impl Game<'_> {
                 *velocity = teleport_velocity(*velocity, relative, false);
             });
             if let Target::Dragon(id) = t
-                && let Some(dragon) = self.dragon.as_mut().filter(|dragon| dragon.id == id)
+                && let Some(dragon) = self.dragon.get_mut(id)
             {
                 dragon.teleport_motion(relative);
             }
@@ -2113,13 +2142,16 @@ impl Game<'_> {
                     }
                 }))
             });
+            // `TeleportCommand.getRelatives` keeps the direction bits across
+            // levels (`Relative.direction`; only `Relative.position` is dropped
+            // there), so a relative destination carries the motion of its axes.
             if self.teleport_across(
                 t,
                 source_level,
                 pos,
                 rotation,
                 turn_riders,
-                TeleportMotion::Stop,
+                TeleportMotion::KeepAxes(relative),
             )? {
                 continue;
             }
@@ -2311,7 +2343,14 @@ impl Game<'_> {
         fn summon_custom_name(nbt: &str) -> Option<Text> {
             use horizon_core::nbt::Tag;
             const CONTENTS: [&str; 9] = [
-                "type", "text", "translate", "keybind", "score", "selector", "nbt", "sprite",
+                "type",
+                "text",
+                "translate",
+                "keybind",
+                "score",
+                "selector",
+                "nbt",
+                "sprite",
                 "player",
             ];
             let (tag, _) = horizon_core::nbt::parse_snbt(nbt).ok()?;
@@ -2361,7 +2400,14 @@ impl Game<'_> {
                     ),
                 )
                 .ok_or_else(|| err("commands.summon.failed.uuid", &[]))?;
-            name = self.target_name(Target::Mob(id));
+            // `spawn_dragon_spawned` gives the level's dragon id, not a mob's.
+            name = if kind == "minecraft:ender_dragon" {
+                // The UUID `Entity`'s constructor gives it, for the name's insertion.
+                let _ = self.uuid_for(id);
+                self.target_name(Target::Dragon(id))
+            } else {
+                self.target_name(Target::Mob(id))
+            };
         } else {
             match short.as_str() {
                 "experience_orb" => {
@@ -2557,8 +2603,42 @@ impl Game<'_> {
         let key = (pos[0], pos[1], pos[2]);
         if old != new {
             self.jukebox_removed(pos);
+            // `block_changed_by` hears what the write takes away, though it's cleared first.
+            if super::block_change_cause::heard()
+                && let Some(entity) = self.world.block_entities.get(&key)
+            {
+                let data = super::native_block_entity_refs::save_without_metadata(
+                    &self.world,
+                    key,
+                    entity,
+                    &old,
+                );
+                super::block_change_cause::stash_cleared(key, data);
+            }
             self.world.block_entities.remove(&key);
         }
+        let written = self.place_state_written(pos, state, strict, command);
+        // A write that didn't happen leaves nothing for the next one.
+        super::block_change_cause::stash_cleared(key, None);
+        written
+    }
+
+    fn place_state_written(
+        &mut self,
+        pos: [i32; 3],
+        state: BlockStateId,
+        strict: bool,
+        command: bool,
+    ) -> R<bool> {
+        let (old, new) = (
+            self.res
+                .facts()
+                .get(self.world.block(pos[0], pos[1], pos[2]))
+                .name
+                .clone(),
+            self.res.facts().get(state).name.clone(),
+        );
+        let key = (pos[0], pos[1], pos[2]);
         if strict {
             self.with_level(|b, level, ticks| {
                 b.set_block(
@@ -2590,7 +2670,7 @@ impl Game<'_> {
         let needs_entity = !self.world.block_entities.stateful_entity(landed.0) && old != new;
         if needs_entity
             && self.res.facts().get(landed).name == new
-            && !self.sculk_place_entity(landed)
+            && !self.sculk_place_entity(key, landed)
             && let Some(entity) = self.new_block_entity_for_state(landed)
         {
             self.world.block_entities.insert(key, entity);
@@ -3369,7 +3449,9 @@ impl Game<'_> {
             Some(Arg::Coords(c)) => c.rotation(self.source_rotation()),
             _ => [0.0, 0.0],
         };
-        let yaw = ((rot[0] + 180.0).rem_euclid(360.0)) - 180.0;
+        // SetSpawnCommand.setSpawn: `Mth.wrapDegrees` keeps a yaw already in
+        // [-180, 180) bit for bit, and `Mth.clamp` the pitch.
+        let yaw = wrap_degrees(rot[0]);
         let pitch = rot[1].clamp(-90.0, 90.0);
         // SetSpawnCommand: a forced point in the source's level, for each target.
         let level = self.dim;
@@ -3787,7 +3869,8 @@ impl Game<'_> {
     /// Whether the game's files or a world pack define the tag of `registry`.
     fn tag_exists(&self, registry: &str, tag: &str) -> bool {
         let (ns, path) = tag.split_once(':').unwrap_or(("minecraft", tag));
-        self.tag_file(registry, ns, path).is_some_and(|f| f.is_file())
+        self.tag_file(registry, ns, path)
+            .is_some_and(|f| f.is_file())
             || self
                 .fns
                 .store
@@ -3809,8 +3892,18 @@ impl Game<'_> {
     }
     /// The game's file of tag `ns:path` of `registry`, or `None` when a part of
     /// the id is no path segment vanilla would read (`FileUtil.isValidPathSegment`),
-    /// so a tag such as `#../..` never reaches outside the game's files.
+    /// so a tag such as `#../..` never reaches outside the game's files, or
+    /// when a world pack's `filter` hides it.
     fn tag_file(&self, registry: &str, ns: &str, path: &str) -> Option<std::path::PathBuf> {
+        if self.world_tables.as_ref().is_some_and(|tables| {
+            horizon_world::pack_filter::any_hides(
+                &tables.filters,
+                ns,
+                &format!("tags/{registry}/{path}.json"),
+            )
+        }) {
+            return None;
+        }
         let segment = |s: &str| {
             !s.is_empty()
                 && s != "."
@@ -3941,7 +4034,9 @@ impl Game<'_> {
                 }
                 Text::translate("chat.type.announcement", &[name, message])
             }
-            "me" if self.lan.is_some() && self.command_source.is_some_and(|s| s.entity.is_none()) => {
+            "me" if self.lan.is_some()
+                && self.command_source.is_some_and(|s| s.entity.is_none()) =>
+            {
                 // EmoteCommands from a source that is no player (the console, a command block):
                 // every player gets it, an unsigned announcement like `say`'s, and the log keeps it.
                 let line = Text::translate("chat.type.emote", &[name.clone(), message.clone()]);
@@ -4163,6 +4258,8 @@ mod clone_writes_tests;
 
 #[cfg(test)]
 mod air_filter_tests;
+#[cfg(test)]
+mod enchant_player_tests;
 #[cfg(test)]
 mod teleport_pitch_tests {
     #[test]
@@ -4968,6 +5065,47 @@ mod forced_respawn_tests {
 
     #[test]
     #[ignore = "daily"]
+    fn spawnpoint_keeps_and_prints_the_yaw_vanilla_wraps() {
+        // SetSpawnCommand.setSpawn: `Mth.wrapDegrees(rotation.y)`, so 37.3 stays
+        // 37.3f (not 37.300003f) and 200.2 becomes 200.2f % 360 - 360.
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::{chunk::Chunk, motion::PlayerMotion, text::Text};
+        use horizon_core::geometry::Vec3;
+        use std::sync::Arc;
+
+        with_game(|game| {
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(5.5, 64.0, 5.5)).unwrap());
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            for (yaw, expected, printed) in [
+                ("37.3", 37.3_f32, "37.3"),
+                ("-45.7", -45.7_f32, "-45.7"),
+                ("0.1", 0.1_f32, "0.1"),
+                ("200.2", 200.2_f32 - 360.0, "-159.8"),
+            ] {
+                game.chat_capture = Some(Vec::new());
+                assert!(game.run_command(&format!("spawnpoint @s 5 64 5 {yaw} 0")));
+                let config = game.respawn_config.expect("a forced spawn point");
+                assert_eq!(config.yaw.to_bits(), expected.to_bits(), "{yaw}");
+                assert_eq!(config.pitch, 0.0);
+                let name = game.target_name(super::Target::Player);
+                let mut args = ["5", "64", "5", printed, "0.0", "minecraft:overworld"]
+                    .map(Text::literal)
+                    .to_vec();
+                args.push(name);
+                let expected = Text::translate("commands.spawnpoint.success.single", &args);
+                let lines = game.chat_capture.take().unwrap();
+                assert_eq!(lines.len(), 1, "{yaw}");
+                assert_eq!(lines[0].plain(), expected.plain(), "{yaw}");
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn setworldspawn_accepts_unloaded_spawnable_positions() {
         use crate::game::native_entity_refs::tests::with_game;
 
@@ -5755,5 +5893,11 @@ mod ride_tests;
 mod mob_display_name_tests;
 
 #[cfg(test)]
+mod spreadplayers_teams_tests;
+
+#[cfg(test)]
 #[path = "item_count_predicate_tests.rs"]
 mod item_count_predicate_tests;
+
+#[cfg(test)]
+mod fetchprofile_avatar_tests;

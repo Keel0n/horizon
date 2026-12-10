@@ -31,7 +31,7 @@ pub trait EffectsClientHost {
     /// (`SimpleSoundInstance.forUI`); `SoundPlay::at` at a position in the client's level,
     /// fading with distance (`volume` past 1 carries farther, 16 blocks times the volume), as
     /// thunder heard after the flash or a blast heard when its shock wave arrives. Its
-    /// `SoundRef` follows and controls this play: `state`, `stop` and `fade`. None, with nothing
+    /// `SoundRef` follows and controls this play: `state`, `stop`, `fade` and `set_pitch`. None, with nothing
     /// played, on a server or for a value out of range; an event the resources don't have plays
     /// nothing, as vanilla's, and its handle reads `Stopped` once the update has tried it.
     #[access(ClientSetup)]
@@ -60,6 +60,33 @@ pub trait EffectsClientHost {
         start: u32,
         after: u32,
     ) -> Option<SoundRef>;
+    /// Side: client.
+    /// Pauses every sound of `source` (`paused` true) or carries them on (false), as the pause
+    /// menu pauses the world's sounds (`SoundEngine.pauseAllExcept`) but for one source and until
+    /// it is carried on: the game's own pause and resume, and a level change, leave a paused
+    /// source paused. The pause is the client's, shared by every mod and not counted per mod:
+    /// any mod carrying the source on ends it, another mod's pause included. A streamed or
+    /// looping sound of it that starts meanwhile (a music disc is streamed), and any sound of
+    /// `Music`, starts paused and keeps its channel, so paused `Music` keeps its track and the
+    /// music manager starts no other; a track that starts paused shows no Now Playing toast.
+    /// Carried on, each plays from where it was, one that started paused from its start. Any
+    /// other sound of it doesn't start at all: a block breaking, a raindrop, a note block or a
+    /// mod's own one-shot `play_local_sound` (whose `SoundRef` reads `Stopped`), so a long pause
+    /// can't use up the sound channels. Only sounds played on that very source: `Master` pauses
+    /// the sounds played on master, not every sound. It takes `&self`, so any client hook can
+    /// ask: it applies at the next audio update (once a client tick), before the
+    /// `play_local_sound` plays asked with it. False on a server.
+    #[access(ClientSetup)]
+    fn sound_source_pause(&self, source: SoundSource, paused: bool) -> bool;
+    /// Side: client.
+    /// Stops every sound of `source` playing, a paused one too, as a stop-sound packet naming
+    /// only the source does (`SoundEngine.stop(null, source)`, `/stopsound @s <source>`); a sound
+    /// still waiting out a delay isn't playing yet and is left. Stopping `Music` skips the track:
+    /// the music manager waits its delay and starts the next one, as after `/stopsound`. It takes
+    /// `&self` and applies at the next audio update, before the `play_local_sound` plays asked
+    /// with it, which start after the stop. False on a server.
+    #[access(ClientSetup)]
+    fn sound_source_stop(&self, source: SoundSource) -> bool;
     /// Side: client.
     /// The particles alive in the client's level (`ParticleEngine.countParticles`): 0 once
     /// a clear is asked, and on a server.
@@ -119,6 +146,12 @@ pub trait EffectsClientBackend {
     #[access(ClientSetup)]
     fn sound_fade(&self, sound: SoundRef, volume: f32, ticks: u32) -> bool;
     /// Side: client.
+    /// Plays the sound at `pitch` (as `SoundPlay`'s, held to 0.5 to 2) from the next audio
+    /// update; the mixer glides to it, so a pitch set each tick slides between the ticks. False,
+    /// changing nothing, for a pitch that isn't a number above 0, a sound that is already over,
+    /// and on a server.
+    #[access(ClientSetup)]
+    fn sound_set_pitch(&self, sound: SoundRef, pitch: f32) -> bool;
     /// Moves the sound to `position` in the client's level from the next audio update, as a
     /// sound following its entity moves: a song played at its player follows them. A relative
     /// sound's position is an offset from the listener. False for a position that isn't finite,

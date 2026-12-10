@@ -107,6 +107,7 @@ pub(crate) struct TestLevel {
     /// `ShulkerBoxBlockEntity.isClosed` at a position: `true` for a shut lid,
     /// `false` for an open box. Positions not listed have no block entity.
     pub shulker_closed: HashMap<BlockPos, bool>,
+    pub shulker_progress: HashMap<BlockPos, f32>,
     /// The containers `container_open` reports as open.
     pub opened: HashSet<BlockPos>,
     /// `Level.getWorldBorder`, for `within_world_border`: centred on the
@@ -156,6 +157,7 @@ impl TestLevel {
             note_players: std::cell::RefCell::new(Vec::new()),
             refuse_portals: false,
             shulker_closed: HashMap::new(),
+            shulker_progress: HashMap::new(),
             opened: HashSet::new(),
             border: horizon_core::geometry::border::BorderGeometry::new(
                 [0.0, 0.0],
@@ -191,6 +193,9 @@ impl LevelAccess for TestLevel {
     }
     fn shulker_is_closed(&self, pos: BlockPos) -> Option<bool> {
         self.shulker_closed.get(&pos).copied()
+    }
+    fn shulker_lid_progress(&self, pos: BlockPos) -> Option<f32> {
+        self.shulker_progress.get(&pos).copied()
     }
     fn adjust_has_analog_output(&self, state: BlockStateId, vanilla: bool) -> bool {
         vanilla || self.analog_states.contains(&state)
@@ -1442,6 +1447,7 @@ fn sand_falls_and_concrete_solidifies() {
         BlockPos::new(0, 1, 0),
         powder,
         false,
+        false,
     );
     assert_eq!(
         landing,
@@ -2321,6 +2327,101 @@ fn levers_power_wire_through_interaction() {
     assert_eq!(w.prop(BlockPos::new(5, 1, 0), "powered"), "false");
 }
 
+/// The game events a player's lever flip and block break posted, by event and
+/// position, with whether vanilla gives them no source entity.
+fn game_event_sources(w: &World) -> Vec<(&'static str, BlockPos, bool)> {
+    w.level
+        .events
+        .iter()
+        .filter_map(|e| match *e {
+            LevelEvent::GameEvent {
+                pos,
+                event,
+                sourceless,
+                ..
+            } => Some((event, pos, sourceless)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn neighbour_updates_post_game_events_without_a_source() {
+    // #20789: `LeverBlock.pull` posts `gameEvent(player, BLOCK_ACTIVATE)`, but the note
+    // block its wire powers plays `playNote(null, …)` from `NoteBlock.neighborChanged`, and
+    // a torch that loses its support goes through `Level.destroyBlock(pos, true, null)`.
+    let mut w = world!();
+    w.floor(0, 8, "stone");
+    let note = BlockPos::new(3, 1, 0);
+    let harp = w.id(
+        "note_block",
+        &[("instrument", "harp"), ("note", "0"), ("powered", "false")],
+    );
+    w.put(note, harp);
+    w.place(
+        "lever",
+        BlockPos::new(0, 0, 0),
+        Direction::Up,
+        0.0,
+        60.0,
+        0.0,
+    );
+    for x in 1..=2 {
+        w.place(
+            "redstone",
+            BlockPos::new(x, 0, 0),
+            Direction::Up,
+            0.0,
+            60.0,
+            0.0,
+        );
+    }
+    let support = BlockPos::new(6, 1, 0);
+    let torch = BlockPos::new(6, 2, 0);
+    let stone = w.id("stone", &[]);
+    w.put(support, stone);
+    let torch_state = w.id("torch", &[]);
+    w.put(torch, torch_state);
+
+    w.level.events.clear();
+    let lever = BlockPos::new(0, 1, 0);
+    assert_eq!(w.use_block(lever), InteractionResult::Success);
+    assert_eq!(
+        w.prop(note, "powered"),
+        "true",
+        "the wire powers the note block"
+    );
+    let events = game_event_sources(&w);
+    assert!(
+        events.contains(&("minecraft:block_activate", lever, false)),
+        "the lever's own event names the player: {events:?}"
+    );
+    assert!(
+        events.contains(&("minecraft:note_block_play", note, true)),
+        "the powered note block's event has no source: {events:?}"
+    );
+
+    w.level.events.clear();
+    assert!(w.f.behaviours.player_destroy_block(
+        &mut w.level,
+        &mut w.ticks,
+        support,
+        false,
+        true,
+        None
+    ));
+    assert_eq!(w.get(torch), w.id("air", &[]), "the torch lost its support");
+    let events = game_event_sources(&w);
+    assert!(
+        events.contains(&("minecraft:block_destroy", support, false)),
+        "the broken block's event names the player: {events:?}"
+    );
+    assert!(
+        events.contains(&("minecraft:block_destroy", torch, true)),
+        "the dropped torch's event has no source: {events:?}"
+    );
+}
+
 #[test]
 fn pistons_push_and_sticky_pistons_pull() {
     let mut w = world!();
@@ -2704,6 +2805,34 @@ fn tnt_duper_3856_piston_keeps_original_and_primes_one_tnt() {
             usize::from(!client)
         );
     }
+}
+
+/// `TntBlock.prime` draws the push angle only in `new PrimedTnt`, i.e. after
+/// the `tnt_explodes` rule has accepted the prime. The level event must not
+/// consume that draw up front: with the rule off, vanilla leaves the level
+/// random untouched (and the TNT block in place).
+#[test]
+#[ignore = "daily"]
+fn a_tnt_prime_event_does_not_draw_the_level_random() {
+    let mut w = world!();
+    let mut control = world!();
+    let pos = BlockPos::new(0, 1, 0);
+    {
+        let mut sim = w.b().sim(&mut w.level, &mut w.ticks);
+        sim.prime_tnt(pos);
+    }
+    assert_eq!(
+        w.level.random.next_double(),
+        control.level.random.next_double(),
+        "the refused prime advanced the level random"
+    );
+    assert!(
+        w.level
+            .events
+            .iter()
+            .any(|e| { matches!(e, LevelEvent::PrimeTnt { pos: p } if *p == pos) }),
+        "the level event still names the TNT cell"
+    );
 }
 
 /// `ServerLevel.runBlockEvents` reports a handled event for the clients
@@ -3567,7 +3696,7 @@ fn open_shulker_box_supports_only_through_its_base_plate() {
 }
 
 #[test]
-fn an_open_shulker_box_stops_conducting_redstone_but_a_closed_one_and_stone_do() {
+fn a_shulker_box_stops_conducting_redstone_when_its_lid_moves() {
     let mut w = world!();
     let box_pos = BlockPos::new(0, 1, 0);
     let stone_pos = BlockPos::new(2, 1, 0);
@@ -3588,15 +3717,16 @@ fn an_open_shulker_box_stops_conducting_redstone_but_a_closed_one_and_stone_do()
         );
     }
     w.level.shulker_closed.insert(box_pos, false);
-    let sim = w.b().sim(&mut w.level, &mut w.ticks);
-    assert!(
-        !sim.is_redstone_conductor(box_state, box_pos),
-        "an open lid takes the box out of the full cube"
-    );
-    assert!(
-        sim.is_redstone_conductor(stone_state, stone_pos),
-        "the open box does not change its neighbours"
-    );
+    for (progress, conducts) in [(0.0, true), (0.1, false), (1.0, false)] {
+        w.level.shulker_progress.insert(box_pos, progress);
+        let sim = w.b().sim(&mut w.level, &mut w.ticks);
+        assert_eq!(
+            sim.is_redstone_conductor(box_state, box_pos),
+            conducts,
+            "shulker lid progress {progress}"
+        );
+        assert!(sim.is_redstone_conductor(stone_state, stone_pos));
+    }
 }
 
 #[test]

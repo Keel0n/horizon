@@ -9,6 +9,13 @@
 //! server thread's), never on a client's.
 #[path = "native_server/argument_kinds.rs"]
 mod argument_kinds;
+#[path = "native_server/command_reply.rs"]
+mod command_reply;
+#[path = "native_server/permission_gate.rs"]
+mod permission_gate;
+#[cfg(test)]
+#[path = "native_server/permission_gate_tests.rs"]
+mod permission_gate_tests;
 #[path = "native_server/registered_commands.rs"]
 mod registered_commands;
 #[cfg(test)]
@@ -23,11 +30,11 @@ use super::{Dim, Game, commands::execute, respawn_anchor::RespawnConfig};
 use crate::game::level_control_hooks::LevelControl;
 pub(super) use argument_kinds::{CommandArguments, command_arguments};
 use argument_kinds::{
-    UNCENTERED, argument_type, custom_value, dimension_value, nbt_value, parsed_type, parser,
-    positional_value, resource_parser,
+    TOKEN, UNCENTERED, argument_type, custom_value, dimension_value, nbt_value, parsed_type,
+    parser, positional_value, resource_parser,
 };
 use mod_api::__private::game::*;
-pub(super) use registered_commands::NativeCommandState;
+pub(super) use registered_commands::{NativeCommandState, command_overrides};
 // Their old home, for mixin code that names them here.
 use horizon_client::{
     command::{Arg, ArgType, Context, Dispatcher},
@@ -111,9 +118,16 @@ fn usage_nodes(
             .transpose()?;
         let builtin =
             resource.or_else(|| parser(kind).map(|(parser, properties, _)| (parser, properties)));
+        let mut token = false;
         let (parser, properties, greedy, custom) = match builtin {
             Some((parser, properties)) => (parser, properties, kind == "text", None),
             None => {
+                // `token:<id>` reads the registered type `<id>` as one space-free token.
+                // A type registered under the full `token:...` id keeps it.
+                let (kind, as_token) = match kind.strip_prefix("token:") {
+                    Some(id) if !custom.contains_key(kind) => (id, true),
+                    _ => (kind, false),
+                };
                 let Some(argument) = custom.get(kind) else {
                     return Err(format!("`{usage}`: unknown kind `{kind}`"));
                 };
@@ -122,7 +136,17 @@ fn usage_nodes(
                 )
                 .map_err(|_| format!("`{usage}`: argument type `{kind}` panicked"))?
                 {
-                    mod_api::CommandArgumentKind::Word => (json!({"type": "word"}), false),
+                    // The wire says `word`: a client that does not know the type parses one
+                    // word, and the node's `token` marker (below) makes the server read a token.
+                    mod_api::CommandArgumentKind::Word => {
+                        token = as_token;
+                        (json!({"type": "word"}), false)
+                    }
+                    mod_api::CommandArgumentKind::Greedy if as_token => {
+                        return Err(format!(
+                            "`{usage}`: `token:{kind}` needs a Word type, `{kind}` takes the rest of the line"
+                        ));
+                    }
                     mod_api::CommandArgumentKind::Greedy => (json!({"type": "greedy"}), true),
                     _ => {
                         return Err(format!(
@@ -149,6 +173,9 @@ fn usage_nodes(
             if let Some(id) = custom {
                 node["custom_argument"] = id.into();
             }
+            if token {
+                node[TOKEN] = true.into();
+            }
             node["suggestions"] = "minecraft:ask_server".into();
         }
         out.push((name.to_owned(), node, optional));
@@ -157,6 +184,13 @@ fn usage_nodes(
         return Err(format!("`{usage}`: a command starts with its name"));
     }
     Ok(out)
+}
+
+/// Whether the node at `index` of a usage's nodes (`usage_nodes`) ends a runnable path: nothing
+/// follows it, or only optional nodes do. The command tree and the permission gate both ask it of
+/// the same nodes, so a gated path is the very path the tree makes executable.
+pub(super) fn runs_at(nodes: &[(String, Value, bool)], index: usize) -> bool {
+    nodes.get(index + 1).is_none_or(|next| next.2)
 }
 
 /// Native mods' commands as a root in the commands report's format
@@ -170,19 +204,32 @@ pub(super) fn command_tree(
     vanilla: impl Fn(&str) -> bool,
     custom: &CommandArguments,
 ) -> (Value, HashMap<String, u8>, Vec<String>) {
+    let (tree, levels, problems, _) = command_tree_accepting(commands, vanilla, custom);
+    (tree, levels, problems)
+}
+
+/// [`command_tree`], and the indexes in `commands` of the usages it left out.
+pub(super) fn command_tree_accepting(
+    commands: &[mod_api::Command],
+    vanilla: impl Fn(&str) -> bool,
+    custom: &CommandArguments,
+) -> (Value, HashMap<String, u8>, Vec<String>, Vec<usize>) {
     let mut root: Map<String, Value> = Map::new();
     let mut levels: HashMap<String, u8> = HashMap::new();
     let mut problems = Vec::new();
-    for command in commands {
+    let mut rejected = Vec::new();
+    for (index, command) in commands.iter().enumerate() {
         let nodes = match usage_nodes(&command.usage, custom) {
             Ok(n) => n,
             Err(e) => {
                 problems.push(e);
+                rejected.push(index);
                 continue;
             }
         };
         if vanilla(&nodes[0].0) {
             problems.push(format!("`{}`: vanilla has /{}", command.usage, nodes[0].0));
+            rejected.push(index);
             continue;
         }
         // A rejected usage must not open an earlier executable prefix or lower its level.
@@ -212,11 +259,12 @@ pub(super) fn command_tree(
                 "`{}`: `{name}` is another kind in an earlier usage",
                 command.usage
             ));
+            rejected.push(index);
             continue;
         }
         let mut children = &mut root;
         for (i, (name, node, _)) in nodes.iter().enumerate() {
-            let runnable = nodes.get(i + 1).is_none_or(|n| n.2);
+            let runnable = runs_at(&nodes, i);
             let entry = children.entry(name.clone()).or_insert_with(|| {
                 let mut n = node.clone();
                 n["executable"] = false.into();
@@ -251,7 +299,7 @@ pub(super) fn command_tree(
     } else {
         json!({"type": "root", "children": root})
     };
-    (tree, levels, problems)
+    (tree, levels, problems, rejected)
 }
 
 /// Turns the working `level` into the report's `permissions`, and drops
@@ -505,27 +553,24 @@ impl Game<'_> {
         {
             return false;
         }
-        let Some(mut host) = self.lan.take() else {
-            return false;
-        };
-        let index = host.hub.guests.iter().position(|g| {
-            g.is_fake()
-                && g.uuid == player.fields().uuid
-                && g.entity_id as u32 == player.fields().entity.id()
-                && host
-                    .hub
-                    .holder_guest(g.uuid, &g.dimension)
-                    .is_some_and(|owner| owner.conn == g.conn)
-        });
-        let removed = if let Some(index) = index {
+        self.with_lan_lifted(|game, host| {
+            let index = host.hub.guests.iter().position(|g| {
+                g.is_fake()
+                    && g.uuid == player.fields().uuid
+                    && g.entity_id as u32 == player.fields().entity.id()
+                    && host
+                        .hub
+                        .holder_guest(g.uuid, &g.dimension)
+                        .is_some_and(|owner| owner.conn == g.conn)
+            });
+            let Some(index) = index else {
+                return false;
+            };
             let guest = host.hub.guests.remove(index);
-            self.cleanup_fake_player(&mut host, &guest);
+            game.cleanup_fake_player(host, &guest);
             true
-        } else {
-            false
-        };
-        self.lan = Some(host);
-        removed
+        })
+        .unwrap_or(false)
     }
 
     /// A fake player acts as a player does, through the game's own path for the action
@@ -725,20 +770,18 @@ impl Game<'_> {
 
     /// Drop the fake players belonging to a level as it closes.
     pub(super) fn remove_level_fake_players(&mut self, dimension: &str) {
-        let Some(mut host) = self.lan.take() else {
-            return;
-        };
-        let mut i = 0;
-        while i < host.hub.guests.len() {
-            let g = &host.hub.guests[i];
-            if g.is_fake() && g.dimension == dimension {
-                let guest = host.hub.guests.remove(i);
-                self.cleanup_fake_player(&mut host, &guest);
-            } else {
-                i += 1;
+        self.with_lan_lifted(|game, host| {
+            let mut i = 0;
+            while i < host.hub.guests.len() {
+                let g = &host.hub.guests[i];
+                if g.is_fake() && g.dimension == dimension {
+                    let guest = host.hub.guests.remove(i);
+                    game.cleanup_fake_player(host, &guest);
+                } else {
+                    i += 1;
+                }
             }
-        }
-        self.lan = Some(host);
+        });
     }
 
     /// Whether a live player handle names a connectionless actor.
@@ -980,7 +1023,7 @@ impl Game<'_> {
         }
         let mut changed = false;
         self.native_as_player_handle(player, |game| {
-            changed = game.set_game_mode(mode);
+            changed = game.set_game_mode_because(mode, "plugin");
         }) && changed
     }
 
@@ -1287,7 +1330,7 @@ impl Game<'_> {
 
     /// Validate identity without requiring a live body: sending to an online
     /// displaced player still works, as it did through the UUID send path.
-    fn message_player_uuid(&self, player: PlayerRef) -> Option<u128> {
+    pub(super) fn message_player_uuid(&self, player: PlayerRef) -> Option<u128> {
         (self.native_acting_player() == Some(player) || self.online_player_record(player).is_some())
             .then_some(player.uuid())
     }
@@ -1722,6 +1765,10 @@ impl Game<'_> {
             Some(level) => host.hub.hidden.insert(uuid, level),
             None => host.hub.hidden.remove(&uuid),
         };
+        // A level replaces a hide by a permission node (`player_hide_node`).
+        if self.node_hidden.remove(&uuid).is_some() {
+            self.refresh_node_sight();
+        }
         true
     }
     /// Shows `nickname` in place of that player's name in chat (their
@@ -1729,7 +1776,7 @@ impl Game<'_> {
     /// again. Hovering the shown name gives the real one, which stays in the
     /// log, commands, selectors and the server's events. Kept until a mod
     /// sets it again or the server stops (also if they leave and come back).
-    /// Plain text: the mod checks it (`Messages::text_allowed`, its length,
+    /// Plain text: the mod checks it (its words, its length,
     /// other players' names). False when the server list is unavailable,
     /// the handle is stale or the player isn't online.
     pub(super) fn player_set_nickname(
@@ -1749,9 +1796,9 @@ impl Game<'_> {
         host.hub.set_nickname(uuid, nickname.map(str::to_owned));
         true
     }
-    /// Whether the server's chat filter (`server.toml` `[chat_filter]`)
-    /// lets `text` through: true without a filter, None inside a player's
-    /// hook (where the server is out of reach).
+    /// Whether the server's word list (`server.toml` `[chat_filter]`) lets `text` through: true
+    /// without one, None inside a player's hook. Only this call asks it: chat is the chat-guard
+    /// mod's to filter.
     pub(super) fn native_text_allowed(&self, text: &str) -> Option<bool> {
         let host = self.lan.as_ref()?;
         Some(
@@ -1862,7 +1909,10 @@ impl Game<'_> {
         };
         self.native_command_filter = filter;
         self.command_source = outer;
-        (result.unwrap_or_else(|panic| std::panic::resume_unwind(panic)), lines)
+        (
+            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            lines,
+        )
     }
     /// The open world's folder (`world/`, beside its `level.dat`): a server
     /// mod keeps its data in a folder of its own there, so the world's
@@ -2047,6 +2097,27 @@ impl Game<'_> {
     /// which sends the trees without what the mods took out: for `only`, or
     /// for every placed player.
     pub(super) fn native_filter_commands(&mut self, only: Option<u32>) {
+        // `player_commands_sent` can call `player_resend_command_tree`, which comes back here:
+        // asked again meanwhile, the running pass is the one that answers and sends.
+        if std::mem::replace(&mut self.native_commands.filtering, true) {
+            log::warn!(
+                "Horizon: player_commands_sent resent a command tree while it was asked; the running pass sends it"
+            );
+            return;
+        }
+        // A mod's panic unwinds through here: the flag must not stay set for later passes.
+        let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.filter_commands_pass(only);
+        }));
+        self.native_commands.filtering = false;
+        if let Err(payload) = passed {
+            std::panic::resume_unwind(payload);
+        }
+        // A resend a listener asked for meanwhile is done now.
+        self.run_deferred_tree_resends();
+    }
+
+    fn filter_commands_pass(&mut self, only: Option<u32>) {
         let Some(host) = self.lan.as_ref() else {
             return;
         };
@@ -2058,6 +2129,7 @@ impl Game<'_> {
             .map(|g| (g.conn, g.uuid, g.name.clone()))
             .collect();
         for (conn, uuid, name) in players {
+            let hidden_paths = self.node_hidden_paths(uuid);
             let Some(host) = self.lan.as_ref() else {
                 return;
             };
@@ -2077,9 +2149,136 @@ impl Game<'_> {
             if let Some(host) = self.lan.as_mut() {
                 let _ = host.hub.update_guest(conn, |g| {
                     g.hidden_commands = names.into_iter().filter(|n| !kept.contains(n)).collect();
+                    g.hidden_command_paths = hidden_paths;
                 });
             }
         }
+    }
+
+    /// Asks the permission nodes again for the connection `conn` and stores what they refuse, so the
+    /// next tree it is sent (a dimension change, a respawn) does not reuse an earlier decision.
+    pub(super) fn native_refresh_node_paths(&mut self, conn: u32) {
+        let Some(uuid) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guest(conn))
+            .map(|g| g.uuid)
+        else {
+            return;
+        };
+        // A resend the handler asks for runs once the paths are stored (`publishing`).
+        self.publishing(|game| {
+            let hidden_paths = game.node_hidden_paths(uuid);
+            if let Some(host) = game.lan.as_mut() {
+                let _ = host
+                    .hub
+                    .update_guest(conn, |g| g.hidden_command_paths = hidden_paths);
+            }
+        });
+    }
+
+    /// Whether players' command trees wait for their permission nodes, asked with the player
+    /// placed (`send_tree_with_fresh_nodes`, which also decides the node-hidden players they
+    /// see): only while a node gates a mod command path or hides a player. Otherwise the hub
+    /// sends the tree where vanilla does.
+    pub(super) fn defers_command_tree(&self) -> bool {
+        !self.node_hidden.is_empty()
+            || self
+                .native_commands
+                .registered
+                .as_ref()
+                .is_some_and(|registered| !registered.gate.is_empty())
+    }
+
+    /// Sends the guest on connection `conn` its command tree with the permission nodes asked
+    /// again first, for a tree a join (`Hub::place_new_player_with`), `Hub::change_level_with`
+    /// or `Hub::respawn_with` left out while the tree is deferred (`defers_command_tree`):
+    /// the nodes see the player placed, in its new level. The guest is looked up again after
+    /// the nodes answered, since a handler may change the guest list (a fake player removed).
+    /// One publication (`publishing`): a resend a handler asks for while the nodes are asked waits
+    /// until this tree is sent.
+    pub(super) fn send_tree_with_fresh_nodes(&mut self, conn: u32) {
+        self.publishing(|game| {
+            if let Some(uuid) = game
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guest(conn))
+                .map(|g| g.uuid)
+            {
+                game.forget_node_answers(Some(uuid));
+            }
+            game.native_refresh_node_paths(conn);
+            // A newcomer, or a player in a new level, sees the node-hidden players its answers
+            // allow.
+            game.refresh_node_sight();
+            if let Some(host) = game.lan.as_ref()
+                && let Some(i) = host.hub.guests.iter().position(|g| g.conn == conn)
+            {
+                host.hub.send_commands(i);
+            }
+        });
+    }
+
+    /// After `Hub::place_new_player_with` left a join's tree out (`deferred`, as
+    /// `defers_command_tree` was): the nodes are asked now that the player is placed and
+    /// `host.player` finds it, then the tree is sent. A held arrival is not placed yet: it gets
+    /// its tree once `confirm_arrival` places it (`send_held_initial_tree`).
+    pub(super) fn send_or_hold_initial_tree(&mut self, conn: u32, deferred: bool) {
+        if !deferred {
+            return;
+        }
+        let placed = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guest(conn))
+            .is_some_and(|g| g.placed);
+        if placed {
+            self.send_tree_with_fresh_nodes(conn);
+        } else if !self.native_commands.held_trees.contains(&conn) {
+            self.native_commands.held_trees.push(conn);
+        }
+    }
+
+    /// A held arrival on connection `conn` was placed (`confirm_arrival`): the tree its placement
+    /// left out is sent, even when no gate is left by now, since nothing else sends a tree to a
+    /// player not yet placed; so is it while the tree is deferred. The nodes are asked while the
+    /// player can be found.
+    pub(super) fn send_held_initial_tree(&mut self, conn: u32) {
+        let held = &mut self.native_commands.held_trees;
+        let left_out = held.contains(&conn);
+        held.retain(|&other| other != conn);
+        if left_out || self.defers_command_tree() {
+            self.send_tree_with_fresh_nodes(conn);
+        }
+    }
+
+    /// The gated command paths a permission node refuses this player (empty before a handler is
+    /// selected): their tree leaves them out. The answers the game keeps for the player
+    /// are used; a node it has no answer for is asked once (`kept_node_answer`).
+    fn node_hidden_paths(&mut self, uuid: u128) -> Vec<Vec<String>> {
+        let Some(registered) = self.native_commands.registered.as_ref() else {
+            return Vec::new();
+        };
+        if registered.gate.is_empty() {
+            return Vec::new();
+        }
+        let gate = registered.gate.clone();
+        gate.denied_for(&mut permission_gate::KeptGameNodes(self), uuid)
+    }
+
+    /// Whether a gated command path refuses the run. A player's node is asked afresh; an error
+    /// refuses. A source with no player runs it at the usage's level (`permission_gate::refuses`).
+    fn native_gate_refuses(&mut self, path: &[String], origin: &mod_api::CommandSource) -> bool {
+        let Some((node, level)) = self
+            .native_commands
+            .registered
+            .as_ref()
+            .and_then(|registered| registered.gate.node(path))
+            .map(|(node, level)| (node.clone(), level))
+        else {
+            return false;
+        };
+        permission_gate::refuses(&mut permission_gate::GameNodes(self), &node, level, origin)
     }
 
     /// `Hub::resend_commands` with the mods' say on each tree.
@@ -2088,10 +2287,80 @@ impl Game<'_> {
             return;
         };
         host.hub.refresh_permissions();
+        // A level changed: every kept node answer may have too.
+        self.forget_node_answers(None);
         self.native_filter_commands(None);
+        self.refresh_node_sight();
         if let Some(host) = self.lan.as_mut() {
             host.hub.resend_commands();
         }
+    }
+
+    /// The dispatcher names of a parsed command (`Context::nodes`) when a permission node gates
+    /// them; None for an ungated path, and without naming it while nothing is gated.
+    fn native_gated_path<R>(&self, parsed: &[(usize, R)]) -> Option<Vec<String>> {
+        let gate = &self.native_commands.registered.as_ref()?.gate;
+        if gate.is_empty() {
+            return None;
+        }
+        let path = permission_gate::path_names(&self.ui.dispatcher.0, parsed);
+        gate.node(&path).is_some().then_some(path)
+    }
+
+    /// The source a gated path's node is asked about: the player behind the command when there
+    /// is one (`origin_player`: they typed it, or it runs in a function or an advancement reward
+    /// of theirs), else the command's own origin (`native_command_origin`): a function no player
+    /// runs, a command block, a minecart or the console, which run at the usage's level. The mod
+    /// still hears the command's own origin.
+    fn native_gate_subject(
+        &mut self,
+        permission: u8,
+    ) -> super::commands::R<mod_api::CommandSource> {
+        let source = self.command_source.unwrap_or_else(|| self.player_source());
+        if !source.origin_player {
+            return self.native_command_origin(permission);
+        }
+        let player = self
+            .native_acting_player()
+            .ok_or_else(|| super::commands::err("argument.entity.notfound.player", &[]))?;
+        Ok(mod_api::CommandSource::Player {
+            player,
+            permission: mod_api::PermissionLevel::from_level(i32::from(permission)),
+        })
+    }
+
+    /// Whether the acting player's `line` is kept from the raw listeners. Where a node refuses the
+    /// player a gated path under the line's root (`NativeCommandState::root`), only a line that
+    /// runs goes raw: the dispatcher's parse of the whole line is a complete usage whose path the
+    /// player is not refused. Any other line goes to the run, which answers it, so a raw listener
+    /// never sees words it could take as a refused path. A player refused nothing under the root
+    /// keeps the raw route for every line. Each node is asked once per line, so a handler's first
+    /// answer decides: a complete usage asks only its own node (none for an ungated one), and only
+    /// a line that doesn't run asks every node under the root.
+    fn native_line_refused(&mut self, line: &str, permission: u8) -> bool {
+        let Some(registered) = self.native_commands.registered.as_ref() else {
+            return false;
+        };
+        let nodes = registered.gate.nodes_under(NativeCommandState::root(line));
+        if nodes.is_empty() {
+            return false;
+        }
+        let Some(player) = self.native_acting_player() else {
+            return false;
+        };
+        let origin = mod_api::CommandSource::Player {
+            player,
+            permission: mod_api::PermissionLevel::from_level(i32::from(permission)),
+        };
+        let dispatcher = &self.ui.dispatcher.0;
+        let parsed = dispatcher.parse(line, &self.ui.registries);
+        if let Ok((context, _)) = parsed.executable() {
+            let path = permission_gate::path_names(dispatcher, &context.nodes);
+            return self.native_gate_refuses(&path, &origin);
+        }
+        nodes.iter().any(|node| {
+            permission_gate::refuses(&mut permission_gate::GameNodes(self), node, 0, &origin)
+        })
     }
 
     /// Resolve the source once at the command boundary, retaining its output origin.
@@ -2139,6 +2408,14 @@ impl Game<'_> {
     /// The shared command-node executor, also reached by functions and `execute`.
     pub(super) fn run_native_command(&mut self, context: Context) -> super::commands::R<i32> {
         use super::commands::err;
+        // A refused gated path answers as an unknown command, as its tree leaves it out. It is
+        // asked before the arguments resolve, so a refused player never sees an argument error.
+        if let Some(path) = self.native_gated_path(&context.nodes) {
+            let subject = self.native_gate_subject(self.ui.registries.permission)?;
+            if self.native_gate_refuses(&path, &subject) {
+                return Err(err("command.unknown.command", &[]));
+            }
+        }
         let start = context.range.0;
         let command = self.resolve_native_command(context)?;
         let raw = self
@@ -2150,8 +2427,15 @@ impl Game<'_> {
         let origin = self.native_command_origin(self.ui.registries.permission)?;
         let mut ran = false;
         let outer = std::mem::replace(&mut self.exec.native_command_raw, raw);
+        // A vanilla root a mod took over runs in that mod only.
+        let owner = command
+            .literals
+            .first()
+            .and_then(|root| self.native_commands.taken(root));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.native_run_mod_command(&origin, &command, &mut ran)
+            mod_api::__private::with_run_owner(owner, || {
+                self.native_run_mod_command(&origin, &command, &mut ran)
+            })
         }));
         self.exec.native_command_raw = outer;
         result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -2296,7 +2580,8 @@ impl Game<'_> {
     /// `ServerHost::mod_command_raw`: the leaf text of the mod command whose
     /// `run_mod_command` listeners are running, None outside them.
     pub(super) fn mod_command_raw(&self) -> Option<String> {
-        mod_api::content::crash::current_native_call().filter(|call| call.hook == "run_mod_command")?;
+        mod_api::content::crash::current_native_call()
+            .filter(|call| call.hook == "run_mod_command")?;
         self.exec.native_command_raw.clone()
     }
 
@@ -2330,7 +2615,10 @@ impl Game<'_> {
             return false;
         }
         let previous = std::mem::replace(&mut self.ui.registries.permission, permission);
-        if !self.run_registered_player_command(line, permission) {
+        // A gated path the node refuses goes to the run, which answers it as an unknown command.
+        if self.native_line_refused(line, permission)
+            || !self.run_registered_player_command(line, permission)
+        {
             self.run_command(line);
         }
         self.ui.registries.permission = previous;
@@ -3484,6 +3772,67 @@ mod tests {
         assert_eq!(suggestions[0].apply(typed), "replace dirt");
     }
 
+    /// A test mod's account argument: one token, so `*` and `**` are taken as typed.
+    struct TokenArgument;
+
+    impl mod_api::CommandArgumentType for TokenArgument {
+        fn kind(&self) -> mod_api::CommandArgumentKind {
+            mod_api::CommandArgumentKind::Word
+        }
+
+        fn parse(&self, input: &str) -> Result<String, mod_api::CommandArgumentError> {
+            Ok(input.to_owned())
+        }
+
+        fn suggest(
+            &self,
+            _: Option<&mod_api::CommandSender>,
+            _: &str,
+        ) -> Vec<mod_api::CommandSuggestion> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn a_token_argument_goes_out_as_a_word_and_is_read_as_a_token_by_the_server() {
+        let arguments: CommandArguments = HashMap::from([(
+            "test:account".into(),
+            Arc::new(TokenArgument) as Arc<dyn mod_api::CommandArgumentType>,
+        )]);
+        let (tree, _, problems) = super::command_tree(
+            &[mod_api::Command::new(
+                "eco give <who:token:test:account> <amount:integer>",
+            )],
+            |_| false,
+            &arguments,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let who = &tree["children"]["eco"]["children"]["give"]["children"]["who"];
+        assert_eq!(who["parser"], "brigadier:string");
+        assert_eq!(who["properties"]["type"], "word");
+        assert_eq!(who["token"], true);
+        // The same type without the prefix stays a word.
+        let (plain, _, problems) = super::command_tree(
+            &[mod_api::Command::new("eco give <who:test:account>")],
+            |_| false,
+            &arguments,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(plain["children"]["eco"]["children"]["give"]["children"]["who"]["token"].is_null());
+        let mut dispatcher = Dispatcher::new();
+        register_dispatcher(&mut dispatcher, &tree, "native_mod_command", &arguments);
+        let registries = horizon_client::command::Registries::default();
+        let parsed = dispatcher.parse("eco give ** 7", &registries);
+        let (context, _) = parsed.executable().unwrap();
+        assert_eq!(
+            context.get("who"),
+            Some(&Arg::Custom {
+                kind: "test:account".into(),
+                value: "**".into(),
+            })
+        );
+    }
+
     /// A type whose completion mixes one the text can hold with one it cannot.
     struct MixedOffsets;
 
@@ -3980,7 +4329,11 @@ mod tests {
 
         let opened = Arc::new(AtomicBool::new(false));
         mod_platform::testing::with_mods(
-            vec![mod_api::ModEntry::new("menus", Box::new(Menus(opened.clone())))].into(),
+            vec![mod_api::ModEntry::new(
+                "menus",
+                Box::new(Menus(opened.clone())),
+            )]
+            .into(),
             || {
                 super::super::native_guest_turn_tests::with_guests(|game| {
                     game.build_registries();
@@ -4009,7 +4362,9 @@ mod tests {
                 _: &mut dyn mod_api::ServerHost,
                 event: &mut mod_api::RegisterCommandsEvent<'_>,
             ) {
-                event.commands.push(mod_api::Command::new("scoped <message:text>"));
+                event
+                    .commands
+                    .push(mod_api::Command::new("scoped <message:text>"));
             }
 
             fn run_mod_command(
@@ -4045,7 +4400,11 @@ mod tests {
         }
 
         mod_platform::testing::with_mods(
-            vec![mod_api::ModEntry::new("scoped_commands", Box::new(Commands))].into(),
+            vec![mod_api::ModEntry::new(
+                "scoped_commands",
+                Box::new(Commands),
+            )]
+            .into(),
             || {
                 super::super::native_guest_turn_tests::with_guests(|game| {
                     game.build_registries();
@@ -4059,7 +4418,8 @@ mod tests {
                         parameters: Vec::new(),
                     };
                     assert_eq!(
-                        game.run_function(&function, None, game.server_source()).unwrap(),
+                        game.run_function(&function, None, game.server_source())
+                            .unwrap(),
                         Outcome::Value(1)
                     );
                     assert!(game.exec.functions.is_empty());
@@ -4693,7 +5053,10 @@ mod tests {
         let (t, levels, problems) = tree(&[mod_api::Command::new("cu callItemClear")]);
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(levels.keys().collect::<Vec<_>>(), ["cu"]);
-        assert_eq!(t["children"]["cu"]["children"]["callItemClear"]["type"], "literal");
+        assert_eq!(
+            t["children"]["cu"]["children"]["callItemClear"]["type"],
+            "literal"
+        );
         let arguments = command_arguments();
         let mut dispatcher = Dispatcher::new();
         register_dispatcher(&mut dispatcher, &t, "native_mod_command", &arguments);

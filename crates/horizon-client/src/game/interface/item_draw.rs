@@ -5,6 +5,7 @@
 //! (`ItemEnv`) and the special renderers' registries to the game.
 use super::api_values::TryIntoApi;
 use super::{Dim, Game, entity_culling::EntityCullDecision};
+use crate::game::crossbow::DEFAULT_CROSSBOW_CHARGE_TICKS;
 use horizon_assets::item_model::{
     Components, ComponentsView, DisplayContext, FluidAppearance, GlobalPos, ItemEnv, LevelState,
     OwnerState, StackView,
@@ -428,7 +429,7 @@ impl Game<'_> {
         }
     }
     /// Borrow the cached [`LevelState`] for this frame without cloning its `String` fields.
-    fn with_item_level<R>(&self, f: impl FnOnce(&LevelState) -> R) -> R {
+    pub(super) fn with_item_level<R>(&self, f: impl FnOnce(&LevelState) -> R) -> R {
         let dimension = self.dim.id();
         let key = (
             self.frames,
@@ -476,7 +477,7 @@ impl Game<'_> {
             dimension: dimension.to_owned(),
             game_time: self.world.game_time,
             sun_angle: sky.sun_angle,
-            moon_phase: (self.world.day_time.div_euclid(24_000)).rem_euclid(8) as i32,
+            moon_phase: self.dimension_type().moon_phase(self.world.day_time) as i32,
             respawn: self.spawn.map(|s| GlobalPos {
                 dimension: "minecraft:overworld".to_owned(),
                 pos: [s.x.floor() as i32, s.y.floor() as i32, s.z.floor() as i32],
@@ -511,7 +512,12 @@ impl Game<'_> {
             // getUseItemRemainingTicks: the duration the use started with,
             // as LivingEntityUseItemEvent.Start and .Tick left it (`game/items/item_use.rs`).
             owner.use_item_remaining_ticks = self.use_duration - ticks as i32;
-            owner.crossbow_charge_duration = Self::charge_ticks(stack).max(1) as i32;
+            owner.crossbow_charge_duration = self
+                .player
+                .as_ref()
+                .map_or(DEFAULT_CROSSBOW_CHARGE_TICKS, |p| {
+                    self.crossbow_charge_preview(stack, &p.random)
+                });
         }
         owner.fishing_cast_with_this_item = stack
             .zip(self.cast_rod())

@@ -175,6 +175,7 @@ impl Game<'_> {
             let leather_boots = super::super::worn_boots::leather_boots(&game.armor);
             let freeze_immune = game.wears_freeze_immune();
             let burn_immune = game.wears_burn_from_stepping_immunity();
+            let breathes_under_water = game.player_breathes_under_water();
             let boat = game.riding_boat_fluid_box();
             // LivingEntity.getAirSupply reduction: the helmet's Respiration
             // level, which the window's sync_player_body sets but a served
@@ -279,6 +280,7 @@ impl Game<'_> {
             w.player.leather_boots = leather_boots;
             w.player.freeze_immune = freeze_immune;
             w.player.burn_from_stepping_immune = burn_immune;
+            w.player.breathes_under_water = breathes_under_water;
             let _ = w.server_block_damage(start);
             let _ = w.update_soul_speed_block();
             let _ = w.tick_environment_damage();
@@ -325,8 +327,9 @@ impl Game<'_> {
             // LivingEntity.baseTick: a new block position runs the worn
             // enchantments' location_changed effects (frost walker).
             game.location_changed_effects([start.x, start.y, start.z], from_ground);
-            // LivingEntity.baseTick: outside the world border, then tickEffects.
-            game.border_damage();
+            // LivingEntity.baseTick: outside the world border (the `else` of
+            // the in-wall hurt above), then tickEffects.
+            game.border_damage(in_wall);
             game.tick_mob_effects();
             // Soul Speed's effects (LivingEntity.baseTick's location_changed
             // and tick effects); its particle goes to the players around.
@@ -362,6 +365,8 @@ impl Game<'_> {
             // down, so a wind charge spares the moved-wrongly check and the
             // impulse reset for 40 ticks, not for good.
             player.impulse.tick_grace_time();
+            // LivingEntity.aiStep's pushEntities, after travel: the cramming damage (#20869).
+            game.player_cramming();
             // Player.aiStep's entity contacts run with the player's body,
             // even when the level and its mobs are frozen. Flush their damage
             // events and marked velocity through the existing guest path.
@@ -731,7 +736,7 @@ pub(super) const HOLDS: &[&str] = &[
     "game.guest_entity_events.is_empty()",
     "game.guest_cooldowns.is_empty()",
     "game.guest_player_sounds.is_empty()",
-    "game.guest_block_sounds.is_empty()",
+    "game.guest_level_sounds.is_empty()",
     "game.guest_equipment_breaks.is_empty()",
     "!horizon_client::block_contact::has_pending()",
 ];
@@ -840,7 +845,7 @@ impl QuietTurn {
             && gate(25, game.guest_entity_events.is_empty())
             && gate(26, game.guest_cooldowns.is_empty())
             && gate(27, game.guest_player_sounds.is_empty())
-            && gate(28, game.guest_block_sounds.is_empty())
+            && gate(28, game.guest_level_sounds.is_empty())
             && gate(29, game.guest_equipment_breaks.is_empty())
             && gate(30, !horizon_client::block_contact::has_pending())
     }

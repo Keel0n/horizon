@@ -31,8 +31,13 @@ impl Game<'_> {
         self.entity_section_moved_id(id as u32);
     }
 
-    pub(super) fn remote_move_vehicle_and_file(&mut self, position: [f64; 3], yaw: f32) {
-        self.remote_move_vehicle(position, yaw);
+    pub(super) fn remote_move_vehicle_and_file(
+        &mut self,
+        position: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+    ) {
+        self.remote_move_vehicle(position, yaw, pitch);
         if let Some(mount) = self.driven_mount() {
             self.entity_section_moved_id(mount.id);
         }
@@ -78,6 +83,7 @@ pub(super) fn tick_items(
         let from = items[i].previous;
         let to = items[i].position;
         if !discarded {
+            items[i].moved_from(from);
             let live = game.entity_section_step_visible(
                 items[i].id,
                 [from.x, from.y, from.z],

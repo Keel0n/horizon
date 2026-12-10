@@ -645,8 +645,8 @@ pub(super) fn held_use_pose(
 #[cfg(test)]
 mod tests {
     use super::{
-        bow_release_power, consumes_at_once, count_down, duration_leaving, held, release_parts,
-        held_use_pose, start_of, tick_left, ticks_left, use_counter_leaving, use_pose,
+        bow_release_power, consumes_at_once, count_down, duration_leaving, held, held_use_pose,
+        release_parts, start_of, tick_left, ticks_left, use_counter_leaving, use_pose,
     };
     use horizon_client::first_person::ItemPose;
     use horizon_core::use_animation::UseAnimation;
@@ -1543,8 +1543,8 @@ pub(super) mod interact_vibration_tests {
             let stack = game.reload_datapacks(false, &[]).unwrap();
             let root = game.options.resources.clone();
             game.world_tables = game.stage_world_tables(&stack, false, &root).unwrap().0;
-            let items =
-                &mut std::sync::Arc::make_mut(&mut game.world_tables.as_mut().unwrap().items).items;
+            let items = std::sync::Arc::make_mut(&mut game.world_tables.as_mut().unwrap().items);
+            let items = std::sync::Arc::make_mut(&mut items.items);
             let mut info = items["minecraft:fishing_rod"].clone();
             info.id = std::sync::Arc::from("ruby:rod");
             info.template = Some(std::sync::Arc::from("minecraft:fishing_rod"));
@@ -1554,8 +1554,8 @@ pub(super) mod interact_vibration_tests {
             );
             items.insert(info.id.clone(), info);
 
-            let items =
-                &mut std::sync::Arc::make_mut(&mut game.world_tables.as_mut().unwrap().items).items;
+            let items = std::sync::Arc::make_mut(&mut game.world_tables.as_mut().unwrap().items);
+            let items = std::sync::Arc::make_mut(&mut items.items);
             let mut stick_info = items["minecraft:stick"].clone();
             stick_info.id = std::sync::Arc::from("ruby:stick");
             stick_info.template = Some(std::sync::Arc::from("minecraft:stick"));
@@ -1743,13 +1743,8 @@ mod finish_remainder_tests {
         assert_eq!(&*left.item, "minecraft:bowl");
 
         let plain = ItemStack::new("minecraft:mushroom_stew", 1);
-        let left = finish_remaining(
-            &plain,
-            Some("minecraft:glass_bottle".into()),
-            false,
-            true,
-        )
-        .unwrap();
+        let left =
+            finish_remaining(&plain, Some("minecraft:glass_bottle".into()), false, true).unwrap();
         assert_eq!(&*left.item, "minecraft:glass_bottle");
 
         let mut removed = plain.clone();
@@ -1758,7 +1753,8 @@ mod finish_remainder_tests {
             Some(Tag::compound(Vec::<(&str, Tag)>::new())),
         );
         assert!(
-            finish_remaining(&removed, Some("minecraft:glass_bottle".into()), false, true).is_none()
+            finish_remaining(&removed, Some("minecraft:glass_bottle".into()), false, true)
+                .is_none()
         );
     }
 }

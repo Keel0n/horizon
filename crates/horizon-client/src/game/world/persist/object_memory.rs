@@ -226,10 +226,13 @@ impl Game<'_> {
 
     pub(in crate::game) fn load_falling_transferred(
         &mut self,
-        tag: Tag,
+        mut tag: Tag,
         uuid: Option<[i32; 4]>,
         transferred: Option<crate::game::entity_initialization::TransferredEntityState>,
     ) {
+        // `Entity.load` reads `Tags` into the entity's set; the retained
+        // compound below is the only copy of them this kind keeps.
+        Self::normalize_loaded_tags(&mut tag);
         if let Some((state, position, velocity, age, fall_distance)) =
             entity_nbt::falling_block_from_nbt(&tag)
             && let Some(state) =
@@ -676,7 +679,9 @@ impl Game<'_> {
             (VehicleTreeKind::Mob, self.mob_object_nbt(object))
         } else if self.boat_object(root).is_some() {
             let uuid = self.uuid_for(root);
-            let mut tag = self.boat_object(root)?.to_nbt(uuid, self.persist.raw.get(&root));
+            let mut tag = self
+                .boat_object(root)?
+                .to_nbt(uuid, self.persist.raw.get(&root));
             if let Some(index) = self.boats.iter().position(|boat| boat.id == root) {
                 self.write_boat_leash(&mut tag, index);
             }
@@ -684,7 +689,9 @@ impl Game<'_> {
             (VehicleTreeKind::Boat, tag)
         } else if self.cart_object(root).is_some() {
             let uuid = self.uuid_for(root);
-            let mut tag = self.cart_object(root)?.to_nbt(uuid, self.persist.raw.get(&root));
+            let mut tag = self
+                .cart_object(root)?
+                .to_nbt(uuid, self.persist.raw.get(&root));
             self.save_portal_cooldown(root, &mut tag);
             (VehicleTreeKind::Cart, tag)
         } else {

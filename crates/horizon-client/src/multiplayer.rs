@@ -142,18 +142,122 @@ pub enum Screen {
     /// A page a crate registered at the title screen's Friends icon, as a form.
     Page(Form),
     Disconnected {
+        /// What the connection was doing when it ended: the title above the reason.
+        title: DisconnectTitle,
         /// The server's or a mod's reason, rendered in the player's language when drawn.
         reason: Text,
         /// Auto-reconnect's next attempt, until it is cancelled.
         retry: Option<crate::reconnect::Retry>,
         /// Wrapped reason lines, set by the last draw; the buttons sit below them.
         lines: std::cell::Cell<usize>,
-        /// Back leads to the title screen, not the server list: the world was single player
-        /// (`ClientCommonPacketListenerImpl.createDisconnectScreen` without `ServerData`).
-        to_title: bool,
+        /// Where Back leads and what it reads (`DisconnectedScreen.parent` and `buttonText`).
+        back: DisconnectBack,
+        /// `DisconnectionDetails.report`: the disconnect report an exception left, which
+        /// Open Report Directory shows.
+        report: Option<PathBuf>,
+        /// `DisconnectionDetails.bugReportLink`: the server's `bug_report` link, which Report to
+        /// Server opens after asking.
+        bug_report: Option<String>,
+    },
+    /// `ConfirmLinkScreen.confirmLink(parent, uri, false)`: the untrusted link a button asks
+    /// about, the screen every answer returns to, and its three buttons as last drawn.
+    ConfirmLink {
+        url: String,
+        parent: Box<Screen>,
+        buttons: std::cell::Cell<[(f32, f32); 3]>,
     },
 }
+
+/// `DisconnectedScreen`'s button: the screen it returns to and its label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisconnectBack {
+    /// A server: "Back to Server List" (`gui.toMenu`), to the server list
+    /// (`createDisconnectScreen`'s `new JoinMultiplayerScreen(new TitleScreen())`).
+    ServerList,
+    /// A Realm: "Back" (`CommonComponents.GUI_BACK`), to the Realms screen the player joined
+    /// from (`RealmsConnect.onlineScreen`, the connection's `postDisconnectScreen`).
+    Realms,
+    /// Single player (`createDisconnectScreen` without `ServerData`): the default label
+    /// "Back to Server List", to the title screen.
+    SinglePlayer,
+    /// `DisconnectedScreen.init` when `!minecraft.allowsMultiplayer()`: "Back to Title Screen"
+    /// (`gui.toTitle`), to the title screen whatever the parent was.
+    NoMultiplayer,
+}
+
+impl DisconnectBack {
+    /// `ClientCommonPacketListenerImpl.createDisconnectScreen`'s parent and label: a Realm's
+    /// connection says Back to Realms, a server's to its list, single player's to the title.
+    pub fn after(single_player: bool, realm: bool) -> Self {
+        match (single_player, realm) {
+            (true, _) => Self::SinglePlayer,
+            (false, true) => Self::Realms,
+            (false, false) => Self::ServerList,
+        }
+    }
+    /// The button's label in the player's language.
+    pub fn label(self) -> String {
+        match self {
+            Self::ServerList | Self::SinglePlayer => {
+                crate::lang::get_or("gui.toMenu", "Back to Server List")
+            }
+            Self::Realms => crate::lang::get_or("gui.back", "Back"),
+            Self::NoMultiplayer => crate::lang::get_or("gui.toTitle", "Back to Title Screen"),
+        }
+    }
+    /// What pressing it asks the title screen to do.
+    fn outcome(self, saves: &Path) -> Outcome {
+        match self {
+            Self::ServerList => Outcome::Open(Box::new(Screen::list(saves))),
+            Self::Realms => Outcome::Realms,
+            Self::SinglePlayer | Self::NoMultiplayer => Outcome::Back,
+        }
+    }
+}
 mod page;
+
+/// `DisconnectedScreen`'s title: which of vanilla's listeners saw the connection end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisconnectTitle {
+    /// `ClientCommonPacketListenerImpl.GENERIC_DISCONNECT_MESSAGE`: it ended after the login,
+    /// in configuration or play (`createDisconnectScreen`).
+    #[default]
+    Lost,
+    /// `CommonComponents.CONNECT_FAILED`: the join failed before the login finished.
+    ConnectFailed,
+    /// `CommonComponents.TRANSFER_CONNECT_FAILED`: as `ConnectFailed`, for a `/transfer`.
+    TransferFailed,
+    /// `QuickPlay.ERROR_TITLE`: quick play's connection could not be opened.
+    QuickPlayFailed,
+}
+impl DisconnectTitle {
+    /// The title vanilla gives a connection that ended at `reached`. `ConnectScreen.startConnecting`
+    /// picks the connect thread's title (a transfer's, else quick play's, else `CONNECT_FAILED`);
+    /// once the socket is open, `ClientHandshakePacketListenerImpl.onDisconnect` picks only between
+    /// the transfer's and `CONNECT_FAILED`; after `handleLoginFinished` it is the connection lost.
+    pub fn after(reached: crate::net::Reached, transferred: bool, quick_play: bool) -> Self {
+        use crate::net::Reached;
+        match reached {
+            Reached::LoggedIn => Self::Lost,
+            _ if transferred => Self::TransferFailed,
+            Reached::Connecting if quick_play => Self::QuickPlayFailed,
+            Reached::Connecting | Reached::Login => Self::ConnectFailed,
+        }
+    }
+    /// The title in the player's language.
+    pub fn text(self) -> String {
+        let (key, fallback) = match self {
+            Self::Lost => ("disconnect.lost", "Connection Lost"),
+            Self::ConnectFailed => ("connect.failed", "Failed to connect to the server"),
+            Self::TransferFailed => (
+                "connect.failed.transfer",
+                "Connection failed while transferring to the server",
+            ),
+            Self::QuickPlayFailed => ("quickplay.error.title", "Failed to Quick Play"),
+        };
+        crate::lang::get_or(key, fallback)
+    }
+}
 
 /// What the title screen's Friends icon opens: the page a crate registered there
 /// (`Place::Title`), else Join a Friend when an invite code can be joined. None: it is inactive.
@@ -180,6 +284,14 @@ pub enum Outcome {
     /// through `Title::set_mode`, so a mod's `screen_opening` answer is heard
     /// first.
     Open(Box<Screen>),
+    /// `ConfirmLinkScreen`'s yes: the browser opens the link, and the screen returns.
+    OpenUri(String, Box<Screen>),
+    /// `ConfirmLinkScreen`'s copy: the link to the clipboard, and the screen returns.
+    CopyText(String, Box<Screen>),
+    /// `Blaze3D.openPath`: Open Report Directory's folder.
+    OpenFolder(PathBuf),
+    /// The Realms screen (`RealmsMainScreen`), which a Realm's disconnect screen returns to.
+    Realms,
 }
 
 /// The job of [`Screen::buttons`]'s button `id`, for the controller.
@@ -188,7 +300,7 @@ pub fn button_action(id: u8) -> Option<crate::widgets::Action> {
     match id {
         46 => Some(Action::Back),
         50 => Some(Action::Done),
-        51 | 53 | 57 | 59 => Some(Action::Cancel),
+        51 | 53 | 57 | 59 | CONFIRM_LINK_NO => Some(Action::Cancel),
         _ => None,
     }
 }
@@ -207,9 +319,18 @@ impl Screen {
             Self::Friend { .. } => "friends_join",
             Self::Page(form) => form.id(),
             Self::Disconnected { .. } => "disconnected",
+            Self::ConfirmLink { .. } => "confirm_link",
         }
     }
 }
+
+/// Disconnected's Report to Server and Open Report Directory.
+const REPORT_TO_SERVER: u8 = 61;
+const OPEN_REPORT_DIR: u8 = 62;
+/// ConfirmLinkScreen's yes, copy and no.
+const CONFIRM_LINK_YES: u8 = 63;
+const CONFIRM_LINK_COPY: u8 = 64;
+const CONFIRM_LINK_NO: u8 = 65;
 
 /// A button: x, y, width, label, enabled, id.
 pub type ButtonSpec = (f32, f32, f32, String, bool, u8);
@@ -852,16 +973,32 @@ impl Screen {
                     57,
                 ),
             ],
-            Self::Disconnected { retry, lines, .. } => {
-                let btn = disconnected_layout(h, lines.get(), retry.is_some()).buttons;
-                let mut v = vec![b(
-                    half(w) - 100.0,
-                    btn,
-                    200.0,
-                    &crate::lang::get_or("gui.toMenu", "Back to Server List"),
-                    true,
-                    54,
-                )];
+            Self::Disconnected {
+                retry,
+                back,
+                lines,
+                report,
+                bug_report,
+                ..
+            } => {
+                let extra = disconnected_extra_buttons(report, bug_report);
+                let mut btn =
+                    disconnected_layout(h, lines.get(), retry.is_some(), extra.len()).buttons;
+                // DisconnectedScreen.init: Report to Server, then Open Report Directory, above
+                // Back, 200 wide with 2 of padding around each.
+                let mut v = Vec::new();
+                for (id, key, fallback) in extra {
+                    v.push(b(
+                        half(w) - 100.0,
+                        btn,
+                        200.0,
+                        &crate::lang::get_or(key, fallback),
+                        true,
+                        id,
+                    ));
+                    btn += 24.0;
+                }
+                v.push(b(half(w) - 100.0, btn, 200.0, &back.label(), true, 54));
                 if retry.is_some() {
                     v.push(b(
                         half(w) - 100.0,
@@ -877,6 +1014,20 @@ impl Screen {
                 }
                 v
             }
+            // ConfirmLinkScreen.addButtons: Yes, Copy to Clipboard and No, 100 wide, where the
+            // last draw laid them out under the link.
+            Self::ConfirmLink { buttons, .. } => buttons
+                .get()
+                .into_iter()
+                .zip([
+                    (CONFIRM_LINK_YES, "gui.yes", "Yes"),
+                    (CONFIRM_LINK_COPY, "chat.copy", "Copy to Clipboard"),
+                    (CONFIRM_LINK_NO, "gui.no", "No"),
+                ])
+                .map(|((x, y), (id, key, fallback))| {
+                    b(x, y, 100.0, &crate::lang::get_or(key, fallback), true, id)
+                })
+                .collect(),
         }
     }
     /// An EditBox and its label: the label at `label_y` (one pixel in, in
@@ -960,11 +1111,19 @@ impl Screen {
                 get("horizon.multiplayer.join_friend", "Join a Friend"),
             ),
             // DisconnectedScreen: its title and the reason.
-            Self::Disconnected { reason, .. } => ScreenInfo::new(
+            Self::Disconnected { title, reason, .. } => ScreenInfo::new(
                 "multiplayer/disconnected",
+                join(&[&title.text(), &reason_plain(reason)]),
+            ),
+            // ConfirmScreen: its title and its message, the link.
+            Self::ConfirmLink { url, .. } => ScreenInfo::new(
+                "multiplayer/confirm_link",
                 join(&[
-                    &get("disconnect.lost", "Connection Lost"),
-                    &reason_plain(reason),
+                    &get(
+                        "chat.link.confirm",
+                        "Are you sure you want to open the following website?",
+                    ),
+                    url,
                 ]),
             ),
         }
@@ -1476,9 +1635,12 @@ impl Screen {
                 );
             }
             Self::Disconnected {
+                title,
                 reason,
                 retry,
                 lines,
+                report,
+                bug_report,
                 ..
             } => {
                 // DisconnectedScreen: the reason wraps to width - 50, rendered in the language
@@ -1486,19 +1648,28 @@ impl Screen {
                 let reason = reason_plain(reason);
                 let wrapped = wrap(&reason, (w.ceil() - 50.0).max(1.0), atlas);
                 lines.set(wrapped.len());
-                let l = disconnected_layout(h, wrapped.len(), retry.is_some());
-                centered(
-                    batch,
-                    &crate::lang::get_or("disconnect.lost", "Connection Lost"),
-                    l.title,
-                    rgba(170, 170, 170, 255),
+                let l = disconnected_layout(
+                    h,
+                    wrapped.len(),
+                    retry.is_some(),
+                    disconnected_extra_buttons(report, bug_report).len(),
                 );
+                centered(batch, &title.text(), l.title, rgba(170, 170, 170, 255));
                 for (i, line) in wrapped.iter().enumerate() {
                     centered(batch, line, l.message + i as f32 * 9.0, u32::MAX);
                 }
                 if let Some(r) = retry {
                     let text = r.text(std::time::Instant::now());
                     centered(batch, &text, l.retry, rgba(170, 170, 170, 255));
+                }
+            }
+            Self::ConfirmLink { url, buttons, .. } => {
+                let layout = crate::confirm_screen::confirm_link_layout(atlas, (w, h), url, false);
+                for (line, x, y) in &layout.lines {
+                    batch.text_styled(atlas, line, *x, *y, u32::MAX, true);
+                }
+                if let [yes, copy, no] = layout.buttons[..] {
+                    buttons.set([yes, copy, no]);
                 }
             }
         }
@@ -1770,15 +1941,45 @@ impl Screen {
                 },
                 Some(57),
             ) => return Outcome::Back,
-            (Self::Disconnected { to_title: true, .. }, Some(54)) => return Outcome::Back,
-            (
-                Self::Edit { .. }
-                | Self::Direct { .. }
-                | Self::Friend { .. }
-                | Self::Disconnected { .. },
-                Some(51 | 53 | 54 | 57),
-            ) => return Outcome::Open(Box::new(Self::list(saves))),
+            (Self::Disconnected { back, .. }, Some(54)) => return back.outcome(saves),
+            (Self::Edit { .. } | Self::Direct { .. } | Self::Friend { .. }, Some(51 | 53 | 57)) => {
+                return Outcome::Open(Box::new(Self::list(saves)));
+            }
             (Self::Disconnected { retry, .. }, Some(55)) => *retry = None,
+            // ConfirmLinkScreen.confirmLink(this, bugReportLink, false).
+            (
+                Self::Disconnected {
+                    bug_report: Some(url),
+                    ..
+                },
+                Some(REPORT_TO_SERVER),
+            ) => {
+                return Outcome::Open(Box::new(Self::ConfirmLink {
+                    url: url.clone(),
+                    parent: Box::new(self.clone()),
+                    buttons: std::cell::Cell::new([(0.0, 0.0); 3]),
+                }));
+            }
+            // Blaze3D.openPath(report.getParent()).
+            (
+                Self::Disconnected {
+                    report: Some(report),
+                    ..
+                },
+                Some(OPEN_REPORT_DIR),
+            ) => {
+                if let Some(dir) = report.parent() {
+                    return Outcome::OpenFolder(dir.to_owned());
+                }
+            }
+            // ConfirmLinkScreen.confirmLinkNow's callback: yes opens the link, copy copies it,
+            // and every answer returns to the screen that asked.
+            (Self::ConfirmLink { url, parent, .. }, Some(id)) => match id {
+                CONFIRM_LINK_YES => return Outcome::OpenUri(url.clone(), parent.clone()),
+                CONFIRM_LINK_COPY => return Outcome::CopyText(url.clone(), parent.clone()),
+                CONFIRM_LINK_NO => return Outcome::Open(parent.clone()),
+                _ => {}
+            },
             (Self::Direct { address }, Some(52)) => {
                 let address = direct_address(address);
                 remember_direct_join(saves, &address);
@@ -2099,10 +2300,12 @@ impl Screen {
             | Self::Page(_)
             | Self::Friend {
                 from_title: true, ..
-            }
-            | Self::Disconnected { to_title: true, .. } => Outcome::Back,
+            } => Outcome::Back,
+            // Where its button leads.
+            Self::Disconnected { back, .. } => back.outcome(saves),
             // ConfirmScreen.keyPressed: Escape answers no.
             Self::ConfirmDelete { list, .. } => Outcome::Open(list.clone()),
+            Self::ConfirmLink { parent, .. } => Outcome::Open(parent.clone()),
             _ => Outcome::Open(Box::new(Self::list(saves))),
         }
     }
@@ -2148,10 +2351,31 @@ struct DisconnectedLayout {
 /// `DisconnectedScreen.init`: a vertical layout centred on the screen. The
 /// title and message cells pad 10 on each side, the buttons 2; the message
 /// is `lines` rows of 9, so the buttons always sit below it.
-fn disconnected_layout(h: f32, lines: usize, retry: bool) -> DisconnectedLayout {
+/// `DisconnectedScreen.init`'s buttons above Back: Report to Server when the server sent a
+/// `bug_report` link, Open Report Directory when a report was written; id, key and fallback.
+fn disconnected_extra_buttons(
+    report: &Option<PathBuf>,
+    bug_report: &Option<String>,
+) -> Vec<(u8, &'static str, &'static str)> {
+    let mut extra = Vec::new();
+    if bug_report.is_some() {
+        extra.push((REPORT_TO_SERVER, "gui.report_to_server", "Report to Server"));
+    }
+    if report.is_some() {
+        extra.push((
+            OPEN_REPORT_DIR,
+            "gui.open_report_dir",
+            "Open Report Directory",
+        ));
+    }
+    extra
+}
+
+/// `extra`: how many buttons sit above Back ([`disconnected_extra_buttons`]).
+fn disconnected_layout(h: f32, lines: usize, retry: bool, extra: usize) -> DisconnectedLayout {
     let message_h = lines as f32 * 9.0 + 20.0;
     let retry_h = if retry { 13.0 } else { 0.0 };
-    let buttons = if retry { 48.0 } else { 24.0 };
+    let buttons = 24.0 * (1 + usize::from(retry) + extra) as f32;
     let top = half(h - (29.0 + message_h + retry_h + buttons));
     DisconnectedLayout {
         title: top + 10.0,
@@ -2474,15 +2698,18 @@ mod tests {
         };
         assert_eq!(at(&friend, 427.0, 253.0), [(113.0, 177.0), (113.0, 201.0)]);
         let lost = Screen::Disconnected {
+            title: DisconnectTitle::Lost,
             reason: Text::empty(),
             retry: None,
             lines: std::cell::Cell::new(1),
-            to_title: false,
+            back: DisconnectBack::ServerList,
+            report: None,
+            bug_report: None,
         };
         assert_eq!(at(&lost, 427.0, 253.0), [(113.0, 145.0)]);
         // Taller messages push the button down instead of under the text.
-        let l1 = disconnected_layout(253.0, 1, false);
-        let l6 = disconnected_layout(253.0, 6, false);
+        let l1 = disconnected_layout(253.0, 1, false, 0);
+        let l6 = disconnected_layout(253.0, 6, false, 0);
         assert!(l6.buttons >= l6.message + 6.0 * 9.0);
         assert!(l1.buttons >= l1.message + 9.0);
         // centeredText: `width / 2 - font.width(text) / 2`.
@@ -3019,22 +3246,165 @@ mod tests {
     fn back_from_a_single_player_disconnect_goes_to_the_title() {
         let saves =
             std::env::temp_dir().join(format!("horizon-mp-disconnect-back-{}", std::process::id()));
-        let lost = |to_title| Screen::Disconnected {
+        let lost = |back| Screen::Disconnected {
+            title: DisconnectTitle::Lost,
             reason: Text::literal("Disconnected"),
             retry: None,
             lines: std::cell::Cell::new(1),
-            to_title,
+            back,
+            report: None,
+            bug_report: None,
         };
         let size = (427.0, 240.0);
         assert!(matches!(
-            lost(true).click(Some(54), 0.0, 0.0, size, &saves),
+            lost(DisconnectBack::SinglePlayer).click(Some(54), 0.0, 0.0, size, &saves),
             Outcome::Back
         ));
-        assert!(matches!(lost(true).escape(&saves), Outcome::Back));
         assert!(matches!(
-            lost(false).click(Some(54), 0.0, 0.0, size, &saves),
+            lost(DisconnectBack::SinglePlayer).escape(&saves),
+            Outcome::Back
+        ));
+        assert!(matches!(
+            lost(DisconnectBack::ServerList).click(Some(54), 0.0, 0.0, size, &saves),
             Outcome::Open(list) if matches!(*list, Screen::List { .. })
         ));
+    }
+
+    /// #20925: `DisconnectedScreen.init` with a report and a bug report link puts Report to
+    /// Server, then Open Report Directory, above Back. Report to Server asks with
+    /// `ConfirmLinkScreen` (untrusted), whose answers return to the disconnect screen; Open
+    /// Report Directory opens the report's folder.
+    #[test]
+    fn a_disconnect_report_and_a_bug_link_get_their_buttons() {
+        let saves = std::env::temp_dir().join(format!(
+            "horizon-mp-disconnect-report-{}",
+            std::process::id()
+        ));
+        let url = "https://example.com/bugs";
+        let report = PathBuf::from("game")
+            .join("debug")
+            .join("disconnect-x-client.txt");
+        let mut screen = Screen::Disconnected {
+            title: DisconnectTitle::Lost,
+            reason: Text::literal("Network Protocol Error"),
+            retry: None,
+            lines: std::cell::Cell::new(1),
+            back: DisconnectBack::ServerList,
+            report: Some(report.clone()),
+            bug_report: Some(url.to_owned()),
+        };
+        let buttons: Vec<(f32, u8)> = screen
+            .buttons(427.0, 253.0)
+            .iter()
+            .map(|b| (b.1, b.5))
+            .collect();
+        assert_eq!(
+            buttons,
+            [
+                (121.0, REPORT_TO_SERVER),
+                (145.0, OPEN_REPORT_DIR),
+                (169.0, 54)
+            ]
+        );
+        let size = (427.0, 253.0);
+        assert!(matches!(
+            screen.click(Some(OPEN_REPORT_DIR), 0.0, 0.0, size, &saves),
+            Outcome::OpenFolder(dir) if dir == Path::new("game").join("debug")
+        ));
+        let lost = screen.clone();
+        click(&mut screen, Some(REPORT_TO_SERVER), 0.0, 0.0, size, &saves);
+        assert!(matches!(&screen, Screen::ConfirmLink { url: u, .. } if u == url));
+        assert!(matches!(
+            screen.click(Some(CONFIRM_LINK_YES), 0.0, 0.0, size, &saves),
+            Outcome::OpenUri(u, back) if u == url && matches!(*back, Screen::Disconnected { .. })
+        ));
+        assert!(matches!(
+            screen.click(Some(CONFIRM_LINK_COPY), 0.0, 0.0, size, &saves),
+            Outcome::CopyText(u, _) if u == url
+        ));
+        assert!(
+            matches!(screen.escape(&saves), Outcome::Open(back) if matches!(*back, Screen::Disconnected { .. }))
+        );
+        click(&mut screen, Some(CONFIRM_LINK_NO), 0.0, 0.0, size, &saves);
+        assert!(matches!(
+            screen,
+            Screen::Disconnected {
+                bug_report: Some(_),
+                report: Some(_),
+                ..
+            }
+        ));
+        // Without either, Back stays alone.
+        let Screen::Disconnected { reason, .. } = lost else {
+            unreachable!()
+        };
+        let plain = Screen::Disconnected {
+            title: DisconnectTitle::Lost,
+            reason,
+            retry: None,
+            lines: std::cell::Cell::new(1),
+            back: DisconnectBack::ServerList,
+            report: None,
+            bug_report: None,
+        };
+        assert_eq!(plain.buttons(427.0, 253.0).len(), 1);
+    }
+
+    /// #20951: `createDisconnectScreen` gives a Realm's connection `CommonComponents.GUI_BACK`
+    /// and the Realms screen it joined from; `DisconnectedScreen.init` replaces any button with
+    /// `gui.toTitle` to the title screen while the account may not play multiplayer.
+    #[test]
+    fn a_realm_disconnect_says_back_to_realms_and_no_multiplayer_goes_to_the_title() {
+        let saves = std::env::temp_dir().join(format!(
+            "horizon-mp-disconnect-realms-{}",
+            std::process::id()
+        ));
+        // 26.3's en_us.json.
+        let language = crate::lang::Language::of(
+            "en_us",
+            [
+                ("gui.toMenu".into(), "Back to Server List".into()),
+                ("gui.back".into(), "Back".into()),
+                ("gui.toTitle".into(), "Back to Title Screen".into()),
+            ],
+        );
+        let lost = |back| Screen::Disconnected {
+            title: DisconnectTitle::Lost,
+            reason: Text::literal("Disconnected"),
+            retry: None,
+            lines: std::cell::Cell::new(1),
+            back,
+            report: None,
+            bug_report: None,
+        };
+        let label = |screen: &Screen| {
+            let buttons = screen.buttons(427.0, 240.0);
+            buttons.iter().find(|b| b.5 == 54).unwrap().3.clone()
+        };
+        let size = (427.0, 240.0);
+        let ((), _missed) = crate::lang::scoped(language, || {
+            let realm = lost(DisconnectBack::after(false, true));
+            assert_eq!(label(&realm), "Back");
+            assert!(matches!(
+                lost(DisconnectBack::Realms).click(Some(54), 0.0, 0.0, size, &saves),
+                Outcome::Realms
+            ));
+            assert!(matches!(realm.escape(&saves), Outcome::Realms));
+            assert_eq!(
+                label(&lost(DisconnectBack::after(false, false))),
+                "Back to Server List"
+            );
+            assert_eq!(
+                label(&lost(DisconnectBack::after(true, true))),
+                "Back to Server List"
+            );
+            let banned = lost(DisconnectBack::NoMultiplayer);
+            assert_eq!(label(&banned), "Back to Title Screen");
+            assert!(matches!(
+                lost(DisconnectBack::NoMultiplayer).click(Some(54), 0.0, 0.0, size, &saves),
+                Outcome::Back
+            ));
+        });
     }
 
     #[test]
@@ -3048,22 +3418,96 @@ mod tests {
         );
         let ((), _missed) = crate::lang::scoped(language, || {
             let translated = Screen::Disconnected {
+                title: DisconnectTitle::Lost,
                 reason: Text::translate("mymod.kicked", &[]),
                 retry: None,
                 lines: std::cell::Cell::new(1),
-                to_title: false,
+                back: DisconnectBack::ServerList,
+                report: None,
+                bug_report: None,
             };
             assert_eq!(
                 translated.narration().title,
                 "Connexion perdue. Expulsé par le mod"
             );
             let plain = Screen::Disconnected {
+                title: DisconnectTitle::Lost,
                 reason: Text::literal("You were kicked"),
                 retry: None,
                 lines: std::cell::Cell::new(1),
-                to_title: false,
+                back: DisconnectBack::ServerList,
+                report: None,
+                bug_report: None,
             };
             assert_eq!(plain.narration().title, "Connexion perdue. You were kicked");
+        });
+    }
+
+    /// #20899: `DisconnectedScreen`'s title names where the connection ended. Before the
+    /// socket opens it is `ConnectScreen.startConnecting`'s title (a transfer's, quick play's or
+    /// `connect.failed`); during the login `ClientHandshakePacketListenerImpl.onDisconnect`'s
+    /// (a transfer's or `connect.failed`); after `handleLoginFinished` the connection is lost.
+    #[test]
+    fn the_disconnect_title_names_where_the_connection_ended() {
+        use crate::net::Reached;
+        // en_us.json of 26.3.
+        let english = crate::lang::Language::of(
+            "en_us",
+            [
+                ("disconnect.lost".into(), "Connection Lost".into()),
+                (
+                    "connect.failed".into(),
+                    "Failed to connect to the server".into(),
+                ),
+                (
+                    "connect.failed.transfer".into(),
+                    "Connection failed while transferring to the server".into(),
+                ),
+                (
+                    "quickplay.error.title".into(),
+                    "Failed to Quick Play".into(),
+                ),
+            ],
+        );
+        let ((), _missed) = crate::lang::scoped(english, || {
+            let narrated = |reached, transferred, quick_play| {
+                Screen::Disconnected {
+                    title: DisconnectTitle::after(reached, transferred, quick_play),
+                    reason: Text::literal("Server is full"),
+                    retry: None,
+                    lines: std::cell::Cell::new(1),
+                    back: DisconnectBack::ServerList,
+                    report: None,
+                    bug_report: None,
+                }
+                .narration()
+                .title
+            };
+            let failed = "Failed to connect to the server. Server is full";
+            let transfer = "Connection failed while transferring to the server. Server is full";
+            let lost = "Connection Lost. Server is full";
+            for (reached, transferred, quick_play, expected) in [
+                (Reached::Connecting, false, false, failed),
+                (Reached::Connecting, true, false, transfer),
+                (Reached::Connecting, true, true, transfer),
+                (
+                    Reached::Connecting,
+                    false,
+                    true,
+                    "Failed to Quick Play. Server is full",
+                ),
+                (Reached::Login, false, false, failed),
+                (Reached::Login, false, true, failed),
+                (Reached::Login, true, false, transfer),
+                (Reached::LoggedIn, false, false, lost),
+                (Reached::LoggedIn, true, true, lost),
+            ] {
+                assert_eq!(
+                    narrated(reached, transferred, quick_play),
+                    expected,
+                    "{reached:?}, transferred {transferred}, quick play {quick_play}"
+                );
+            }
         });
     }
 
@@ -3091,10 +3535,13 @@ mod tests {
             let reason = Text::translate("mymod.kicked", &[]);
             assert_eq!(reason.plain(), "Expulsé par le mod");
             Screen::Disconnected {
+                title: DisconnectTitle::Lost,
                 reason,
                 retry: None,
                 lines: std::cell::Cell::new(1),
-                to_title: false,
+                back: DisconnectBack::ServerList,
+                report: None,
+                bug_report: None,
             }
         });
         let ((), _missed) = crate::lang::scoped(english, || {

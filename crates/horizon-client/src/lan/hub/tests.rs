@@ -1,20 +1,30 @@
+mod block_send_bench;
 mod bundle_sound_tests;
 mod cave_air_tests;
 mod chunk_ready_tests;
 mod collision_exclusion_tests;
+mod command_tree_order_tests;
 mod effect_meta_tests;
 #[path = "far_tests.rs"]
 mod far_tests;
+mod floating_kick_tests;
+mod glide_landing_tests;
 mod glide_motion_tests;
+mod gravity_floating_tests;
 mod ground_claim_tests;
 mod impulse_grace_tests;
+mod latency_tick_tests;
+mod leave_line_tests;
 mod live_player_limit_tests;
 mod main_hand_tests;
+mod may_fly_float_tests;
 mod menu_sync_tests;
+mod move_obstacle_tests;
 mod ordered_inbox_tests;
 mod pending_move_bound_tests;
 mod pending_move_scope_tests;
 mod pending_move_tests;
+mod player_override_respawn_tests;
 mod pong_tests;
 mod skin_outer_layer_tests;
 mod sound_tests;
@@ -22,6 +32,160 @@ mod terrain_send_bench;
 mod terrain_view_tests;
 use super::*;
 use crate::fast_hash::FxHashSet;
+use crate::lan::{Body, Holding, Joined, PlayerSender, flush_all};
+use std::sync::{Arc, atomic::Ordering};
+
+fn add_broadcast_test_guest(
+    hub: &mut Hub,
+    conn: u32,
+) -> std::sync::mpsc::Receiver<crate::lan::Out> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut guest = Guest::new(
+        Joined {
+            conn,
+            uuid: u128::from(conn),
+            name: format!("Player{conn}"),
+            properties: Vec::new(),
+            info: horizon_protocol::packets::configuration::ClientInformation::new(8),
+            brand: "vanilla".into(),
+            sender: PlayerSender::new(tx, Arc::default()),
+            latency: Arc::default(),
+            address: "127.0.0.1:25565".parse().unwrap(),
+            expected: false,
+        },
+        conn as i32,
+        [0.5, 64.0, 0.5],
+        8,
+    );
+    guest.placed = true;
+    guest.dimension = "minecraft:overworld".into();
+    hub.guests.push(guest);
+    rx
+}
+
+/// Direct holders share one encoded body, while a singleton keeps the owned path.
+#[test]
+fn direct_block_broadcasts_share_body_and_charge_each_sender() {
+    let (mut hub, _first) = hub_with_a_guest();
+    let _second = add_broadcast_test_guest(&mut hub, 2);
+
+    let body = vec![1, 2, 3, 4];
+    let holders = [(0, None), (1, None)];
+    let holding = Holding::start();
+    hub.send_to_holders(&holders, &body);
+    let first = hub.guests[0].sender.held_bodies();
+    let second = hub.guests[1].sender.held_bodies();
+    assert!(matches!((&first[..], &second[..]),
+        ([Body::Shared(a)], [Body::Shared(b)]) if Arc::ptr_eq(a, b)));
+    let first_charge = hub.guests[0].sender.pending.load(Ordering::Relaxed);
+    let second_charge = hub.guests[1].sender.pending.load(Ordering::Relaxed);
+    assert_eq!(first_charge, second_charge);
+    assert!(first_charge > 0);
+    drop(holding);
+
+    let (hub, _first) = hub_with_a_guest();
+    let holding = Holding::start();
+    hub.send_to_holders(&[(0, None)], &body);
+    let singleton = hub.guests[0].sender.held_bodies();
+    assert!(matches!(&singleton[..], [Body::Owned(bytes)] if bytes == &body));
+    drop(holding);
+}
+
+/// A direct and viewed holder keep their own wire representation and packet order.
+#[test]
+fn block_broadcast_keeps_viewed_level_wrapping_separate() {
+    let (mut hub, direct_rx) = hub_with_a_guest();
+    let viewed_rx = add_broadcast_test_guest(&mut hub, 2);
+    let body = horizon_protocol::packets::play::Clientbound::BlockUpdate(
+        horizon_protocol::packets::play::BlockUpdate {
+            pos: [1, 64, 3],
+            state: 7,
+        },
+    )
+    .encode();
+    let level = horizon_protocol::viewed_levels::Level::Index(2);
+    let holding = Holding::start();
+    hub.send_to_holders(&[(0, None), (1, Some(level))], &body);
+    flush_all(hub.guests.iter().map(|g| &g.sender));
+    drop(holding);
+
+    let crate::lan::Out::Packets(direct) = direct_rx.try_recv().unwrap() else {
+        panic!("direct holder packet");
+    };
+    assert_eq!(direct, std::slice::from_ref(&body));
+    let crate::lan::Out::Packets(viewed) = viewed_rx.try_recv().unwrap() else {
+        panic!("viewed holder packet");
+    };
+    assert_eq!(viewed.len(), 1);
+    let mut reader = horizon_protocol::buf::Reader::new(&viewed[0]);
+    let id = reader.varint().unwrap();
+    let horizon_protocol::packets::play::Clientbound::CustomPayload(payload) =
+        horizon_protocol::packets::play::Clientbound::decode(id, reader.rest()).unwrap()
+    else {
+        panic!("viewed holder wrapper");
+    };
+    assert_eq!(payload.channel, horizon_protocol::viewed_levels::CHANNEL);
+    let horizon_protocol::viewed_levels::Message::Run {
+        level: got,
+        packets,
+    } = horizon_protocol::viewed_levels::Message::decode_in(
+        &payload.data,
+        horizon_protocol::viewed_levels::REVISION_3,
+    )
+    .unwrap()
+    else {
+        panic!("viewed holder run");
+    };
+    assert_eq!(got, level);
+    assert_eq!(
+        packets,
+        vec![(
+            horizon_protocol::ids::play::clientbound::BLOCK_UPDATE,
+            &body[1..],
+        )]
+    );
+}
+
+/// A light update reaches every direct holder with identical wire bytes.
+#[test]
+fn light_broadcast_reaches_direct_holders_once_in_order() {
+    let (mut hub, first_rx) = hub_with_a_guest();
+    let second_rx = add_broadcast_test_guest(&mut hub, 2);
+    for i in 0..hub.guests.len() {
+        hub.guests.update(i, |g| {
+            g.sent_chunks.insert((0, 0));
+        });
+    }
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.lit = true;
+    world.chunks.insert((0, 0), Arc::new(chunk));
+    world.light_log = Some(
+        [((0, 0), crate::section_mask::SectionMask::single(2))]
+            .into_iter()
+            .collect(),
+    );
+
+    hub.broadcast_light_changes(&mut world);
+
+    let packet = |rx: &std::sync::mpsc::Receiver<crate::lan::Out>| {
+        let crate::lan::Out::Packet(body) = rx.try_recv().unwrap() else {
+            panic!("light update");
+        };
+        let mut reader = horizon_protocol::buf::Reader::new(&body);
+        let id = reader.varint().unwrap();
+        assert!(matches!(
+            horizon_protocol::packets::play::Clientbound::decode(id, reader.rest()),
+            Ok(horizon_protocol::packets::play::Clientbound::LightUpdate(_))
+        ));
+        body
+    };
+    let first = packet(&first_rx);
+    let second = packet(&second_rx);
+    assert_eq!(first, second);
+    assert!(first_rx.try_recv().is_err());
+    assert!(second_rx.try_recv().is_err());
+}
 
 /// Queued one-shot fields wait out a change nobody sees, go in one built tag to
 /// every viewer, and are not sent again; a column sent whole doesn't lose them.
@@ -330,6 +494,17 @@ fn hub_with_a_guest() -> (Hub, std::sync::mpsc::Receiver<crate::lan::Out>) {
     hub_with_sync(sync)
 }
 
+/// ServerPlayer.createCommonSpawnInfo: the Login, Respawn and level-change packets carry the
+/// player's previous game mode, so F3+N leaves spectator for it on the client (#20711).
+#[test]
+fn spawn_info_carries_the_previous_game_mode() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    assert_eq!(hub.spawn_info(0, 0, 63).previous_game_type, None);
+    hub.guests.update(0, |g| g.change_game_mode(3));
+    let info = hub.spawn_info(0, 0, 63);
+    assert_eq!((info.game_type, info.previous_game_type), (3, Some(0)));
+}
+
 #[test]
 fn modprofile_guest_tree_survives_refresh_with_permissions() {
     for level in 0..=4 {
@@ -623,6 +798,19 @@ fn add_alice(hub: &mut Hub) -> std::sync::mpsc::Receiver<crate::lan::Out> {
     alice.dimension = "minecraft:overworld".into();
     hub.guests.push(alice);
     rx
+}
+
+/// handleUseItem's turn: the yaw is wrapped, the pitch wrapped and clamped to 90 degrees, and a
+/// value that isn't finite leaves the old one (Entity.setYRot/setXRot).
+#[test]
+fn a_use_item_turn_is_wrapped_and_drops_values_that_are_not_finite() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    hub.snap_rotation(0, Some((540.0, 135.0)));
+    assert_eq!((hub.guests[0].yaw, hub.guests[0].pitch), (-180.0, 90.0));
+    hub.snap_rotation(0, Some((f32::NAN, -100.0)));
+    assert_eq!((hub.guests[0].yaw, hub.guests[0].pitch), (-180.0, -90.0));
+    hub.snap_rotation(0, Some((30.0, f32::INFINITY)));
+    assert_eq!((hub.guests[0].yaw, hub.guests[0].pitch), (30.0, -90.0));
 }
 
 /// A mod's list name is kept by UUID and goes to every client that has the player's Tab entry, and
@@ -1331,7 +1519,7 @@ fn equipment_is_converted_again_only_when_a_stack_changes() {
     let mut component_stack = ItemStack::new("minecraft:stone", 3);
     let mut data = crate::item_data::StackData::default();
     data.repair_cost = 7;
-    component_stack.extra = Some(Box::new(data));
+    component_stack.extra = Some(std::sync::Arc::new(data));
     hub.guests
         .update(0, |g| g.inventory[0] = Some(component_stack.clone()));
     assert!(
@@ -1612,7 +1800,7 @@ fn a_new_chat_session_waits_behind_chat_the_mods_hold() {
             unsigned_content: None,
         }),
         bound: Box::new(play::ChatTypeBound {
-            chat_type: 0,
+            chat_type: play::ChatTypeHolder::Registry(0),
             name: horizon_core::nbt::Tag::String("Bob".into()),
             target: None,
         }),
@@ -1651,22 +1839,27 @@ fn advancement_data() -> std::path::PathBuf {
     ));
     let folder = root.join("data").join("minecraft").join("advancement");
     std::fs::create_dir_all(&folder).unwrap();
-    let display = |icon: &str, title: &str| {
-        format!(r#"{{"icon":{{"id":"{icon}"}},"title":"{title}","description":"{title}"}}"#)
+    // A root that shows needs a background (`Advancement.validate`).
+    let display = |icon: &str, title: &str, extra: &str| {
+        format!(r#"{{"icon":{{"id":"{icon}"}},"title":"{title}","description":"{title}"{extra}}}"#)
     };
     std::fs::write(
         folder.join("root.json"),
         format!(
-            r#"{{"display":{},"criteria":{{}}}}"#,
-            display("minecraft:stone", "Root")
+            r#"{{"display":{},"criteria":{{"done":{{"trigger":"minecraft:impossible"}}}}}}"#,
+            display(
+                "minecraft:stone",
+                "Root",
+                r#","background":"minecraft:gui/advancements/backgrounds/stone""#
+            )
         ),
     )
     .unwrap();
     std::fs::write(
         folder.join("task.json"),
         format!(
-            r#"{{"parent":"minecraft:root","display":{},"criteria":{{}}}}"#,
-            display("minecraft:dirt", "Task")
+            r#"{{"parent":"minecraft:root","display":{},"criteria":{{"done":{{"trigger":"minecraft:impossible"}}}}}}"#,
+            display("minecraft:dirt", "Task", "")
         ),
     )
     .unwrap();
@@ -2144,6 +2337,85 @@ fn an_effect_synced_after_its_command_is_sent_once_at_its_full_duration() {
     assert_eq!(sent_durations(&rx), vec![599]);
 }
 
+/// A horse's Levitation and Slow Falling reach the player riding it, whose client moves the
+/// horse by them: `ServerPlayer.startRiding` sends each effect unblended, `tickEffects`'
+/// `onEffectUpdated` refreshes one at 600 ticks left and `addEffect` a changed one
+/// (`sendEffectToPassengers`), `onEffectsRemoved` takes one away and `ServerPlayer.removeVehicle`
+/// takes the rest as the player gets off (#20814).
+#[test]
+fn a_ridden_mobs_effects_go_to_its_rider_from_mounting_to_dismounting() {
+    let mut sync = SyncData::empty();
+    sync.builtin.registries.insert(
+        "minecraft:mob_effect".to_string(),
+        horizon_protocol::registry::Ids::from_names(vec![
+            "minecraft:levitation".to_string(),
+            "minecraft:slow_falling".to_string(),
+        ]),
+    );
+    let (mut hub, rx) = hub_with_sync(sync);
+    let sent = || {
+        let mut packets = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            let crate::lan::Out::Packet(body) = out else {
+                continue;
+            };
+            let mut r = horizon_protocol::buf::Reader::new(&body);
+            let id = r.varint().unwrap();
+            match C::decode(id, r.rest()) {
+                Ok(C::UpdateMobEffect(p)) => packets.push(format!(
+                    "update {} {} {}x{} flags {}",
+                    p.id, p.effect, p.duration, p.amplifier, p.flags
+                )),
+                Ok(C::RemoveMobEffect(p)) => packets.push(format!("remove {} {}", p.id, p.effect)),
+                _ => {}
+            }
+        }
+        packets
+    };
+    let effect = |id, duration, amplifier| VehicleEffect {
+        id,
+        amplifier,
+        duration,
+        flags: 6,
+    };
+    let levitation = "minecraft:levitation";
+    // On foot: nothing to tell.
+    hub.sync_vehicle_effects(0, None);
+    assert!(sent().is_empty());
+    // It gets on horse 40, levitating for 601 more ticks.
+    hub.sync_vehicle_effects(0, Some((40, &[effect(levitation, 601, 2)])));
+    assert_eq!(sent(), ["update 40 0 601x2 flags 6"]);
+    // 600 left refreshes it; a tick that only counts down does not.
+    hub.sync_vehicle_effects(0, Some((40, &[effect(levitation, 600, 2)])));
+    hub.sync_vehicle_effects(0, Some((40, &[effect(levitation, 599, 2)])));
+    assert_eq!(sent(), ["update 40 0 600x2 flags 6"]);
+    // The same duration again: it was given again, not counted down.
+    hub.sync_vehicle_effects(0, Some((40, &[effect(levitation, 599, 2)])));
+    assert_eq!(sent(), ["update 40 0 599x2 flags 6"]);
+    // A stronger Levitation and a new Slow Falling.
+    hub.sync_vehicle_effects(
+        0,
+        Some((
+            40,
+            &[
+                effect(levitation, 598, 3),
+                effect("minecraft:slow_falling", 200, 0),
+            ],
+        )),
+    );
+    assert_eq!(
+        sent(),
+        ["update 40 0 598x3 flags 6", "update 40 1 200x0 flags 6"]
+    );
+    // Levitation ends.
+    hub.sync_vehicle_effects(0, Some((40, &[effect("minecraft:slow_falling", 199, 0)])));
+    assert_eq!(sent(), ["remove 40 0"]);
+    // It gets off: what the horse still has goes, and nothing more afterwards.
+    hub.sync_vehicle_effects(0, None);
+    hub.sync_vehicle_effects(0, None);
+    assert_eq!(sent(), ["remove 40 1"]);
+}
+
 /// Minecraft.startAttack sends the attack, then the arm swing, and the next client tick
 /// a turn. Vanilla handles both in the tick they came in; the swing starts the attack
 /// strength again, so a swing left for the next tick took a tick off every hit's
@@ -2507,7 +2779,9 @@ fn maximum_flying_ticks_follow_gravity() {
     assert_eq!(maximum_flying_ticks(0.16), 80);
     assert_eq!(maximum_flying_ticks(0.04), 160);
     assert_eq!(maximum_flying_ticks(0.03), 214);
+    assert_eq!(maximum_flying_ticks(0.02), 320);
     assert_eq!(maximum_flying_ticks(0.0), i32::MAX);
+    assert_eq!(maximum_flying_ticks(-0.08), i32::MAX);
     assert_eq!(maximum_flying_ticks(1.0E-6), i32::MAX);
 }
 
@@ -3484,4 +3758,53 @@ fn a_moves_turn_still_counts_while_a_teleport_awaits() {
     assert_eq!(turned(&hub), (10.0, 20.0));
     assert!(hub.guests[0].awaiting_teleport.is_some());
     assert!(hub.guests[0].left_reason.is_empty());
+}
+
+/// `online_players_named` lists what `online_players` filtered by name lists, in the same order, for every name in
+/// any case, with the players not placed and the fake players left out, and for names nobody has.
+#[test]
+fn online_players_named_is_online_players_filtered_by_name() {
+    let (mut hub, _rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| g.placed = true);
+    let rows = [
+        // name, placed, fake
+        ("alice", true, false),
+        ("BOB", true, false),
+        ("Carol", false, false),
+        ("carol", true, false),
+        ("Dave", true, true),
+        ("Alice", true, false),
+        ("bob", true, false),
+    ];
+    for (n, (name, placed, fake)) in rows.into_iter().enumerate() {
+        let conn = n as u32 + 2;
+        let (mut other, _rx) = hub_with_a_guest();
+        let mut guest = other.guests.remove(0);
+        guest.conn = conn;
+        guest.uuid = u128::from(conn);
+        guest.entity_id = conn as i32;
+        guest.name = name.into();
+        guest.placed = placed;
+        if fake {
+            guest.kind = super::super::guest::GuestKind::Fake;
+        }
+        hub.guests.push(guest);
+    }
+    for name in [
+        "bob", "BOB", "Bob", "alice", "ALICE", "carol", "dave", "nobody", "",
+    ] {
+        let named: Vec<u32> = hub.online_players_named(name).map(|g| g.conn).collect();
+        let walked: Vec<u32> = hub
+            .online_players()
+            .filter(|g| g.name.eq_ignore_ascii_case(name))
+            .map(|g| g.conn)
+            .collect();
+        assert_eq!(named, walked, "{name}");
+    }
+    let conns =
+        |name: &str| -> Vec<u32> { hub.online_players_named(name).map(|g| g.conn).collect() };
+    assert_eq!(conns("bob"), [1, 3, 8]);
+    assert_eq!(conns("alice"), [2, 7]);
+    assert_eq!(conns("carol"), [5]);
+    assert!(conns("dave").is_empty());
 }

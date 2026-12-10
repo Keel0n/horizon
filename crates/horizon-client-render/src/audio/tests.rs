@@ -189,7 +189,6 @@ fn explicit_category_seed_does_not_advance_local_sound_random() {
     assert_eq!(capture[0].source, 8);
     assert_eq!(capture[0].position, [1.0; 3]);
     assert_eq!((capture[0].volume, capture[0].pitch), (0.5, 1.5));
-    assert!(audio.source_override.is_none());
     // A local request reserves one draw before dispatch, and playback reuses it.
     let seed = audio.next_sound_seed();
     assert_eq!(seed, expected.next_long());
@@ -386,6 +385,8 @@ fn channel(samples: Vec<f32>, linear: Option<f32>, at: [f32; 3], looping: bool) 
         world: 0,
         started: None,
         unmuffled: false,
+        played: None,
+        rising: false,
     }
 }
 
@@ -630,6 +631,12 @@ fn panning_follows_the_camera_rotation() {
     assert!(close(gains(0.0, 90.0, [0.0, 0.0, 1.0]), [0.5, 0.5]));
 }
 
+/// Mixes 150 ms, so a level that changed has glided to where it goes (`GAIN_GLIDE`).
+fn settle(m: &mut Mixer) {
+    let mut scratch = vec![0.0; 7200 * 2];
+    mix(m, &mut scratch, 2, 48_000);
+}
+
 #[test]
 fn splitscreen_sounds_are_heard_from_the_nearest_camera() {
     // P1 far away, a second player beside the source: heard at full gain, centred.
@@ -646,8 +653,9 @@ fn splitscreen_sounds_are_heard_from_the_nearest_camera() {
         data[0] > 0.5 && (data[0] - data[1]).abs() < 1e-4,
         "{data:?}"
     );
-    // Alone, P1 would not hear it: 100 blocks past its 16.
+    // Alone, P1 would not hear it: 100 blocks past its 16 (once its level has glided out).
     m.listeners.clear();
+    settle(&mut m);
     let mut data = [0.0; 2];
     mix(&mut m, &mut data, 2, 48_000);
     assert_eq!(data, [0.0; 2]);
@@ -691,10 +699,12 @@ fn cameras_in_other_dimensions_cannot_hear_a_source() {
         "nearby Nether camera must not hear Overworld source"
     );
     m.channels.get_mut(&1).unwrap().world = nether;
+    settle(&mut m);
     mix(&mut m, &mut data, 2, 48_000);
     assert!(data[0] > 0.5, "same-world camera must hear source");
     let end = m.world_id("end");
     m.worlds.insert(1, end);
+    settle(&mut m);
     data.fill(0.0);
     mix(&mut m, &mut data, 2, 48_000);
     assert_eq!(data, [0.0; 2], "no listener remains in source's world");
@@ -802,6 +812,87 @@ fn another_players_copy_of_a_sound_is_dropped() {
             .values()
             .all(|c| c.owner == 0)
     );
+}
+
+#[test]
+fn a_copy_nobody_hears_does_not_drop_another_players() {
+    let mixer = Arc::new(Mutex::new(Mixer::default()));
+    let shares = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let backend = |owner| MixerBackend {
+        mixer: mixer.clone(),
+        root: ResourceSource::indexed(Default::default()),
+        cache: Arc::default(),
+        decoder: None,
+        next: (u64::from(owner)) << 40,
+        live: true,
+        owner,
+        world: 0,
+        shares: shares.clone(),
+        mod_pcm: HashMap::new(),
+        mod_pcm_next: 0,
+    };
+    let (mut p1, mut p2) = (backend(0), backend(1));
+    mixer
+        .lock()
+        .unwrap()
+        .listeners
+        .insert(1, ([0.0; 3], 0.0, 0.0));
+    let at = |b: &mut MixerBackend, at: [f64; 3]| {
+        let id = b.create(false).unwrap();
+        b.set_position(id, at);
+        id
+    };
+    let sound = ("minecraft", "mob/creeper/say1.ogg");
+    // P1's source is paused by a client mod: its copy is held, and P2's copy still plays.
+    let held = at(&mut p1, [5.0, 64.0, 5.0]);
+    p1.hold(held);
+    assert!(!p1.duplicate(held, sound));
+    let heard = at(&mut p2, [5.2, 64.0, 5.0]);
+    assert!(!p2.duplicate(heard, sound));
+    assert_eq!(state_of(&mixer, held), Some(State::Held));
+    assert_eq!(state_of(&mixer, heard), Some(State::Initial));
+    // A copy that started and was paused since is not heard either.
+    let first = at(&mut p1, [40.0, 64.0, 5.0]);
+    assert!(!p1.duplicate(first, sound));
+    mixer
+        .lock()
+        .unwrap()
+        .channels
+        .get_mut(&first)
+        .unwrap()
+        .state = State::Playing;
+    p1.pause(first);
+    let second = at(&mut p2, [40.0, 64.0, 5.0]);
+    assert!(!p2.duplicate(second, sound));
+    // Playing, it is the copy heard, as before.
+    p1.unpause(first);
+    let third = at(&mut p2, [40.0, 64.0, 5.0]);
+    assert!(p2.duplicate(third, sound));
+    // Held after P2's copy started: P2's is heard and P1's is dropped, or the sound would play
+    // a second time once P1's source carries on.
+    let audible = at(&mut p2, [80.0, 64.0, 5.0]);
+    assert!(!p2.duplicate(audible, sound));
+    let held_after = at(&mut p1, [80.0, 64.0, 5.0]);
+    p1.hold(held_after);
+    assert!(p1.duplicate(held_after, sound));
+    assert_eq!(state_of(&mixer, held_after), Some(State::Stopped));
+    assert_eq!(state_of(&mixer, audible), Some(State::Initial));
+    // Carried on, a held copy is heard: another player's copy started after it is dropped.
+    let resumed = at(&mut p1, [120.0, 64.0, 5.0]);
+    p1.hold(resumed);
+    assert!(!p1.duplicate(resumed, sound));
+    p1.unpause(resumed);
+    let late = at(&mut p2, [120.0, 64.0, 5.0]);
+    assert!(p2.duplicate(late, sound));
+}
+
+fn state_of(mixer: &Mutex<Mixer>, channel: ChannelId) -> Option<State> {
+    mixer
+        .lock()
+        .unwrap()
+        .channels
+        .get(&channel)
+        .map(|c| c.state)
 }
 
 #[test]
@@ -1213,6 +1304,172 @@ fn a_silent_mod_sound_starts_and_a_fade_raises_it() {
     assert_eq!(audio.mod_sound_state(sound), Playing);
 }
 
+/// A source a client mod paused (`pause_source`) stays paused through the game's own pause
+/// and resume. A streamed or looping sound of it that starts meanwhile starts paused and
+/// keeps its channel, one still loading too, so the music manager keeps its track. A source
+/// carried on while the game is paused waits for the game; carried on, each sound plays, a
+/// held one from its start.
+#[test]
+fn a_paused_source_stays_paused_through_the_games_pause_and_holds_new_sounds() {
+    use crate::sound_engine::{BLOCKS, MUSIC};
+    let mut audio = live_audio();
+    audio.engine.registry.add_file(
+        "minecraft",
+        br#"{"music.game": {"sounds": [{"name": "music/game/calm1", "stream": true}]},
+             "music.menu": {"sounds": [{"name": "music/menu/menu1", "stream": true}]},
+             "block.stone.break": {"sounds": ["dig/stone1"]}}"#,
+        &|_, _| true,
+    );
+    // Decoded already, so it starts at once. The music is streamed, as vanilla's, and its
+    // files never load here: `arrive` stands in for a stream arriving.
+    audio.insert_cached_sound("minecraft:dig/stone1", vec![0.1; 4800], 48_000, 1);
+    let state = |audio: &Audio, id: InstanceId| -> Option<State> {
+        let channel = audio.engine.channel(id)?;
+        let mixer = audio.backend.mixer.lock().unwrap();
+        mixer.channels.get(&channel).map(|c| c.state)
+    };
+    let arrive = |audio: &Audio, id: InstanceId| {
+        let channel = audio.engine.channel(id).unwrap();
+        let samples = Some((Arc::new(vec![0.1; 4800]), 48_000, 1));
+        attach(&audio.backend.mixer, channel, samples, false);
+    };
+    let music = |audio: &mut Audio, event: &str| {
+        let instance = SoundInstance::for_music(event, LegacyRandom::new(1));
+        audio.play_instance(instance, true).0
+    };
+    let track = music(&mut audio, "minecraft:music.game");
+    arrive(&audio, track);
+    let stone = mod_api::SoundPlay::at(
+        "minecraft:block.stone.break",
+        mod_api::SoundSource::Blocks,
+        [0.0; 3],
+    );
+    let block = audio.play_mod_sound(&stone, 0);
+    assert_eq!(state(&audio, track), Some(State::Playing));
+    assert_eq!(state(&audio, block), Some(State::Playing));
+
+    audio.pause_source(MUSIC, true);
+    assert_eq!(state(&audio, track), Some(State::Paused));
+    assert_eq!(
+        state(&audio, block),
+        Some(State::Playing),
+        "that source only"
+    );
+    audio.pause();
+    audio.resume();
+    assert_eq!(
+        state(&audio, track),
+        Some(State::Paused),
+        "the game's resume"
+    );
+    assert_eq!(state(&audio, block), Some(State::Playing));
+
+    // Tracks started meanwhile start paused, once their stream arrives.
+    let arrives = music(&mut audio, "minecraft:music.game");
+    let late = music(&mut audio, "minecraft:music.menu");
+    assert_eq!(state(&audio, arrives), Some(State::Held));
+    assert_eq!(state(&audio, late), Some(State::Held));
+    arrive(&audio, arrives);
+    assert_eq!(state(&audio, arrives), Some(State::Paused));
+    // Their channels are kept: the music manager's track stays active and no other starts.
+    let ctx = TickContext::default();
+    for _ in 0..40 {
+        audio.tick(false, &ctx);
+    }
+    for id in [track, arrives, late] {
+        assert!(audio.engine.is_active(id), "{id}");
+    }
+
+    // A looping sound started on a paused source is held too: decoded already, it starts
+    // paused at once.
+    audio.pause_source(BLOCKS, true);
+    let held = audio.play_mod_sound(&stone.clone().looping(0), 0);
+    assert_eq!(state(&audio, held), Some(State::Paused));
+    // Carried on while the game is paused, a source waits for the game's resume.
+    audio.pause();
+    audio.pause_source(BLOCKS, false);
+    assert_eq!(state(&audio, block), Some(State::Paused));
+    audio.resume();
+    for id in [block, held] {
+        assert_eq!(state(&audio, id), Some(State::Playing), "{id}");
+    }
+
+    audio.pause_source(MUSIC, false);
+    for id in [track, arrives] {
+        assert_eq!(state(&audio, id), Some(State::Playing), "{id}");
+    }
+    assert_eq!(
+        state(&audio, late),
+        Some(State::Initial),
+        "it plays on arrival"
+    );
+    audio.stop_all();
+}
+
+/// While its source is paused, a sound that ends on its own doesn't start, as vanilla's
+/// `play` doesn't start one at no volume: one not streamed, not looping and not of music, a
+/// mod's own (tickable) one-shot and a note block on records too. Held, each would keep its
+/// channel until the resume: rain on a paused weather source would take them all, and no
+/// sound of any source could start. A track is held even when its pack doesn't stream it,
+/// and starts silently, so the music manager keeps it and shows no Now Playing toast for it.
+#[test]
+fn one_shots_of_a_paused_source_take_no_channels() {
+    use crate::sound_engine::{MUSIC, RECORDS, STATIC_CHANNELS, WEATHER};
+    let mut audio = live_audio();
+    audio.engine.registry.add_file(
+        "minecraft",
+        br#"{"weather.rain": {"sounds": ["ambient/weather/rain1"]},
+             "block.note_block.harp": {"sounds": ["note/harp"]},
+             "music.game": {"sounds": ["music/game/calm1"]}}"#,
+        &|_, _| true,
+    );
+    let rain = || {
+        SoundInstance::at(
+            "minecraft:weather.rain",
+            WEATHER,
+            1.0,
+            1.0,
+            LegacyRandom::new(1),
+            [0.0; 3],
+        )
+    };
+    audio.pause_source(WEATHER, true);
+    for _ in 0..=STATIC_CHANNELS {
+        assert_eq!(audio.play_instance(rain(), false).1, PlayResult::NotStarted);
+    }
+    let raindrop = mod_api::SoundPlay::at(
+        "minecraft:weather.rain",
+        mod_api::SoundSource::Weather,
+        [0.0; 3],
+    );
+    let sound = audio.play_mod_sound(&raindrop, 0);
+    assert_eq!(audio.mod_sound_state(sound), mod_api::SoundState::Stopped);
+    audio.pause_source(RECORDS, true);
+    let note = SoundInstance::at(
+        "minecraft:block.note_block.harp",
+        RECORDS,
+        3.0,
+        1.0,
+        LegacyRandom::new(1),
+        [0.0; 3],
+    );
+    assert_eq!(audio.play_instance(note, false).1, PlayResult::NotStarted);
+    assert_eq!(audio.engine.used_channels(), [0, 0]);
+    // A track its pack doesn't stream is held all the same, and starts silently.
+    audio.pause_source(MUSIC, true);
+    let music = SoundInstance::for_music("minecraft:music.game", LegacyRandom::new(1));
+    let (track, result) = audio.play_instance(music, true);
+    assert_eq!(result, PlayResult::StartedSilently);
+    assert!(audio.engine.is_active(track));
+    // Another source's sound still starts, and so does rain once its source carries on.
+    let random = LegacyRandom::new(1);
+    let click = SoundInstance::for_ui("minecraft:ui.button.click", 1.0, 0.25, random);
+    assert_eq!(audio.play_instance(click, false).1, PlayResult::Started);
+    audio.pause_source(WEATHER, false);
+    assert_eq!(audio.play_instance(rain(), false).1, PlayResult::Started);
+    assert_eq!(audio.engine.used_channels(), [3, 0]);
+}
+
 fn volume_of(audio: &Audio, id: InstanceId) -> Option<f32> {
     audio.engine.instance(id).map(|i| i.volume)
 }
@@ -1231,6 +1488,59 @@ fn idle_mixer_fast_path_zeroes_output_and_decays_limiter() {
     mixer.limiter_peak = 1.0;
     mix(&mut mixer, &mut out, 2, 48_000);
     assert_eq!(mixer.limiter_peak, 1.0);
+}
+
+/// A volume the game sets between buffers (once a tick) glides there instead of stepping,
+/// which clicked at every tick, and a channel stopped mid-sound fades out instead of ending
+/// mid-wave.
+#[test]
+fn a_new_volume_glides_and_a_stopped_channel_fades_out() {
+    let mut mixer = Mixer::default();
+    let mut ch = stereo_channel(vec![1.0; 96_000], None, [0.0; 3], true);
+    ch.relative = true;
+    mixer.channels.insert(1, ch);
+    let mut out = vec![0.0f32; 480 * 2];
+    // Its first buffer plays at its volume at once, as before.
+    mix(&mut mixer, &mut out, 2, 48_000);
+    assert!(out.iter().all(|&s| s == 1.0));
+    let jumps = |out: &[f32], before: f32| {
+        out.chunks(2).fold((before, 0.0f32), |(last, most), f| {
+            (f[0], most.max((f[0] - last).abs()))
+        })
+    };
+    mixer.channels.get_mut(&1).expect("playing").gain = 0.25;
+    let mut last = 1.0;
+    for _ in 0..8 {
+        mix(&mut mixer, &mut out, 2, 48_000);
+        let (end, most) = jumps(&out, last);
+        assert!(most < 0.005, "a step of {most} between two frames");
+        assert!(end < last && end >= 0.25);
+        last = end;
+    }
+    assert!((last - 0.25).abs() < 1e-3, "arrived at {last}");
+    // Stopped: it fades from where it played, and is gone once silent.
+    let c = mixer.channels.remove(&1).expect("playing");
+    mixer.released.extend(Released::from(&c));
+    mix(&mut mixer, &mut out, 2, 48_000);
+    let (end, most) = jumps(&out, last);
+    assert!(most < 0.005, "a step of {most} as it stopped");
+    assert!(end < 0.02, "faded to {end} within a buffer of 10 ms");
+    for _ in 0..4 {
+        mix(&mut mixer, &mut out, 2, 48_000);
+    }
+    assert!(mixer.released.is_empty());
+    // A mod's sound (`rising`) rises from silence on its first buffer instead of starting
+    // at a level its fade already raised.
+    let mut rising = stereo_channel(vec![1.0; 96_000], None, [0.0; 3], true);
+    rising.relative = true;
+    rising.rising = true;
+    mixer.channels.insert(2, rising);
+    mix(&mut mixer, &mut out, 2, 48_000);
+    let (end, most) = jumps(&out, 0.0);
+    assert!(
+        most < 0.005 && end > 0.6,
+        "rose by {most} at most, to {end}"
+    );
 }
 
 #[test]
