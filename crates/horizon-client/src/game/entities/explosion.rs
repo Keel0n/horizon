@@ -1953,7 +1953,7 @@ impl Game<'_> {
                 self.spawn_orbs(pos.map(|v| f64::from(v) + 0.5), xp);
             }
         }
-        let before = (drops && super::storage::is_shulker_box(&name))
+        let before = (drops && self.res.behaviours().is_shulker_box(state))
             .then(|| self.provenance_block_departure(pos))
             .flatten();
         if drops {
