@@ -34,6 +34,8 @@ horizon_client::game::points::host_side  #19576
 horizon_client::game::points::mirror_in  #19576
 horizon_client::game::points::mirror_out  #19576
 horizon_client::game::points::unconverted  #19576
+horizon_client::game::remote::Remote::state_id  #21318
+horizon_client::game::server_packs::Game<'_>::server_setting  #21320
 horizon_client_render::ui::NINE_SLICE  #13220
 horizon_client_render::ui::draw_sprite  #13220
 horizon_client_render::ui::nine_slice_metadata  #13220
@@ -172,3 +174,8 @@ horizon_client::game::native_server::registered_commands::NativeCommandState::bu
 horizon_server_files::duration::DurationUnit  #21268
 horizon_server_files::duration::duration_parts  #21268
 horizon_server_files::duration::parse_duration  #21268
+horizon_client::game::closest_space::closest_space_nudge  #21543
+horizon_client::game::prediction::close  #21543
+horizon_client::game::prediction::entity_near  #21543
+horizon_client::game::prediction::excused  #21543
+horizon_client::game::prediction::player_near  #21543

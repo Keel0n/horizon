@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod combat;
 pub mod recorder;
+pub mod shadow;
 pub mod timer;
 
 pub use recorder::RecorderConfig;
@@ -105,6 +106,11 @@ macro_rules! checks {
             /// The players' kicks by check ([`Strikes`]), relative to the server's folder; empty: kept
             /// only while the server runs.
             pub strikes: String,
+            /// Spare more players vanilla's floating kick, as the Season 3 server did: one standing on a
+            /// happy ghast, a shulker, a boat or a raft, one riding a flying or levitating mount, and one
+            /// whose vehicle rests on a happy ghast or a shulker. The reach it allows is wider than
+            /// vanilla's collision, so it is off by default: the floating kick is then vanilla's.
+            pub lenient_floating: bool,
             $(pub $field: $Config,)*
             /// `[anticheat.recorder]`: windows of play around each flag, written to files.
             pub recorder: RecorderConfig,
@@ -118,6 +124,7 @@ macro_rules! checks {
                     alert_level: 2,
                     log: "logs/anticheat.log".into(),
                     strikes: "anticheat-strikes.json".into(),
+                    lenient_floating: false,
                     $($field: $Config::default(),)*
                     recorder: RecorderConfig::default(),
                 }
@@ -192,6 +199,14 @@ checks! {
     blatant: Blatant => BlatantConfig [0.0, 0.0, 0.0, 1.0, 0] {
         /// Horizontal blocks/tick above the replay that count as a gross speed tick.
         speed: f64 = 0.25,
+        /// The shadow score ([`shadow`]): it logs only, a "would kick" line. Each gross tick weighs
+        /// how many times its limit it went over by, 1 to 5, against `shadow_kick` with
+        /// `shadow_decay` a second; and `shadow_ticks` gross ticks within `shadow_window_s`
+        /// seconds would kick too. `shadow_kick = 0` or `shadow_ticks = 0` turns that part off.
+        shadow_kick: f32 = 28.0,
+        shadow_decay: f32 = 0.3,
+        shadow_ticks: u32 = 40,
+        shadow_window_s: u32 = 600,
     }
 
     /// Combat: attacks vanilla's client can't send (`combat`): one with no swing after it (a kill aura
@@ -266,6 +281,12 @@ impl Config {
         if !speed.is_finite() || speed <= 0.0 {
             return Err("anticheat.blatant: speed is a number of blocks above 0".into());
         }
+        let (kick, decay) = (self.blatant.shadow_kick, self.blatant.shadow_decay);
+        if [kick, decay].iter().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err(
+                "anticheat.blatant: shadow_kick and shadow_decay are numbers from 0 up".into(),
+            );
+        }
         self.recorder.check()
     }
 }
@@ -325,6 +346,8 @@ pub struct Player {
     pub ground_refused: Option<[f64; 3]>,
     /// The attacks of the client tick being heard.
     pub attacks: combat::Attacks,
+    /// Blatant's shadow score.
+    pub shadow: shadow::Shadow,
 }
 
 /// What [`Player::vl`] and [`Player::flag`] count a server tick as, in milliseconds: a tick at
