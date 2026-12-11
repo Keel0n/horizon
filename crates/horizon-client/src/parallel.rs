@@ -74,11 +74,16 @@ pub fn parallel_tick() -> u8 {
 /// after this call, so it cannot land on top of the setting.
 pub fn set_setting(mode: ParallelTickMode) {
     let _ = forced();
-    apply_setting(mode);
+    if apply_setting(mode) {
+        follow_frames();
+    }
 }
 
 /// The setting applied: On and Off apply from the next tick, and Auto starts watching the ticks again.
-fn apply_setting(mode: ParallelTickMode) {
+/// Returns whether it changed. It does not call [`follow_frames`]: reading the variable (`auto`)
+/// applies the setting inside `FORCED.get_or_init`, and `follow_frames` reads `forced()` again
+/// (through `FrameGate::now`), which would re-enter that `OnceLock` on the same thread and deadlock.
+fn apply_setting(mode: ParallelTickMode) -> bool {
     let mode = mode as u8;
     if SETTING.swap(mode, Ordering::Relaxed) != mode {
         *AUTO.lock().unwrap_or_else(PoisonError::into_inner) = Auto::new();
@@ -87,7 +92,9 @@ fn apply_setting(mode: ParallelTickMode) {
             u8::from(mode == ParallelTickMode::On as u8),
             Ordering::Relaxed,
         );
-        follow_frames();
+        true
+    } else {
+        false
     }
 }
 
