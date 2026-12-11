@@ -34,7 +34,7 @@ use argument_kinds::{
     parser, positional_value, resource_parser,
 };
 use mod_api::__private::game::*;
-pub(super) use registered_commands::NativeCommandState;
+pub(super) use registered_commands::{NativeCommandState, command_overrides};
 // Their old home, for mixin code that names them here.
 use horizon_client::{
     command::{Arg, ArgType, Context, Dispatcher},
@@ -1765,6 +1765,10 @@ impl Game<'_> {
             Some(level) => host.hub.hidden.insert(uuid, level),
             None => host.hub.hidden.remove(&uuid),
         };
+        // A level replaces a hide by a permission node (`player_hide_node`).
+        if self.node_hidden.remove(&uuid).is_some() {
+            self.refresh_node_sight();
+        }
         true
     }
     /// Shows `nickname` in place of that player's name in chat (their
@@ -1772,7 +1776,7 @@ impl Game<'_> {
     /// again. Hovering the shown name gives the real one, which stays in the
     /// log, commands, selectors and the server's events. Kept until a mod
     /// sets it again or the server stops (also if they leave and come back).
-    /// Plain text: the mod checks it (`Messages::text_allowed`, its length,
+    /// Plain text: the mod checks it (its words, its length,
     /// other players' names). False when the server list is unavailable,
     /// the handle is stale or the player isn't online.
     pub(super) fn player_set_nickname(
@@ -1792,9 +1796,9 @@ impl Game<'_> {
         host.hub.set_nickname(uuid, nickname.map(str::to_owned));
         true
     }
-    /// Whether the server's chat filter (`server.toml` `[chat_filter]`)
-    /// lets `text` through: true without a filter, None inside a player's
-    /// hook (where the server is out of reach).
+    /// Whether the server's word list (`server.toml` `[chat_filter]`) lets `text` through: true
+    /// without one, None inside a player's hook. Only this call asks it: chat is the chat-guard
+    /// mod's to filter.
     pub(super) fn native_text_allowed(&self, text: &str) -> Option<bool> {
         let host = self.lan.as_ref()?;
         Some(
@@ -2093,6 +2097,27 @@ impl Game<'_> {
     /// which sends the trees without what the mods took out: for `only`, or
     /// for every placed player.
     pub(super) fn native_filter_commands(&mut self, only: Option<u32>) {
+        // `player_commands_sent` can call `player_resend_command_tree`, which comes back here:
+        // asked again meanwhile, the running pass is the one that answers and sends.
+        if std::mem::replace(&mut self.native_commands.filtering, true) {
+            log::warn!(
+                "Horizon: player_commands_sent resent a command tree while it was asked; the running pass sends it"
+            );
+            return;
+        }
+        // A mod's panic unwinds through here: the flag must not stay set for later passes.
+        let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.filter_commands_pass(only);
+        }));
+        self.native_commands.filtering = false;
+        if let Err(payload) = passed {
+            std::panic::resume_unwind(payload);
+        }
+        // A resend a listener asked for meanwhile is done now.
+        self.run_deferred_tree_resends();
+    }
+
+    fn filter_commands_pass(&mut self, only: Option<u32>) {
         let Some(host) = self.lan.as_ref() else {
             return;
         };
@@ -2141,22 +2166,28 @@ impl Game<'_> {
         else {
             return;
         };
-        let hidden_paths = self.node_hidden_paths(uuid);
-        if let Some(host) = self.lan.as_mut() {
-            let _ = host
-                .hub
-                .update_guest(conn, |g| g.hidden_command_paths = hidden_paths);
-        }
+        // A resend the handler asks for runs once the paths are stored (`publishing`).
+        self.publishing(|game| {
+            let hidden_paths = game.node_hidden_paths(uuid);
+            if let Some(host) = game.lan.as_mut() {
+                let _ = host
+                    .hub
+                    .update_guest(conn, |g| g.hidden_command_paths = hidden_paths);
+            }
+        });
     }
 
     /// Whether players' command trees wait for their permission nodes, asked with the player
-    /// placed (`send_tree_with_fresh_nodes`): only while a node gates a mod command path.
-    /// Otherwise the hub sends the tree where vanilla does.
+    /// placed (`send_tree_with_fresh_nodes`, which also decides the node-hidden players they
+    /// see): only while a node gates a mod command path or hides a player. Otherwise the hub
+    /// sends the tree where vanilla does.
     pub(super) fn defers_command_tree(&self) -> bool {
-        self.native_commands
-            .registered
-            .as_ref()
-            .is_some_and(|registered| !registered.gate.is_empty())
+        !self.node_hidden.is_empty()
+            || self
+                .native_commands
+                .registered
+                .as_ref()
+                .is_some_and(|registered| !registered.gate.is_empty())
     }
 
     /// Sends the guest on connection `conn` its command tree with the permission nodes asked
@@ -2164,21 +2195,28 @@ impl Game<'_> {
     /// or `Hub::respawn_with` left out while the tree is deferred (`defers_command_tree`):
     /// the nodes see the player placed, in its new level. The guest is looked up again after
     /// the nodes answered, since a handler may change the guest list (a fake player removed).
+    /// One publication (`publishing`): a resend a handler asks for while the nodes are asked waits
+    /// until this tree is sent.
     pub(super) fn send_tree_with_fresh_nodes(&mut self, conn: u32) {
-        if let Some(uuid) = self
-            .lan
-            .as_ref()
-            .and_then(|host| host.hub.guest(conn))
-            .map(|g| g.uuid)
-        {
-            self.forget_node_answers(Some(uuid));
-        }
-        self.native_refresh_node_paths(conn);
-        if let Some(host) = self.lan.as_ref()
-            && let Some(i) = host.hub.guests.iter().position(|g| g.conn == conn)
-        {
-            host.hub.send_commands(i);
-        }
+        self.publishing(|game| {
+            if let Some(uuid) = game
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guest(conn))
+                .map(|g| g.uuid)
+            {
+                game.forget_node_answers(Some(uuid));
+            }
+            game.native_refresh_node_paths(conn);
+            // A newcomer, or a player in a new level, sees the node-hidden players its answers
+            // allow.
+            game.refresh_node_sight();
+            if let Some(host) = game.lan.as_ref()
+                && let Some(i) = host.hub.guests.iter().position(|g| g.conn == conn)
+            {
+                host.hub.send_commands(i);
+            }
+        });
     }
 
     /// After `Hub::place_new_player_with` left a join's tree out (`deferred`, as
@@ -2252,6 +2290,7 @@ impl Game<'_> {
         // A level changed: every kept node answer may have too.
         self.forget_node_answers(None);
         self.native_filter_commands(None);
+        self.refresh_node_sight();
         if let Some(host) = self.lan.as_mut() {
             host.hub.resend_commands();
         }
@@ -2388,8 +2427,15 @@ impl Game<'_> {
         let origin = self.native_command_origin(self.ui.registries.permission)?;
         let mut ran = false;
         let outer = std::mem::replace(&mut self.exec.native_command_raw, raw);
+        // A vanilla root a mod took over runs in that mod only.
+        let owner = command
+            .literals
+            .first()
+            .and_then(|root| self.native_commands.taken(root));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.native_run_mod_command(&origin, &command, &mut ran)
+            mod_api::__private::with_run_owner(owner, || {
+                self.native_run_mod_command(&origin, &command, &mut ran)
+            })
         }));
         self.exec.native_command_raw = outer;
         result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -2558,6 +2604,9 @@ impl Game<'_> {
         let Some(host) = &self.lan else {
             return false;
         };
+        if host.hub.provenance_on() && line.split_whitespace().next() == Some("antidupe") {
+            return false;
+        }
         if self
             .native_commands
             .level(line)
@@ -2586,7 +2635,10 @@ impl Game<'_> {
     /// usage is always allowed; a command no mod takes answers as vanilla's
     /// unknown command.
     pub(super) fn perform_native_console_command(&mut self, line: &str) -> bool {
-        if self.lan.is_none() || self.native_commands.level(line).is_none() {
+        if self.lan.is_none()
+            || self.native_commands.level(line).is_none()
+            || (self.provenance_on() && line.split_whitespace().next() == Some("antidupe"))
+        {
             return false;
         }
         self.as_console_in_overworld(|game| {
@@ -3143,6 +3195,7 @@ mod tests {
 
     fn stack(item: &str, count: u32) -> Option<ItemStack> {
         Some(ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: item.into(),
             count,
             damage: 0,

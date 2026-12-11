@@ -3371,6 +3371,8 @@ impl Renderer {
             true,
             Some(alpha_blend),
         );
+        // Only the water mirror draws it: the colour over the clear's, the clear's alpha kept
+        // (`native_post::MIRROR_SKY_BLEND`).
         let sky = pipeline(
             "Sky",
             "vs_sky",
@@ -3380,7 +3382,7 @@ impl Renderer {
             None,
             false,
             false,
-            None,
+            Some(native_post::MIRROR_SKY_BLEND),
         );
         let sky_base = pipeline(
             "Sky base",
@@ -9993,8 +9995,9 @@ impl Renderer {
                     && !frame.title
                     && !pack_terrain
                     && self.multi_draw
-                    // Occlusion is found from the camera, not the mirror's eye.
-                    && mirror.is_none()
+                    // Occlusion is found from the camera, not the mirror's eye: the water
+                    // mirror draws phase 2's sections whole, untested (`Flat::mirror_calls`,
+                    // and the instance counts `indirect_upload` is given).
                     // It tests the CPU's lists, which leave out GPU culling's sections.
                     && !gpu_frame
                     && visible.len() >= c.min_sections
@@ -10258,6 +10261,27 @@ impl Renderer {
         self.draws.extend_from_slice(&self.phase2_draws);
         self.draw_pages.extend_from_slice(&self.phase2_pages);
         let culling = cull.is_some();
+        // The water mirror cuts away what lies below the water plane, so a section wholly under
+        // it has nothing to show there: by a draw's first instance, its place in `visible`
+        // (distant terrain tiles, after the sections, are kept). Wholly by its mesh's top, which
+        // a model reaching out of its cell puts above the section; one without bounds is kept.
+        let water = mirror_plane.map(|p| p - camera.y as f32);
+        // Each visible section's top, camera-relative, read now: the sections change below.
+        // Only occlusion culling's draws ask, so only then (none: every section is kept).
+        let tops: Vec<f32> = match water.filter(|_| culling) {
+            Some(_) => (visible.iter())
+                .map(|v| {
+                    let top = self
+                        .sections
+                        .bounds(v.slot)
+                        .map_or(f32::INFINITY, |b| b[1].y);
+                    v.origin[1] + top
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let above_water =
+            |index: u32| water.is_none_or(|w| tops.get(index as usize).is_none_or(|&top| top >= w));
         let solid_draws = self.draws.len() as u32;
         // Phase 2's draws `[phase1_draws..phase2_cutout]` hold opaque quads, the rest
         // cutout ones (without the split, all of them go through one pipeline).
@@ -11395,6 +11419,9 @@ impl Renderer {
                             0..0
                         },
                         phase2,
+                        mirror
+                            .is_some()
+                            .then_some(&above_water as &dyn Fn(u32) -> bool),
                         self.translucent_arena.is_some(),
                         visible
                             .iter()
@@ -11467,6 +11494,13 @@ impl Renderer {
             section_draw_calls = self.flat.as_ref().map_or(0, |f| f.shadow_calls[0]);
         }
         // The draws the indirect buffer gives (`indirect_upload`).
+        // The water mirror draws phase 2's sections whole from the indirect buffer (the camera's
+        // phase 2 draws from `cull.phase2`, which `upload` took with instance counts of 0).
+        if culling && mirror.is_some() && !flat_frame {
+            for d in &mut self.draws[phase1_draws as usize..solid_draws as usize] {
+                d[1] = u32::from(above_water(d[4]));
+            }
+        }
         let shadow = shadow_indirect.then(|| shadow_solid_draws.clone());
         if let Some((offset, range)) =
             indirect_upload(&mut self.draws, flat_frame, shadow, self.multi_draw)
@@ -11803,6 +11837,9 @@ impl Renderer {
                     0,
                     bytemuck::bytes_of(&mirror_globals),
                 );
+                // The fog colour with alpha 0: the sky drawn over it keeps the alpha and terrain
+                // writes 1, so `reflection`'s alpha is 0 where only sky shows, its colour as before.
+                let mirror_clear = wgpu::Color { a: 0.0, ..clear };
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Water mirror"),
                     timestamp_writes: self
@@ -11814,7 +11851,7 @@ impl Renderer {
                         resolve_target: None,
                         depth_slice: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(clear),
+                            load: wgpu::LoadOp::Clear(mirror_clear),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -11833,12 +11870,15 @@ impl Renderer {
                     pass.set_pipeline(&self.sky);
                     pass.draw(0..3, 0..1);
                 }
-                // The solid terrain: occlusion culling is off with a mirror, so every draw
-                // is phase 1's.
+                // The solid terrain: phase 1 plus phase 2's mirror copy (above the water plane),
+                // drawn whole before the camera's occlusion test (later, and from the camera).
                 if flat_frame && let Some(flat) = &self.flat {
                     pass.set_pipeline(&flat.solid_mirror);
                     let vertices = flat_vertices(&self.arena, self.translucent_arena.as_ref());
-                    flat.draw(&mut pass, &flat.calls[..flat.solid_calls], vertices);
+                    // Never phase 2's own calls: their rooms hold what the test copies later
+                    // (without phase 2, phase1_calls is solid_calls).
+                    flat.draw(&mut pass, &flat.calls[..flat.phase1_calls], vertices);
+                    flat.draw(&mut pass, &flat.mirror_calls, vertices);
                 } else {
                     pass.set_pipeline(&self.solid_mirror);
                     pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
