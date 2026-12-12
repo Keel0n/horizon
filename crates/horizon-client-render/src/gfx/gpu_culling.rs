@@ -1755,6 +1755,9 @@ impl GpuCulling {
     /// binds them anew (#19332).
     pub fn release(&mut self, device: &wgpu::Device) {
         self.group = None;
+        if let Some(test) = &mut self.test {
+            test.group = None;
+        }
         for buffer in [
             &mut self.sections,
             &mut self.tables,

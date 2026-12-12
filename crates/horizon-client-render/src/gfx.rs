@@ -6907,8 +6907,8 @@ impl Renderer {
         // neither. `clear_sections` replaces it this way only on a layout change.
         self.occlusion = occlusion::Occlusion::new(layout.min_y(), layout.sections() as i32);
         // The clouds grew to the tallest layer drawn; a new renderer makes four vertices
-        // and forgets the mesh.
-        self.cloud_mesh.forget();
+        // and a fresh mesh, whose vertex, cell and mask room starts empty.
+        self.cloud_mesh = Default::default();
         let cloud_usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
         let cloud_size = 4 * std::mem::size_of::<Vertex>() as u64;
         if let Some(buffer) =
@@ -6942,6 +6942,10 @@ impl Renderer {
         self.static_entity_sections.clear();
         self.static_entity_sections.shrink_to_fit();
         self.reset_world_buffers();
+        // The skin's bind group still holds the entity buffer `reset_world_buffers` replaced.
+        if let Some(skin) = &mut self.entity_skin {
+            skin.forget_group();
+        }
     }
     /// The buffers a world grew back to the sizes `Renderer::new` makes; a world that
     /// left fills them again at its own (#19332). One the device has no room for keeps
