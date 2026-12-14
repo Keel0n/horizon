@@ -44,6 +44,9 @@ fn left_press() -> WindowEvent {
 fn the_title_confirmation_draws_its_buttons_instead_of_the_titles() {
     with_client_game(|game| {
         title_confirmation(game);
+        // On the title the confirmation draws the menu background, not the
+        // in-world one (`draw_confirm_link` picks it by `player`).
+        assert!(game.player.is_none(), "the title screen has no player");
         let _ = widgets::take();
         let _ = game.hud_layers(FRAME);
         widgets::end_frame(1);
@@ -85,6 +88,13 @@ fn a_title_confirmation_click_answers_it_and_returns_to_options() {
 fn escape_answers_the_title_confirmation_back_to_options() {
     with_client_game(|game| {
         title_confirmation(game);
+        // `key_pressed` alone would answer the confirmation even if the title
+        // kept the input; this pins the dispatch that lets the press reach it.
+        assert_eq!(game.screen, Screen::ConfirmLink);
+        assert!(
+            !game.title_input_active(),
+            "the confirmation over the title takes the input from the title"
+        );
         game.key_pressed(KeyCode::Escape, KeyCode::Escape).unwrap();
         assert_eq!(
             game.screen,
