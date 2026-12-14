@@ -1439,6 +1439,7 @@ fn snowy_grass_and_chests_pair() {
 /// damage and a falling sand block does not. Vanilla asks the class, not the
 /// name.
 #[test]
+#[ignore = "daily"]
 fn a_falling_anvil_carries_its_distance_damage_and_sand_does_not() {
     let mut w = world!();
     let anvil = w.id("anvil", &[("facing", "north")]);
