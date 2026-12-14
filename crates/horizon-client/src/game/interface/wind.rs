@@ -1259,9 +1259,16 @@ mod tests {
         assert!(!super::hand_operated(
             behaviours.data(registry.default_state("minecraft:iron_door").unwrap())
         ));
-        assert!(super::hand_operated(behaviours.data(
-            registry.default_state("minecraft:water_cauldron").unwrap()
-        )));
+        for name in [
+            "minecraft:cauldron",
+            "minecraft:water_cauldron",
+            "minecraft:lava_cauldron",
+            "minecraft:powder_snow_cauldron",
+        ] {
+            assert!(super::hand_operated(
+                behaviours.data(registry.default_state(name).unwrap())
+            ));
+        }
         // A cauldron is no burst target and a bell is no hand flip.
         assert!(!triggers("minecraft:water_cauldron"));
         assert!(!super::hand_operated(
