@@ -180,18 +180,27 @@ impl Game<'_> {
         if !paused {
             self.combat.stuck.tick();
         }
-        host.hub.guests.update_all(|g| {
-            g.shoulders = crate::game::shoulders::shoulder_variants(g.saved.as_ref());
-            g.stuck = match self.guest_combat.get_mut(&g.conn) {
-                Some(combat) => {
-                    if !paused {
-                        combat.stuck.tick();
+        // A guest is edited only when its shoulders or counts differ from what it has: the pass
+        // visits every player each tick and almost none of them changes.
+        host.hub.guests.update_with(
+            |g| {
+                let shoulders = crate::game::shoulders::shoulder_variants(g.saved.as_ref());
+                let stuck = match self.guest_combat.get_mut(&g.conn) {
+                    Some(combat) => {
+                        if !paused {
+                            combat.stuck.tick();
+                        }
+                        (combat.stuck.arrows, combat.stuck.stingers)
                     }
-                    (combat.stuck.arrows, combat.stuck.stingers)
-                }
-                None => (0, 0),
-            };
-        });
+                    None => (0, 0),
+                };
+                (shoulders != g.shoulders || stuck != g.stuck).then_some((shoulders, stuck))
+            },
+            |g, (shoulders, stuck)| {
+                g.shoulders = shoulders;
+                g.stuck = stuck;
+            },
+        );
     }
 
     /// The guests' items in use and Riptide spins, for the players around
@@ -244,10 +253,16 @@ impl Game<'_> {
             let Some(g) = host.hub.guest(conn) else {
                 continue;
             };
-            let (id, at, here) = (g.entity_id, g.position, host.hub.here(g));
+            let (id, at, active) = (
+                g.entity_id,
+                g.position,
+                host.hub.here(g) && g.body_present(),
+            );
             let play = host.play.get_mut(&conn).expect("play");
             let swung = std::mem::take(&mut play.swings) > 0;
-            if let (true, true, Some(c)) = (swung, here, play.swing.current) {
+            if !active {
+                play.swing.current = None;
+            } else if let (true, Some(c)) = (swung, play.swing.current) {
                 let packet = swing_packet(id, c.hand, c.animation);
                 host.hub.broadcast_near(at, 128.0, &packet, Some(conn));
             }

@@ -3,36 +3,18 @@
 //! player's `PlayerEnderChestContainer`, saved as `EnderItems`).
 use super::Game;
 use horizon_client::{
-    containers::{BlockEntity, ChestHalf, block_entity_type, is_shulker_box_block},
+    containers::{BlockEntity, ChestHalf, default_name_key, is_chest_block, is_shulker_block},
     items::ItemStack,
     text::Text,
 };
 use horizon_core::random::RandomSource;
 use horizon_world::{
-    level::{Behaviours, classes::Class},
+    level::Behaviours,
     registry::BlockStateId,
 };
 
-/// The blocks a spectator's click opens a menu for (`BlockState.getMenuProvider`
-/// up to `BaseContainerBlockEntity.canOpen`): vanilla asks each block's class, so
-/// a content block of a container's template answers for it, and a block whose id
-/// only ends in a container's name does not.
-fn spectator_container(behaviours: &Behaviours, state: BlockStateId) -> bool {
-    if is_shulker_box(behaviours, state) || behaviours.is_chest_block(state) {
-        return true;
-    }
-    let data = behaviours.data(state);
-    [
-        Class::Barrel,
-        Class::Hopper,
-        Class::Dispenser,
-        Class::Dropper,
-        Class::AbstractFurnace,
-        Class::BrewingStand,
-        Class::Crafter,
-    ]
-    .into_iter()
-    .any(|class| data.is(class))
+pub(super) fn is_shulker_box_name(name: &str) -> bool {
+    is_shulker_block(name)
 }
 /// The custom statistic a container block's `useWithoutItem` awards when it
 /// opens: `ChestBlock.getOpenChestStat` is `Stats.OPEN_CHEST` for every chest
@@ -40,9 +22,7 @@ fn spectator_container(behaviours: &Behaviours, state: BlockStateId) -> bool {
 /// with `TrappedChestBlock`'s `TRIGGER_TRAPPED_CHEST` the only override;
 /// `BarrelBlock` awards `OPEN_BARREL`, `ShulkerBoxBlock` `OPEN_SHULKER_BOX`,
 /// and a hopper, dropper or dispenser `INSPECT_HOPPER`/`_DROPPER`/`_DISPENSER`.
-/// The ender chest's `OPEN_ENDERCHEST` comes from its own path. The chest and
-/// shulker answers ask the block entity type, so a content block of a chest's
-/// or a shulker box's template counts as one (`block_entity_type`), not its id.
+/// The ender chest's `OPEN_ENDERCHEST` comes from its own path.
 pub(super) fn open_stat(name: &str) -> Option<&'static str> {
     match name {
         "minecraft:trapped_chest" => Some("trigger_trapped_chest"),
@@ -50,8 +30,8 @@ pub(super) fn open_stat(name: &str) -> Option<&'static str> {
         "minecraft:hopper" => Some("inspect_hopper"),
         "minecraft:dropper" => Some("inspect_dropper"),
         "minecraft:dispenser" => Some("inspect_dispenser"),
-        n if block_entity_type(n) == Some("minecraft:chest") => Some("open_chest"),
-        n if is_shulker_box_block(n) => Some("open_shulker_box"),
+        n if is_chest_block(n) => Some("open_chest"),
+        n if is_shulker_box_name(n) => Some("open_shulker_box"),
         _ => None,
     }
 }
@@ -72,20 +52,62 @@ impl Game<'_> {
     /// `ContainerOpenersCounter`, which spectators never join
     /// (`ChestBlockEntity.startOpen`); the stat, the piglins' anger and the
     /// shulker box's room check are `useWithoutItem`'s, which is not called.
-    /// Only the block containers whose clicks the server takes back from a
-    /// spectator (`handleContainerClick`) open here: storage, the furnaces,
-    /// the brewing stand and the crafter.
+    /// Every menu provider opens here: the block containers whose clicks the
+    /// server takes back from a spectator (`handleContainerClick`) — storage,
+    /// the furnaces, the brewing stand and the crafter — and the
+    /// non-container menus (`block_opens_menu`'s set: the crafting table,
+    /// the workstations and a lectern holding a book), each through the
+    /// same opening a use takes, minus `useWithoutItem`'s side effects. A
+    /// guest's turn hands what opened here to the guest's own menu at its
+    /// end, container, crafting table, station and lectern alike.
     pub(super) fn spectator_open_menu(&mut self, pos: [i32; 3]) {
         if self.fake_blocks(mod_api::FakeEffect::Menu) {
             return;
         }
         let key = (pos[0], pos[1], pos[2]);
-        let state = self.world.block(pos[0], pos[1], pos[2]);
-        let facts = self.res.facts();
-        let name = facts.get(state).name.clone();
-        let container = spectator_container(self.res.behaviours(), state);
+        let name = self
+            .res
+            .facts()
+            .get(self.world.block(pos[0], pos[1], pos[2]))
+            .name
+            .clone();
+        // The stock containers (storage, the furnaces, the brewing stand
+        // and the crafter), by declared vanilla template where the block
+        // has one.
+        let container = default_name_key(&name).is_some();
         // ChestBlock.getMenuProvider: none while either half is blocked.
         if !container || self.chest_menu_blocked(key, &name) {
+            if container {
+                return;
+            }
+            // A menu provider that is no block entity: no menu for a block
+            // with none (`BlockState.getMenuProvider` is null), an empty
+            // lectern included.
+            if !self.block_opens_menu_at(pos) {
+                return;
+            }
+            if &*name == "minecraft:crafting_table" {
+                self.craft_size = 3;
+                self.craft_table = Some(pos);
+            } else if &*name == "minecraft:lectern" {
+                // The book screen sets its own screen and capture.
+                self.open_lectern(pos, false);
+                return;
+            } else if matches!(&*name, "minecraft:beacon" | "minecraft:enchanting_table") {
+                // Station menus whose block has a block entity, not a
+                // container, as `open_block_effect_menu` leaves them.
+                if !self.open_station(pos, &name, false) {
+                    return;
+                }
+                self.world.block_entities.get_or_insert_with(key, || {
+                    BlockEntity::for_block(&name).unwrap_or(BlockEntity::Chest(Vec::new()))
+                });
+            } else if !self.open_station(pos, &name, false) {
+                return;
+            }
+            self.set_screen(super::Screen::Inventory);
+            self.capture(false);
+            self.right = false;
             return;
         }
         // BaseContainerBlockEntity.canOpen: a spectator opens no container that still
@@ -658,17 +680,12 @@ impl Game<'_> {
 mod tests {
     use super::*;
 
-    /// `BlockState.getMenuProvider`: vanilla asks the block's class, so a copper
-    /// chest (a `ChestBlock`) opens for a spectator, an ender chest's
-    /// `EnderChestBlock` does not, and a block of another class whose id ends in
-    /// `chest` does not either.
+    /// `BlockState.getMenuProvider`: a copper chest (a `ChestBlock`) opens for a
+    /// spectator, an ender chest's `EnderChestBlock` does not, and a block of
+    /// another class whose id ends in `chest` does not either.
     #[test]
     #[ignore = "daily"]
-    fn a_spectators_containers_are_asked_by_class() {
-        let mut resources = None;
-        let game = super::super::game_tests::tests::server_game(&mut resources);
-        let behaviours = game.res.behaviours();
-        let registry = game.pack.assets.registry;
+    fn a_spectators_containers_are_named_by_their_vanilla_template() {
         for (block, opens) in [
             ("minecraft:chest", true),
             ("minecraft:trapped_chest", true),
@@ -687,8 +704,7 @@ mod tests {
             ("minecraft:ender_chest", false),
             ("minecraft:crafting_table", false),
         ] {
-            let state = registry.default_state(block).unwrap();
-            assert_eq!(spectator_container(behaviours, state), opens, "{block}");
+            assert_eq!(default_name_key(block).is_some(), opens, "{block}");
         }
     }
 
@@ -771,6 +787,113 @@ mod tests {
             game.container_slot(0).as_ref().map(|s| (&*s.item, s.count)),
             Some(("minecraft:diamond", 3))
         );
+    }
+
+    /// `ServerPlayerGameMode.useItemOn` for a spectator opens ANY menu
+    /// provider (`BlockState.getMenuProvider`), not only block containers:
+    /// the crafting table, the workstations and a lectern holding a book
+    /// open, with none of `useWithoutItem`'s statistics.
+    #[test]
+    #[ignore = "daily"]
+    fn spectator_opens_non_container_menu_blocks() {
+        let mut resources = None;
+        let mut game = super::super::game_tests::tests::server_game(&mut resources);
+        let place = |game: &mut Game<'_>, pos: (i32, i32, i32), block: &str| {
+            let state = game
+                .pack
+                .assets
+                .registry
+                .default_state(block)
+                .unwrap_or_else(|| panic!("{block} has no default state"));
+            game.world.set(pos.0, pos.1, pos.2, state).unwrap();
+        };
+        let nothing_open = |game: &Game<'_>| {
+            game.container.is_none()
+                && game.station.is_none()
+                && game.craft_table.is_none()
+                && game.book.is_none()
+        };
+
+        // The crafting table: the 3x3 grid at its block, no statistic.
+        place(&mut game, (1, 64, 1), "minecraft:crafting_table");
+        game.spectator_open_menu([1, 64, 1]);
+        assert_eq!(game.craft_size, 3);
+        assert_eq!(game.craft_table, Some([1, 64, 1]));
+        assert_eq!(
+            game.stats.get("custom", "minecraft:interact_with_crafting_table"),
+            0
+        );
+        game.craft_size = 2;
+        game.craft_table = None;
+
+        // Every workstation: its station at the block, no statistic.
+        for (i, block) in [
+            "minecraft:enchanting_table",
+            "minecraft:anvil",
+            "minecraft:grindstone",
+            "minecraft:smithing_table",
+            "minecraft:stonecutter",
+            "minecraft:beacon",
+            "minecraft:cartography_table",
+            "minecraft:loom",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pos = (1 + i as i32 * 2, 64, 4);
+            place(&mut game, pos, block);
+            game.spectator_open_menu([pos.0, pos.1, pos.2]);
+            let station = game
+                .station
+                .as_ref()
+                .unwrap_or_else(|| panic!("{block} opened no station"));
+            assert_eq!(station.pos, [pos.0, pos.1, pos.2], "{block}");
+            game.station = None;
+        }
+        assert_eq!(game.stats.get("custom", "minecraft:interact_with_anvil"), 0);
+        assert_eq!(
+            game.stats.get("custom", "minecraft:interact_with_beacon"),
+            0
+        );
+
+        // A lectern holding a book: the reading screen, no statistic.
+        let lectern_pos = (2, 64, 12);
+        let state = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:lectern")
+            .unwrap();
+        let mut lectern = game.pack.assets.registry.state(state).unwrap().clone();
+        lectern
+            .properties
+            .insert("has_book".into(), "true".into());
+        let state = game.pack.assets.registry.resolve(&lectern).unwrap();
+        game.world
+            .set(lectern_pos.0, lectern_pos.1, lectern_pos.2, state)
+            .unwrap();
+        game.world.block_entities.insert(
+            lectern_pos,
+            BlockEntity::Lectern(horizon_client::containers::Lectern {
+                book: Some(ItemStack::new("minecraft:writable_book", 1)),
+                page: 0,
+            }),
+        );
+        game.spectator_open_menu([lectern_pos.0, lectern_pos.1, lectern_pos.2]);
+        assert!(game.book.is_some(), "the lectern screen opened");
+        assert_eq!(
+            game.stats.get("custom", "minecraft:interact_with_lectern"),
+            0
+        );
+        game.book = None;
+
+        // An empty lectern and a plain block have no menu provider.
+        place(&mut game, (6, 64, 12), "minecraft:lectern");
+        game.spectator_open_menu([6, 64, 12]);
+        assert!(nothing_open(&game), "an empty lectern opened");
+        place(&mut game, (10, 64, 12), "minecraft:stone");
+        game.spectator_open_menu([10, 64, 12]);
+        assert!(nothing_open(&game), "stone opened");
     }
 
     #[test]

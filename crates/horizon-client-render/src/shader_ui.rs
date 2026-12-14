@@ -70,6 +70,8 @@ const RAY_RESTART: &str = "Ray tracing: %s Until then the pack draws without it.
 const RAY_COMPILER: &str = "Ray tracing: %s This start's DirectX 12 shader compiler has none; the next start picks one that has. Until then the pack draws without it.";
 const RAY_UNSUPPORTED: &str =
     "This GPU or graphics API has no ray tracing: the pack draws without it.";
+const RAY_SOFTWARE_DISABLED: &str =
+    "Software ray tracing is off under Auto: set Ray Tracing to On to enable it.";
 const RAY_OFF: &str = "Ray tracing is off: HORIZON_RAY_TRACING is set to something other than 1.";
 /// The row's short tag while the pack waits for a restart to trace rays.
 const RAY_RESTART_TAG: &str = "Restart needed";
@@ -460,6 +462,7 @@ fn ray_note(s: &Settings, rays: Option<RayStatus>, sheets: &mut [Sheet<Tab, Item
         Some(RayStatus::Restart) => lang::tr(RAY_RESTART, &[&lang::get("options.needsRestart")]),
         Some(RayStatus::Compiler) => lang::tr(RAY_COMPILER, &[&lang::get("options.needsRestart")]),
         Some(RayStatus::Unsupported) => lang::get(RAY_UNSUPPORTED),
+        Some(RayStatus::SoftwareDisabled) => lang::get(RAY_SOFTWARE_DISABLED),
         Some(RayStatus::Off) => lang::get(off_note(
             s.horizon.ray_tracing,
             std::env::var_os("HORIZON_RAY_TRACING").is_some(),
@@ -556,6 +559,27 @@ impl ShaderScreen {
         self.native_written.clear();
         events
     }
+
+    /// Picks `next_pack` (empty for none), saving any unsaved options of the outgoing pack and
+    /// returning the events the Shader Packs screen emits.
+    pub fn pick_pack(&mut self, s: &mut Settings, next_pack: String) -> Vec<Event> {
+        let native = native(s).map(|p| p.0);
+        let mut events = Vec::new();
+        // The last pack's changed options are kept before the next one's are read.
+        if s.shader_options.as_ref().is_some_and(|o| o.changed) {
+            self.saving(s);
+            events.push(Event::ShaderOptions);
+        }
+        if let Some(prev) = native
+            && let Some(event) = self.save_native_pack(s, prev)
+        {
+            events.push(event);
+        }
+        s.horizon.shader_pack = next_pack;
+        events.push(Event::ShaderPack);
+        events.push(Event::OpenShaderOptions);
+        events
+    }
 }
 
 impl shell::Screen for ShaderScreen {
@@ -641,21 +665,10 @@ impl shell::Screen for ShaderScreen {
                 } else {
                     p.key.clone()
                 };
-                let mut outputs = Vec::new();
-                // The last pack's changed options are kept before the next one's are read.
-                if s.shader_options.as_ref().is_some_and(|o| o.changed) {
-                    self.saving(s);
-                    outputs.push(Output::Event(Event::ShaderOptions));
-                }
-                if let Some(prev) = native
-                    && let Some(event) = self.save_native_pack(s, prev)
-                {
-                    outputs.push(Output::Event(event));
-                }
-                s.horizon.shader_pack = next_pack;
-                outputs.push(Output::Event(Event::ShaderPack));
-                outputs.push(Output::Event(Event::OpenShaderOptions));
-                outputs
+                self.pick_pack(s, next_pack)
+                    .into_iter()
+                    .map(Output::Event)
+                    .collect()
             }
             Item::Folder => vec![Output::Event(Event::OpenShaderPackFolder)],
             Item::ShadowCache => {

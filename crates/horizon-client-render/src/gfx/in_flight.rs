@@ -4,6 +4,14 @@
 
 use super::{Renderer, ScreenshotRequest, copy_frame, submit};
 
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        // `surface` is declared before `queue` in `Renderer`: drain any in-flight
+        // submission/present on the submit thread before `surface` destroys the swapchain.
+        self.queue.wait();
+    }
+}
+
 impl Renderer {
     /// The frame's readbacks to start right after its submission (on the submit thread when
     /// the frame goes there): occlusion culling's results (`cull`) and GPU culling's
@@ -73,8 +81,9 @@ impl Renderer {
     pub fn wait_submissions(&mut self) {
         self.queue.wait();
     }
-    /// Frames presented without VSync: the swapchain keeps more images than frames may run
-    /// ahead (`output_apply::frame_latency`), so acquiring one no longer holds the CPU back.
+    /// Frames presented without VSync: no swapchain pacing holds them back (the swapchain
+    /// keeps more images only for direct scanout, `output_apply::frame_latency`), so
+    /// `wait_frames` keeps at most two on the GPU here.
     pub(super) fn unpaced(&self) -> bool {
         self.config.present_mode != wgpu::PresentMode::Fifo
     }

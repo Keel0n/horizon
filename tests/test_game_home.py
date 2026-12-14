@@ -25,6 +25,7 @@ SPAWN_MARKERS = {
 EXEMPT = {
     "lab.py": "defines game_env",
     "parity.py": "runs the harnesses and gives each its own HORIZON_HOME",
+    "vanilla_coverage.py": "runs the harnesses and gives each its own HORIZON_HOME",
     "package_native_client.py": "packs the binaries into an archive",
     "build_release.py": "builds and packs the release",
     "release_train.py": "release bookkeeping",
@@ -73,6 +74,15 @@ class GameEnvTests(unittest.TestCase):
         for key in ("HORIZON_HOME", "HORIZON_LAUNCHER_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
             self.assertTrue(Path(first[key]).is_dir(), key)
             self.assertNotEqual(first[key], second[key], key)
+
+    def test_gives_spawned_threads_a_16_mib_minimum_stack_unless_the_caller_set_one(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RUST_MIN_STACK", None)
+            self.assertEqual(lab.game_env()["RUST_MIN_STACK"], "16777216")
+            self.assertEqual(lab.game_env({"RUST_MIN_STACK": "33554432"})["RUST_MIN_STACK"], "33554432")
+            os.environ["RUST_MIN_STACK"] = "67108864"
+            self.assertEqual(lab.game_env()["RUST_MIN_STACK"], "67108864")
+            self.assertEqual(lab.game_env(RUST_MIN_STACK="4194304")["RUST_MIN_STACK"], "4194304")
 
     def test_keeps_the_callers_folders(self):
         with tempfile.TemporaryDirectory() as temp:

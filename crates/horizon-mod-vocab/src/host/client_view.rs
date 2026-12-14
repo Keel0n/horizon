@@ -24,6 +24,12 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn native_corner_shown(&self, corner: Corner) -> bool;
     /// Side: client.
+    /// Whether the debug overlay will draw this frame (`DebugScreenOverlay.showDebugScreen`):
+    /// true when any debug entry is enabled (including always-on entries while F3 is off) and
+    /// either the HUD is not hidden or a screen is open.
+    #[access(ClientSetup)]
+    fn debug_overlay_visible(&self) -> bool;
+    /// Side: client.
     /// Select HUD and hand visibility, including after vanilla F1 input handling.
     /// Other first-person hand restrictions and render cancellation still apply.
     #[access(ClientSetup)]
@@ -87,6 +93,46 @@ pub trait ClientViewClientHost {
     /// None when the player uses no item or no client world is open. Sends nothing.
     #[access(ClientSetup)]
     fn local_item_use(&self) -> Option<ItemUse>;
+    /// Side: client.
+    /// Local attack charge (`Player.getAttackStrengthScale(partial)`), clamped to 0 through 1.
+    /// None without a logged-in local player or when `partial` is not finite.
+    #[access(ClientSetup)]
+    fn local_attack_strength_scale(&self, partial: f32) -> Option<f32>;
+    /// Side: client.
+    /// Ticks to fully recharge the local player's melee attack at the current main-hand
+    /// attack speed (`Player.getCurrentItemAttackStrengthDelay`). None without a logged-in
+    /// local player.
+    #[access(ClientSetup)]
+    fn local_attack_strength_delay(&self) -> Option<f32>;
+    /// Side: client.
+    /// The local player's sleep timer (`Player.getSleepTimer`): 0 when awake, up to 100
+    /// while sleeping, and 100 through 109 during the wake fade. None without a logged-in
+    /// local player.
+    #[access(ClientSetup)]
+    fn local_sleep_timer(&self) -> Option<u32>;
+    /// Side: client.
+    /// Owned snapshot of the local player's stack in `hand`, including its component patch.
+    /// Use [`ItemResource::value`] with the client host to read effective components.
+    /// None for an empty hand or without a logged-in local player.
+    #[access(ClientSetup)]
+    fn local_held_stack(&self, hand: Hand) -> Option<ItemStack>;
+    /// Side: client.
+    /// Fraction of the held stack's cooldown remaining (`ItemCooldowns.getCooldownPercent`
+    /// at partial tick 0), respecting the stack's cooldown group. Returns 0 for an empty
+    /// hand or inactive cooldown, and None without a logged-in local player.
+    #[access(ClientSetup)]
+    fn local_held_cooldown_percent(&self, hand: Hand) -> Option<f32>;
+    /// Side: client.
+    /// The held item's untranslated description key (`Item.getDescriptionId`), not the
+    /// stack's display name. None for an empty hand or without a logged-in local player.
+    #[access(ClientSetup)]
+    fn local_held_item_translation_key(&self, hand: Hand) -> Option<String>;
+    /// Side: client.
+    /// Owned snapshot of the local player's stack in the slot recorded for the current use,
+    /// with its component patch. None when no stack is in use or without a logged-in local
+    /// player. Use [`Self::local_item_use`] for the use timing and hand.
+    #[access(ClientSetup)]
+    fn local_item_in_use(&self) -> Option<ItemStack>;
     /// Side: client.
     /// Turns the local player's view to `yaw` and `pitch` (degrees), as `setYRot` and `setXRot`
     /// store them: yaw as given (not wrapped; the server wraps it), pitch `% 360` then clamped to
@@ -198,4 +244,11 @@ pub trait ClientViewClientHost {
     /// not change server reach checks or attack cooldowns. None clears an entity override.
     #[access(WorldOnly)]
     fn set_targeting(&self, targeting: ClientTargeting) -> bool;
+    /// Side: client.
+    /// Ticks remaining before the local player's next block begins breaking
+    /// (`MultiPlayerGameMode.destroyDelay`): 5 after a block breaks (or creative's
+    /// instant break), counting down by one per continued-destroy tick, and 0
+    /// outside a world.
+    #[access(ClientSetup)]
+    fn mining_destroy_delay(&self) -> u32;
 }

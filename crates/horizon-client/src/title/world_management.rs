@@ -8,7 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn world_path(saves: &Path, folder: &str) -> crate::Result<PathBuf> {
+/// `saves/<folder>`, for a folder naming exactly one entry directly in `saves`.
+fn world_folder_path(saves: &Path, folder: &str) -> crate::Result<PathBuf> {
     if Path::new(folder).components().count() != 1
         || !matches!(
             Path::new(folder).components().next(),
@@ -17,7 +18,11 @@ fn world_path(saves: &Path, folder: &str) -> crate::Result<PathBuf> {
     {
         return Err("Invalid world folder".into());
     }
-    let path = saves.join(folder);
+    Ok(saves.join(folder))
+}
+
+fn world_path(saves: &Path, folder: &str) -> crate::Result<PathBuf> {
+    let path = world_folder_path(saves, folder)?;
     if !fs::symlink_metadata(&path)?.is_dir() {
         return Err("World folder is not a directory".into());
     }
@@ -25,14 +30,60 @@ fn world_path(saves: &Path, folder: &str) -> crate::Result<PathBuf> {
 }
 
 /// `DirectoryValidator.validateDirectory`: every symbolic link under the
-/// world folder, never following one. `LevelStorageSource.validateAndCreateAccess`
+/// world folder, never following one, and the world folder itself when it
+/// is a link (which `world_path` would otherwise only report as not a
+/// directory, hiding the link from callers that check the returned list).
+/// `LevelStorageSource.validateAndCreateAccess`
 /// asks this before it makes an access, and a world holding any link is not
 /// opened at all (`ContentValidationException`), so a link planted in a
 /// downloaded world cannot point the game at the rest of the disk.
+///
+/// Deliberate divergence from vanilla: `validateDirectory(levelPath, true)`
+/// passes `allowTopSymlink` — it resolves a top-level link and walks its
+/// target, forbidding only inner links. Horizon refuses the top link itself
+/// (#21627): opening through it would write `session.lock` and saves into
+/// the target directory, outside `saves`.
 pub fn symlinks(saves: &Path, folder: &str) -> crate::Result<Vec<PathBuf>> {
+    let path = world_folder_path(saves, folder)?;
+    if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+        return Ok(vec![path]);
+    }
     let mut found = Vec::new();
     collect_symlinks(&world_path(saves, folder)?, &mut found)?;
     Ok(found)
+}
+
+/// `LevelStorageSource.validateAndCreateAccess` for a world opened by its path, not from the
+/// world list (the dedicated server's `Main`, a world named when the game starts): an error naming
+/// every symbolic link under `world` (vanilla's `ContentValidationException`), so nothing writes
+/// through one. As vanilla's `validateDirectory(levelPath, true)`, a `world` that is itself a link
+/// is followed and its folder checked; a world not made yet holds no links.
+pub fn validate_world_folder(world: &Path) -> crate::Result<()> {
+    let mut found = Vec::new();
+    match fs::metadata(world) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!("Path {} is not a directory", world.display()).into());
+        }
+        Ok(_) => collect_symlinks(world, &mut found)?,
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let links: Vec<String> = found
+        .iter()
+        .map(|link| {
+            let target = fs::read_link(link).unwrap_or_default();
+            format!("{}->{}", link.display(), target.display())
+        })
+        .collect();
+    Err(format!(
+        "Failed to validate '{}'. Found forbidden symlinks: {}",
+        world.display(),
+        links.join(", ")
+    )
+    .into())
 }
 
 fn collect_symlinks(dir: &Path, found: &mut Vec<PathBuf>) -> crate::Result<()> {

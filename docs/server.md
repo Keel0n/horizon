@@ -84,7 +84,8 @@ The supervisor/engine split stays even after the engine becomes headless, for th
 **The engine today** is `horizon-client --dedicated`. It needs one small, additive change: a status endpoint.
 With `--control-socket <dir>/.horizon/engine.json` (the existing control protocol: TCP on 127.0.0.1 plus a token, on
 every OS), the dedicated loop answers `server-status` with TPS, MSPT (average, P50/P95/P99 from the tick
-clock `/tick query` uses), players (name, UUID, address, ping, position), loaded chunks and uptime. It answers
+clock `/tick query` uses), the parallel tick (its setting, whether the next tick shares its work, and where Auto
+is), players (name, UUID, address, ping, position), loaded chunks and uptime. It answers
 `console <line>` with the command's output. `server-mods` reads the canonical `LoadedMods` package
 inventory on this same server thread and answers `{"mods":[{"id":"example","version":"1"}]}`.
 It includes native, wasm and content packages installed in that inventory, in inventory order; an empty
@@ -726,8 +727,8 @@ runtime or new dependency. Server-sent events can replace the polling later if a
 
 - **Bind.** The panel listens on `127.0.0.1:8130` by default. `panel.bind` can name a tailnet address
   (100.64.0.0/10 or Tailscale's fd7a:115c:a1e0::/48) or another loopback address. Any other address, such as
-  0.0.0.0 or a public IP, is refused unless `panel.allow_public = true` is set, and even then the panel logs
-  a warning at every start.
+  0.0.0.0, a LAN address or a public IP, is refused with no override: the panel is plain HTTP, so a public
+  bind would expose sign-in in cleartext. `panel.allow_public` is kept only so older files still parse.
 - **Who may act.** The API token in `.horizon/api.json` (file mode 0600) is what the CLI and MCP use. Browsers
   get a one-time login link from `horizon-server panel`: a code good for 10 minutes, swapped for a session
   that the page keeps for its tab and sends in the `X-Horizon-Session` header (no cookie: a new tab needs a
@@ -735,8 +736,7 @@ runtime or new dependency. Server-sent events can replace the polling later if a
   ends on sign-out, after 12 hours unused (an open page polls every second, so this ends closed tabs and
   machines left asleep), 7 days after sign-in however much it is used, or when the supervisor stops.
 - **Protection.** The `Host` header must name the panel itself: its address, `localhost` on loopback, or a
-  tailnet name (a MagicDNS short name or `*.ts.net`); bound to every interface (`0.0.0.0` or `::`), any IP
-  address with the panel's port. That stops DNS rebinding. Changes (POST, PATCH, DELETE) need
+  tailnet name (a MagicDNS short name or `*.ts.net`). That stops DNS rebinding. Changes (POST, PATCH, DELETE) need
   the `X-Horizon: 1` header, which stops CSRF. After 10 failed logins in a minute, logins are refused for a
   while. The page is served with a strict Content-Security-Policy (nothing from elsewhere) and can't be
   framed.
@@ -825,25 +825,37 @@ runtime or new dependency. Server-sent events can replace the polling later if a
 - **Auth.** Every call needs `Authorization: Bearer <token from .horizon/api.json>` (file mode 0600), and the
   `Host` header must name the address it listens on (as the panel's). `[api] bind` and `[api] token` fix the
   address and the token for a program that runs elsewhere (a moderation bot); `bind` takes loopback or a
-  tailnet address unless `allow_public = true`, which drops the Host check and warns at every start.
+  tailnet address only — the API is plain HTTP, so no setting (`api.allow_public` is legacy and ignored)
+  opens it to a LAN or the internet, where the bearer token would travel in cleartext. The `Host` check
+  always applies.
 - **MCP** (built, `mcp.rs`). `horizon-server mcp` is an MCP server on stdio, for Claude Code or any MCP client
   run as the same OS user. It reads the token itself, and its tools map one to one onto the API: `status`,
   `players`, `run_command`, `logs`, `events`, `kick`, `ban`, `pardon`, `ban_ip`, `pardon_ip`, `op`, `deop`,
-  `whitelist`, `list_backups`, `backup`, `delete_backup` and `restore` (both need `confirm: true`), `get_config`,
-  `set_config`, `start`, `restart` and `stop` (needs `confirm: true`). Tools that send someone away or can't be
-  undone carry MCP's `destructiveHint`. It's the same idea as the game's `horizon-ctl`
-  (docs/agent-control.md): an AI can run and diagnose a server, and every action it takes shows in the log.
+  `whitelist`, `list_backups`, `backup`, `delete_backup` and `restore`, `get_config`,
+  `set_config`, `start`, `restart` and `stop`. Every tool that sends someone away, can't be undone,
+  runs as the console or grants op (`run_command`, `kick`, `ban`, `ban_ip`, `op`, `deop`,
+  `delete_backup`, `restore`, `restart`, `stop`) needs `confirm: true` and carries MCP's
+  `destructiveHint`. While No AI is on in the server folder's `horizon-extras.txt` (`noAi:true`),
+  `mcp` refuses to start and a running session refuses each call (docs/agent-control.md). It's the
+  same idea as the game's `horizon-ctl` (docs/agent-control.md): an AI can run and diagnose a
+  server, and every action it takes shows in the log.
 - **RCON.** `enable-rcon`, `rcon.port` and `rcon.password` turn on vanilla's remote console, for the hosting panels,
   Discord bridges and scripts written for it. The supervisor serves it (`rcon.rs`, std only like `http.rs`), so it
   answers while the game restarts (a command then says the game isn't running), and it reads its settings as
-  `RconThread.create` does: no password or a port outside 1 to 65535 leaves it off with vanilla's warning. The
+  `RconThread.create` does: no password or a port outside 1 to 65535 leaves it off with vanilla's warning, and
+  a password shorter than 16 characters leaves it off with a warning naming the length and where to set a
+  longer one (`rcon.password` in `server.properties`, or `"rcon.password"` in `server.toml`) — an existing
+  short password loses only RCON, not the server start, until it is lengthened and the `horizon-server`
+  supervisor process restarted (a game restart via the CLI, API or panel does not recreate the listener;
+  `rcon::start` runs once, before the game loop). The
   packets are `RconClient`'s: login (3), command (2), the output in packets of 4096 UTF-16 units, `-1` for a refused
   login, `Unknown request <hex>` for another type, `Error executing: <command> (<reason>)` for a command that failed.
   A command goes to the game as an `rcon <line>` request on the control endpoint (`horizon-server cmd` sends
   `console <line>`, the same console under the `Server` source), so the
   output is what the console prints, its messages joined as `RconConsoleSource` joins them. Differences, each one
   named in `rcon.rs`: the packets are read from the stream, the password is compared in constant time, a
-  connection that hasn't logged in within 30 seconds is closed and at most 16 are open. A command runs as
+  password under 16 characters is refused (as for `[api] token`), a connection that hasn't logged in within
+  30 seconds is closed and at most 16 are open. A command runs as
   `RconConsoleSource` runs it: at level 4 from a source named `Rcon`, whose `say` reads `[Rcon] message` and whose
   feedback reaches the operators in game as `[Rcon: message]` while `broadcast-rcon-to-ops` is on (the default), and
   `send_command_feedback` is on; the reply to the client always carries the feedback, whatever those say.
@@ -872,7 +884,8 @@ runtime or new dependency. Server-sent events can replace the polling later if a
     `game/interface/dedicated/management.rs`), so the source, expiry, log lines and kicks are vanilla's;
   - notifications: the supervisor pushes them to every connected client as vanilla's `JsonRpcNotificationService`
     does (a JSON-RPC request without an `id`, its one parameter in an array), through a queue and a thread so a slow
-    client never holds the game's output. Built: `server/started` (the game's `Done`) and `server/stopping`
+    client never holds the game's output. Built: `server/started` (once the game answers after its
+    post-`Done` initial save, as vanilla sends it after `saveEverything`) and `server/stopping`
     (when the supervisor or the game's own `stop` begins the shutdown, once per run; with `[transfer]` on and
     players placed, at the start of the wait, `Stopping in N s`, so a proxy has that long to move them),
     `server/saving` and `server/saved` (around every world save of the running game: `save-all`, the autosave, the
@@ -955,6 +968,14 @@ reproducible by anyone, and show the same gameplay on both sides.
   machine, commit, Java version, settings and every run) and prints a comparison table. Results are
   published like the client benchmark, with the machine, the versions and the exact commands. TPS is derived
   from `/tick query`'s average (20 while it fits in 50 ms), since the command reports times, not the rate.
+- **A copy of a real world.** `tools/server_bench.py --world DIR --clone-players --regions alternate --repeat 2`
+  gives every run a fresh copy of the world folder `DIR` (never written), gives the bots the saved data of the
+  world's most recently active players (`tools/world_players.py`: player data is private, so the tool refuses a
+  folder inside the repository), starts the warm-up once every bot holds its chunks, and reports that load time,
+  the ticks that split or merged regions and any landings. Regions off and on alternate, in the opposite
+  order every second round. `--behaviour roam` walks the bots on foot in survival; a dead bot respawns
+  (`--no-respawn` of `horizon-bots` keeps one dead). `tools/regions_world_check.py` is the scripted real-world check
+  (teleports typed by players, a long run, a save and a restart).
 - **Published results.** The comparison against vanilla, Paper, Fabric + Lithium and Pumpkin is
   [performance/server-benchmarks.md](performance/server-benchmarks.md). `tools/server_bench.py` reruns it.
 - **First run (PR 5,** on a busy shared Mac mini, so the numbers are noisy). With 1 bot Horizon ticks in

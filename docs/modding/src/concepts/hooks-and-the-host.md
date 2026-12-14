@@ -141,7 +141,8 @@ hooks can run on any loading thread; item default changes must be identical on e
 
 A few hooks do not run on the thread that ticks the world, and their docs say so. The mesher asks the
 `SectionGeometry`, colour resolver and tint source a mod registers (`add_section_geometry`, `register_color_resolvers`,
-`register_block_tint_sources`) on its worker threads. The worldgen Part methods (`alter_ground`, `rotate`,
+`register_block_tint_sources`) on its worker threads, and a `SkinProcessor` (`register_skin_processors`) runs on the
+skin download workers. The worldgen Part methods (`alter_ground`, `rotate`,
 `on_tree_grow`) run on the worldgen worker threads as well as the server thread, and `block_entity_update_tag` runs on
 another thread for a saved chunk sent past the view distance. These get no `Host` that writes, or none at all, so
 keep no mutable state in them that another thread could reach. The worldgen Part methods' `WorldgenHost` reads the
@@ -187,6 +188,11 @@ mod draws come in vanilla's order. `LevelTicksHost` adds scheduling through
 `schedule_block_tick` and `schedule_fluid_tick`, while
 `LevelWriteHost` adds random access, `set_block`, `set_block_property`, `play_sound` and
 `send_particles` and `level_event` (`levelEvent`, queued in order with the write's own events).
+In a native `BlockPart::tick_block` callback, call `level.game_time()` on the
+`LevelWriteHost` passed to the callback. It returns `Some(tick)` in game ticks
+since the world started, using the same clock as the scheduler. It returns
+`None` if a host has no level clock. This callback host read is native-only.
+
 Outside a write, a `LevelRef` plays level events, and their global form for every player on the server
 ([Playing level events](../how-to/world/level-events.md)).
 `set_block(pos, state, flags)` is `Level.setBlock` on a whole state, as `LevelRef::set_block` takes it: it
