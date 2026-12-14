@@ -1432,8 +1432,11 @@ impl Cull {
         self.test_slots.shrink_to_fit();
         self.test_indices.clear();
         self.test_indices.shrink_to_fit();
-        // The next world starts with nothing seen, as a fresh `Cull` does: its first frame
-        // tests every section once instead of trusting the world that left.
+        // The world's seen slots and hidden share go, so the next world starts as a fresh
+        // `Cull` does. A readback still in flight from the world that left is not dropped:
+        // the next `begin` may still apply it, putting its old slots into `seen` and its old
+        // share into `hidden`; the frame's output is the same either way, only its culling
+        // choice may carry over.
         self.seen.clear();
         self.seen.shrink_to_fit();
         self.seen_tiles.clear();

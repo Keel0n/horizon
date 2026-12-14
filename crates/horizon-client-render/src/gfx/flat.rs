@@ -823,8 +823,10 @@ impl Flat {
     }
     /// A world left (`Renderer::release_world_memory`): as `clear`, and the frame's grown
     /// buffers and scratch give the room back to the sizes `new` made (#19332); the next
-    /// world's frames fill and grow them again. A dimension change runs `clear` alone: the
-    /// world stays, and its buffers keep their room.
+    /// world's frames fill and grow them again. A buffer the device has no room to replace
+    /// keeps its grown size, as `reset_world_buffers` leaves the buffers it cannot replace.
+    /// A dimension change runs `clear` alone: the world stays, and its buffers keep their
+    /// room.
     pub fn release(&mut self, device: &wgpu::Device) {
         self.clear();
         self.unbind();
@@ -2387,6 +2389,16 @@ mod tests {
         let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
         };
+        // The peak frame stages `phase2_calls` with `INDIRECT`, which the device refuses
+        // without indirect execution (production adds that usage only when the flag is set).
+        if !adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION)
+        {
+            eprintln!("skipped: no indirect draws");
+            return;
+        }
         let (device, queue) = crate::gfx::test_gpu::device(&adapter);
         let terrain_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Flat test terrain layout"),
