@@ -1233,6 +1233,7 @@ mod tests {
     /// asks the class, so a content block of one of those templates counts and
     /// a name that only ends in `_door` does not.
     #[test]
+    #[ignore = "daily"]
     fn a_burst_acts_on_classes_and_the_set_types_wind_charge_flag() {
         let Some((registry, behaviours)) = prepared() else {
             return;

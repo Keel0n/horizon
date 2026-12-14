@@ -356,6 +356,20 @@ mod tests {
         assert_eq!((absent.hurt_entities, absent.cancel_drop), (true, false));
     }
 
+    /// `FallingBlock.tick`'s `AnvilBlock.falling` and `BrushableBlock.tick`:
+    /// the caller passes the block's class answers, so a content anvil or a
+    /// content brushable hurts/breaks where it lands while a name that only
+    /// ends in `anvil` does not. No resources needed for the damage itself.
+    #[test]
+    fn falling_damage_takes_the_anvil_and_brushable_class_answers() {
+        let anvil = Damage::falling(true, false);
+        assert!(anvil.hurt_entities && !anvil.cancel_drop);
+        let brushable = Damage::falling(false, true);
+        assert!(!brushable.hurt_entities && brushable.cancel_drop);
+        let plain = Damage::falling(false, false);
+        assert!(!plain.hurt_entities && !plain.cancel_drop);
+    }
+
     #[test]
     fn impact_uses_ceil_distance_capped_damage_and_positive_damage_wear() {
         let damage = Damage::anvil();

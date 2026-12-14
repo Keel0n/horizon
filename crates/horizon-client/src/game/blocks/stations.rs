@@ -2334,7 +2334,7 @@ impl Game<'_> {
         let (x, y) = tooltip_position((x, y), (width, height), (w, h));
         (x, y, w, h)
     }
-    /// The box around a tooltip's contents at `x`, `y`, `w` Г— `h`: solid fills, or the
+    /// The box around a tooltip's contents at `x`, `y`, `w` × `h`: solid fills, or the
     /// background and frame sprites of the tooltip style a mod names.
     pub(super) fn tooltip_box(
         &self,

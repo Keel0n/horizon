@@ -1,1 +1,2 @@
+horizon-client-lib mod_content::block_rules_tests::a_content_blocks_rules_come_from_its_template_and_never_from_its_id lib daily resources
 horizon-client-lib mod_content::tests::declared_growing_plant_family_reaches_world_behaviours lib daily resources

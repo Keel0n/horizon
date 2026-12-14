@@ -182,11 +182,13 @@ pub fn recipe_used_key(id: &str) -> String {
 /// A hopper's slots: the only plain container with five.
 pub const HOPPER_SLOTS: usize = 5;
 
-/// The vanilla `BlockEntityType` of the block entity `block` holds
-/// (`BlockEntityType.validBlocks`), which is what vanilla asks for a
-/// container's name, menu and slots. A content block answers with its
+/// The vanilla `BlockEntityType` identity of the block entity `block` holds
+/// (`BlockEntityType.validBlocks`): what chunk encoding, saving, spilling,
+/// suffocation and the client tickers ask. A content block answers with its
 /// template's (`factory_block`), so a mod's chest is a `minecraft:chest`
 /// whatever its id, and a name that only ends in a vanilla suffix is not.
+/// Container answers (title, menu, slots, chest pairing, shulker handling) are
+/// [`StockContainer`]'s; this function is only the entity identity.
 pub fn block_entity_type(block: &str) -> Option<&'static str> {
     if crate::block_entity_types::factory_valid(block) == Some(false) {
         return None;
@@ -1098,8 +1100,13 @@ impl BlockEntity {
 }
 pub use crate::providers::Providers;
 
-/// Whether the block `name` holds a `ShulkerBoxBlockEntity`: its container type
-/// is a shulker box's, which a content block answers with its template's.
+/// Whether the block `name` holds a `ShulkerBoxBlockEntity`: its entity
+/// identity is a shulker box's, which a content block answers with its
+/// template's. Save encoding, the dropped box's contents, suffocation and the
+/// ticker ask this identity. It is not the `ShulkerBoxBlock` class check
+/// [`is_shulker_block`] or `Behaviours::is_shulker_box`; the two agree for
+/// vanilla and template blocks, and a content block with its own block entity
+/// type answers neither from the entity table (a known limitation).
 pub fn is_shulker_box_block(name: &str) -> bool {
     block_entity_type(name) == Some("minecraft:shulker_box")
 }
@@ -1129,7 +1136,10 @@ pub fn is_chest_block(name: &str) -> bool {
 }
 
 /// A `ShulkerBoxBlock`: shulker boxes of every colour, or a block templated
-/// on one.
+/// on one. This is the stock container class answer [`StockContainer`] gives,
+/// not the entity identity [`is_shulker_box_block`]; for vanilla and template
+/// blocks the two agree, and a content block with its own block entity type
+/// answers neither from the entity table.
 pub fn is_shulker_block(name: &str) -> bool {
     stock_container(name).is_some_and(|container| container.shulker_box)
 }
@@ -1256,12 +1266,14 @@ mod tests {
         }
     }
 
-    /// A container's title, menu and slots are its block entity's: a copper chest
-    /// holds a `minecraft:chest` entity (`BlockEntityTypes.CHEST` takes the
-    /// whole copper family), and an id that only ends in a vanilla container's
-    /// name belongs to no vanilla block entity at all.
+    /// A container's title and menu are its stock container's
+    /// ([`StockContainer`]), read from the vanilla template the block copies: a
+    /// copper chest holds a `ChestBlockEntity` (`BlockEntityTypes.CHEST` takes
+    /// the whole copper family), and an id that only ends in a vanilla
+    /// container's name belongs to no container template at all.
+    /// `block_entity_type` is the entity identity alone.
     #[test]
-    fn a_container_is_recognised_by_its_block_entity_type_not_by_its_suffix() {
+    fn a_container_is_recognised_by_its_template_not_by_its_suffix() {
         for (block, name_key, menu) in [
             (
                 "minecraft:chest",
@@ -1298,8 +1310,8 @@ mod tests {
             assert_eq!(default_name_key(block), Some(name_key), "{block}");
             assert_eq!(block_menu_type(block), Some(menu), "{block}");
         }
-        // `BlockEntityTypes.validBlocks` has no entry for a content id, so a
-        // name that merely ends in a vanilla one is not that vanilla block.
+        // The stock container and the entity identity both come from the
+        // template: an id that merely ends in a vanilla one answers neither.
         for block in [
             "fieldtest:my_copper_chest",
             "fieldtest:waxed_red_shulker_box",

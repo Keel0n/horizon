@@ -8,10 +8,7 @@ use horizon_client::{
     text::Text,
 };
 use horizon_core::random::RandomSource;
-use horizon_world::{
-    level::Behaviours,
-    registry::BlockStateId,
-};
+use horizon_world::{level::Behaviours, registry::BlockStateId};
 
 pub(super) fn is_shulker_box_name(name: &str) -> bool {
     is_shulker_block(name)
@@ -260,7 +257,11 @@ impl Game<'_> {
     /// `EnderChestBlock.useWithoutItem`: a blocked chest, or a double chest
     /// with either half blocked, opens no menu.
     pub(super) fn chest_menu_blocked(&self, key: (i32, i32, i32), name: &str) -> bool {
-        if self.res.behaviours().is_chest_block(self.world.block(key.0, key.1, key.2)) {
+        if self
+            .res
+            .behaviours()
+            .is_chest_block(self.world.block(key.0, key.1, key.2))
+        {
             return self.chest_blocked_at(key)
                 || self
                     .chest_partner(key)
@@ -404,7 +405,9 @@ impl Game<'_> {
             } else {
                 "minecraft:block.shulker_box.close"
             }
-        } else if &*name == "minecraft:ender_chest" {
+        } else if horizon_client::containers::block_entity_type(&name)
+            == Some("minecraft:ender_chest")
+        {
             if open {
                 "minecraft:block.ender_chest.open"
             } else {
@@ -754,7 +757,10 @@ mod tests {
         game.world.set(key.0, key.1, key.2, shulker).unwrap();
         game.world.set(key.0, key.1 + 1, key.2, stone).unwrap();
         game.open_block_effect_menu([8, 64, 8]);
-        assert_eq!(game.container, None, "a blocked shulker box opened its menu");
+        assert_eq!(
+            game.container, None,
+            "a blocked shulker box opened its menu"
+        );
         assert!(
             !matches!(game.screen, crate::game::Screen::Inventory),
             "a blocked shulker box opened a screen"
@@ -820,7 +826,8 @@ mod tests {
         assert_eq!(game.craft_size, 3);
         assert_eq!(game.craft_table, Some([1, 64, 1]));
         assert_eq!(
-            game.stats.get("custom", "minecraft:interact_with_crafting_table"),
+            game.stats
+                .get("custom", "minecraft:interact_with_crafting_table"),
             0
         );
         game.craft_size = 2;
@@ -865,9 +872,7 @@ mod tests {
             .default_state("minecraft:lectern")
             .unwrap();
         let mut lectern = game.pack.assets.registry.state(state).unwrap().clone();
-        lectern
-            .properties
-            .insert("has_book".into(), "true".into());
+        lectern.properties.insert("has_book".into(), "true".into());
         let state = game.pack.assets.registry.resolve(&lectern).unwrap();
         game.world
             .set(lectern_pos.0, lectern_pos.1, lectern_pos.2, state)

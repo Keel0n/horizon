@@ -1,8 +1,10 @@
-//! A content block's vanilla rules come from its template: which block entity a
-//! container's title, menu and slots are asked about, and which classes a
+//! A content block's vanilla rules come from its template: which classes a
 //! falling anvil, a shulker box's slots and a wind-charged door are asked about
 //! (#18502). A block whose id happens to end in a vanilla one's name is not that
 //! block, and a block of a vanilla template with an id of its own still is.
+//! The container resolver's template chain (`register_block_entity_types →
+//! factory_block → StockContainer`, the lid ticker and the opener edge) is
+//! covered end to end by `game::block_entity_anims::content_chest_tests`.
 use crate::mod_content::ContentMod;
 use std::{
     path::{Path, PathBuf},
@@ -69,6 +71,7 @@ fn resources() -> Option<&'static Path> {
 }
 
 #[test]
+#[ignore = "daily"]
 fn a_content_blocks_rules_come_from_its_template_and_never_from_its_id() {
     let Some(root) = resources() else {
         return;
