@@ -8708,9 +8708,12 @@ impl Renderer {
             self.texture_filtering,
             self.max_anisotropy,
         );
-        // A pack still building was given the old sampler; the next frame loads it again.
-        let reload = self.pack_loading.is_some()
-            || (padding_moves && self.pack_post.as_ref().is_some_and(|p| p.1.is_some()));
+        // Only a changed stitched layout makes the atlas on hand wrong: a pack still building
+        // gets the current sampler when it is installed (`install_shader_pack`), and a running
+        // pack's sampler is updated below, so only a padding move needs the pack reloaded.
+        let reload = padding_moves
+            && (self.pack_loading.is_some()
+                || self.pack_post.as_ref().is_some_and(|p| p.1.is_some()));
         if reload {
             self.unload_classic_shader_pack();
         } else if let Some((_, Some(post))) = &mut self.pack_post {

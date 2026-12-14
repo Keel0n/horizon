@@ -1,7 +1,8 @@
 //! The block atlas's sampler follows the player's Texture Filtering / Max Anisotropy: with
 //! anisotropic filtering on, `gtexture` (and the atlas as a custom texture, the path the probe
 //! packs #9307 used) samples like vanilla's `LevelRenderer.chunkLayerSampler`: linear, with the
-//! chosen anisotropy (#23294). Without it the nearest-texel sampler stays.
+//! chosen anisotropy (#23294). Without it the nearest-texel sampler stays. A sampler change
+//! also makes the cached shadow map draw again, since its cutouts read the atlas.
 use super::destination_tests::Fixture;
 use super::*;
 use std::io::{Cursor, Write};
@@ -148,4 +149,130 @@ fn the_atlas_sampler_follows_texture_filtering() {
             "filtering {filtering} reads the atlas with nearest minification"
         );
     }
+}
+
+/// A pack whose `shadowcomp` counts the shadow passes that actually drew, with the shadow
+/// cache opt-in (`Frame::shadow_cache`); a cache hit skips the draw and the count stays.
+fn shadow_pack() -> Post {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut add = |name: &str, source: &str| {
+        zip.start_file(
+            format!("shaders/{name}"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(source.as_bytes()).unwrap();
+    };
+    add(
+        "shaders.properties",
+        "shadow.enabled=true\nbufferObject.0=32\n",
+    );
+    add(
+        "shadowcomp.csh",
+        "#version 430\nlayout(local_size_x=1) in;\nconst ivec3 workGroups=ivec3(1);\n\
+         layout(std430,binding=0) buffer State { uint v[]; };\n\
+         void main(){atomicAdd(v[3],1u);}\n",
+    );
+    add(
+        "final.vsh",
+        "#version 120\nvoid main() { gl_Position=ftransform(); }\n",
+    );
+    add(
+        "final.fsh",
+        "#version 120\nvoid main() { gl_FragColor=vec4(0.0, 0.0, 0.0, 1.0); }\n",
+    );
+    let pack = horizon_shaders::Pack::from_zip_bytes(
+        "original-shadow-cache-filtering",
+        zip.finish().unwrap().into_inner(),
+    )
+    .unwrap();
+    let mut macros = horizon_shaders::Macros::standard();
+    let (properties, _) = horizon_shaders::read_properties(&pack, &mut macros);
+    horizon_shaders::load_post(&pack, "", &properties, &macros, &Default::default())
+}
+
+#[test]
+fn changing_the_atlas_sampler_redraws_cached_shadows() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some(gpu) = Fixture::new() else { return };
+    let mut post = gpu.build(shadow_pack());
+    // One ordinary frame makes the shadow targets and draws the shadow map once.
+    gpu.render(&mut post, [8, 8]);
+    assert!(post.shadow_targets.is_some());
+    let hud = crate::hud::HudBatch::scratch([8, 8]);
+    let mut frame = super::depth_test::fixture_frame(&hud);
+    frame.shadow_cache = true;
+
+    /// The `shadowcomp` counter (`v[3]`, byte offset 12 of `bufferObject.0`).
+    fn shadow_draws(gpu: &Fixture, post: &PackPost) -> u32 {
+        let read = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Original shadow draw counter"),
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(
+            post.buffers.indirect_source(0, 12).unwrap(),
+            12,
+            &read,
+            0,
+            4,
+        );
+        gpu.queue.submit([encoder.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let bytes = read.slice(..).get_mapped_range().unwrap();
+        u32::from_le_bytes(bytes[..4].try_into().unwrap())
+    }
+    let draw = |post: &mut PackPost| -> u32 {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        post.run_shadow(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &mut |_, _, _, _, _| {},
+            &frame,
+        );
+        gpu.queue.submit([encoder.finish()]);
+        shadow_draws(&gpu, post)
+    };
+    let drawn = draw(&mut post);
+    assert_eq!(drawn, 2, "the first cached frame draws the shadow map");
+    assert_eq!(
+        draw(&mut post),
+        drawn,
+        "the same frame reuses the shadow map"
+    );
+    // 1x -> 4x changes the atlas sampler: the map was drawn with the old one.
+    post.set_texture_filtering(&gpu.device, 2, 4);
+    let redrawn = draw(&mut post);
+    assert_eq!(
+        redrawn,
+        drawn + 1,
+        "a sampler change draws the shadow map again"
+    );
+    assert_eq!(draw(&mut post), redrawn, "the redrawn map is cached again");
+    post.set_texture_filtering(&gpu.device, 2, 4);
+    assert_eq!(
+        draw(&mut post),
+        redrawn,
+        "a repeated setting keeps the shadow cache"
+    );
+    // 4x -> RGSS changes the sampler; RGSS -> None does not (both nearest).
+    post.set_texture_filtering(&gpu.device, 1, 1);
+    let left_anisotropic = draw(&mut post);
+    assert_eq!(
+        left_anisotropic,
+        redrawn + 1,
+        "leaving anisotropic draws the shadow map again"
+    );
+    post.set_texture_filtering(&gpu.device, 0, 1);
+    assert_eq!(
+        draw(&mut post),
+        left_anisotropic,
+        "None and RGSS share the nearest sampler, so the cache stays"
+    );
 }
