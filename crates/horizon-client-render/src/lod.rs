@@ -7569,14 +7569,22 @@ mod tests {
                 .map(|span| (span.min, span.max, span.state))
                 .collect::<Vec<_>>()
         };
-        // Reduction keeps a block held by any column of the footprint, so
-        // this single-column build survives the cached two-block reduction.
+        // Reduction keeps a run on the footprint's floor: this single-column
+        // build is the only span in the cell, rooted as its lowest span, so it
+        // survives the cached four-block reduction.
         assert_eq!(reduced_spans(&lod), vec![(120, 121, stone)]);
         let old = lod.saved[&(-1, -1)].clone();
         lod.observe(&chunk, &facts);
         receive_observed(&mut lod);
         assert!(Arc::ptr_eq(&lod.saved[&(-1, -1)], &old));
-        chunk.set(0, 130, 0, stone.0);
+        // A 3x3 platform above it: most of the 4x4 footprint at that height,
+        // so the four-block reduction keeps it as well; a lone floating block
+        // there is neither a majority nor rooted and is now dropped.
+        for z in 0..3 {
+            for x in 0..3 {
+                chunk.set(x, 130, z, stone.0);
+            }
+        }
         lod.observe(&chunk, &facts);
         receive_observed(&mut lod);
         assert_eq!(lod.ready[&fine].surface(0).unwrap().height, 131);
