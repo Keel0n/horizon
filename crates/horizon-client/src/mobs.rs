@@ -98,6 +98,7 @@ pub mod skin_layers;
 pub mod sniffer;
 pub mod spawn_rules;
 pub mod spawn_selection;
+pub mod spawn_tuning;
 pub mod spawner;
 pub mod spawning;
 pub mod spear_use;
@@ -1302,6 +1303,8 @@ pub struct Extra {
     /// The `arm_pose` the items in the main and off hand declare, if any: the pose
     /// a humanoid model's arm takes holding it, in place of vanilla's.
     pub held_arm_pose: [Option<horizon_core::arm_pose::ArmPose>; 2],
+    /// `PiglinRenderer.extractRenderState`: the off hand holds a loved item.
+    pub piglin_loved_offhand: bool,
     pub fall_flying: bool,
     pub fall_fly_ticks: i32,
     /// `Entity.deltaMovementOnPreviousTick`: the velocity before this tick's
@@ -1335,6 +1338,8 @@ pub struct Extra {
     pub swing_stab: bool,
     pub flag: bool,
     pub flag2: bool,
+    /// `Bat.DATA_ID_FLAGS`: only bit zero is resting; save and sync the entire byte.
+    pub bat_flags: i8,
     /// `AbstractHorse`'s `Bred` save flag: nothing sets it at runtime (no
     /// vanilla code calls `setBred` outside `readAdditionalSaveData`), so only
     /// a save or `/summon` gives it, and `followMommy` reads it.

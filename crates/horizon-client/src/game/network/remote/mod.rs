@@ -1384,8 +1384,8 @@ impl Game<'_> {
     }
 
     // entity_updates.rs
-    fn remote_item_data(&mut self, id: i32, stack: &Option<Stack>) {
-        self.remote_item_data_body(id, stack)
+    fn remote_item_data(&mut self, id: i32, stack: &Option<Stack>, no_gravity: Option<bool>) {
+        self.remote_item_data_body(id, stack, no_gravity)
     }
     fn remote_motion(&mut self, id: i32, velocity: [f64; 3]) {
         self.remote_motion_body(id, velocity)
@@ -2110,6 +2110,7 @@ pub(super) fn item_has_use(info: &horizon_client::items::ItemInfo) -> bool {
     let id = info.id.trim_start_matches("minecraft:");
     id.ends_with("_spear")
         || info.is("minecraft:fishing_rod") // a content mod's rod too
+        || info.is("minecraft:bow") // a content mod's bow too
         || info.consumable.is_some()
         || (info.equip_slot.is_some() && info.swappable)
         || info.blocks_attacks.is_some()
@@ -2119,8 +2120,7 @@ pub(super) fn item_has_use(info: &horizon_client::items::ItemInfo) -> bool {
         || id.ends_with("_bundle")
         || matches!(
             id,
-            "bow"
-                | "crossbow"
+            "crossbow"
                 | "trident"
                 | "spyglass"
                 | "snowball"
