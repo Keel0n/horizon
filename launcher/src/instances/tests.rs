@@ -320,6 +320,42 @@ fn icons_are_a_texture_name_or_a_colour() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// A duplicate plays the same build as its source: the pin, the channel, the
+/// native profile and the launch settings come along — otherwise the copy
+/// defaults to Nightly and opens the just-copied worlds in another build.
+#[test]
+fn a_duplicate_keeps_the_build_pin_channel_and_launch_settings() {
+    let root = scratch("duplicate-pin");
+    let (home, data) = (root.join("home"), root.join("data"));
+    player_home(&home);
+    let source = create_in(&home, &data, "Source", None, None).unwrap();
+    edit_in(&home, &data, "Source", |m| {
+        m.version = Some("v0.3.0".into());
+        m.channel = Some(Channel::Stable);
+        m.native_profile = Some(crate::native_mods::Profile::Optimized);
+        m.launch.pre_launch = "echo hi".into();
+        m.launch.env.insert("KEY".into(), "value".into());
+    })
+    .unwrap();
+    let source = find_in(&list_in(&home, &data), &source.id).unwrap();
+    let copy = create_in(&home, &data, "Copy", Some(&source), None).unwrap();
+    assert_eq!(copy.version.as_deref(), Some("v0.3.0"));
+    assert_eq!(copy.channel, Channel::Stable);
+
+    assert_eq!(copy.launch.pre_launch, "echo hi");
+    assert_eq!(
+        copy.launch.env.get("KEY").map(String::as_str),
+        Some("value")
+    );
+    let saved = Store::load(&data).unwrap();
+    assert_eq!(
+        saved.instances[&copy.id].native_profile,
+        Some(crate::native_mods::Profile::Optimized),
+        "the saved native profile is the source's, not the default"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
 /// A failure after the folder was made (here: the store cannot be saved into
 /// a read-only data folder) removes it again, instead of leaving an instance
 /// the listing picks up as real.
@@ -990,7 +1026,8 @@ fn deleted_instances_go_to_the_trash_and_are_forgotten() {
     let survival = create_in(&home, &data, "Survival", None, None).unwrap();
     put(&survival.home.join("saves/Base/level.dat"), "base");
     edit_in(&home, &data, "Survival", |m| m.group = Some("Mine".into())).unwrap();
-    let gone = delete_in(&home, &data, "Survival", &to_trash).unwrap();
+    let (gone, saved) = delete_in(&home, &data, "Survival", &to_trash).unwrap();
+    saved.unwrap();
     assert_eq!(gone.id, "survival");
     assert_eq!(
         fs::read(trash.join("survival/saves/Base/level.dat")).unwrap(),
@@ -1006,7 +1043,10 @@ fn deleted_instances_go_to_the_trash_and_are_forgotten() {
         .unwrap_err()
         .contains("can't be deleted"));
     assert!(home.join("saves/World/level.dat").is_file());
-    delete_in(&home, &data, "small-pack", &to_trash).unwrap();
+    delete_in(&home, &data, "small-pack", &to_trash)
+        .unwrap()
+        .1
+        .unwrap();
     assert!(trash
         .join("small-pack/home/saves/Modded/level.dat")
         .is_file());
@@ -1021,6 +1061,37 @@ fn deleted_instances_go_to_the_trash_and_are_forgotten() {
         .contains_key("skyblock"));
     let again = create_in(&home, &data, "Skyblock", None, None).unwrap();
     assert_eq!(again.group, None);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The folder goes to the Trash before the store save runs: when that save
+/// fails, the deletion still stands and the failure rides along separately
+/// for the caller to report (the GUI reloads instead of keeping a stale row).
+#[test]
+fn a_deletion_whose_store_save_fails_still_stands() {
+    let root = scratch("delete-save-fails");
+    let (home, data, trash) = (root.join("home"), root.join("data"), root.join("trash"));
+    player_home(&home);
+    create_in(&home, &data, "Survival", None, None).unwrap();
+    edit_in(&home, &data, "Survival", |m| m.group = Some("Mine".into())).unwrap();
+    let data_file = data.join("instances.json");
+    let trash_dir = trash.clone();
+    let sabotage = move |p: &Path| {
+        let moved = crate::desktop_seams::to_folder(p, &trash_dir);
+        let _ = fs::remove_file(&data_file);
+        let _ = fs::create_dir(&data_file);
+        moved
+    };
+    let (gone, saved) = delete_in(&home, &data, "Survival", &sabotage).unwrap();
+    assert_eq!(gone.id, "survival");
+    assert!(
+        saved.is_err(),
+        "the store save failure is reported separately"
+    );
+    assert!(
+        trash.join("survival").is_dir(),
+        "the folder is in the Trash"
+    );
     fs::remove_dir_all(&root).unwrap();
 }
 

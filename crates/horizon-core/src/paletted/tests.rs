@@ -450,6 +450,40 @@ fn grows_through_vanilla_widths() {
     }
 }
 #[test]
+fn get_reads_every_entry_at_every_specialised_width() {
+    // Every width `raw` decodes with a compile-time constant, list and global
+    // alike, checked against the plain values the container was built from.
+    let mut state = 0x243F_6A88_85A3_08D3;
+    for (strategy, distinct, want_bits) in [
+        (BIOMES, 2usize, 1u8),
+        (BIOMES, 3, 2),
+        (BIOMES, 5, 3),
+        (BLOCKS, 2, 4),
+        (BLOCKS, 17, 5),
+        (BLOCKS, 33, 6),
+        (BLOCKS, 65, 7),
+        (BLOCKS, 129, 8),
+        (Strategy::blocks(15), 300, 15),
+        (BLOCKS, 300, 16),
+    ] {
+        let values: Vec<u32> = (0..strategy.entries())
+            .map(|i| {
+                let slot = if i < distinct {
+                    i
+                } else {
+                    (rng(&mut state) as usize) % distinct
+                };
+                slot as u32 * 3 + 1
+            })
+            .collect();
+        let container = PalettedContainer::from_values(strategy, &values);
+        assert_eq!(container.bits(), want_bits, "{distinct} distinct values");
+        for (i, &want) in values.iter().enumerate() {
+            assert_eq!(container.get(i), want, "{want_bits} bits, entry {i}");
+        }
+    }
+}
+#[test]
 fn matches_a_plain_array_under_random_edits() {
     for (strategy, distinct) in [(BLOCKS, 700u64), (BLOCKS, 12), (BIOMES, 9), (BIOMES, 3)] {
         let entries = strategy.entries();
@@ -1172,8 +1206,33 @@ fn pack_words_and_specialized_unpack_match_baseline_across_widths() {
             let mut mapped = vec![0u32; 4096];
             c.unpack_ids_mapped(&mut mapped, list);
             assert_eq!(mapped, values, "unpack_ids_mapped distinct={distinct}");
+
+            let mut mapped_u32 = vec![0u32; 4096];
+            c.unpack_ids_mapped_u32(&mut mapped_u32, list);
+            assert_eq!(
+                mapped_u32, values,
+                "unpack_ids_mapped_u32 distinct={distinct}"
+            );
+
+            // Also verify a caller map distinct from the resident palette (e.g. 0 -> 300, 1 -> 900).
+            let custom_map: Vec<u32> = (0..list.len() as u32).map(|i| 300 + i * 600).collect();
+            let expected_custom: Vec<u32> = ids_base
+                .iter()
+                .map(|&id| custom_map[usize::from(id)])
+                .collect();
+            let mut mapped_custom = vec![0u32; 4096];
+            c.unpack_ids_mapped_u32(&mut mapped_custom, &custom_map);
+            assert_eq!(
+                mapped_custom, expected_custom,
+                "unpack_ids_mapped_u32 custom_map distinct={distinct}"
+            );
         }
     }
+    // Single-value palette leaves `out` untouched for `unpack_ids_mapped_u32`.
+    let single = PalettedContainer::new(BLOCKS, 42);
+    let mut untouched = vec![99u32; 4096];
+    single.unpack_ids_mapped_u32(&mut untouched, &[42]);
+    assert!(untouched.iter().all(|&v| v == 99));
     for bits in 1..=16u8 {
         let m = mask(bits) as u32;
         let ids: Vec<u32> = (0..4096).map(|i| (i as u32 * 13) & m).collect();

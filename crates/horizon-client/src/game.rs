@@ -70,6 +70,16 @@ macro_rules! world_biomes {
         }
     };
 }
+/// Converts a wire/protocol signed entity id to its bit-exact `u32` form.
+pub(in crate::game) const fn wire_entity_id_to_u32(id: i32) -> u32 {
+    u32::from_ne_bytes(id.to_ne_bytes())
+}
+
+/// Converts a `u32` entity id to its bit-exact wire/protocol `i32` form.
+pub(in crate::game) const fn entity_id_to_wire(id: u32) -> i32 {
+    i32::from_ne_bytes(id.to_ne_bytes())
+}
+
 /// The world's packs' content files, as a field-level borrow (see the macros).
 fn pack_files(world_tables: &Option<Arc<WorldTables>>) -> horizon_world::loot::PackOverlay<'_> {
     match world_tables {
@@ -1290,6 +1300,9 @@ struct Game<'a> {
     text_patches: std::cell::RefCell<Vec<horizon_client::font::Patch>>,
     /// Prepared block-entity copies for this frame, in entity-stream order.
     prepared_model_draws: std::cell::RefCell<Vec<horizon_client::gfx::PreparedModelDraw>>,
+    /// This frame's particle quads as records, when the renderer expands them
+    /// (`Renderer::expands_particles`); empty otherwise.
+    particle_quads: horizon_client::gfx::ParticleQuads,
     world_geometry: Option<horizon_client::world_geometry::WorldGeometry>,
     /// `DebugRenderer.renderers`: the ids `debug_renderer_draw` is asked about.
     debug_renderers: Vec<String>,
@@ -1310,6 +1323,9 @@ struct Game<'a> {
     >,
     /// Frames drawn with the player in the world, for `--world-frames`.
     world_frames: u64,
+    /// The last frame `render_with` presented was the startup loading overlay shown while a
+    /// shader pack compiles, not the world: it doesn't count as a world frame.
+    shader_overlay_frame: bool,
     fps: f32,
     fps_frames: u64,
     fps_at: Instant,
@@ -4846,7 +4862,15 @@ impl Game<'_> {
             });
         }
         let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
-        if self.res.facts().get(state).hardness < 0.0 {
+        // An unbreakable block counts its destroy ticks without a swing, unless a
+        // block part answers its dig: the answer replaces the whole rule, hardness
+        // included, so an answered dig there runs the normal path below.
+        let answered = if self.res.facts().get(state).hardness < 0.0 {
+            self.destroy_progress_answered(hit.pos)
+        } else {
+            None
+        };
+        if self.res.facts().get(state).hardness < 0.0 && answered.is_none() {
             // The server still counts its destroy ticks on an unbreakable block.
             let m = self.mining.as_mut().ok_or("mining")?;
             m.per_tick = 0.0;
@@ -4855,7 +4879,10 @@ impl Game<'_> {
             self.destroy_progress_event(pos, hit.face, ticks);
             return Ok(());
         }
-        let progress = self.destroy_progress(hit.pos);
+        let progress = match answered {
+            Some(progress) => progress,
+            None => self.destroy_progress(hit.pos),
+        };
         self.swing_arm();
         let m = self.mining.as_mut().ok_or("mining")?;
         m.per_tick = progress;
@@ -6699,6 +6726,8 @@ impl Game<'_> {
         fov_degrees: f32,
         out: &mut Vec<Vertex>,
     ) {
+        // Records no renderer took (`stage_particle_quads`) were an earlier frame's.
+        self.particle_quads.clear();
         self.apply_mod_particle_clear();
         if self.client_particle_count() == 0 {
             return;
@@ -6719,13 +6748,25 @@ impl Game<'_> {
         self.mark_material(particles, "", particle);
         let world = &self.world;
         let particle_mode = self.settings.horizon.particle_culling;
+        // Where the renderer expands them (`HORIZON_PARTICLES_GPU`, `Renderer::expands_particles`),
+        // the camera-facing quads go to it as records instead of into `out`.
+        let mut quads = std::mem::take(&mut self.particle_quads);
+        let records = self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.expands_particles())
+            .then_some(&mut quads);
         if particle_mode == horizon_client::graphics::ParticleCullingMode::Off {
-            self.particles.render(
+            // Vanilla's own test, whatever the setting says: no quad for a particle outside the
+            // camera's frustum pulled back 3 blocks (`ParticleEngine.extract`, #7255).
+            self.particles.render_quads_in_view(
                 camera,
                 self.particle_rotation(),
                 alpha as f32,
+                self.view_frustum.as_ref(),
                 &|b| world.light(b[0], b[1], b[2]),
                 out,
+                records,
             );
         } else {
             let frustum = self.view_frustum;
@@ -6739,7 +6780,7 @@ impl Game<'_> {
             });
             {
                 let mut particle_culling = self.particle_occlusion_context(camera);
-                self.particles.render_culled(
+                self.particles.render_quads_culled(
                     camera,
                     self.particle_rotation(),
                     alpha as f32,
@@ -6749,10 +6790,14 @@ impl Game<'_> {
                     &mut |min, max| particle_culling.hidden(min, max),
                     &|b| world.light(b[0], b[1], b[2]),
                     out,
+                    records,
                 );
             }
             self.finish_async_particle_culling();
         }
+        // Prepared copies staged from here on draw after the particles.
+        quads.draws_before = self.prepared_model_draws.borrow().len() as u32;
+        self.particle_quads = quads;
         self.lit_particles(particles..out.len());
         self.mark_entity(out.len(), "minecraft:item");
         self.pickup_item_geometry(camera, alpha, out);
@@ -6773,6 +6818,7 @@ impl Game<'_> {
         if self.mod_clear_particles.get() {
             self.apply_mod_particle_clear();
             out.truncate(first);
+            self.particle_quads.clear();
             {
                 let mut frame = self.skin_frame.borrow_mut();
                 frame.truncate(skin);
@@ -7077,6 +7123,12 @@ impl Game<'_> {
         // The ride the player's file names, once the vehicle is in the world.
         self.pending_vehicle = level.root_vehicle;
         self.level = level;
+        self.cmds.waypoint_icons.clear();
+        if let Some(icon) = Self::waypoint_icon_from_saved(self.level.player_extra.as_ref()) {
+            self.cmds
+                .waypoint_icons
+                .insert(commands::Target::Player, icon);
+        }
         // `WorldLoader`: the selection `configurePackRepository` made is the world data's.
         self.record_pack_selection();
         self.check_mod_mismatch();
@@ -7094,10 +7146,9 @@ impl Game<'_> {
             path: save_root.join("icon.png"),
             last_attempt: None,
         });
-        self.world_flat = horizon_client::save::WorldGen::read(&save_root)
-            .is_some_and(|w| w.preset == horizon_client::save::WorldPreset::Flat);
-        self.world_debug = horizon_client::save::WorldGen::read(&save_root)
-            .is_some_and(|w| w.preset == horizon_client::save::WorldPreset::Debug);
+        let wg = self.level.world_gen(&save_root);
+        self.world_flat = wg.is_some_and(|w| w.preset == horizon_client::save::WorldPreset::Flat);
+        self.world_debug = wg.is_some_and(|w| w.preset == horizon_client::save::WorldPreset::Debug);
         self.block_ticks = self.levels.new_ticks(self.level.seed as i32);
         self.tick_chunks.clear();
         self.clear_entities();
@@ -8875,6 +8926,7 @@ impl Game<'_> {
         &mut self,
         consume: impl FnOnce(&mut Renderer, &Frame<'_>) -> Result<bool>,
     ) -> Result<bool> {
+        self.shader_overlay_frame = false;
         // Every read of `hud_layer_bounds` in this frame sees the last HUD pass's boxes.
         self.hud_layers_drawn.frame_start();
         self.begin_frame_draws();
@@ -8897,6 +8949,12 @@ impl Game<'_> {
             self.apply_ui_settings();
         }
         self.follow_frame();
+        // Begin compiling the selected shader pack while the world-opening screen is still
+        // covering the frame. Otherwise the first gameplay frame can be shown without the pack
+        // while its pipelines compile in the background.
+        if self.title.is_none() && self.player.is_some() {
+            self.tick_shader_pack_loading();
+        }
         self.observe_screen();
         // `Gui.setScreen` clears the focus of the screen it leaves: a menu
         // that comes back starts with no widget highlighted.
@@ -9260,6 +9318,14 @@ impl Game<'_> {
             post_biome: Some(post_of(biome)),
         });
         self.end_flash_sky(&mut sky, alpha);
+        // Shader pack uniforms can be absent, and use the world's weather rather than the
+        // camera's. Resource pack lighting always follows the view, even without shaders.
+        sky.lightmap_world = match self.dim {
+            Dim::Overworld => 0,
+            Dim::Nether => -1,
+            Dim::End => 1,
+            Dim::Extra(_) => 2,
+        };
         if self.flash > 0 && !self.settings.file.bool("hideLightningFlashes") {
             // ClientLevel's flash layer while skyFlashTime > 0: the sky colour
             // moves 22% of the way to (0.8, 0.8, 1.0).
@@ -9267,6 +9333,7 @@ impl Game<'_> {
             sky.sky_color =
                 std::array::from_fn(|i| sky.sky_color[i] + (flash[i] - sky.sky_color[i]) * 0.22);
             sky.sky_light_factor = 1.0;
+            sky.lightning_flash = true;
         }
         pr.lap("pr_environment");
         // FishingHookRenderer's line, then DebugRenderer: chunk borders and
@@ -9541,6 +9608,29 @@ impl Game<'_> {
         } else {
             self.shader_pack_inputs(camera, alpha as f32, &sky)
         };
+        if !title
+            && self.screen == Screen::Playing
+            && self.player.is_some()
+            && let Some(renderer) = &mut self.renderer
+            && renderer.shader_pack_loading()
+        {
+            // The pack was started from the level-loading screen but the server may finish
+            // first. Keep showing a loading frame instead of presenting the world without its
+            // shader for one or more redraws. The title and disconnect screens never show it:
+            // their own frames leave the pack's build alone, so the overlay would never lift.
+            self.shader_overlay_frame = true;
+            Self::draw_native_loading_overlay(
+                &mut hud,
+                &self.gui.atlas,
+                "",
+                0.0,
+                self.settings.file.bool("darkMojangStudiosBackground"),
+                mod_api::LoadingOverlayPhase::Startup,
+            );
+            pr.lap("pr_loading");
+            drop(prepare);
+            return renderer.render(&loading_frame(&hud));
+        }
         if !title {
             let (built, static_sections, visible_static_sections, static_stats) =
                 spans::time("entity_geometry", || {
@@ -9845,6 +9935,7 @@ impl Game<'_> {
                 );
                 self.native_shaders.hand_over(renderer);
                 renderer.stage_prepared_draws(&prepared_draws);
+                renderer.stage_particle_quads(&mut self.particle_quads);
                 consume(renderer, &frame)
             }
             None => Err("renderer".into()),
@@ -11448,6 +11539,7 @@ impl Game<'_> {
                     let ticked = Instant::now();
                     self.flush_immediate_meshes();
                     let rendered = if exporting {
+                        self.shader_overlay_frame = false;
                         self.export.is_some() && self.export_draw()
                     } else {
                         self.render_and_flip(elapsed)?
@@ -11625,6 +11717,7 @@ impl Game<'_> {
                         if self.title.is_none()
                             && self.screen == Screen::Playing
                             && self.player.is_some()
+                            && !self.shader_overlay_frame
                         {
                             if let Some(presented) = presented_elapsed {
                                 self.perf
@@ -11950,6 +12043,7 @@ impl<'a> Game<'a> {
             live_scenes: Default::default(),
             text_patches: Default::default(),
             prepared_model_draws: Default::default(),
+            particle_quads: Default::default(),
             world_geometry: Some(Default::default()),
             debug_renderers: Vec::new(),
             debug_renderers_version: None,
@@ -11958,6 +12052,7 @@ impl<'a> Game<'a> {
             mod_view_distances: Default::default(),
             item_level_cache: Default::default(),
             world_frames: 0,
+            shader_overlay_frame: false,
             fps: 0.0,
             fps_frames: 0,
             fps_at: now,
@@ -12735,7 +12830,11 @@ pub(crate) fn run_with(
     let audio = if !options.execution_role.is_client() || options.headless {
         Audio::silent(&loaded.pack.source)
     } else {
-        Audio::with_device(&loaded.pack.source, &early_settings.sound_device)
+        Audio::with_device(
+            &loaded.pack.source,
+            &early_settings.sound_device,
+            early_settings.directional_audio(),
+        )
     };
     let resources = loaded.resources;
     let game = start_game(
