@@ -159,6 +159,21 @@ pub trait EntitiesBackend {
     /// 386.
     #[access(WorldOnly)]
     fn entity_name(&self, entity: EntityRef) -> Option<String>;
+    /// Side: both.
+    /// The entity's custom display name as stored (`Entity.getCustomName`),
+    /// keeping style and click/hover events, or `None` when the entity has
+    /// none (`Entity.hasCustomName` is `custom_name(..)?.is_some()`), is a
+    /// player, or the handle is stale. Unlike `entity_name`, this never falls
+    /// back to a player's or entity type's name. On a client, reads the
+    /// server-synced `Entity.DATA_CUSTOM_NAME` for a mob, armor stand, or
+    /// display (`text_display`, `item_display`, `block_display`). Refuses
+    /// text deeper than 512 component nodes. Inside a mob goal's
+    /// snapshot-only view, another mob seen only from the tick's snapshot
+    /// reads `None` even when named, so `custom_name(..)?.is_some()` does
+    /// not establish `hasCustomName` there; the ticking mob and live mobs
+    /// read normally.
+    #[access(WorldOnly)]
+    fn entity_custom_name(&self, entity: EntityRef) -> Result<Option<Text>, TextFormError>;
     /// Side: server.
     /// Whether the entity's name shows over it at any distance
     /// (`Entity.isCustomNameVisible`); false for the kinds that keep no name.
@@ -668,6 +683,16 @@ pub trait EntitiesBackend {
     /// On a client, the local player's own (`LocalPlayer`'s); None for any other entity there.
     #[access(WorldOnly)]
     fn entity_pose(&self, entity: EntityRef) -> Option<&'static str>;
+    /// Side: both.
+    /// The living entity's main arm (`LivingEntity.getMainArm`): a player's
+    /// chosen main hand, a mob's left-handed flag (or a mannequin's own main
+    /// hand), and the right arm for an armor stand or ender dragon.
+    /// On a client, reads the local player's Main Hand option, and for every
+    /// other tracked entity reads what the server last synced
+    /// (`DATA_MOB_FLAGS_ID` / `DATA_PLAYER_MAIN_HAND`).
+    /// None for non-living entities and stale handles.
+    #[access(WorldOnly)]
+    fn entity_main_arm(&self, entity: EntityRef) -> Option<MainHand>;
     /// Side: server.
     /// The way a painting, item frame or glow item frame faces (`HangingEntity.getDirection`),
     /// the value `entity_set_hanging_direction` sets. A painting answers only a horizontal

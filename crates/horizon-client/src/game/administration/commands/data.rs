@@ -408,42 +408,7 @@ impl Game<'_> {
                 );
                 // Entity.saveWithoutId's common fields, also for a cloud never saved.
                 crate::game::persist::write_static_entity_fields(&mut tag);
-                set_key(&mut tag, "Age", Tag::Int(c.age));
-                set_key(&mut tag, "Duration", Tag::Int(c.duration));
-                set_key(&mut tag, "Radius", Tag::Float(c.radius.to_bits()));
-                let wait = c.potion.as_ref().map_or(20, |p| p.settings.wait_time);
-                set_key(&mut tag, "WaitTime", Tag::Int(wait));
-                if let Some(p) = &c.potion {
-                    set_key(
-                        &mut tag,
-                        "ReapplicationDelay",
-                        Tag::Int(p.settings.reapplication_delay),
-                    );
-                    set_key(
-                        &mut tag,
-                        "DurationOnUse",
-                        Tag::Int(p.settings.duration_on_use),
-                    );
-                    set_key(
-                        &mut tag,
-                        "RadiusOnUse",
-                        Tag::Float(p.settings.radius_on_use.to_bits()),
-                    );
-                    set_key(
-                        &mut tag,
-                        "RadiusPerTick",
-                        Tag::Float(p.radius_per_tick.to_bits()),
-                    );
-                    if p.settings.duration_scale != 1.0 {
-                        set_key(
-                            &mut tag,
-                            "potion_duration_scale",
-                            Tag::Float(p.settings.duration_scale.to_bits()),
-                        );
-                    } else if let Tag::Compound(c) = &mut tag {
-                        c.remove(&"potion_duration_scale".into());
-                    }
-                }
+                crate::game::potions::write_cloud_data_fields(&mut tag, c);
                 tag
             }
             Target::Trident(id) => {
@@ -1069,7 +1034,9 @@ impl Game<'_> {
                             a.fire_ticks = fa.fire_ticks;
                             a.fall_distance = fa.fall_distance;
                             a.has_been_shot = fa.has_been_shot;
-                            a.can_break = fa.can_break.clone();
+                            // `Projectile.readAdditionalSaveData`'s can_break
+                            // (the predicate lives on the projectile).
+                            p.can_break.clone_from(&fresh.can_break);
                         }
                     });
                 } else {
@@ -1084,6 +1051,14 @@ impl Game<'_> {
                         p.pitch = pitch;
                         p.no_gravity = entity_nbt::flag(&tag, "NoGravity");
                         p.on_ground = entity_nbt::flag(&tag, "OnGround");
+                        // `Projectile.readAdditionalSaveData`'s can_break
+                        // (`orElse(null)` when absent/invalid): the
+                        // predicate lives on the projectile, and the save
+                        // writes only it, so a `/data` edit here must adopt
+                        // it (including clearing it) for every kind.
+                        p.can_break = tag
+                            .get("can_break")
+                            .and_then(horizon_client::projectiles::can_break_predicate);
                     });
                 }
                 // Entity.load reads portalCooldown and leaves the portal

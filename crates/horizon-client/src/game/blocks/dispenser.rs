@@ -610,11 +610,11 @@ impl Game<'_> {
     /// `ItemStack.isItemEnabled(level.enabledFeatures())`: the item's
     /// required features (vanilla's default set when it declares none) are
     /// a subset of the level's enabled features, whose own empty list is
-    /// that same default set. Shared by this dispenser's gate and the
-    /// campfire's `cookTick`.
-    pub(super) fn item_enabled(&self, stack: &ItemStack) -> bool {
+    /// that same default set. Creative slot sends also check the item of
+    /// an empty stack (air); the server accepts empty stacks unconditionally.
+    pub(super) fn item_enabled(&self, item: &str) -> bool {
         let enabled = mod_api::FeatureFlags::new(self.enabled_feature_ids().clone());
-        let required: &[String] = match self.items().items.get(&stack.item) {
+        let required: &[String] = match self.items().items.get(item) {
             Some(info) => &info.required_features,
             None => &[],
         };
@@ -693,7 +693,7 @@ impl Game<'_> {
         // `DispenserBlock.getDispenseMethod`: an item the level does not
         // enable dispenses with `DEFAULT_BEHAVIOR` — a plain drop — never
         // its registered behaviour.
-        if !self.item_enabled(&stack) {
+        if !self.item_enabled(&stack.item) {
             let left = self.default_execute(pos, facing, stack);
             self.dispenser_event(CLICK, pos, 0);
             self.dispenser_event(2000, pos, data_value(facing));
@@ -1443,6 +1443,12 @@ impl Game<'_> {
                 shot.set_thrown_stack(&one);
                 // ArrowItem/SpectralArrowItem.asProjectile: dispensed arrows
                 // may be picked up.
+                if shot.arrow.is_some() {
+                    // AbstractArrow's pickup constructor: the dispensed
+                    // stack's CAN_BREAK component becomes the predicate.
+                    // Thrown items and fireballs take none at spawn.
+                    shot.apply_can_break_from_stack(&one);
+                }
                 if let Some(a) = shot.arrow.as_mut() {
                     a.set_item(&one);
                     a.pickup = horizon_client::arrows::Pickup::Allowed;
