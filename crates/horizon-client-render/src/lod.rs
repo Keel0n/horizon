@@ -398,15 +398,16 @@ impl PartialEq<Vec<Span>> for Spans {
     }
 }
 /// One end of a column span in the sweep, and whether the span is rooted:
-/// part of a contiguous run from the footprint's ground.
+/// part of a run attached to the footprint's ground.
 #[derive(Clone, Copy)]
 struct ReduceEvent {
     material: (BlockStateId, u16, u16),
     /// +1 where the span starts, -1 where it ends.
     change: i32,
     y: i16,
-    /// The span is its column's lowest on the footprint's floor, or it
-    /// touches a rooted span below it.
+    /// The span's run is grounded: it starts on the footprint's floor or
+    /// above a gap the footprint covers (a cave, an island's lower layers),
+    /// or it touches a rooted span below it.
     rooted: bool,
 }
 type ReduceVote = ((BlockStateId, u16), i32);
@@ -444,15 +445,21 @@ impl SpanSink for Spans {
 /// appending merged spans directly into `out`.
 ///
 /// A height is drawn in two cases: most of the footprint holds a block there,
-/// or most of the columns that hold one are rooted in the ground (a
-/// contiguous run from the column's bottom, laid on the footprint's floor).
+/// or most of the columns that hold one are rooted in the ground. A run is
+/// rooted when it starts on the footprint's floor or above a gap the
+/// footprint covers (a cave under it, an island's lower layers): that is the
+/// terrain's own rock, a slope's peak, or a trunk on the ground, and the
+/// spans touching it above keep its root. A gap open to the air leaves a run
+/// floating: a tree crown over grass, leaves over a void, an overhang.
 /// Material is still voted among the occupied columns. Sparse floating
-/// occupancy — a tree crown over grass, or leaves over a void — is neither
-/// most of the footprint nor rooted, so it does not fill the cell: one tree
-/// in a wide cell used to paint the whole cell at crown height and close a
-/// cherry grove into pink slabs. Rooted occupancy keeps slopes and peaks,
-/// pillars, and a lone trunk (one column of 16 or 256) attached to the crown
-/// it holds up, at every width.
+/// occupancy is neither most of the footprint nor rooted, so it does not fill
+/// the cell: one tree in a wide cell used to paint the whole cell at crown
+/// height and close a cherry grove into pink slabs. Rooted occupancy keeps
+/// slopes and peaks, pillars, and a lone trunk (one column of 16 or 256)
+/// attached to the crown it holds up, at every width; a run over open air is
+/// kept only when it covers most of the cell. The footprint's span ends are
+/// sorted twice (coverage profile and material events), once each, and swept
+/// once; no column is rescanned per gap.
 fn reduce_spans_into<'a>(
     get_spans: impl Fn(usize, usize) -> &'a [Span],
     x: usize,
@@ -460,29 +467,71 @@ fn reduce_spans_into<'a>(
     width: usize,
     events: &mut Vec<ReduceEvent>,
     votes: &mut Vec<ReduceVote>,
+    coverage: &mut Vec<(i16, i32)>,
     out: &mut impl SpanSink,
 ) {
     events.clear();
     votes.clear();
+    coverage.clear();
     // The footprint's floor: the world floor when any column reaches it,
-    // otherwise the lowest span of columns floating above a void. A column's
-    // lowest span is ground only when it lies on this floor: a crown whose
-    // leaves are its lowest span (one overhanging a void) is not rooted.
+    // otherwise the lowest span of columns floating above a void. The same
+    // pass collects the span ends for the coverage profile below.
+    let columns = (width * width) as i32;
     let mut floor = i16::MAX;
     for dz in z..z + width {
         for dx in x..x + width {
-            if let Some(first) = get_spans(dx, dz).first() {
+            let spans = get_spans(dx, dz);
+            if let Some(first) = spans.first() {
                 floor = floor.min(first.min);
+            }
+            for span in spans {
+                coverage.push((span.min, 1));
+                coverage.push((span.max, -1));
             }
         }
     }
+    // Turn the span ends into a coverage profile: how many columns hold a
+    // block from each event height up to the next. A gap whose block just
+    // below a run (`y`) is covered is underground — a cave under a trunk or a
+    // terrace, the lower layers of a floating island — so the run above it is
+    // ground; a gap open to the air leaves the run floating (a crown over
+    // grass, an overhang's underside). A crown whose leaves are its lowest
+    // span over a void is not covered either, so it is not rooted. One sort
+    // answers every run start; rescanning the columns per gap would be
+    // quadratic at the widest cells.
+    coverage.sort_unstable_by_key(|&(y, _)| y);
+    let mut occupied_so_far = 0;
+    let mut kept = 0;
+    let mut index = 0;
+    while index < coverage.len() {
+        let y = coverage[index].0;
+        let mut change = 0;
+        while index < coverage.len() && coverage[index].0 == y {
+            change += coverage[index].1;
+            index += 1;
+        }
+        occupied_so_far += change;
+        coverage[kept] = (y, occupied_so_far);
+        kept += 1;
+    }
+    coverage.truncate(kept);
+    let covered = |y: i16| -> bool {
+        let occupied = match coverage.binary_search_by_key(&y, |&(height, _)| height) {
+            Ok(index) => coverage[index].1,
+            Err(0) => 0,
+            Err(index) => coverage[index - 1].1,
+        };
+        occupied * 2 > columns
+    };
     for dz in z..z + width {
         for dx in x..x + width {
             let mut previous: Option<(i16, bool)> = None;
             for span in get_spans(dx, dz) {
                 let rooted = match previous {
-                    None => span.min == floor,
-                    Some((max, previous_rooted)) => max == span.min && previous_rooted,
+                    None => span.min == floor || covered(span.min - 1),
+                    Some((max, previous_rooted)) if max == span.min => previous_rooted,
+                    // The run starts above a gap.
+                    Some(_) => covered(span.min - 1),
                 };
                 let material = (span.state, span.biome, span.light);
                 events.push(ReduceEvent {
@@ -507,7 +556,6 @@ fn reduce_spans_into<'a>(
     let mut block = [0i32; 16];
     let mut occupied = 0;
     let mut rooted = 0;
-    let columns = (width * width) as i32;
     let mut bottom = MIN_Y as i16;
     for event in events.iter() {
         let (y, material, change) = (event.y, event.material, event.change);
@@ -1187,14 +1235,16 @@ impl Column {
     /// Reduce an entire horizontal footprint, rather than inflating its corner
     /// column. A height is drawn where most of the footprint holds a block
     /// there, or where most of the occupied columns hold one rooted in the
-    /// ground, in the material most occupied columns hold: terrain, pillars
-    /// and a lone trunk (one column of 16 or 256) stay joined to the ground
-    /// and to the crown they hold up at every width. Sparse floating
-    /// occupancy — a tree crown over grass, or leaves over a void — is not
-    /// rooted and not most of the footprint, so it no longer fills a wide
-    /// cell and joins separate trees into slabs. Drawing only heights most of
-    /// the footprint held dropped trunks under their crowns, and the crowns
-    /// hung in the air as slabs.
+    /// ground, in the material most occupied columns hold: a run on the
+    /// footprint's floor or above a gap the footprint covers (a cave under a
+    /// trunk, an island's lower layers) is rooted, so terrain, terraces,
+    /// pillars and a lone trunk (one column of 16 or 256) stay joined to the
+    /// ground and to the crown they hold up at every width. Sparse floating
+    /// occupancy — a tree crown over grass, leaves over a void, an overhang
+    /// open to the air — is not rooted and not most of the footprint, so it
+    /// no longer fills a wide cell and joins separate trees into slabs.
+    /// Drawing only heights most of the footprint held dropped trunks under
+    /// their crowns, and the crowns hung in the air as slabs.
     pub fn reduced(columns: &[Column; 256], x: usize, z: usize, width: usize) -> Self {
         if width == 1 {
             return columns[z * 16 + x].clone();
@@ -1205,6 +1255,7 @@ impl Column {
             x,
             z,
             width,
+            &mut Vec::new(),
             &mut Vec::new(),
             &mut Vec::new(),
             &mut spans,
@@ -2636,6 +2687,7 @@ impl ReducedColumns {
                 offsets.push(0u32);
                 let mut events = Vec::new();
                 let mut votes = Vec::new();
+                let mut coverage = Vec::new();
                 for z in 0..side {
                     for x in 0..side {
                         reduce_spans_into(
@@ -2645,6 +2697,7 @@ impl ReducedColumns {
                             width,
                             &mut events,
                             &mut votes,
+                            &mut coverage,
                             &mut spans,
                         );
                         offsets.push(spans.len() as u32);
@@ -6293,17 +6346,17 @@ mod tests {
         };
         // 16x16 footprint, grass everywhere, one tree in its top-left cell:
         // trunk at (0, 0), leaves on 4 columns of the 16 there (and of the
-        // 256 in the whole footprint). The crown is split into two spans, as
-        // shaded leaves can be, so an upper layer cannot ride on the lower;
-        // one leaf column (2, 2) has no ground span at all, like a crown over
-        // a void, and must not count as rooted just because its leaves are its
-        // lowest span.
+        // 256 in the whole footprint): three over grass and one, at (2, 2),
+        // over a void with no ground span at all. The crown is split into two
+        // spans, as shaded leaves can be, so an upper layer cannot ride on
+        // the lower; the void column must not count as rooted just because
+        // its leaves are its lowest span.
         let mut columns: [Column; 256] = std::array::from_fn(|_| Column {
             surface: None,
             spans: vec![span(0, 4, 1)].into(),
         });
         columns[0].spans.push(span(4, 12, 2));
-        for (x, z) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        for (x, z) in [(0, 0), (1, 0), (0, 1)] {
             let column = &mut columns[z * 16 + x];
             column.spans.push(span(12, 13, 3));
             column.spans.push(span(13, 14, 3));
@@ -6391,6 +6444,177 @@ mod tests {
             Column::reduced(&columns, 0, 0, 4).spans,
             [span(0, 8, 1)],
             "three high columns of sixteen still stand on the ground"
+        );
+    }
+    /// A cave under a trunk does not unroot it: the trunk is a run above a
+    /// gap the rest of the footprint covers, so it is ground, and the crown on
+    /// it is rooted too. A majority crown fills the cell over its trunk; a
+    /// sparse crown is dropped, yet the lone trunk above the cave (one column
+    /// of 16) is still emitted, and no crown is left hanging.
+    #[test]
+    fn a_cave_under_a_trunk_keeps_the_trunk_and_its_majority_crown() {
+        let span = |min, max, state| Span {
+            min,
+            max,
+            state: BlockStateId(state),
+            biome: 0,
+            light: 240,
+        };
+        let floor = MIN_Y as i16;
+        let mut columns: [Column; 256] = std::array::from_fn(|_| Column {
+            surface: None,
+            spans: vec![span(floor, 4, 1)].into(),
+        });
+        // The trunk column: ground, a cave at -10..-6, ground to the surface,
+        // then the trunk.
+        columns[0].spans = vec![span(floor, -10, 1), span(-6, 4, 1), span(4, 12, 2)].into();
+        // 9 leaf columns of the 16, the trunk's own included: a majority.
+        for (x, z) in [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (0, 2),
+            (1, 2),
+            (3, 3),
+        ] {
+            columns[z * 16 + x].spans.push(span(12, 14, 3));
+        }
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(floor, 4, 1), span(4, 12, 2), span(12, 14, 3)],
+            "the trunk above a cave stays under its majority crown"
+        );
+        // 8 leaves: no majority crown; the trunk above the cave still stands.
+        columns[3 * 16 + 3].spans = vec![span(floor, 4, 1)].into();
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(floor, 4, 1), span(4, 12, 2)],
+            "a lone trunk above a cave is still emitted; the sparse crown is dropped"
+        );
+    }
+    /// A floating island with an uneven bottom (the End's islands, an
+    /// overworld floating island): a terrace's first run starts above the
+    /// footprint's floor, but the footprint covers the gap under it, so the
+    /// terrace is rooted and its minority top stays drawn.
+    #[test]
+    fn a_floating_islands_terraces_stay_rooted() {
+        let span = |min, max, state| Span {
+            min,
+            max,
+            state: BlockStateId(state),
+            biome: 0,
+            light: 240,
+        };
+        let mut columns: [Column; 256] = std::array::from_fn(|_| Column {
+            surface: None,
+            spans: vec![span(50, 60, 1)].into(),
+        });
+        // Four columns rise higher and start higher (bottom 55).
+        for (x, z) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            columns[z * 16 + x].spans = vec![span(55, 62, 1)].into();
+        }
+        // [50, 55) is covered by the 12 lower columns; [60, 62) is the
+        // terrace top, held by the 4 high columns alone, rooted because the
+        // footprint is solid at 54.
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(50, 62, 1)],
+            "a higher terrace over the island's lower layers stays rooted"
+        );
+    }
+    /// A run over open air is kept only when it covers most of the cell: an
+    /// overhang's underside is a gap the footprint does not cover, so a
+    /// minority overhang no longer paints the whole cell; a wide one still
+    /// does. (Before, one overhanging column filled the cell.)
+    #[test]
+    fn an_overhang_over_open_air_is_drawn_only_when_it_covers_the_cell() {
+        let span = |min, max, state| Span {
+            min,
+            max,
+            state: BlockStateId(state),
+            biome: 0,
+            light: 240,
+        };
+        let mut columns: [Column; 256] = std::array::from_fn(|_| Column {
+            surface: None,
+            spans: vec![span(0, 60, 1)].into(),
+        });
+        for (x, z) in [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1)] {
+            columns[z * 16 + x].spans.push(span(65, 70, 2));
+        }
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(0, 60, 1)],
+            "five overhanging columns of sixteen no longer fill the cell"
+        );
+        // Nine of sixteen do.
+        for (x, z) in [(2, 1), (0, 2), (1, 2), (2, 2)] {
+            columns[z * 16 + x].spans.push(span(65, 70, 2));
+        }
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(0, 60, 1), span(65, 70, 2)],
+            "a majority overhang still fills the cell"
+        );
+    }
+    /// A crown wider than one cell covers several cells beside its trunk.
+    /// A cell whose share of the crown is most of it (9+ columns) draws that
+    /// part of the canopy, with or without the trunk in it: a 7x7 crown at
+    /// the corner of the 4x4 cell grid draws its trunk cell and the three
+    /// neighbouring cells as a 2x2-cell crown at crown height (the crown is
+    /// continuous there, and the trunk cell is one of the four). A cell the
+    /// crown only clips (8 of 16) stays grass, so a 6x6 crown is one cell wide.
+    #[test]
+    fn a_wide_crown_draws_its_majority_cells_and_not_the_cells_it_clips() {
+        let span = |min, max, state| Span {
+            min,
+            max,
+            state: BlockStateId(state),
+            biome: 0,
+            light: 240,
+        };
+        let mut columns: [Column; 256] = std::array::from_fn(|_| Column {
+            surface: None,
+            spans: vec![span(0, 4, 1)].into(),
+        });
+        columns[0].spans.push(span(4, 12, 2));
+        // A 7x7 crown over columns 0..7 of the chunk. Its trunk cell (0, 0)
+        // covers 16 columns, and the cell at (4, 0) covers 3x4 = 12.
+        for z in 0..7 {
+            for x in 0..7 {
+                columns[z * 16 + x].spans.push(span(12, 14, 3));
+            }
+        }
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(0, 4, 1), span(4, 12, 2), span(12, 14, 3)],
+            "the trunk cell of a 7x7 crown"
+        );
+        assert_eq!(
+            Column::reduced(&columns, 4, 0, 4).spans,
+            [span(0, 4, 1), span(12, 14, 3)],
+            "the neighbouring majority canopy cell is drawn beside the trunk cell; no trunk here"
+        );
+        // Clip the crown to 6x6: the cell at (4, 0) takes 2x4 = 8 columns,
+        // not most of it, and is grass; the trunk cell still covers it.
+        for z in 0..7 {
+            columns[z * 16 + 6].spans = vec![span(0, 4, 1)].into();
+        }
+        for x in 0..6 {
+            columns[6 * 16 + x].spans = vec![span(0, 4, 1)].into();
+        }
+        assert_eq!(
+            Column::reduced(&columns, 4, 0, 4).spans,
+            [span(0, 4, 1)],
+            "a 6x6 crown clips the neighbouring cell by 8 of 16 columns: grass"
+        );
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(0, 4, 1), span(4, 12, 2), span(12, 14, 3)],
+            "the trunk cell still has all 16 columns of the 6x6 crown"
         );
     }
     /// A chunk is reduced to the one cell width that reads it, when it does.
