@@ -1197,7 +1197,11 @@ mod tests {
                         outline_offset: false,
                         legacy_solid: *solid,
                         sturdy_full: 0,
-                        classes: Arc::from([]),
+                        classes: if matches!(*name, "minecraft:copper_chest" | "minecraft:chest") {
+                            Arc::from([Arc::from("ChestBlock")])
+                        } else {
+                            Arc::from([])
+                        },
                         outline: Arc::from([]),
                         outline_edges: Arc::from([]),
                         map_color: 0,
