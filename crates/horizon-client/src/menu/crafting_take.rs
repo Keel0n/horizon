@@ -85,6 +85,7 @@ impl Menu {
                     left: self.state.containers[MAIN][0].clone(),
                     right: self.state.containers[MAIN][1].clone(),
                     output: taken.clone(),
+                    xp_cost: self.state.data[0],
                 });
                 return;
             }
@@ -187,7 +188,8 @@ impl Menu {
                         Some(crate::crafting::Recipe::Mod(_))
                     ) =>
             {
-                env.recipes.remainders(id, &grid, n, &|s| env.remainder(s))
+                env.recipes
+                    .remainders(env.loop_context, id, &grid, n, &|s| env.remainder(s))
             }
             Some(_) => grid
                 .iter()

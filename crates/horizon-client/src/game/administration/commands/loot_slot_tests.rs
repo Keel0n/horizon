@@ -107,6 +107,53 @@ fn loot_replace_furnace_fuel_refuses_non_fuel() {
 
 #[test]
 #[ignore = "daily"]
+fn item_replace_from_chest_caps_furnace_stacks() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 4 200 4 furnace"));
+        // A saved chest stack may hold 99 of a 64-maximum item. Copying it
+        // with `/item replace ... from ...` (loot generation would split an
+        // over-limit roll into 64+36 first, so it never reaches the writer
+        // over the limit) must store the furnace `setItem` limitSize: 64,
+        // in the input and fuel alike.
+        assert!(game.run_command(
+            r#"setblock 8 200 4 chest{Items:[{Slot:0b,id:"minecraft:coal",count:99},{Slot:1b,id:"minecraft:cobblestone",count:99}]}"#
+        ));
+        let source = |game: &mut Game<'_>, i| {
+            game.slot_get(&Slot::Block([8, 200, 4], i))
+                .map(|s| (s.item.to_string(), s.count))
+        };
+        assert_eq!(source(game, 0), Some(("minecraft:coal".into(), 99)));
+        assert_eq!(
+            source(game, 1),
+            Some(("minecraft:cobblestone".into(), 99))
+        );
+        assert!(game.run_command(
+            "item replace block 4 200 4 container.0 from block 8 200 4 container.1"
+        ));
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 0))
+                .map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:cobblestone".into(), 64))
+        );
+        assert!(game.run_command(
+            "item replace block 4 200 4 container.1 from block 8 200 4 container.0"
+        ));
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 1))
+                .map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:coal".into(), 64))
+        );
+        // The copy leaves the source stacks untouched.
+        assert_eq!(source(game, 0), Some(("minecraft:coal".into(), 99)));
+        assert_eq!(
+            source(game, 1),
+            Some(("minecraft:cobblestone".into(), 99))
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn loot_replace_clears_empty_position_and_writes_following_real_item() {
     with_game(|game| {
         assert!(game.run_command("setblock 4 200 4 chest"));
@@ -450,6 +497,41 @@ fn loot_replace_uses_live_world_pack_tables() {
             "{feedback}"
         );
         assert_slot(game);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn loot_replace_entity_skips_a_missing_slot() {
+    with_game(|game| {
+        assert!(game.run_command("summon minecraft:pig 8.5 200 8.5 {NoAI:1b}"));
+        let (ok, feedback) = run(
+            game,
+            "loot replace entity @e[type=minecraft:pig,limit=1] container.1 fish minecraft:entities/pig 0 0 0 mainhand",
+        );
+        assert!(ok, "{feedback}");
+        assert!(
+            feedback.contains("commands.drop.success.multiple") && feedback.contains("[0]"),
+            "{feedback}"
+        );
+        assert!(game.run_command("setblock 12 200 4 chest"));
+        let (ok, feedback) = run(
+            game,
+            "loot replace block 12 200 4 container.99 loot minecraft:entities/pig",
+        );
+        assert!(!ok, "{feedback}");
+        assert!(feedback.contains("container.99"), "{feedback}");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn loot_mine_air_names_the_block_not_its_id() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 12 200 4 chest"));
+        assert!(!game.run_command("loot replace block 12 200 4 container.0 mine 4 200 4"));
+        let lines = game.ui.chat.recent_lines(4);
+        assert!(lines.iter().any(|l| l == "Block Air has no loot table"), "{lines:?}");
     });
 }
 

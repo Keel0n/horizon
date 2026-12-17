@@ -394,6 +394,11 @@ impl LootStack {
 struct ItemFacts {
     max_stack: i32,
     max_damage: i32,
+    /// The item's default components carry `minecraft:max_damage` /
+    /// `minecraft:damage` / `minecraft:unbreakable` (`ItemStack.isDamageableItem`).
+    has_max_damage: bool,
+    has_damage: bool,
+    has_unbreakable: bool,
     enchantable: Option<i32>,
 }
 #[derive(Debug)]
@@ -432,8 +437,12 @@ pub struct LootData {
     items: HashMap<String, ItemFacts>,
     /// Enchantments in registry (identifier) order.
     enchantments: Vec<Enchantment>,
+    support_answers: crate::enchantment_answers::EnchantmentAnswerTable,
+    primary_answers: crate::enchantment_answers::EnchantmentAnswerTable,
     /// Tag files' layers by (registry, tag id).
     tags: HashMap<(String, String), crate::tag_layers::TagLayers>,
+    /// Frozen registry and resolved tag membership for this load.
+    damage_types: Option<crate::damage_source::Catalog>,
     /// Smelting recipes in recipe id order: (ingredient, result, result count).
     smelting: Vec<(Value, String, i32)>,
 }
@@ -500,6 +509,11 @@ pub struct LootDamage {
     pub source: Option<LootEntity>,
     /// `getDirectEntity`: the projectile, or the attacker itself.
     pub direct: Option<LootEntity>,
+    /// `DamageSource.isDirect` (`causingEntity == directEntity`): when `Some`,
+    /// checked by entity identity rather than entity type. `None` falls back to
+    /// comparing `source` and `direct` kinds (with two absent entities counting
+    /// as direct).
+    pub is_direct: Option<bool>,
 }
 /// The parameters of `LivingEntity.dropFromLootTable`.
 #[derive(Clone, Debug, Default)]
@@ -940,6 +954,8 @@ pub fn native_loot_table_load(context: &LoadContext, id: &str, table: &mut Value
     crate::native_load_hooks::loot_table_load(context, id, table);
 }
 
+#[path = "loot/enchantment_answers.rs"]
+mod enchantment_answers;
 #[path = "loot/load_resources.rs"]
 mod load_resources;
 use load_resources::{hash_files, load_kind};
@@ -960,6 +976,21 @@ impl LootData {
         overlay: &PackOverlay,
         defaults: &crate::item_defaults::ItemDefaults,
     ) -> io::Result<Self> {
+        let damage = root
+            .join("damage-catalog.json")
+            .try_exists()?
+            .then(|| crate::damage_source::Catalog::load(root, overlay))
+            .transpose()?;
+        Self::load_with_damage(root, overlay, defaults, damage)
+    }
+
+    /// Use the owning world's frozen registry with its current, already reloaded tags.
+    pub fn load_with_damage(
+        root: &Path,
+        overlay: &PackOverlay,
+        defaults: &crate::item_defaults::ItemDefaults,
+        damage_types: Option<crate::damage_source::Catalog>,
+    ) -> io::Result<Self> {
         let all = root.join("data");
         let tables = shared_tables(root, overlay)?;
         let mut modifiers = HashMap::new();
@@ -975,6 +1006,9 @@ impl LootData {
                     ItemFacts {
                         max_stack: c["minecraft:max_stack_size"].as_i64().unwrap_or(64) as i32,
                         max_damage: c["minecraft:max_damage"].as_i64().unwrap_or(0) as i32,
+                        has_max_damage: c.get("minecraft:max_damage").is_some(),
+                        has_damage: c.get("minecraft:damage").is_some(),
+                        has_unbreakable: c.get("minecraft:unbreakable").is_some(),
                         enchantable: c["minecraft:enchantable"]["value"]
                             .as_i64()
                             .map(|v| v as i32),
@@ -1069,10 +1103,14 @@ impl LootData {
             predicates,
             items,
             enchantments,
+            support_answers: Default::default(),
+            primary_answers: Default::default(),
             tags,
+            damage_types,
             smelting,
         };
         binding.snapshot(&mut loaded)?;
+        loaded.qualify_enchantments();
         loaded.holder_sets = binding;
         Ok(loaded)
     }
@@ -1117,9 +1155,27 @@ impl LootData {
     pub fn max_damage(&self, item: &str) -> i32 {
         self.facts(item).max_damage
     }
+    /// Whether the item carries `minecraft:max_damage` by default.
+    pub fn has_max_damage_component(&self, item: &str) -> bool {
+        self.facts(item).has_max_damage
+    }
+    /// Whether the item carries `minecraft:damage` by default.
+    pub fn has_damage_component(&self, item: &str) -> bool {
+        self.facts(item).has_damage
+    }
+    /// Whether the item carries `minecraft:unbreakable` by default.
+    pub fn has_unbreakable_component(&self, item: &str) -> bool {
+        self.facts(item).has_unbreakable
+    }
     /// Whether a registry tag (`entity_type`, `damage_type`, `item`...) holds `id`.
     pub fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool {
         self.tag(registry, tag).iter().any(|m| m == id)
+    }
+    /// Whether `damage_type` is in the damage type tag `tag`. `None` for an unknown damage type
+    /// or when no damage types were loaded.
+    pub(super) fn damage_type_in_tag(&self, damage_type: &str, tag: &str) -> Option<bool> {
+        let catalog = self.damage_types.as_ref()?;
+        Some(catalog.in_tag(catalog.id(damage_type)?, tag))
     }
     /// `EnchantmentHelper.getEnchantmentLevel(enchantment, entity)`: the best
     /// level on the items in the enchantment's slots.
@@ -1218,7 +1274,11 @@ impl LootData {
         }
     }
     fn item_in(&self, item: &str, set: &Value) -> bool {
-        self.holder_set("item", set).iter().any(|i| i == item)
+        match set {
+            Value::Array(entries) => entries.iter().any(|entry| self.item_in(item, entry)),
+            Value::String(s) if !s.starts_with('#') => s == item,
+            _ => self.holder_set("item", set).iter().any(|i| i == item),
+        }
     }
     fn facts(&self, item: &str) -> ItemFacts {
         self.items.get(item).copied().unwrap_or(ItemFacts {
@@ -1973,11 +2033,13 @@ impl<R: RandomSource> Context<'_, R> {
                         && (p["source_entity"].is_null()
                             || self.entity_matches(&p["source_entity"], damage.source.as_ref()))
                         && p["is_direct"].as_bool().is_none_or(|want| {
-                            let direct = match (&damage.source, &damage.direct) {
-                                (Some(a), Some(b)) => a.kind == b.kind,
-                                (None, None) => true,
-                                _ => false,
-                            };
+                            let direct = damage.is_direct.unwrap_or_else(|| {
+                                match (&damage.source, &damage.direct) {
+                                    (Some(a), Some(b)) => a.kind == b.kind,
+                                    (None, None) => true,
+                                    _ => false,
+                                }
+                            });
                             direct == want
                         })
                 }
@@ -2072,7 +2134,7 @@ impl<R: RandomSource> Context<'_, R> {
                 let options: Vec<usize> = options
                     .into_iter()
                     .filter(|&i| {
-                        !check || data.item_in(&stack.item, &data.enchantments[i].supported)
+                        !check || data.supports_enchantment(&stack.item, &data.enchantments[i])
                     })
                     .collect();
                 if !options.is_empty() {
@@ -2566,9 +2628,7 @@ impl<R: RandomSource> Context<'_, R> {
         let mut available: Vec<(usize, i32)> = Vec::new();
         for &i in source {
             let e = &data.enchantments[i];
-            let primary = data.item_in(item, &e.supported)
-                && e.primary.as_ref().is_none_or(|p| data.item_in(item, p));
-            if !primary && !book {
+            if !data.is_primary_enchantment(item, e, book) {
                 continue;
             }
             for level in (1..=e.max_level).rev() {
@@ -2585,7 +2645,7 @@ impl<R: RandomSource> Context<'_, R> {
         results.extend(pick(&mut self.random, &available));
         while self.random.next_int_bound(50).unwrap_or(0) <= cost {
             if let Some(&(last, _)) = results.last() {
-                available.retain(|&(i, _)| self.compatible(last, i));
+                available.retain(|&(i, _)| data.compatible_enchantments(last, i));
             }
             if available.is_empty() {
                 break;
@@ -2594,18 +2654,6 @@ impl<R: RandomSource> Context<'_, R> {
             cost /= 2;
         }
         results
-    }
-    /// Enchantment.areCompatible.
-    fn compatible(&self, a: usize, b: usize) -> bool {
-        let data = self.data;
-        let (ea, eb) = (&data.enchantments[a], &data.enchantments[b]);
-        a != b
-            && !data
-                .holder_set("enchantment", &ea.exclusive)
-                .contains(&eb.name)
-            && !data
-                .holder_set("enchantment", &eb.exclusive)
-                .contains(&ea.name)
     }
     /// LootTable.getRandomItemsRaw.
     fn table_raw(&mut self, name: &str, table: &Value, sink: &mut Sink<'_, R>) {
@@ -4823,6 +4871,7 @@ mod damage_context_tests {
                 kind: "minecraft:player_attack".to_owned(),
                 source: Some(attacker),
                 direct: None,
+                is_direct: Some(false),
             }),
             origin,
             ..Default::default()
@@ -4839,6 +4888,69 @@ mod damage_context_tests {
         assert_eq!(chance(&data, Some([0.5, 64.0, 0.5])), 0.75);
         assert_eq!(chance(&data, Some([0.5, 0.0, 0.5])), 0.25);
         assert_eq!(chance(&data, None), 0.25);
+    }
+
+    #[test]
+    fn damage_source_is_direct_checks_entity_identity() {
+        let root =
+            std::env::temp_dir().join(format!("loot-damage-is-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = [
+            ("items.json", r#"{"minecraft:apple": {}}"#),
+            (
+                "data/test/loot_table/direct_check.json",
+                r#"{"pools":[{"rolls":1,"condition":[{"type":"minecraft:damage_source_properties","predicate":{"is_direct":true}}],"entries":[{"type":"minecraft:item","name":"minecraft:apple"}]}]}"#,
+            ),
+        ];
+        for (name, text) in files {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        }
+        let defaults = crate::item_defaults::read(&root).unwrap();
+        let data = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let roll = |damage: LootDamage| {
+            let params = EntityLootParams {
+                this: LootEntity::new("minecraft:pig"),
+                damage: Some(damage),
+                ..Default::default()
+            };
+            let mut rng = horizon_core::random::LegacyRandom::new(7);
+            data.roll_entity("test:direct_check", &mut rng, &params)
+        };
+        // Two distinct entities of the same type are NOT direct.
+        assert!(
+            roll(LootDamage {
+                kind: "minecraft:mob_attack".into(),
+                source: Some(LootEntity::new("minecraft:zombie")),
+                direct: Some(LootEntity::new("minecraft:zombie")),
+                is_direct: Some(false),
+            })
+            .is_empty()
+        );
+        // Same entity IS direct.
+        assert_eq!(
+            roll(LootDamage {
+                kind: "minecraft:mob_attack".into(),
+                source: Some(LootEntity::new("minecraft:zombie")),
+                direct: Some(LootEntity::new("minecraft:zombie")),
+                is_direct: Some(true),
+            })
+            .len(),
+            1
+        );
+        // Two absent entities count as direct.
+        assert_eq!(
+            roll(LootDamage {
+                kind: "minecraft:generic".into(),
+                source: None,
+                direct: None,
+                is_direct: Some(true),
+            })
+            .len(),
+            1
+        );
     }
 }
 

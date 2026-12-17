@@ -332,15 +332,18 @@ impl Game<'_> {
         } else {
             Vec::new()
         };
+        let attack = horizon_client::health::Attack {
+            attacker: owner.unwrap_or_default() as i32,
+            direct: owner.map(|_| f.id as i32),
+            position: owner.map(|_| pos),
+            ..Default::default()
+        };
         for index in 0..self.mobs.len() {
             let m = &mut self.mobs[index];
             let id = m.id;
-            if id != f.owner
-                && !allies.contains(&id)
-                && m.alive()
-                && m.bounds().intersects(b)
-                && m.damage(
-                    crate::game::entity::damage_level_of!(self),
+            if id != f.owner && !allies.contains(&id) && m.alive() && m.bounds().intersects(b) {
+                let hurt = m.damage(
+                    crate::game::entity::damage_level_of!(self, &attack),
                     6.0,
                     horizon_client::mobs::Damage {
                         kind: if owner.is_some() {
@@ -356,15 +359,16 @@ impl Game<'_> {
                         direct: true,
                         direct_on_fire: false,
                     },
-                )
-                && owner.is_some()
-            {
-                self.mob_post_attack(
-                    id,
-                    owner.map(horizon_client::mobs::Who::Mob),
-                    Some("minecraft:evoker_fangs"),
-                    Some("minecraft:indirect_magic"),
                 );
+                self.settle_creaking_hurt(id);
+                if hurt && owner.is_some() {
+                    self.mob_post_attack(
+                        id,
+                        owner.map(horizon_client::mobs::Who::Mob),
+                        Some("minecraft:evoker_fangs"),
+                        Some("minecraft:indirect_magic"),
+                    );
+                }
             }
         }
     }
@@ -373,24 +377,21 @@ impl Game<'_> {
         &self,
         camera: glam::DVec3,
         alpha: f64,
-        out: &mut Vec<horizon_client_render::render_geometry::Vertex>,
-    ) {
-        let Some(model) = self.fangs.model.as_ref() else {
-            return;
-        };
-        let Some(r) = self
+    ) -> impl FnMut(&Fangs, &mut Vec<horizon_client_render::render_geometry::Vertex>) + '_ {
+        let sprite = self
             .gui
             .atlas
             .sprites
             .get("entity/illager/evoker_fangs")
-            .copied()
-        else {
-            return;
-        };
+            .copied();
         let partial = alpha as f32;
-        for f in &self.fangs.list {
+        let mut poses = Poses::pooled();
+        move |f, out| {
+            let (Some(model), Some(r)) = (self.fangs.model.as_ref(), sprite) else {
+                return;
+            };
             if !f.started {
-                continue;
+                return;
             }
             // getAnimationProgress.
             let i = f.life - 2;
@@ -400,9 +401,9 @@ impl Game<'_> {
                 1.0 - (i as f32 - partial) / 20.0
             };
             if bite == 0.0 {
-                continue;
+                return;
             }
-            let mut poses = Poses::new(model);
+            poses.reset(model);
             let amount = (bite * 2.0).min(1.0);
             let amount = 1.0 - amount * amount * amount;
             let pi = std::f32::consts::PI;

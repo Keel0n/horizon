@@ -9,7 +9,7 @@ use horizon_client::items::ItemStack;
 use horizon_client::{
     gossip::{self, GossipType},
     items::Items,
-    mobs::{Mob, MobType, MobWorld, Seen, spawning::BiomeFacts, villager, villager_brain},
+    mobs::{Mob, MobType, MobWorld, Seen, Who, villager, villager_brain, villager_types::VillagerType},
     stations::StationData,
 };
 use horizon_core::geometry::Vec3;
@@ -96,9 +96,27 @@ impl Game<'_> {
         &mut self,
         parent: u32,
         partner: u32,
-        child: Option<([i32; 3], Option<u8>)>,
+        child: Option<([i32; 3], Option<u32>)>,
     ) {
         horizon_gameplay::villagers::villager_birth(self, parent, partner, child);
+    }
+    /// `YieldJobSite`: checks reachability (`canReachPos`) on nearby
+    /// same-profession villagers and hands `POTENTIAL_JOB_SITE` plus walk/look
+    /// targets to a jobless winner.
+    pub(super) fn villager_yield_job_site(
+        &mut self,
+        from: u32,
+        pos: [i32; 3],
+        speed: f32,
+        candidates: &[u32],
+    ) {
+        let mut mobs = self.mobs.lift();
+        #[cfg(test)]
+        super::entity::taken_pass_tests::after_take(self);
+        let w = self.mob_world_base(&[]);
+        villager_brain::apply_yield_job_site(&mut mobs, &w, from, pos, speed, candidates);
+        self.mobs
+            .restore(mobs, horizon_client::join_seq::RestoreOrder::SurvivorsFirst);
     }
     /// `Level.broadcastEntityEvent` of an event whose `handleEntityEvent`
     /// draws particles about the mob (villager 12, 13 and 14, taming 6 and 7,
@@ -268,9 +286,7 @@ impl Game<'_> {
         };
         let (id, kind) = (m.id, m.kind.id.clone());
         let uuid = horizon_client::lan::playerdata::ints_uuid(self.uuid_for(id));
-        let bed = self.world.block(pos[0], pos[1], pos[2]);
-        let bed_exists = self.res.facts().get(bed).name.ends_with("_bed");
-        let problem = self.sleep_problem(bed_exists, false);
+        let problem = self.sleep_problem(pos, false);
         let mut may_continue = None;
         self.native_can_continue_sleeping(uuid, "", &kind, pos, problem, &mut may_continue);
         villager::ext_mut(&mut self.mobs[index]).may_continue_sleeping =
@@ -322,8 +338,11 @@ impl VillagerLevel for Game<'_> {
     fn mob_joined(&mut self, from: usize, natural: bool) {
         self.native_mobs_joined(from, natural);
     }
-    fn biome_facts(&self, x: i32, y: i32, z: i32) -> BiomeFacts {
-        Game::biome_facts(self, x, y, z)
+    fn biome_villager_type(&self, at: [i32; 3]) -> VillagerType {
+        let biome = self
+            .zoomed_biome_id(at)
+            .map_or("minecraft:plains", |id| world_biomes!(self).name(id));
+        self.mob_maps().villager_type(biome)
     }
     fn spawn_mob_raw(&mut self, kind: &str, at: [f64; 3], persistent: bool) -> Option<u32> {
         Game::spawn_mob_raw(self, kind, at, persistent)
@@ -381,11 +400,14 @@ impl VillagerLevel for Game<'_> {
     fn compost_items(&mut self, mob: usize, pos: [i32; 3]) {
         self.villager_compost_items(mob, pos);
     }
-    fn hurt_by_player_uuid(&self, id: u32) -> Option<[i32; 4]> {
-        self.last_hurt_by_player.get(&id).and_then(|credit| {
-            self.resolve_player_credit(*credit)
-                .and_then(|who| self.player_uuid_of(who))
-        })
+    fn hurt_by_uuid(&mut self, id: u32, attacker: Who) -> Option<[i32; 4]> {
+        match attacker {
+            Who::Player => self.last_hurt_by_player.get(&id).and_then(|credit| {
+                self.resolve_player_credit(*credit)
+                    .and_then(|who| self.player_uuid_of(who))
+            }),
+            Who::Mob(mob_id) => Some(self.mob_uuid(mob_id)),
+        }
     }
     fn player_uuid_of(&self, who: Option<u32>) -> Option<[i32; 4]> {
         Game::player_uuid_of(self, who)
@@ -513,6 +535,10 @@ mod off_level_tests {
 mod witness_tests;
 
 #[cfg(test)]
+#[path = "tests/villager_hurt_gossip_tests.rs"]
+mod hurt_gossip_tests;
+
+#[cfg(test)]
 mod birth_tests {
     use super::*;
     use horizon_client::mobs::MobEvent;
@@ -571,6 +597,7 @@ mod birth_tests {
         // The brain has already eaten, selected BED and aged the initiating
         // parent before emitting VillagerBirth; the Game owns the other half.
         game.mobs[0].extra.age = 6000;
+        game.mobs[0].extra.variant = 2;
         game.native_joins_skip();
         game.audio.capture = Some(Vec::new());
         game.lan_entity_events.clear();
@@ -581,7 +608,7 @@ mod birth_tests {
         game.handle_mob_events(vec![MobEvent::VillagerBirth {
             parent,
             partner,
-            child: Some((BED, Some(2))),
+            child: Some((BED, Some(parent))),
         }])
         .unwrap();
         for id in [parent, partner] {

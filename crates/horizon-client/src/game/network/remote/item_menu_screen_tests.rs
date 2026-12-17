@@ -14,9 +14,10 @@ use horizon_client::{
 use horizon_protocol::{buf::Reader, connection::Pipe};
 use mod_api::{
     BlockEntityPart, ClientHost, Flow, Hooks, Host, ItemPlace, MenuPart, MenuReplace,
-    MenuScreenEvent, MenuSlotPlace, ModEntry, Mods, Registrar, RegistrationContext,
+    MenuScreenClickEvent, MenuScreenDrawEvent, MenuScreenEvent, MenuScreenTooltipEvent,
+    MenuSlotPlace, ModEntry, Mods, Registrar, RegistrationContext, ScreenClickEvent,
     ScreenDrawEvent, ScreenEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderBackgroundEvent,
-    ServerHost,
+    ScreenTooltipEvent, ServerHost,
 };
 use std::{
     fs,
@@ -36,6 +37,9 @@ const MACHINE_POS: Pos = (1, 64, 1);
 const CHILD_CASE: &str = "HORIZON_ITEM_MENU_SCREEN_CASE";
 static BLOCK_DRAWS: AtomicUsize = AtomicUsize::new(0);
 static ITEM_DRAWS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static BAD_ICON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 struct Storage;
 #[mod_api::horizon_part]
@@ -49,11 +53,41 @@ impl MenuPart for Storage {
         Some(mod_api::Screen {
             width: 196.0,
             height: 154.0,
-            slots: vec![Some([29.0, 20.0]), Some([80.0, 30.0])],
+            slots: vec![
+                Some(mod_api::ScreenSlot {
+                    position: [29.0, 20.0],
+                    no_item_icon: None,
+                }),
+                Some(mod_api::ScreenSlot {
+                    position: [80.0, 30.0],
+                    no_item_icon: None,
+                }),
+            ],
             inventory_x: 18.0,
             inventory_y: 72.0,
             ..Default::default()
         })
+    }
+
+    fn menu_screen_draw(&self, _: &dyn ClientHost, event: &mut MenuScreenDrawEvent<'_>) {
+        assert_eq!(event.menu, MENU);
+        let [x, y] = event.origin;
+        event.draw.fill([x + 12.0, y + 8.0, 8.0, 8.0], 0xff12_3412);
+    }
+
+    fn menu_screen_click(
+        &self,
+        _: &dyn ClientHost,
+        event: &mut MenuScreenClickEvent<'_>,
+    ) -> Option<i32> {
+        assert_eq!(event.menu, MENU);
+        assert_eq!(event.at, [14.0, 12.0]);
+        event.right.then_some(event.data[0])
+    }
+
+    fn menu_screen_tooltip(&self, _: &dyn ClientHost, event: &mut MenuScreenTooltipEvent<'_>) {
+        assert_eq!(event.menu, MENU);
+        event.lines.push(format!("Storage {}", event.data[0]));
     }
 }
 
@@ -68,7 +102,13 @@ impl BlockEntityPart for Machine {
         Some(mod_api::Screen {
             width: 176.0,
             height: 165.0,
-            slots: vec![Some([35.0, 41.0]), None],
+            slots: vec![
+                Some(mod_api::ScreenSlot {
+                    position: [35.0, 41.0],
+                    no_item_icon: BAD_ICON.get().then(|| "packtest:missing".into()),
+                }),
+                None,
+            ],
             inventory_x: 8.0,
             inventory_y: 83.0,
             ..Default::default()
@@ -78,6 +118,14 @@ impl BlockEntityPart for Machine {
     fn screen_draw(&self, _: &dyn ClientHost, event: &mut ScreenDrawEvent<'_>) {
         assert!(matches!(event.block, MACHINE | CHEST_BLOCK));
         BLOCK_DRAWS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn screen_click(&self, _: &dyn ClientHost, event: &mut ScreenClickEvent<'_>) -> Option<i32> {
+        (event.block == MACHINE && event.at == [14.0, 12.0]).then_some(5)
+    }
+
+    fn screen_tooltip(&self, _: &dyn ClientHost, event: &mut ScreenTooltipEvent<'_>) {
+        event.lines.push(event.block.to_owned());
     }
 }
 
@@ -272,7 +320,12 @@ fn server_menu_packets(game: &mut Game<'_>, conn: u32) -> MenuPackets {
     let block = take_menu_packets(&rx);
 
     let window = open_item_menu(game, uuid);
-    let item = take_menu_packets(&rx);
+    let mut item = take_menu_packets(&rx);
+    item.push(C::ContainerSetData(play::ContainerSetData {
+        container: window,
+        id: 0,
+        value: 37,
+    }));
     let state = item
         .iter()
         .filter_map(|packet| match packet {
@@ -353,10 +406,17 @@ fn check_client_menus(game: &mut Game<'_>, packets: MenuPackets) {
     assert_eq!(game.native_screen_width(), Some(176.0));
     assert_eq!(game.native_screen_slots(), Some(vec![300]));
 
-    let mut batch = HudBatch::scratch([640, 480]);
+    game.settings.gui_scale = 1;
+    game.recipe_ui.test_viewport = Some([640, 480]);
+    let mut batch = game.batch_for_size().unwrap();
     assert!(game.draw_native_screen(&mut batch, 40.0, 30.0));
     assert_eq!(BLOCK_DRAWS.load(Ordering::Relaxed), 1);
     assert_eq!(ITEM_DRAWS.load(Ordering::Relaxed), 0);
+    let (x, y) = game.inventory_origin(&batch);
+    game.cursor = (x + 14.0, y + 12.0).into();
+    assert_eq!(game.native_screen_button(&batch, true), Some(5));
+    assert_eq!(game.native_screen_tooltip_lines(&batch), [MACHINE]);
+    assert!(!batch.vertices.iter().any(|v| v.color == 0xff12_3412));
 
     // The last click was on the matching block. This open has no block.
     game.remote.as_mut().unwrap().use_target = Some([MACHINE_POS.0, MACHINE_POS.1, MACHINE_POS.2]);
@@ -370,6 +430,20 @@ fn check_client_menus(game: &mut Game<'_>, packets: MenuPackets) {
     assert!(game.draw_native_screen(&mut batch, 40.0, 30.0));
     assert_eq!(BLOCK_DRAWS.load(Ordering::Relaxed), 1);
     assert_eq!(ITEM_DRAWS.load(Ordering::Relaxed), 1);
+    assert!(
+        batch
+            .vertices
+            .iter()
+            .any(|v| v.color == 0xff12_3412 && v.pos == [52.0, 38.0])
+    );
+    let (x, y) = game.inventory_origin(&batch);
+    game.cursor = (x + 14.0, y + 12.0).into();
+    assert_eq!(game.native_screen_button(&batch, true), Some(37));
+    assert_eq!(game.native_screen_button(&batch, false), None);
+    assert_eq!(game.native_screen_tooltip_lines(&batch), ["Storage 37"]);
+    game.cursor = (x + 30.0, y + 21.0).into();
+    assert_eq!(game.native_screen_button(&batch, true), None);
+    assert_eq!(game.native_screen_tooltip_lines(&batch), ["Storage 37"]);
     let view = game.screen_view(&batch, Screen::Inventory);
     let mut canceled = false;
     game.native_screen_mouse_button_pressed_pre(&view, 0, 0, &mut canceled);
@@ -384,6 +458,7 @@ fn check_client_menus(game: &mut Game<'_>, packets: MenuPackets) {
         "the client shows the new stack in the declared slot"
     );
     assert!(slots[1].is_none());
+    assert!(game.native_screen_tooltip_lines(&batch).is_empty());
 
     check_chest_screen_origins(game, packets.chest_block, packets.chest_item);
 }
@@ -392,7 +467,8 @@ fn check_chest_screen_origins(game: &mut Game<'_>, block: Vec<C>, item: Vec<C>) 
     let origin = |packet: &C| matches!(packet, C::CustomPayload(p) if p.channel == horizon_protocol::menu_extra::CHANNEL);
     assert!(block.iter().any(origin));
     assert!(!item.iter().any(origin));
-    let bare_block = block.iter().filter(|p| !origin(p)).cloned().collect();
+    let bare_block: Vec<_> = block.iter().filter(|p| !origin(p)).cloned().collect();
+    let reopen = bare_block.iter().find(|p| matches!(p, C::OpenScreen(_))).unwrap().clone();
 
     place_machine(game, CHEST_BLOCK, 9);
     apply(game, block);
@@ -411,7 +487,16 @@ fn check_chest_screen_origins(game: &mut Game<'_>, block: Vec<C>, item: Vec<C>) 
     Arc::make_mut(&mut remote.registries).menu_extra_revision = 0;
     remote.use_target = Some(clicked);
     apply(game, bare_block);
+    assert_eq!(game.screen_pos(), Some(clicked));
     assert_eq!(game.native_screen_slots(), Some(vec![300]));
+
+    // A refused mod screen must not turn into a stock chest window.
+    game.remote.as_mut().unwrap().use_target = Some(clicked);
+    BAD_ICON.set(true);
+    game.handle_packet(reopen).unwrap();
+    BAD_ICON.set(false);
+    assert_eq!(game.remote_menu_type(), None);
+    assert!(game.container.is_none());
 }
 
 #[test]

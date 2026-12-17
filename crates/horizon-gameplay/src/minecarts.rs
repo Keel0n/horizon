@@ -170,6 +170,7 @@ pub struct Minecart {
     /// `AbstractMinecart.onRails`: transitions into rails need a position snap.
     pub on_rails: bool,
     pub on_ground: bool,
+    pub support: horizon_world::ground_support::GroundState,
     pub horizontal_collision: bool,
     pub fall_distance: f64,
     /// The squared speed `MinecartTNT.causeFallDamage` blows up with, set by
@@ -185,10 +186,12 @@ pub struct Minecart {
     /// `Entity.noGravity` (`NoGravity` in its save).
     pub no_gravity: bool,
     /// `Entity.ticksFrozen` (`TicksFrozen` in its save): powder snow builds
-    /// it up (`InsideBlockEffectType.FREEZE`), a cart never melts it.
+    /// it up (`InsideBlockEffectType.FREEZE`), lava cauldrons clear it.
     pub ticks_frozen: i32,
     /// The cactus hits its `applyEffectsFromBlocks` met this tick, taken once it is stored.
     pub cactus_hits: u32,
+    /// `LavaCauldronBlock.entityInside` hurts pending on the stored cart.
+    pub lava_cauldron_hits: usize,
     pub items: Vec<Option<ItemStack>>,
     /// Furnace minecarts: fuel ticks and `MinecartFurnace.push`. Its y part
     /// stays between ticks (it sets the push's length), only saving drops it.
@@ -253,6 +256,9 @@ pub struct Minecart {
     pub random: EntityRandom,
     /// Collision boxes cached during this cart's movement.
     pub near_carts: Option<Box<NearCarts>>,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`):
+    /// `dims` and `bounds` use it while it holds.
+    pub size_answer: Option<horizon_client::pose::SizeAnswer>,
 }
 /// `EntityType.MINECART`'s `sized(0.98F, 0.7F)`: float dimensions, widened.
 pub const WIDTH: f64 = 0.98_f32 as f64;
@@ -614,6 +620,7 @@ impl Minecart {
             flipped: false,
             on_rails: false,
             on_ground: false,
+            support: Default::default(),
             horizontal_collision: false,
             fall_distance: 0.0,
             fall_blast: None,
@@ -624,6 +631,7 @@ impl Minecart {
             no_gravity: false,
             ticks_frozen: 0,
             cactus_hits: 0,
+            lava_cauldron_hits: 0,
             items: vec![None; kind.slots()],
             fuel: 0,
             push: Vec3::ZERO,
@@ -650,13 +658,35 @@ impl Minecart {
             custom_offset: None,
             random: EntityRandom::own(horizon_client::random_source::entity()),
             near_carts: None,
+            size_answer: None,
         }
     }
+    /// Vanilla `[width, height, eye_height]` (`EntityType.MINECART`).
+    pub fn vanilla_dims(&self) -> [f32; 3] {
+        [WIDTH as f32, HEIGHT as f32, (HEIGHT as f32) * 0.85_f32]
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    pub fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    pub fn width(&self) -> f32 {
+        self.dims()[0]
+    }
+    pub fn height(&self) -> f32 {
+        self.dims()[1]
+    }
+    pub fn eye_height(&self) -> f64 {
+        f64::from(self.dims()[2])
+    }
     pub fn bounds(&self) -> Aabb {
-        let (w, p) = (WIDTH / 2.0, self.position);
+        let [width, height, _] = self.dims();
+        let (w, p) = (f64::from(width) / 2.0, self.position);
         Aabb::new(
             Vec3::new(p.x - w, p.y, p.z - w),
-            Vec3::new(p.x + w, p.y + HEIGHT, p.z + w),
+            Vec3::new(p.x + w, p.y + f64::from(height), p.z + w),
         )
     }
     /// The horizontal speed as `sqrt(x * x + z * z)`: `hypot` rounds differently in the last
@@ -871,6 +901,9 @@ impl Minecart {
         };
         // Entity.load: OnGround and fall_distance, as saved.
         (c.on_ground, c.fall_distance) = horizon_client::entity_nbt::ground_from_nbt(tag);
+        if !c.on_ground {
+            c.support = Default::default();
+        }
         c.ticks_frozen = saved_ticks_frozen(tag);
         c.flipped = flag("FlippedRotation", false);
         c.first_tick = flag("HasTicked", false);

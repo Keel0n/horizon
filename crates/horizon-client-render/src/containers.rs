@@ -8,6 +8,7 @@ pub use crate::chunk::block_entity::{
     ModBlockEntityFields, ModContainer, ModEnergyBuffer, ModFluidTanks, ModRevision, PotentSulfur,
     Shelf, Skull, SkullSkin,
 };
+pub use crate::chunk::block_entity::{MAX_BOXES, PublishedShapes, SHAPES_KEY, ShapesRefusal};
 use crate::items::ItemStack;
 use std::collections::HashMap;
 
@@ -20,10 +21,42 @@ pub struct ModMenuType {
     pub slots: usize,
     pub data_slots: usize,
     pub results: Vec<usize>,
+    /// machine feed slots declared in `inputs`.
+    pub inputs: Vec<usize>,
     /// its crafting grid, if it has one (`crafting`).
     pub crafting: Option<ModCrafting>,
     /// its linked slots, if it has any (`links`).
     pub links: Option<ModLinks>,
+    /// whether the menu appends the player's armour (head to feet) and
+    /// off-hand slots after the 36 inventory slots (`player_equipment`).
+    pub player_equipment: bool,
+}
+
+impl ModMenuType {
+    /// How many equipment slots this menu appends after the 36 player
+    /// inventory slots (4 armour + 1 off-hand, or 0).
+    pub const fn equipment_slots(&self) -> usize {
+        if self.player_equipment { 5 } else { 0 }
+    }
+
+    /// Total wire/menu slots: container slots, 36 player inventory slots, and
+    /// any appended equipment slots.
+    pub const fn slot_count(&self) -> usize {
+        self.slots + 36 + self.equipment_slots()
+    }
+
+    /// `Inventory` slot index (`0..=40`) backed by menu slot `slot`, if `slot`
+    /// is one of this menu's player inventory or equipment slots.
+    pub fn player_index(&self, slot: usize) -> Option<usize> {
+        let rel = slot.checked_sub(self.slots)?;
+        match rel {
+            0..27 => Some(rel + 9),
+            27..36 => Some(rel - 27),
+            36..40 if self.player_equipment => Some(39 - (rel - 36)),
+            40 if self.player_equipment => Some(40),
+            _ => None,
+        }
+    }
 }
 
 /// a mod menu type's linked slots: `count` container slots from `from` on,
@@ -62,34 +95,41 @@ impl ModCrafting {
 static MOD_MENU_TYPES: std::sync::OnceLock<Vec<ModMenuType>> = std::sync::OnceLock::new();
 
 /// One menu type as [`register_mod_menu_types`] takes it: `(id, slots, data
-/// slots, results, crafting, links)`.
+/// slots, results, inputs, crafting, links)`.
 pub type ModMenuTypeEntry = (
     String,
     usize,
     usize,
     Vec<usize>,
+    Vec<usize>,
     Option<ModCrafting>,
     Option<ModLinks>,
 );
 
+impl From<ModMenuTypeEntry> for ModMenuType {
+    fn from((id, slots, data_slots, results, inputs, crafting, links): ModMenuTypeEntry) -> Self {
+        Self {
+            id: Box::leak(id.into_boxed_str()),
+            slots,
+            data_slots,
+            results,
+            inputs,
+            crafting,
+            links,
+            player_equipment: false,
+        }
+    }
+}
+
 /// registers the content mods' menu types, a list set once per process
 /// (false when it already was).
-pub fn register_mod_menu_types(menus: impl IntoIterator<Item = ModMenuTypeEntry>) -> bool {
+pub fn register_mod_menu_types(menus: impl IntoIterator<Item = impl Into<ModMenuType>>) -> bool {
     if MOD_MENU_TYPES.get().is_some() {
         return false;
     }
-    let menus =
-        menus.into_iter().map(
-            |(id, slots, data_slots, results, crafting, links)| ModMenuType {
-                id: Box::leak(id.into_boxed_str()),
-                slots,
-                data_slots,
-                results,
-                crafting,
-                links,
-            },
-        );
-    MOD_MENU_TYPES.set(menus.collect()).is_ok()
+    MOD_MENU_TYPES
+        .set(menus.into_iter().map(Into::into).collect())
+        .is_ok()
 }
 
 /// the content mods' menu types, in registry order.
@@ -565,12 +605,15 @@ fn container_size(name: &str) -> Option<usize> {
     stock_container(name).and_then(|container| container.slots)
 }
 /// A vanilla shelf block: `minecraft:<wood>_shelf` for each wood type, not
-/// anything ending in `_shelf`.
+/// anything ending in `_shelf`. The shared type id `minecraft:shelf` counts
+/// too: a saved shelf tag carries it, and decoding reads a tag's id as the
+/// factory name (as `sign_kind` accepts `minecraft:sign`).
 fn is_vanilla_shelf(name: &str) -> bool {
     matches!(
         name.strip_prefix("minecraft:"),
         Some(
-            "oak_shelf"
+            "shelf"
+                | "oak_shelf"
                 | "spruce_shelf"
                 | "birch_shelf"
                 | "jungle_shelf"
@@ -582,6 +625,7 @@ fn is_vanilla_shelf(name: &str) -> bool {
                 | "bamboo_shelf"
                 | "crimson_shelf"
                 | "warped_shelf"
+                | "poplar_shelf"
         )
     )
 }
@@ -1335,6 +1379,23 @@ mod tests {
         assert_eq!(container_size("minecraft:furnace"), None);
         assert_eq!(container_size("fieldtest:my_copper_chest"), None);
         assert!(BlockEntity::for_block("fieldtest:my_copper_chest").is_none());
+    }
+
+    /// A saved shelf tag carries the type id `minecraft:shelf`, shared by
+    /// every wood shelf block; decoding it reads that id as the factory
+    /// name (as a sign's does), so the type id itself builds a shelf.
+    #[test]
+    fn a_shelf_type_id_builds_a_shelf_entity() {
+        let entity = BlockEntity::for_block("minecraft:shelf").expect("shelf type id");
+        assert!(matches!(entity, BlockEntity::Shelf(_)));
+        assert_eq!(entity.id(), "minecraft:shelf");
+        assert_eq!(entity.slots().len(), 3);
+        assert!(entity.fits("minecraft:oak_shelf"));
+        assert!(entity.fits("minecraft:shelf"));
+        // Poplar is the thirteenth vanilla wood (`BlockEntityTypes.SHELF`).
+        let poplar = BlockEntity::for_block("minecraft:poplar_shelf").expect("poplar shelf block");
+        assert!(matches!(poplar, BlockEntity::Shelf(_)));
+        assert!(poplar.fits("minecraft:poplar_shelf"));
     }
 
     /// A mod block templated on a vanilla chest or shulker box inherits the

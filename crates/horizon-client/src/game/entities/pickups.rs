@@ -188,12 +188,14 @@ mod tests {
             value: 1,
             age: 0,
             on_ground: false,
+            support: Default::default(),
             count: 1,
             ticks: 0,
             health: 5,
             air: 300,
             following: None,
             fire_ticks: 0,
+            size_answer: None,
         }))
     }
 

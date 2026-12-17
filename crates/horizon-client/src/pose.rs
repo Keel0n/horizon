@@ -189,6 +189,16 @@ impl PlayerMotion {
         }
         Ok(())
     }
+    /// Sets `pose` and `held_pose` atomically, verifying that dimensions can be
+    /// refreshed (i.e. `minecraft:scale` is present) before mutating either field.
+    pub fn set_held_pose(&mut self, pose: Pose, hold: bool) -> Result<()> {
+        let scale = self.attribute("minecraft:scale")? as f32;
+        self.scale = scale;
+        self.pose = pose;
+        self.dimensions = effective_dimensions(pose, scale, self.size_answer);
+        self.held_pose = hold;
+        Ok(())
+    }
     /// `LivingEntity.startSleeping` and `stopSleeping` set the pose at once
     /// (the 0.2 box in the bed, standing again after).
     pub fn set_sleeping(&mut self, sleeping: bool) -> Result<()> {
@@ -253,6 +263,9 @@ impl MotionWorld<'_, '_, '_> {
     /// Dry Player.updatePlayerPose after movement: crawl when neither standing
     /// nor crouching fits; leave the current pose if even crawling cannot fit.
     pub fn update_player_pose(&mut self) -> Result<()> {
+        if self.player.held_pose {
+            return Ok(());
+        }
         // Player.getDesiredPose: sleeping, swimming, gliding, Riptide's spin.
         let desired = if self.player.sleeping {
             Pose::Sleeping
@@ -300,8 +313,8 @@ impl MotionWorld<'_, '_, '_> {
         self.player.refresh_attributes()?;
         self.update_player_pose()
     }
-    /// The pose part of `Player.tick` for a passenger (`Entity.rideTick` runs
-    /// `tick`, not the travel): `Entity.updateSwimming` stops a swim, since it
+    /// The pose part of `Player.tick` for a passenger:
+    /// `Entity.updateSwimming` stops a swim, since it
     /// needs `!isPassenger()`, and `updatePlayerPose` follows. A player who
     /// boards a boat while swimming sits up instead of lying under it (#3308).
     /// The server's `LivingEntity.updateFallFlying` ends a glide the same way
@@ -314,8 +327,7 @@ impl MotionWorld<'_, '_, '_> {
     pub fn passenger_pose_tick(&mut self) -> Result<()> {
         self.player.fluids.was_eye_in_water = self.player.is_eye_in_fluid(crate::motion::WATER);
         self.update_fluids()?;
-        // Player.tick: a passenger is never on the ground (setOnGround(false)
-        // clears the supporting block too), so its look packets say so.
+        // Player.tick: clear the ground and support before passenger travel.
         self.player.ground.on_ground = false;
         self.player.ground.on_ground_no_blocks = false;
         self.player.ground.supporting_block = None;
@@ -326,7 +338,7 @@ impl MotionWorld<'_, '_, '_> {
         // A cushion's seat puts the feet in the support block, so neither
         // standing nor crawling fits and `updatePlayerPose` keeps the old
         // pose. A prior swim would stick (#4509); sit up like a boat rider.
-        if self.player.pose == Pose::Swimming && !self.player.sleeping {
+        if !self.player.held_pose && self.player.pose == Pose::Swimming && !self.player.sleeping {
             self.player.set_pose(Pose::Standing)?;
         }
         Ok(())

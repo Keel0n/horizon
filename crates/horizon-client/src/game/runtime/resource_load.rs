@@ -45,6 +45,15 @@ impl Progress {
     pub(super) fn line(&self) -> &'static str {
         self.lines[(self.value.load(Ordering::Relaxed) as usize).min(self.lines.len() - 1)]
     }
+    /// The checkpoint once: its stage, line and fraction all describe one value.
+    pub(super) fn checkpoint(&self) -> (u32, &'static str, f32) {
+        let value = self.value.load(Ordering::Relaxed);
+        (
+            value,
+            self.lines[(value as usize).min(self.lines.len() - 1)],
+            value as f32 / (self.lines.len() - 1) as f32,
+        )
+    }
 }
 
 /// Harness and dedicated runs keep the fully-synchronous startup so their
@@ -354,8 +363,7 @@ pub(super) fn gameplay_tables(
             // Stamps of the sources before they are read, so the background
             // snapshot store can skip its write if they change under the
             // load (metadata only; the hash stays on the store's thread).
-            let stamps_before =
-                horizon_world::level::data::snapshots::source_stamps(root).ok();
+            let stamps_before = horizon_world::level::data::snapshots::source_stamps(root).ok();
             // Read whole, then parsed from the buffer: `serde_json::from_reader`
             // pulls through a `BufReader` and is measurably slower on a file this
             // size than one read plus `from_slice`, which is how `BlockFacts` next
@@ -568,7 +576,7 @@ pub(super) fn take_modified_attribute_rows(
 /// the launch opens, whose data is preloaded meanwhile.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_resources(
-    mut resolved: horizon_assets::resource_source::ResourceRoot,
+    resolved: horizon_assets::resource_source::ResourceRoot,
     additional_data: Vec<Arc<horizon_client::datapack::DataPack>>,
     launch_world: Option<&str>,
     vanilla_root: &std::path::Path,
@@ -578,6 +586,37 @@ pub(super) fn load_resources(
     role: impl Into<mods::LoadRole>,
     progress: &Progress,
     publish: &mut dyn FnMut(UiResources, &std::path::Path),
+) -> Result<Loaded> {
+    load_resources_with_source(
+        resolved,
+        additional_data,
+        launch_world,
+        vanilla_root,
+        settings,
+        started,
+        menu,
+        role,
+        progress,
+        &mut |ui, root, _| publish(ui, root),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_resources_with_source(
+    mut resolved: horizon_assets::resource_source::ResourceRoot,
+    additional_data: Vec<Arc<horizon_client::datapack::DataPack>>,
+    launch_world: Option<&str>,
+    vanilla_root: &std::path::Path,
+    settings: &Settings,
+    started: Instant,
+    menu: bool,
+    role: impl Into<mods::LoadRole>,
+    progress: &Progress,
+    publish: &mut dyn FnMut(
+        UiResources,
+        &std::path::Path,
+        &horizon_assets::resource_source::ResourceSource,
+    ),
 ) -> Result<Loaded> {
     let load_role: mods::LoadRole = role.into();
     let role = load_role.execution;
@@ -629,13 +668,15 @@ pub(super) fn load_resources(
     // in either starts both again with the game's own resources
     // (Minecraft.rollbackResourcePacks).
     let parallel = threads > 1;
-    let mut offer = |ui: UiResources, root: &std::path::Path| {
+    let mut offer = |ui: UiResources,
+                     root: &std::path::Path,
+                     source: &horizon_assets::resource_source::ResourceSource| {
         if menu {
             log::info!(
                 "Horizon: UI bundle ready after {} ms",
                 started.elapsed().as_millis()
             );
-            publish(ui, root);
+            publish(ui, root, source);
             None
         } else {
             Some(ui)
@@ -660,7 +701,7 @@ pub(super) fn load_resources(
                     )
                 })
             });
-            let ui = load_ui(resolved.source()).map(|ui| offer(ui, &root));
+            let ui = load_ui(resolved.source()).map(|ui| offer(ui, &root, resolved.source()));
             (ui, core.join())
         });
         let failure = match (ui, core) {
@@ -766,6 +807,7 @@ pub(super) fn load_resources(
         item_renderer,
         biomes.clone(),
         Arc::new(light),
+        item_data.defaults(),
         !headless,
     );
     pack.additional_data = additional_data.into();
@@ -980,8 +1022,9 @@ pub(super) fn prepare_caches(
     vanilla_root: PathBuf,
     started: Instant,
 ) -> Result<()> {
-    let selected_root = packs::startup_root(&vanilla_root, &settings.resource_packs, &[], &options.mods)
-        .or_else(|_| mods::content_root(&vanilla_root, &options.mods))?;
+    let selected_root =
+        packs::startup_root(&vanilla_root, &settings.resource_packs, &[], &options.mods)
+            .or_else(|_| mods::content_root(&vanilla_root, &options.mods))?;
     let loaded = load_resources(
         selected_root,
         pack_finders::data_packs(&options.mods),

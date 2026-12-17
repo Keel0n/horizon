@@ -166,6 +166,7 @@ pub fn thrown_by_item(item: &str) -> Option<&'static ThrownType> {
 /// sweep that used all 16 steps checks the end position once more.
 pub fn swept_cells(from: Vec3, to: Vec3, deflated: Aabb) -> Vec<BlockPos> {
     let mut cells: Vec<BlockPos> = Vec::new();
+    let mut seen = crate::fast_hash::FxHashSet::default();
     let mut used = 0;
     let _ = horizon_core::geometry::sweep_intersected_blocks(
         from,
@@ -193,7 +194,7 @@ pub fn swept_cells(from: Vec3, to: Vec3, deflated: Aabb) -> Vec<BlockPos> {
                 if step >= 1 {
                     return false;
                 }
-                if !cells.contains(&p) {
+                if seen.insert(p) {
                     cells.push(p);
                 }
                 true
@@ -354,6 +355,13 @@ pub struct Projectile {
     /// `Projectile.owner`'s UUID, kept while the owner is away (a guest who
     /// left, a mob not loaded): what its save writes as `Owner`.
     pub owner_uuid: Option<[i32; 4]>,
+    /// `ShulkerBullet`'s `Target` UUID (its `EntityReference`), kept until
+    /// the bullet ticks: the game layer resolves it at the top of a ticking
+    /// bullet's tick, and a lookup that answers nothing drops it for good
+    /// (vanilla latches `finalTarget` null), while a save before that first
+    /// tick still writes it as `Target` even with the target away. `None` on
+    /// every other kind.
+    pub target_uuid: Option<[i32; 4]>,
     /// On a server, the guest (by connection) who shot it: `Who::Player`
     /// then means them, not the host.
     pub guest: Option<u32>,
@@ -420,6 +428,7 @@ pub struct Projectile {
     /// `Entity.onGround` (`OnGround` in its save). A projectile moves by
     /// `setPos`, never `Entity.move`, so it keeps what it was loaded with.
     pub on_ground: bool,
+    pub support: horizon_world::ground_support::GroundState,
     /// `Entity.remainingFireTicks`: a thrown projectile that flew through a
     /// fire block burns for 160 ticks, with the flame drawn over it.
     pub fire_ticks: i32,
@@ -446,6 +455,9 @@ pub struct Projectile {
     /// kind's when it is shot (`shoot_own`), which is the same stream since
     /// nothing else draws from it between.
     pub uuid: Option<[i32; 4]>,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`):
+    /// `dims` and `bounds` use it while it holds.
+    pub size_answer: Option<crate::pose::SizeAnswer>,
 }
 /// A new projectile's own random (`Entity.random`) and the UUID its first two
 /// draws make (`Mth.createInsecureUUID`).
@@ -767,12 +779,50 @@ pub fn egg_chicken_variant(stack: &crate::items::ItemStack) -> u8 {
     });
     crate::mobs::finalize::variant_index(crate::mobs::Species::Chicken, name)
 }
+/// A stack's `minecraft:can_break` component as a projectile predicate
+/// (`Projectile.applyImplicitComponents`): the component's own tag, when it
+/// is one a predicate codec would read.
+pub fn can_break_from_stack(stack: &crate::items::ItemStack) -> Option<horizon_core::nbt::Tag> {
+    stack
+        .data()
+        .and_then(|d| d.other("minecraft:can_break"))
+        .and_then(can_break_predicate)
+}
 impl Projectile {
+    /// Vanilla `[width, height, eye_height]` from `self.kind`.
+    pub fn vanilla_dims(&self) -> [f32; 3] {
+        let size = self.kind.size() as f32;
+        [size, size, self.kind.eye_height() as f32]
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    pub fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    pub fn width(&self) -> f32 {
+        self.dims()[0]
+    }
+    pub fn height(&self) -> f32 {
+        self.dims()[1]
+    }
+    pub fn eye_height(&self) -> f64 {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .map_or_else(|| self.kind.eye_height(), |[_, _, e]| f64::from(e))
+    }
     /// `Entity.getBoundingBox`: its type's square box standing on its position,
-    /// a wind charge's 0.15 lower (`AbstractWindCharge.makeBoundingBox`).
+    /// a wind charge's 0.15 lower (`AbstractWindCharge.makeBoundingBox`), or the
+    /// `entity_size` answer while it holds.
     pub fn bounds(&self) -> Aabb {
-        let (p, half) = (self.position, self.kind.size() / 2.0);
-        let height = self.kind.size();
+        self.bounds_at(self.position)
+    }
+    /// This projectile's box standing at p (makeBoundingBox).
+    fn bounds_at(&self, p: Vec3) -> Aabb {
+        let [w, h, _] = self.dims();
+        let (half, height) = (f64::from(w) / 2.0, f64::from(h));
         let bottom = match self.kind {
             ProjectileKind::WindCharge | ProjectileKind::BreezeWindCharge => {
                 p.y - f64::from(0.15_f32)
@@ -783,6 +833,30 @@ impl Projectile {
             Vec3::new(p.x - half, bottom, p.z - half),
             Vec3::new(p.x + half, bottom + height, p.z + half),
         )
+    }
+    /// Projectile.checkLeftOwner: the owner is left once this projectile's box at the given
+    /// position, widened along its motion and inflated by one block, meets no box of its owner
+    /// (here the target box of the owner or of its vehicle). Vanilla runs it in Projectile.tick
+    /// after the move, so it governs the next tick's search; the shulker bullet's runs before its
+    /// search, and the call below keeps Horizon's later tick for it.
+    fn refresh_left_owner(&mut self, w: &impl ProjectileWorld, at: Vec3) {
+        if self.left_owner {
+            return;
+        }
+        let Some(owner) = self.collision_owner() else {
+            self.left_owner = true;
+            return;
+        };
+        let owner_box = w
+            .targets()
+            .iter()
+            .find(|(who, _)| *who == owner)
+            .map(|(_, b)| *b);
+        let expanded = self
+            .bounds_at(at)
+            .expand_towards(self.velocity)
+            .inflate(Vec3::new(1.0, 1.0, 1.0));
+        self.left_owner = owner_box.is_none_or(|b| !expanded.intersects(b));
     }
     /// The collision target of the owner, independent of living damage credit.
     pub fn collision_owner(&self) -> Option<Who> {
@@ -822,6 +896,7 @@ impl Projectile {
             owner,
             owner_vehicle: None,
             owner_uuid: None,
+            target_uuid: None,
             guest: None,
             position,
             previous: position,
@@ -848,6 +923,7 @@ impl Projectile {
             touching_water: false,
             no_gravity: false,
             on_ground: false,
+            support: Default::default(),
             fire_ticks: 0,
             // Entity.random: seeded unpredictably, the position stands in.
             random: OwnRandom(random),
@@ -858,6 +934,7 @@ impl Projectile {
             item,
             arrow: kind_is_arrow.then(|| Box::new(crate::arrows::ArrowState::new())),
             uuid: Some(uuid),
+            size_answer: None,
         }
     }
     /// Entity box (`EntityType.sized` cube of `kind.size()`), as `bounds`.
@@ -1369,6 +1446,18 @@ impl Projectile {
         self.pitch = (pitch % 360.0).clamp(-90.0, 90.0);
         self
     }
+    /// `AbstractArrow(type, mob, level, pickupItemStack, ...)`: the stack the
+    /// arrow (or a mob's trident) was shot as, with the implicit components it
+    /// carries applied (`Projectile.canBreak` from `minecraft:can_break`).
+    /// Only an arrow-family projectile applies them, as vanilla's
+    /// `AbstractArrow` constructor does; a throwable or hurting projectile
+    /// dispensed from the same stack (`set_thrown_stack`) never does.
+    pub fn set_arrow_item(&mut self, item: &crate::items::ItemStack) {
+        if let Some(a) = self.arrow.as_mut() {
+            a.set_item(item);
+            self.can_break = can_break_from_stack(item);
+        }
+    }
     /// `Snowball(level, owner, stack)` / `ThrownEgg(level, owner, stack)` /
     /// `ThrownEnderpearl(level, owner, stack)` /
     /// `ThrownExperienceBottle(level, owner, stack)`: the stack it is thrown
@@ -1762,15 +1851,7 @@ impl Projectile {
                 }
             }
         }
-        if !self.left_owner {
-            let owner_box = w
-                .targets()
-                .iter()
-                .find(|(who, _)| Some(*who) == self.collision_owner())
-                .map(|(_, b)| *b);
-            self.left_owner =
-                owner_box.is_none_or(|b| !b.inflate(Vec3::new(1.0, 1.0, 1.0)).contains(from));
-        }
+        self.refresh_left_owner(w, from);
         if impact && let Some((who, at, _)) = best {
             self.position = at;
             return (false, Hit::Entity { who, at });
@@ -1842,7 +1923,11 @@ impl Projectile {
 
     /// One tick: returns whether to keep the projectile and what it hit.
     pub fn tick(&mut self, w: &impl ProjectileWorld) -> (bool, Hit) {
-        horizon_threads::work::set_entity(horizon_threads::work::entity_id(self.kind.id()));
+        horizon_threads::work::set_chunk(
+            horizon_core::jmath::floor_i32(self.position.x) >> 4,
+            horizon_core::jmath::floor_i32(self.position.z) >> 4,
+        );
+        horizon_threads::work::set_entity(horizon_threads::work::entity_id(self.entity_type()));
         self.tick_with(w, true, false)
     }
     /// One tick of a server's projectile on its client: [`tick`](Self::tick),
@@ -2192,16 +2277,19 @@ impl Projectile {
                 }
             }
         }
-        if !self.left_owner {
-            // Leave the owner once no target box (the owner's) contains us.
-            let owner_box = w
-                .targets()
-                .iter()
-                .find(|(who, _)| Some(*who) == self.collision_owner())
-                .map(|(_, b)| *b);
-            self.left_owner = owner_box
-                .is_none_or(|b| !b.inflate(Vec3::new(1.0, 1.0, 1.0)).contains(self.position));
-        }
+        // Projectile.tick's checkLeftOwner runs after the move, at the position it ends at (the
+        // hit's location on a hit): the owner is left for the next tick's search once the widened
+        // box there meets none of the owner's.
+        let end_at = if impact {
+            match (&best, &block) {
+                (Some((_, at, _)), _) => *at,
+                (None, Some((at, _, _))) => *at,
+                (None, None) => to,
+            }
+        } else {
+            to
+        };
+        self.refresh_left_owner(w, end_at);
         // `AbstractHurtingProjectile.tick` turns the projectile
         // (`rotateTowardsMovement(0.2F)`) before it handles a hit, so a hit
         // that leaves it alive (a breeze's deflection, a dragon fireball's own
@@ -3271,6 +3359,28 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Projectile.checkLeftOwner after the move (AbstractHurtingProjectile.tick's super.tick):
+    /// a charge thrown from inside its owner's box at a fast gliding pace (its own shot plus the
+    /// known movement it inherits) leaves the owner in one tick once the box it ends at, widened
+    /// along its motion and inflated by one block, no longer meets the owner's; a slow one still
+    /// has the owner in range. The owner is not hit on the first tick either way.
+    #[test]
+    fn a_wind_charge_leaves_its_owner_once_its_widened_box_clears_the_owner() {
+        let owner = Aabb::new(Vec3::new(-0.3, 100.0, -0.3), Vec3::new(0.3, 100.6, 0.3));
+        for (velocity_y, left) in [(-3.0, true), (-0.5, false)] {
+            let mut charge = Projectile::new(
+                ProjectileKind::WindCharge,
+                Vec3::new(0.0, 100.4, 0.0),
+                Some(Who::Player),
+            );
+            charge.velocity = Vec3::new(0.0, velocity_y, 0.0);
+            let (keep, hit) = charge.tick(&Wall(vec![(Who::Player, owner)]));
+            assert!(keep, "the charge flies on");
+            assert_eq!(hit, Hit::None, "the owner is not hit on its first tick");
+            assert_eq!(charge.left_owner, left, "velocity {velocity_y}");
+        }
     }
 
     /// A wall of blocks across x = 1.
@@ -4497,5 +4607,52 @@ mod enchanted_arrow_order_tests {
         // java.util.Random(42): nextInt(6) = 2.
         assert_eq!(arrow.arrow_damage_with_base(3.0), 11.0);
         assert_eq!(arrow.random.0.next_int(), 234785527);
+    }
+
+    /// `Projectile::tick` records the projectile's chunk (including negative coordinates) and
+    /// entity type in the CPU sampler context, and `clear_work` clears them afterward.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tick_records_projectile_chunk_for_negative_coordinates() {
+        use std::cell::Cell;
+
+        struct SpyWorld {
+            seen: Cell<Option<horizon_threads::sampler::Context>>,
+        }
+        impl ProjectileWorld for SpyWorld {
+            fn clip(&self, _: Vec3, _: Vec3) -> Option<(Vec3, [i32; 3], [i32; 3])> {
+                self.seen.set(Some(horizon_threads::sampler::context()));
+                None
+            }
+            fn in_water(&self, _: Aabb) -> bool {
+                false
+            }
+            fn targets(&self) -> &[(Who, Aabb)] {
+                &[]
+            }
+        }
+
+        let world = SpyWorld {
+            seen: Cell::new(None),
+        };
+        let mut p = Projectile::new(
+            ProjectileKind::Snowball,
+            Vec3::new(-17.25, 64.0, -0.5),
+            None,
+        );
+        p.velocity = Vec3::new(0.1, 0.0, 0.0);
+        p.tick(&world);
+
+        let ctx = world.seen.get().expect("clip was called during tick");
+        assert_eq!(ctx.chunk, (-2, -1));
+        assert_eq!(
+            horizon_threads::work::name(horizon_threads::work::Space::Entity, ctx.entity_type),
+            Some("minecraft:snowball")
+        );
+
+        horizon_threads::work::clear_work();
+        let cleared = horizon_threads::sampler::context();
+        assert_eq!(cleared.chunk, (0, 0));
+        assert_eq!(cleared.entity_type, 0);
     }
 }

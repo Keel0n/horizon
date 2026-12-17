@@ -90,6 +90,7 @@ fn setup(game: &mut Game<'_>) -> &'static ModMenuType {
         slots: 37,
         data_slots: 0,
         results: vec![],
+        inputs: vec![],
         links: Some(ModLinks {
             from: 10,
             count: 27,
@@ -99,6 +100,7 @@ fn setup(game: &mut Game<'_>) -> &'static ModMenuType {
             size: 3,
             result: 0,
         }),
+        player_equipment: false,
     });
     let t = &*MENU_TYPE;
     game.world.block_entities.insert(
@@ -151,6 +153,7 @@ fn setup(game: &mut Game<'_>) -> &'static ModMenuType {
         craft: None,
         links: vec![],
         asks_still_valid: false,
+        block_entity_generation: None,
     });
     game.lan.as_mut().unwrap().hub.guests.push(guest);
     t

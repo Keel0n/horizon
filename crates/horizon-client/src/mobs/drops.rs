@@ -460,11 +460,9 @@ pub fn loot_entity(m: &Mob, vehicle: Option<LootEntity>) -> LootEntity {
         e.has_raid = raider::state(m).is_some_and(|s| s.raid_id.is_some());
     }
     if s == S::Frog {
-        e.frog_variant = Some(
-            ["minecraft:temperate", "minecraft:warm", "minecraft:cold"]
-                [usize::from(m.extra.variant).min(2)]
-            .to_owned(),
-        );
+        // The registry entry the mob carries, a pack's included, as the
+        // chicken below reports it.
+        e.frog_variant = super::finalize::variant_component(m).map(|(_, id)| id);
     }
     if s == S::Chicken {
         e.chicken_variant = super::finalize::variant_component(m).map(|(_, id)| id);
@@ -634,8 +632,10 @@ pub fn finish_death(
             if m.random.next_float() >= chance {
                 continue;
             }
-            let max = d.loot.max_damage(&stack.item);
-            if !preserve && max > 0 {
+            if !preserve
+                && let Some(max) =
+                    damageable_max(d.loot, &stack, stored_slot_stack(m, slot).as_ref())
+            {
                 let inner = m.random.next_int_bound((max - 3).max(1)).unwrap_or(0);
                 stack.damage = max - m.random.next_int_bound(1 + inner).unwrap_or(0);
             }
@@ -747,6 +747,50 @@ fn slot_chance(
     };
     Some((after, chance > 1.0))
 }
+/// `ItemStack.isDamageableItem` (`has(MAX_DAMAGE) && has(DAMAGE) &&
+/// !has(UNBREAKABLE)`) on what a mob wore in a slot, and the `getMaxDamage`
+/// the death roll reads: the item's defaults as the whole stack the mob kept
+/// (`full`) leaves them with its patch, so an unbreakable stack, one whose
+/// patch removes `minecraft:damage` or `minecraft:max_damage`, or one whose
+/// item never carried `minecraft:damage` is not rolled, and a patched
+/// `minecraft:max_damage` bounds the roll. `stack` is the loot stack
+/// `slot_item` read (its damage too is a set `minecraft:damage`).
+fn damageable_max(
+    loot: &LootData,
+    stack: &LootStack,
+    full: Option<&crate::items::ItemStack>,
+) -> Option<i32> {
+    let data = full.and_then(|s| s.data());
+    let patched = |id: &str| data.and_then(|d| d.other(id));
+    let has_max =
+        patched("minecraft:max_damage").is_some() || loot.has_max_damage_component(&stack.item);
+    let has_damage = stack.damage > 0
+        || data.is_some_and(|d| {
+            d.sets_component("minecraft:damage")
+                || d.explicit_zero_damage
+                || d.other("minecraft:damage").is_some()
+        })
+        || loot.has_damage_component(&stack.item);
+    let unbreakable = if patched("!minecraft:unbreakable").is_some() {
+        false
+    } else {
+        patched("minecraft:unbreakable").is_some() || loot.has_unbreakable_component(&stack.item)
+    };
+    if patched("!minecraft:max_damage").is_some()
+        || patched("!minecraft:damage").is_some()
+        || !has_max
+        || !has_damage
+        || unbreakable
+    {
+        return None;
+    }
+    Some(
+        patched("minecraft:max_damage")
+            .map(|v| horizon_world::datafix::dynamic::as_int(Some(v), 0).max(0))
+            .unwrap_or_else(|| loot.max_damage(&stack.item)),
+    )
+}
+
 /// The loot table `die` rolls for `m` (`LivingEntity.getLootTable`), when it
 /// rolls one: none with `doMobLoot` off, nor for a baby that isn't a monster.
 pub fn death_loot_table(m: &Mob, mob_drops: bool) -> Option<String> {
@@ -761,10 +805,11 @@ pub fn death_loot_table(m: &Mob, mob_drops: bool) -> Option<String> {
         })
     })
 }
-/// `LootTable.getRandomItems(params, seed, ...)`: a seed's own random, else
-/// the table's random sequence, else the level's random.
-fn roll(
-    d: &Death,
+/// `LootTable.getRandomItems(params, seed, ...)`: a nonzero seed's own random,
+/// else the table's random sequence, else the level's random.
+pub fn roll_entity_table(
+    loot: &LootData,
+    world_seed: i64,
     table: &str,
     params: &EntityLootParams,
     rolls: &mut dyn DeathRolls,
@@ -774,17 +819,27 @@ fn roll(
         let random = &mut LegacyRandom::new(seed);
         return if rolls.asks_enchanted_level() {
             let ask = &mut |_: &mut LegacyRandom, id: &str, level| rolls.enchanted_level(id, level);
-            d.loot.roll_death_entity(table, random, params, ask)
+            loot.roll_death_entity(table, random, params, ask)
         } else {
-            d.loot.roll_entity(table, random, params)
+            loot.roll_entity(table, random, params)
         };
     }
-    match d.loot.random_sequence(table) {
-        Some(id) => roll_live(d, table, params, rolls, |r| {
-            r.sequences().get(id, d.world_seed)
+    match loot.random_sequence(table) {
+        Some(id) => roll_live_table(loot, table, params, rolls, |r| {
+            r.sequences().get(id, world_seed)
         }),
-        None => roll_live(d, table, params, rolls, |r| r.level_random()),
+        None => roll_live_table(loot, table, params, rolls, |r| r.level_random()),
     }
+}
+/// `LootTable.getRandomItems(params, seed, ...)` for a [`Death`] roll.
+fn roll(
+    d: &Death,
+    table: &str,
+    params: &EntityLootParams,
+    rolls: &mut dyn DeathRolls,
+    seed: i64,
+) -> Vec<LootStack> {
+    roll_entity_table(d.loot, d.world_seed, table, params, rolls, seed)
 }
 /// A roll on a random the game keeps (`home` finds it), with `roll` given the
 /// question to ask at each level it reads. A listener asked in the middle of
@@ -809,18 +864,18 @@ pub fn roll_asked<R: Clone, T>(
     rolled
 }
 /// A death's roll on a random the game keeps: asked when a mod listens.
-fn roll_live<R: RandomSource + Clone>(
-    d: &Death,
+fn roll_live_table<R: RandomSource + Clone>(
+    loot: &LootData,
     table: &str,
     params: &EntityLootParams,
     rolls: &mut dyn DeathRolls,
     home: impl for<'r> Fn(&'r mut dyn DeathRolls) -> &'r mut R,
 ) -> Vec<LootStack> {
     if !rolls.asks_enchanted_level() {
-        return d.loot.roll_entity(table, home(rolls), params);
+        return loot.roll_entity(table, home(rolls), params);
     }
     roll_asked(rolls, home, |random, ask| {
-        d.loot.roll_death_entity(table, random, params, ask)
+        loot.roll_death_entity(table, random, params, ask)
     })
 }
 /// `LivingEntity.shouldDropExperience`: babies drop none, except monsters and

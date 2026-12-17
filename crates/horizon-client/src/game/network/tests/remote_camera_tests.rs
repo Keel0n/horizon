@@ -31,12 +31,14 @@ fn frame(id: u32, pos: [i32; 3], facing: u8) -> ItemFrame {
         join: Default::default(),
         custom_name: None,
         random: horizon_core::random::EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
+        size_answer: None,
     }
 }
 
 fn tnt(id: u32) -> PrimedTnt {
     let at = Vec3::new(4.5, 64.0, 7.5);
     PrimedTnt {
+        ticks: 0,
         rotation: [135.0, 0.0],
         join: Default::default(),
         attachment_lifetime: Default::default(),
@@ -47,6 +49,7 @@ fn tnt(id: u32) -> PrimedTnt {
         velocity: Vec3::ZERO,
         fuse: 80,
         on_ground: false,
+        support: Default::default(),
         fall_distance: 0.0,
         stuck: Vec3::ZERO,
         in_water: false,
@@ -55,6 +58,7 @@ fn tnt(id: u32) -> PrimedTnt {
         no_gravity: false,
         power: 4.0,
         block_state: None,
+        size_answer: None,
     }
 }
 
@@ -244,6 +248,7 @@ fn a_server_camera_takes_carts_falling_blocks_paintings_and_crystals() {
     cart.pitch = -10.0;
     cart.previous_pitch = -5.0;
     let falling = crate::game::FallingBlock {
+        size_answer: None,
         attachment_lifetime: Default::default(),
         rotation: [30.0, -20.0],
         join: Default::default(),
@@ -259,11 +264,13 @@ fn a_server_camera_takes_carts_falling_blocks_paintings_and_crystals() {
         drop_item: true,
         fall_distance: 0.0,
         on_ground: false,
+        support: Default::default(),
         stuck: Vec3::ZERO,
         damage: horizon_client::falling_block::Damage::default(),
         saved: None,
     };
     let painting = Painting {
+        size_answer: None,
         attachment_lifetime: Default::default(),
         join: Default::default(),
         id: 47,

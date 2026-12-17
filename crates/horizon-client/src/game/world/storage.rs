@@ -13,6 +13,15 @@ use horizon_world::{level::Behaviours, registry::BlockStateId};
 pub(super) fn is_shulker_box_name(name: &str) -> bool {
     is_shulker_block(name)
 }
+
+fn shulker_sound(open: bool) -> &'static str {
+    if open {
+        "minecraft:block.shulker_box.open"
+    } else {
+        "minecraft:block.shulker_box.close"
+    }
+}
+
 /// The custom statistic a container block's `useWithoutItem` awards when it
 /// opens: `ChestBlock.getOpenChestStat` is `Stats.OPEN_CHEST` for every chest
 /// block (`CopperChestBlock` extends `ChestBlock` and does not override it),
@@ -229,7 +238,7 @@ impl Game<'_> {
             .block_entities
             .insert(key, BlockEntity::Chest(self.ender_items.clone()));
         self.container = Some(key);
-        self.ender_open = Some(key);
+        self.ender_open = Some((key, self.world.block_entities.generation(&key)));
     }
     /// The block above `key` is a redstone conductor.
     fn conductor_above(&self, key: (i32, i32, i32)) -> bool {
@@ -267,14 +276,47 @@ impl Game<'_> {
     /// `EnderChestBlockEntity` persists across open/close (`close_ender_chest`
     /// must not remove it, or `/data get block` loses it after a use).
     pub(super) fn close_ender_chest(&mut self) {
-        let Some(key) = self.ender_open.take() else {
+        let Some((key, expected)) = self.ender_open.take() else {
             return;
         };
         // The items go back to the player: an `EnderChestBlockEntity` holds none, so
-        // nothing of theirs stays in the chunk or in `/data get block`.
-        if let Some(BlockEntity::Chest(items)) = self.world.block_entities.get_mut(&key) {
+        // nothing of theirs stays in the chunk or in `/data get block`. Only write
+        // back when the same block entity is still there; if it was replaced, leave
+        // the replacement untouched.
+        if expected
+            .is_none_or(|generation| self.world.block_entities.generation(&key) == Some(generation))
+            && let Some(BlockEntity::Chest(items)) = self.world.block_entities.get_mut(&key)
+        {
             self.ender_items = std::mem::replace(items, vec![None; 27]);
         }
+    }
+    /// Close the host's open container when its backing block entity is removed.
+    pub(super) fn container_block_removed(&mut self, key: (i32, i32, i32), entity: BlockEntity) {
+        // `stopOpen` ignores a removed block entity. Retire its counters and
+        // lid animation state rather than sending a decrement to the block now
+        // at this position.
+        if matches!(entity, BlockEntity::Chest(_)) {
+            let pos = [key.0, key.1, key.2];
+            self.lid_openers.remove(&key);
+            self.be_anims.chests.remove(&pos);
+            self.be_anims.shulkers.remove(&pos);
+            self.world.shulkers.remove(&pos);
+        }
+        if self.container != Some(key) {
+            return;
+        }
+        if self.ender_open.is_some_and(|(k, _)| k == key) {
+            self.ender_open = None;
+            if let BlockEntity::Chest(items) = entity {
+                self.ender_items = items;
+            }
+        }
+        if self.lan_acting.is_none() && !self.spectator() {
+            self.mod_container_opener_changed(key, false, None);
+        }
+        self.container = None;
+        self.open_container_slots = None;
+        self.set_screen(super::Screen::Playing);
     }
 }
 
@@ -344,10 +386,8 @@ impl Game<'_> {
             );
         paired.then_some((other, own.kind == "right"))
     }
-    /// The open or close sound of a container block (`ChestBlockEntity.playSound`,
-    /// `BarrelBlockEntity.playSound`, `ShulkerBoxBlockEntity.startOpen`): volume
-    /// 0.5 and pitch 0.9 to 1.0. A double chest sounds once from the middle of
-    /// both halves, a barrel from the face it opens on.
+    /// `ChestBlockEntity.playSound` / `BarrelBlockEntity.playSound`: a double
+    /// chest sounds from the middle of both halves, a barrel from its face.
     pub(super) fn container_sound(&mut self, sound: &str, key: (i32, i32, i32), name: &str) {
         let other = self.chest_partner(key).map(|(pos, _)| pos);
         let mut at = horizon_gameplay::storage::chest_center(key, other);
@@ -370,6 +410,10 @@ impl Game<'_> {
             };
             at = [at[0] + dx, at[1] + dy, at[2] + dz];
         }
+        self.play_container_sound(sound, at);
+    }
+
+    fn play_container_sound(&mut self, sound: &str, at: [f64; 3]) {
         let pitch = self.world.random.next_float() * 0.1 + 0.9;
         // A server's `playSound(null, …)`: every player around, the opener too.
         // `Audio::play` captures the sound while the world is open to the
@@ -377,9 +421,8 @@ impl Game<'_> {
         // so nothing is queued separately (a second queue played it twice).
         self.audio.play(sound, Some(at), 0.5, pitch);
     }
-    /// The open or close sound of the container block at `key`, if it has one.
-    /// Callers play it only when the opener count crosses zero
-    /// (`ContainerOpenersCounter.onOpen` / `onClose`).
+    /// `ContainerOpenersCounter.onOpen` / `onClose`: resolve the hinge
+    /// from the current block while it is still the one that changed.
     pub(super) fn container_edge_sound(&mut self, key: (i32, i32, i32), open: bool) {
         let id = self.world.block(key.0, key.1, key.2);
         let name = self.res.facts().get(id).name.clone();
@@ -391,6 +434,40 @@ impl Game<'_> {
             open,
         ) {
             self.container_sound(sound, key, &name);
+        }
+    }
+
+    /// `ContainerOpenersCounter.incrementOpeners` / `decrementOpeners` sound
+    /// before the game event. `ShulkerBoxBlockEntity.startOpen` / `stopOpen`
+    /// sound afterwards, still at the original box even if a listener replaced it.
+    pub(super) fn container_edge(&mut self, key: (i32, i32, i32), open: bool, guest: Option<u32>) {
+        let state = self.world.block(key.0, key.1, key.2);
+        let pending = if is_shulker_box(self.res.behaviours(), state) {
+            let at = [key.0, key.1, key.2].map(|n| f64::from(n) + 0.5);
+            Some((shulker_sound(open), at))
+        } else {
+            self.container_edge_sound(key, open);
+            None
+        };
+        let post = |game: &mut Self| {
+            game.post_block_game_event(
+                if open {
+                    "minecraft:container_open"
+                } else {
+                    "minecraft:container_close"
+                },
+                [key.0, key.1, key.2],
+                Some(horizon_client::mobs::Who::Player),
+                None,
+            );
+        };
+        if let Some(conn) = guest {
+            self.as_guest_here(conn, post);
+        } else {
+            post(self);
+        }
+        if let Some((sound, at)) = pending {
+            self.play_container_sound(sound, at);
         }
     }
     /// The other half of a double chest at `key`, for neighbour updates.
@@ -420,13 +497,26 @@ impl Game<'_> {
         if self.remote.is_some() {
             return;
         }
-        let Some(eye) = self.eye_position() else {
+        if self.eye_position().is_none() {
             return;
-        };
+        }
         if self
             .container
             .is_none_or(|k| k.1 == super::minecarts::CART_KEY_Y)
         {
+            return;
+        }
+        // `EnderChestBlockEntity.stillValid`: a physical ender chest menu
+        // closes once its backing block entity is removed or replaced.
+        if let Some((key, expected)) = self.ender_open
+            && self.container == Some(key)
+            && expected.is_some_and(|generation| {
+                self.world.block_entities.generation(&key) != Some(generation)
+            })
+        {
+            self.close_container();
+            self.set_screen(super::Screen::Playing);
+            self.capture(true);
             return;
         }
         // `Container.stillValidBlockEntity`: the menu holds a block entity per
@@ -441,15 +531,45 @@ impl Game<'_> {
             self.capture(true);
             return;
         }
-        let range = self.reach() + 4.0;
-        let near = self.container_parts().iter().all(|&((x, y, z), _)| {
-            horizon_client::lan::guest::within_block_range(eye, range, [x, y, z])
-        });
+        let near = self
+            .container_parts()
+            .iter()
+            .all(|&((x, y, z), _)| self.within_block_interaction_range([x, y, z], 4.0));
         if !near {
             self.close_container();
             self.set_screen(super::Screen::Playing);
             self.capture(true);
         }
+    }
+    /// `Player.isWithinBlockInteractionRange(pos, buffer)` for the acting player
+    /// (the guest during `as_guest`, or the world's own player), including any
+    /// server mod listening to `block_interaction_range`.
+    pub(in crate::game) fn within_block_interaction_range(
+        &self,
+        pos: [i32; 3],
+        buffer: f64,
+    ) -> bool {
+        let Some(eye) = self.eye_position() else {
+            return false;
+        };
+        let mut within =
+            horizon_client::lan::guest::within_block_range(eye, self.reach() + buffer, pos);
+        if self.remote.is_none()
+            && let Some(player) = self.lan_acting_uuid.or_else(|| {
+                self.level
+                    .player_uuid
+                    .map(horizon_client::lan::playerdata::ints_uuid)
+            })
+        {
+            horizon_client::lan::guest::native_block_interaction_range(
+                &self.loop_context,
+                player,
+                horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]),
+                buffer,
+                &mut within,
+            );
+        }
+        within
     }
     /// `CraftingMenu.stillValid`: the open crafting table closes once its
     /// block is no longer a crafting table or the player's eyes are out of
@@ -459,13 +579,15 @@ impl Game<'_> {
         if self.remote.is_some() || self.craft_size != 3 {
             return;
         }
-        let (Some(pos), Some(eye)) = (self.craft_table, self.eye_position()) else {
+        let Some(pos) = self.craft_table else {
             return;
         };
+        if self.eye_position().is_none() {
+            return;
+        }
         let state = self.world.block(pos[0], pos[1], pos[2]);
         let table = &*self.res.facts().get(state).name == "minecraft:crafting_table";
-        let range = self.reach() + 4.0;
-        if !(table && horizon_client::lan::guest::within_block_range(eye, range, pos)) {
+        if !(table && self.within_block_interaction_range(pos, 4.0)) {
             self.close_container();
             self.set_screen(super::Screen::Playing);
             self.capture(true);

@@ -40,6 +40,59 @@ the sign's block position and whether its front side is being edited. It returns
 editor open, or outside a world. A close of the sign editor always sends the sign update, however it
 closes; there is no close that skips it, because the vanilla client never omits that packet.
 
+## Replacing a built-in screen
+
+Answering `ScreenOpening::ModScreen` in `screen_opening` opens the answering mod's own screen instead
+of the stock screen that was about to open. The first mod to answer wins, in load order, and no later
+listener is asked, so two mods that both replace the same screen resolve by load order alone. Where a
+mod's screen cannot open, the requested stock screen opens instead. The player's Allow Mod Screen
+Replacement option governs these answers only: with it off, a `ModScreen` answer falls back to the
+requested stock screen, while a mod opening its own screen over the world is unaffected.
+
+`ClientHost::replaced_screen()` reports the stock screen a mod screen replaced, or the container
+screen a mod screen covers when it opens over a server menu with `mod_screen_open_over_menu`. It
+returns the same `ScreenIdentity` shape as `current_screen()`, with `menu` tracking the live menu type
+where one can be derived. It is `None` for a mod screen opened over the world, and it clears when the
+mod screen closes, another screen replaces it, the covered server menu closes, or the player
+disconnects.
+
+While a mod screen covers a container screen, the menu stays operable through the replacement:
+`screen_menu()` answers the covered menu, slot holds and gives reads answer for it, and `menu_click()`
+and `menu_close()` act on it through the usual prediction and container packets. The stock screen's
+slot boxes and hovered-slot layout do not follow the replacement; a replacing mod lays out its own
+slots. Pause follows the replaced screen: replacing the pause menu, options, or statistics pauses a
+single-player game, replacing the inventory, chat, or creative screen does not, and a mod screen over
+the world does not pause.
+
+## The mouse cursor over a mod's controls
+
+The game shows a pointing hand over its buttons and an I-beam over its text fields. A mod that draws its own
+controls asks for the same with `DrawContext::request_cursor(shape)`, vanilla's
+`GuiGraphicsExtractor.requestCursor`, while the mouse is over one:
+
+```rust,ignore
+fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+    if host.mod_screen() != Some(ID) {
+        return;
+    }
+    let [x, y, w, h] = self.divider;
+    let [mx, my] = event.screen.mouse;
+    if (x..x + w).contains(&mx) && (y..y + h).contains(&my) {
+        event.draw.request_cursor(CursorShape::ResizeEw);
+    }
+}
+```
+
+`CursorShape` has vanilla's eight `CursorTypes`: `Arrow`, `Ibeam`, `Crosshair`, `PointingHand`, `ResizeNs`,
+`ResizeEw`, `ResizeAll` and `NotAllowed`. The enum is `#[non_exhaustive]`.
+
+- **One frame.** A request lasts for the frame it is made in, so ask in each frame the mouse is over your control.
+  A frame that asks for nothing shows the arrow: there is nothing to reset when the mouse leaves or the screen
+  closes.
+- **The last request wins**, whether a mod or one of the game's widgets made it.
+- **When it doesn't show.** While the pointer is grabbed (it is hidden), with the player's Allow Cursor Changes
+  option off, or while the keyboard or a controller moves the focus.
+
 ## Grabbing the pointer on a mod's own screen
 
 A mod's own screen (`mod_screen_open`) frees the pointer, as every screen does. A screen that turns a
@@ -351,6 +404,48 @@ the PNGs, and at least 1 MiB: about 500 screenshots at 1920 by 1080, 120 at 3840
 than 4096. A capture that would pass the budget once the hook has run is not written, and the chat line
 reports the failure. The budget is reset when the game restarts. F2 itself is never limited.
 
+## Moving and hiding a container screen's slots
+
+A client mod that redraws a vanilla container screen (Legacy4J's inventory, crafting table or
+furnace layouts, for example) can move the open screen's slots to its own artwork, or hide them, as
+a Java screen sets `Slot.x`/`Slot.y` or deactivates a slot:
+
+```rust
+// Menu index 0 of a crafting table is its result: put it at (134, 30).
+host.set_screen_slot(0, Some([134.0, 30.0]))?;
+// On the same screen, hide the first slot of the player's inventory.
+host.set_screen_slot(10, None)?;
+// Where a slot is now, or None while hidden.
+let result = host.screen_slot(0);
+```
+
+`slot` is a menu slot index, in the order `MenuRef::slot_boxes` uses. A position is the item's top
+left corner in GUI pixels from the screen's `rect` top left (`leftPos`, `topPos`): the numbers a Java
+`Slot` holds. From the next frame the slot (its item, its empty-slot icon and the recipe book's ghost
+item) is drawn, hovered, highlighted, clicked, dragged over and given its tooltip at its new place,
+and `MenuRef::slot_boxes` reports it there; a hidden slot is none of these, and `ScreenView.slots` no
+longer counts it. A position outside the screen's image is allowed: a click on a moved slot there is
+a click on the slot, where vanilla would count it outside the window, as a Java screen that places
+slots outside its image widens `hasClickedOutside` over them. The screen's background is the mod's
+to draw. `ClientHost::screen_slot()` reads the slot's place back at once, before the frame
+that draws it.
+
+Only the screen changes. Nothing is sent: the menu, its slot indices and the server keep every
+slot, so a hidden slot keeps its item and a shift-click may still fill it, as with a deactivated
+Java slot. The changes last until the screen closes or another menu replaces it; the next open
+starts from the screen's own layout. Repeating a slot's current place changes nothing, so a screen
+hook may call it every frame.
+
+It returns `Err(ScreenSlotRefusal)` and changes nothing:
+
+| Refusal | When |
+|---|---|
+| `NoScreen` | no container screen is open: another screen or none, the creative inventory, or a native mod's own screen for the menu, which places its slots itself |
+| `NoSuchSlot` | the open menu has no slot of that index |
+| `HiddenAtOpen` | showing a slot the screen did not lay out when it opened, as vanilla leaves a mount's missing saddle or body armour slot inactive (hiding it again is already so, and returns `Ok`) |
+| `BadPosition` | a coordinate is not finite, or is more than 1,000,000 from `leftPos`/`topPos` either way (Java's `Slot.x` is an int) |
+| `Unavailable` | on a server, or with no game backend |
+
 ## Files dropped onto the window
 
 `Hooks::screen_files_dropped` delivers files dropped onto the game window to the currently open
@@ -378,3 +473,46 @@ resource-pack and Create New World screens continues to run unchanged. Paths are
 OS `PathBuf`s without UTF-8 conversion; the engine reads no dropped file and sends no packet.
 Nothing is collected when no mod listens, and drops while no screen is open (or on connect,
 loading, or modal prompt screens) fire nothing.
+
+## Opening a link or folder
+
+A client mod's screen or button can ask to open a web link or a folder on the player's computer
+without needing `&mut dyn ClientHost` — both methods take `&self`, so they can be called directly
+from screen input hooks such as `screen_mouse_button_pressed_pre`:
+
+```rust,ignore
+fn screen_mouse_button_pressed_pre(
+    &self,
+    host: &dyn ClientHost,
+    event: &mut ScreenMouseButtonPressedPreEvent<'_>,
+) -> Flow {
+    if host.mod_screen() != Some(ID) || event.button != 0 {
+        return Flow::Continue;
+    }
+    if self.wiki_button.contains(event.screen.mouse) {
+        host.open_url("https://example.com/wiki");
+        return Flow::Cancel;
+    }
+    if self.config_button.contains(event.screen.mouse) {
+        host.open_folder(ClientFolder::Config);
+        return Flow::Cancel;
+    }
+    Flow::Continue
+}
+```
+
+- **`ClientHost::open_url(url)`** shows vanilla's untrusted link confirmation screen
+  (`ConfirmLinkScreen`) over the current screen before anything opens: the player chooses **Yes**
+  to open it in the system browser, **Copy to Clipboard**, or **No** / Escape to return to the
+  screen underneath. Only `http://` and `https://` URLs with a non-empty host and no whitespace or
+  control characters are accepted. Returns `false` for any other URL, while another link
+  confirmation prompt is already open or queued, on a server, for a splitscreen guest, or in
+  headless mode.
+- **`ClientHost::open_folder(folder)`** opens one of three allowed folders in the desktop's file
+  manager (`Blaze3D.openPath`), creating the folder first if it does not exist:
+  - `ClientFolder::Config`: the calling mod's own `config/<mod id>/` folder
+  - `ClientFolder::Data`: the calling mod's own `horizon-mod-data/<mod id>/` folder
+  - `ClientFolder::Screenshots`: the player's `screenshots/` folder
+  `ClientFolder` is `#[non_exhaustive]`. Returns `false` on a server, for a splitscreen guest, in
+  headless mode, outside a mod call (for `Config` and `Data`), or if creating or opening the
+  folder fails.

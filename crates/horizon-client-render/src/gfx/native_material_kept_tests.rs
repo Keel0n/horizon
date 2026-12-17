@@ -27,13 +27,12 @@ const MATERIAL: &str =
 
 /// A device with its adapter's limits, as the game opens one.
 pub(super) fn device() -> Option<(wgpu::Instance, wgpu::Device, wgpu::Queue)> {
-    let instance = crate::gfx::test_gpu::instance();
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+    let (instance, adapter) = crate::gfx::test_gpu::instance_and_adapter()?;
     let desc = wgpu::DeviceDescriptor {
         required_limits: adapter.limits(),
         ..Default::default()
     };
-    let (device, queue) = pollster::block_on(adapter.request_device(&desc)).ok()?;
+    let (device, queue) = crate::gfx::test_gpu::request_device(&adapter, &desc)?;
     Some((instance, device, queue))
 }
 
@@ -86,6 +85,7 @@ pub(super) fn built(
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -108,6 +108,7 @@ pub(super) fn built(
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let pbr = [map(), map()];
@@ -134,6 +135,7 @@ pub(super) fn built(
     let terrain = crate::gfx::native_material::TerrainShape {
         sprite_views: scene.map_or(&own, |s| &s.sprites),
         pbr: Some(&pbr),
+        entity_maps: [None, None],
         entities: &entities,
         retained_entities: &retained,
         ..crate::gfx::native_pack::tests::terrain_shape(&globals, &empty)
@@ -254,6 +256,7 @@ pub(super) fn shown(
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -458,11 +461,9 @@ fn a_material_reads_eight_resources_within_the_device_s_limits() {
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "{error:?}");
     }
-    let instance = crate::gfx::test_gpu::instance();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+    let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
         return;
     };
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     let refused = build(&device, &queue, None, &manifest, &files).err();
     let why = refused.expect("over the default limits");
     assert!(why.starts_with("m.wgsl: "), "{why}");
@@ -547,7 +548,7 @@ fn a_traced_material_reads_kept_resources() {
 #[test]
 fn the_material_makes_its_kept_groups_once() {
     let _gpu = crate::gfx::test_gpu::lock();
-    let Some((instance, device, queue)) = device() else {
+    let Some((_instance, device, queue)) = device() else {
         return;
     };
     let manifest = |reads: &str| {
@@ -557,13 +558,14 @@ fn the_material_makes_its_kept_groups_once() {
         )
     };
     let count = || {
-        let hub = instance.generate_report()?.hub;
+        device.as_core()?;
+        let hal = device.get_internal_counters().hal;
         let counts = [
-            hub.bind_group_layouts,
-            hub.bind_groups,
-            hub.render_pipelines,
+            &hal.bind_group_layouts,
+            &hal.bind_groups,
+            &hal.render_pipelines,
         ];
-        Some(counts.map(|c| c.num_allocated))
+        Some(counts.map(|c| c.read() as usize))
     };
     let mut held = Vec::new();
     let mut made = |reads: &str, material: &str| {
@@ -605,6 +607,7 @@ fn the_material_makes_its_kept_groups_once() {
     let material = SHOWS_COUNT.to_owned() + MATERIAL;
     // Without a report (a backend outside wgpu-core) there is nothing to count.
     let Some(with) = made(reads, &material) else {
+        crate::gfx::test_gpu::skip_or_fail("backend provides no instance report");
         return;
     };
     let plain = "fn shown() -> vec4<f32> { return vec4<f32>(1.0); }\n".to_owned() + MATERIAL;
@@ -621,8 +624,9 @@ fn the_material_makes_its_kept_groups_once() {
         without[1..],
         [[0, 2, 0], steady, steady, steady, [0, 2, 0], steady]
     );
-    // Building: the terrain's kept layout is the one layout more, its pipelines as many.
-    assert_eq!(with[0][0], without[0][0] + 1);
+    // Building: `HalCounters::bind_group_layouts` counts 2 extra HAL layouts (vs 1 in removed
+    // `hub.bind_group_layouts` due to wgpu-core BGL deduplication), its pipelines as many.
+    assert_eq!(with[0][0], without[0][0] + 2);
     assert_eq!(with[0][2], without[0][2]);
 }
 

@@ -140,6 +140,142 @@ impl WorldText {
         self.background = true;
         self
     }
+    /// Extract the per-draw placement fields for drawing a [`PreparedWorldTextRef`].
+    pub fn placement(&self) -> WorldTextPlacement {
+        WorldTextPlacement {
+            at: self.at,
+            scale: self.scale,
+            scale_with_distance: self.scale_with_distance,
+            depth: self.depth,
+        }
+    }
+}
+
+/// Where and how to draw a [`PreparedWorldTextRef`] in a world view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct WorldTextPlacement {
+    /// The text's centre in blocks, before camera subtraction.
+    pub at: [f64; 3],
+    /// A name tag's size times this, above zero.
+    pub scale: f32,
+    /// Grows with the distance from the camera, keeping the size on screen it has 8 blocks away.
+    pub scale_with_distance: bool,
+    /// Occlusion behavior.
+    pub depth: WorldDepth,
+}
+impl WorldTextPlacement {
+    /// Placement at name tag size (`scale = 1.0`, fixed world size).
+    pub fn new(at: [f64; 3], depth: WorldDepth) -> Self {
+        Self {
+            at,
+            scale: 1.0,
+            scale_with_distance: false,
+            depth,
+        }
+    }
+    /// A name tag's size times `scale`.
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+    /// Keep its size on screen as it moves away ([`Self::scale_with_distance`]).
+    pub fn scale_with_distance(mut self) -> Self {
+        self.scale_with_distance = true;
+        self
+    }
+}
+
+/// Laid-out dimensions and quad count of a [`PreparedWorldTextRef`] in font pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct PreparedWorldTextBounds {
+    /// Total advance width of the line in font pixels.
+    pub width: f32,
+    /// Line height in font pixels.
+    pub height: f32,
+    /// Minimum `[x, y]` corner of the laid-out quads in font pixels, relative to the line's anchor.
+    pub min: [f32; 2],
+    /// Maximum `[x, y]` corner of the laid-out quads in font pixels, relative to the line's anchor.
+    pub max: [f32; 2],
+    /// Number of world quads emitted per draw (glyph quads plus the background quad when enabled).
+    pub quads: u32,
+}
+impl PreparedWorldTextBounds {
+    /// Describe laid-out dimensions and quad count.
+    pub fn new(width: f32, height: f32, min: [f32; 2], max: [f32; 2], quads: u32) -> Self {
+        Self {
+            width,
+            height,
+            min,
+            max,
+            quads,
+        }
+    }
+}
+
+/// Why a prepared world text operation was refused. Errors leave storage and view unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum PreparedWorldTextError {
+    /// The handle belongs to another mod, was destroyed, its owner was disabled,
+    /// or resources, fonts, or language reloaded since it was prepared.
+    /// Re-enabling or slot reuse cannot revive it.
+    Stale,
+    /// The calling mod's prepared world text capacity would be exceeded.
+    CapacityExceeded,
+    /// Submitting the prepared text to the view was refused.
+    Draw(DrawError),
+}
+impl From<DrawError> for PreparedWorldTextError {
+    fn from(error: DrawError) -> Self {
+        Self::Draw(error)
+    }
+}
+
+/// A retained, laid-out line of world text owned by the calling mod.
+///
+/// Created with [`crate::ClientHost::prepare_world_text`] and drawn repeatedly through
+/// [`crate::WorldDrawContext::prepared_text`] without re-running font layout, bidi shaping,
+/// or glyph lookup on each frame. Valid until [`destroy`](Self::destroy), owner mod disable,
+/// world close, or a resource, font, or language change invalidates the cached atlas state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+// exhaustive: only the engine creates handles
+pub struct PreparedWorldTextRef(pub(crate) u64, pub(crate) u32);
+
+impl PreparedWorldTextRef {
+    pub(crate) fn from_parts(generation: u64, slot: u32) -> Result<Self, &'static str> {
+        if generation == 0 {
+            return Err("unpublished prepared world text generation");
+        }
+        Ok(Self(generation, slot))
+    }
+    /// Query the laid-out font-pixel bounds and quad count of this prepared line.
+    pub fn bounds(
+        self,
+        host: &dyn crate::ClientHost,
+    ) -> Result<PreparedWorldTextBounds, PreparedWorldTextError> {
+        host.prepared_world_text_bounds(self)
+    }
+    /// Retire this handle and release its cached glyph quads immediately.
+    /// Already submitted quads remain in the current view. Later operations, including another
+    /// destroy, return [`PreparedWorldTextError::Stale`]; a new line cannot revive this handle.
+    pub fn destroy(self, host: &dyn crate::ClientHost) -> Result<(), PreparedWorldTextError> {
+        host.destroy_prepared_world_text(self)
+    }
+}
+
+impl crate::__private::game::Fields for PreparedWorldTextRef {
+    type Fields<'a> = crate::__private::game::ModelRefFields;
+    fn fields(&self) -> Self::Fields<'_> {
+        crate::__private::game::ModelRefFields {
+            generation: self.0,
+            slot: self.1,
+        }
+    }
 }
 
 /// Why a whole geometry batch was refused; nothing from that batch was appended.
@@ -207,6 +343,99 @@ impl WorldRenderView {
             camera,
             partial_tick,
             game_time,
+        }
+    }
+}
+
+/// The built-in entity hitbox renderer (the F3+B entry).
+pub const ENTITY_HITBOX_RENDERER: &str = "minecraft:entity_hitboxes";
+
+/// The built-in draw decision for one call to [`crate::Hooks::debug_renderer_view`].
+/// Cancellation is one-way and does not affect the entry's enabled status.
+// no wire: a native listener changes the draw decision in this view by reference.
+#[non_exhaustive]
+pub struct DebugRendererControl {
+    built_in: bool,
+    cancelled: std::cell::Cell<bool>,
+}
+
+impl DebugRendererControl {
+    // hidden: only the game can start a view's draw decision.
+    #[doc(hidden)]
+    pub fn new(built_in: bool) -> Self {
+        Self {
+            built_in,
+            cancelled: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Suppress the built-in geometry for this view. Has no effect on mod-owned renderers.
+    pub fn cancel_builtin(&self) {
+        if self.built_in {
+            self.cancelled.set(true);
+        }
+    }
+
+    /// Whether a listener already suppressed the built-in geometry for this view.
+    pub fn builtin_cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+}
+
+/// The geometry of a client entity as sampled by the hitbox renderer for this view.
+/// World coordinates use blocks, before subtracting the camera. Use `entity` for live
+/// reads such as blocking, equipment and vehicle; those reads are not interpolated.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+// no wire: the native renderer lends a view-local slice of these records.
+pub struct DebugEntityHitbox {
+    /// The client entity handle, if it is tracked. A transient client effect can lack one.
+    pub entity: Option<crate::EntityRef>,
+    /// The entity's type, if registered. A dragon part has no independent entity type.
+    pub kind: Option<crate::EntityTypeKey>,
+    /// The dragon for a dragon part, otherwise `None`.
+    pub part_of: Option<crate::EntityRef>,
+    /// Interpolated position used to draw the hitbox.
+    pub position: [f64; 3],
+    /// Lower and upper corners of the box drawn in this view.
+    pub bounds: [[f64; 3]; 2],
+    /// Eye height above `position`.
+    pub eye_height: f64,
+    /// Eye position, or `None` for a dragon part (which only draws a box).
+    pub eye: Option<[f64; 3]>,
+    /// Unit look vector, or `None` for a dragon part.
+    pub look: Option<[f64; 3]>,
+    /// Whether the vanilla draw gives this hitbox a living entity's eye slab.
+    pub living: bool,
+    /// Its vehicle and world-space seat position when riding: the rendered feet plus the
+    /// last known rider attachment offset, or the rendered feet before placement is known.
+    pub seat: Option<(crate::EntityRef, [f64; 3])>,
+    /// Whether this hitbox belongs to a projectile.
+    pub projectile: bool,
+    /// The projectile's owner, if known and present in this client level.
+    pub projectile_owner: Option<crate::EntityRef>,
+    /// The type of the projectile's owner, if known in this client level.
+    pub projectile_owner_kind: Option<crate::EntityTypeKey>,
+}
+
+impl DebugEntityHitbox {
+    // hidden: the game projects rendered entity geometry into this record.
+    #[doc(hidden)]
+    pub fn from_box(position: [f64; 3], bounds: [[f64; 3]; 2]) -> Self {
+        Self {
+            entity: None,
+            kind: None,
+            part_of: None,
+            position,
+            bounds,
+            eye_height: 0.0,
+            eye: None,
+            look: None,
+            living: false,
+            seat: None,
+            projectile: false,
+            projectile_owner: None,
+            projectile_owner_kind: None,
         }
     }
 }

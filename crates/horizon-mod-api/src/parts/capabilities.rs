@@ -17,7 +17,11 @@ impl PartRegistrar {
         name: &'static str,
         target: ProviderTarget<'_>,
         before_game: bool,
-        (provider, handler): (P, impl Into<Arc<str>>),
+        (provider, handler, discovery): (
+            P,
+            impl Into<Arc<str>>,
+            Option<Arc<dyn crate::BlockCapabilityDiscovery>>,
+        ),
     ) {
         let handler = handler.into();
         let me = self.mod_id;
@@ -99,6 +103,8 @@ impl PartRegistrar {
                 type_name: handler,
                 before_game,
                 order,
+                disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                discovery,
                 provider,
             },
         );
@@ -261,7 +267,9 @@ pub mod tests {
     impl Hooks for Chemist {
         fn register(&self, r: &mut dyn Registrar, _: &crate::RegistrationContext) {
             let chem_vat = r.block_entity_type_key("test:chem_vat");
-            r.block_entity_capability(&CHEMICALS, &chem_vat, |_, at| Some(Box::new(ChemTank(at))));
+            r.block_entity_capability(&CHEMICALS, &chem_vat, |_, _, _, offer| {
+                offer.offer(|_, at| Box::new(ChemTank(at)));
+            });
         }
     }
 
@@ -380,22 +388,28 @@ pub mod tests {
             CapabilityKey::new("chemical");
         let mut r = super::PartRegistrar::new("first");
         let chem_tank = r.block_entity_type_key("test:chem_tank");
-        (&mut r as &mut dyn Registrar)
-            .block_entity_capability(&CHEMICALS, &chem_tank, |_, at| Some(Box::new(ChemTank(at))));
+        (&mut r as &mut dyn Registrar).block_entity_capability(
+            &CHEMICALS,
+            &chem_tank,
+            |_, _, _, offer| offer.offer(|_, at| Box::new(ChemTank(at))),
+        );
         r.mod_id = "second";
         r.mod_index = 1;
         let chem_vat = r.block_entity_type_key("test:chem_vat");
         (&mut r as &mut dyn Registrar).block_entity_capability(
             &NOT_CHEMICALS,
             &chem_vat,
-            |_, at| Some(Box::new(ModTank { at, lie: None })),
+            |_, _, _, offer| offer.offer(|_, at| Box::new(ModTank { at, lie: None })),
         );
-        (&mut r as &mut dyn Registrar)
-            .block_entity_capability(&CHEMICALS, &chem_vat, |_, at| Some(Box::new(ChemTank(at))));
+        (&mut r as &mut dyn Registrar).block_entity_capability(
+            &CHEMICALS,
+            &chem_vat,
+            |_, _, _, offer| offer.offer(|_, at| Box::new(ChemTank(at))),
+        );
         (&mut r as &mut dyn Registrar).block_entity_capability(
             &UNNAMESPACED,
             &chem_vat,
-            |_, at| Some(Box::new(ChemTank(at))),
+            |_, _, _, offer| offer.offer(|_, at| Box::new(ChemTank(at))),
         );
         assert_eq!(r.refused.len(), 2, "{:?}", r.refused);
         let two_types = &r.refused[0];
@@ -589,12 +603,18 @@ pub mod tests {
         let mut r = super::PartRegistrar::new("first");
         let chest = r.block_entity_type_key("test:ordered");
         let bin = r.block_key("test:void_bin");
-        (&mut r as &mut dyn Registrar)
-            .block_entity_capability(&SAME_ITEMS, &chest, |_, _| Some(Box::new(Marked(1))));
+        (&mut r as &mut dyn Registrar).block_entity_capability(
+            &SAME_ITEMS,
+            &chest,
+            |_, _, _, offer| offer.offer(|_, _| Box::new(Marked(1))),
+        );
         r.mod_id = "second";
         r.mod_index = 1;
-        (&mut r as &mut dyn Registrar)
-            .block_capability(&SAME_ENERGY, &bin, move |_, at, _, _| battery(at));
+        (&mut r as &mut dyn Registrar).block_capability(
+            &SAME_ENERGY,
+            &bin,
+            move |_, _, _, _, _, offer| offer.offer(move |_, at| battery(at).unwrap()),
+        );
         assert_eq!(r.refused.len(), 1, "{:?}", r.refused);
         assert!(
             r.refused[0].contains(&format!("{items} by first and {energy} by second")),
@@ -606,10 +626,16 @@ pub mod tests {
         let mut r = super::PartRegistrar::new("first");
         let chest = r.block_entity_type_key("test:ordered");
         let bin = r.block_key("test:void_bin");
-        (&mut r as &mut dyn Registrar)
-            .block_capability(&SAME_ENERGY, &bin, move |_, at, _, _| battery(at));
-        (&mut r as &mut dyn Registrar)
-            .block_entity_capability(&SAME_ITEMS, &chest, |_, _| Some(Box::new(Marked(1))));
+        (&mut r as &mut dyn Registrar).block_capability(
+            &SAME_ENERGY,
+            &bin,
+            move |_, _, _, _, _, offer| offer.offer(move |_, at| battery(at).unwrap()),
+        );
+        (&mut r as &mut dyn Registrar).block_entity_capability(
+            &SAME_ITEMS,
+            &chest,
+            |_, _, _, offer| offer.offer(|_, _| Box::new(Marked(1))),
+        );
         assert_eq!(r.refused.len(), 1, "{:?}", r.refused);
         assert!(
             r.refused[0].contains(&format!("{energy} by first and {items} by first")),
@@ -628,17 +654,24 @@ pub mod tests {
             for _ in 0..65_535 {
                 let registrar = &mut r as &mut dyn Registrar;
                 if block_entity {
-                    registrar.block_entity_capability(&ITEMS, &entity, |_, _| None);
+                    registrar.block_entity_capability(&ITEMS, &entity, |_, _, _, _| {});
                 } else {
-                    registrar.block_capability(&ITEMS, &block, |_, _, _, _| None);
+                    registrar.block_capability(&ITEMS, &block, |_, _, _, _, _, _| {});
                 }
             }
             assert!(r.refused.is_empty(), "{:?}", r.refused);
             if block_entity {
-                (&mut r as &mut dyn Registrar)
-                    .block_entity_capability(&ITEMS, &entity, |_, _| None);
+                (&mut r as &mut dyn Registrar).block_entity_capability(
+                    &ITEMS,
+                    &entity,
+                    |_, _, _, _| {},
+                );
             } else {
-                (&mut r as &mut dyn Registrar).block_capability(&ITEMS, &block, |_, _, _, _| None);
+                (&mut r as &mut dyn Registrar).block_capability(
+                    &ITEMS,
+                    &block,
+                    |_, _, _, _, _, _| {},
+                );
             }
             assert_eq!(r.refused.len(), 1);
             for expected in ["limit_mod", "test:target", "65535", "horizon:items"] {
@@ -681,7 +714,9 @@ pub mod tests {
         impl Hooks for Later {
             fn register(&self, r: &mut dyn Registrar, _: &crate::RegistrationContext) {
                 let ordered = r.block_entity_type_key("test:ordered");
-                r.block_entity_capability(&ITEMS, &ordered, |_, _| Some(Box::new(Marked(99))));
+                r.block_entity_capability(&ITEMS, &ordered, |_, _, _, offer| {
+                    offer.offer(|_, _| Box::new(Marked(99)));
+                });
                 r.item_capability(&ITEM_ITEMS, "test:ordered_item", |_, _| {
                     Some(Box::new(Marked(99)))
                 });
@@ -789,17 +824,18 @@ pub mod tests {
 
     #[test]
     pub(crate) fn disabling_a_provider_during_lookup_does_not_skip_the_next_mod() {
-        struct SwitchOff;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct SwitchOff(Arc<AtomicBool>);
         #[mod_api::__subscriptions]
         impl Hooks for SwitchOff {
             fn register(&self, r: &mut dyn Registrar, _: &crate::RegistrationContext) {
                 let ordered = r.block_entity_type_key("test:ordered");
-                r.block_entity_capability(&ITEMS, &ordered, |_, _| {
+                r.block_entity_capability(&ITEMS, &ordered, |_, _, _, _| {
                     assert!(crate::__private::set_mod_enabled("switch", false));
-                    None
                 });
-                r.block_entity_capability(&ITEMS, &ordered, |_, _| {
-                    panic!("a disabled mod's later provider must not run")
+                let invoked = Arc::clone(&self.0);
+                r.block_entity_capability(&ITEMS, &ordered, move |_, _, _, _| {
+                    invoked.store(true, Ordering::Relaxed);
                 });
             }
         }
@@ -808,11 +844,14 @@ pub mod tests {
         impl Hooks for Later {
             fn register(&self, r: &mut dyn Registrar, _: &crate::RegistrationContext) {
                 let ordered = r.block_entity_type_key("test:ordered");
-                r.block_entity_capability(&ITEMS, &ordered, |_, _| Some(Box::new(Marked(99))));
+                r.block_entity_capability(&ITEMS, &ordered, |_, _, _, offer| {
+                    offer.offer(|_, _| Box::new(Marked(99)));
+                });
             }
         }
+        let invoked = Arc::new(AtomicBool::new(false));
         let mods: crate::Mods = vec![
-            ModEntry::new("switch", Box::new(SwitchOff)),
+            ModEntry::new("switch", Box::new(SwitchOff(Arc::clone(&invoked)))),
             ModEntry::new("later", Box::new(Later)),
         ]
         .into();
@@ -826,6 +865,7 @@ pub mod tests {
             (found.owner(), found.size(&mut ordered_world())),
             ("later".into(), 99)
         );
+        assert!(!invoked.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -899,6 +939,369 @@ pub mod tests {
         assert_eq!(item(0, 1), (true, 1));
         assert_eq!(item(1, 1), (false, 27));
         assert_eq!(item(1, 2), (true, 3));
+    }
+
+    #[test]
+    pub(crate) fn presence_query_checks_providers_without_building_handlers_and_contains_panics() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PresenceFixture {
+            key: Arc<std::sync::OnceLock<BlockKey>>,
+            built: Arc<AtomicUsize>,
+            panics: Arc<AtomicUsize>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for PresenceFixture {
+            fn register(&self, r: &mut dyn Registrar, _: &crate::RegistrationContext) {
+                let target = r.block_key("test:presence_target");
+                let _ = self.key.set(target);
+                let built = Arc::clone(&self.built);
+                let panics = Arc::clone(&self.panics);
+                // Panicking before_game provider must be contained, disabled, and skipped next time.
+                r.block_capability_before_game(&ITEMS, &target, move |_, pos, _, _, _, _| {
+                    if pos[0] == 1 {
+                        panics.fetch_add(1, Ordering::Relaxed);
+                        struct Payload;
+                        impl Drop for Payload {
+                            fn drop(&mut self) {
+                                panic!("panic while dropping the provider payload");
+                            }
+                        }
+                        std::panic::panic_any(Payload);
+                    }
+                });
+                // Sided provider: only offers on Up; builder increments counter if constructed.
+                r.block_capability(&ITEMS, &target, move |_, _, side, _, _, offer| {
+                    if side == Some(Direction::Up) {
+                        let built = Arc::clone(&built);
+                        offer.offer(move |_, _| {
+                            built.fetch_add(1, Ordering::Relaxed);
+                            Box::new(Marked(42))
+                        });
+                    }
+                });
+            }
+        }
+        struct EmptyLevel;
+        impl LevelHost for EmptyLevel {}
+
+        let key = Arc::new(std::sync::OnceLock::new());
+        let built = Arc::new(AtomicUsize::new(0));
+        let panics = Arc::new(AtomicUsize::new(0));
+        let mods: crate::Mods = vec![ModEntry::new(
+            "presence_fixture",
+            Box::new(PresenceFixture {
+                key: Arc::clone(&key),
+                built: Arc::clone(&built),
+                panics: Arc::clone(&panics),
+            }),
+        )]
+        .into();
+        crate::__private::install(mods.clone());
+        install_parts(&mods, &crate::parts::tests::rule_schema(), |_| false).unwrap();
+        mark_game_thread();
+
+        let target_key = *key.get().unwrap();
+        let target_state = BlockState::from(crate::BlockStateRecord::new(target_key, 0));
+
+        // Presence on Up matches mod provider without constructing handler.
+        assert!(crate::__private::has_block_capability(
+            &ITEMS,
+            &EmptyLevel,
+            Some(here()),
+            [0, 64, 0],
+            Some(Direction::Up),
+            target_state,
+            "test:presence_target",
+            None,
+            None,
+            || false,
+        ));
+        assert_eq!(built.load(Ordering::Relaxed), 0);
+
+        // Unsided (None) does not search through faces; returns false when builtin is false.
+        assert!(!crate::__private::has_block_capability(
+            &ITEMS,
+            &EmptyLevel,
+            Some(here()),
+            [0, 64, 0],
+            None,
+            target_state,
+            "test:presence_target",
+            None,
+            None,
+            || false,
+        ));
+
+        // Built-in presence is consulted in between before_game and regular providers.
+        assert!(crate::__private::has_block_capability(
+            &ITEMS,
+            &EmptyLevel,
+            Some(here()),
+            [0, 64, 0],
+            None,
+            target_state,
+            "test:presence_target",
+            None,
+            None,
+            || true,
+        ));
+
+        // Panicking before_game provider is contained, disabled, and falls through to the next provider.
+        let host = FakeHost::new();
+        let switched_before = host.capability_providers().mods_switched();
+        assert!(crate::__private::has_block_capability(
+            &ITEMS,
+            &EmptyLevel,
+            Some(here()),
+            [1, 64, 0],
+            Some(Direction::Up),
+            target_state,
+            "test:presence_target",
+            None,
+            None,
+            || false,
+        ));
+        assert_eq!(panics.load(Ordering::Relaxed), 1);
+        assert_eq!(built.load(Ordering::Relaxed), 0);
+        assert!(host.capability_providers().mods_switched() > switched_before);
+
+        // Second query at the same panicking position skips the disabled registration.
+        assert!(crate::__private::has_block_capability(
+            &ITEMS,
+            &EmptyLevel,
+            Some(here()),
+            [1, 64, 0],
+            Some(Direction::Up),
+            target_state,
+            "test:presence_target",
+            None,
+            None,
+            || false,
+        ));
+        assert_eq!(panics.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn living_and_all_entity_family_providers_cover_multiple_types_with_tiered_precedence() {
+        const LIVING_ONLY: EntityCapabilityKey<dyn ResourceHandler<ItemResource>> =
+            EntityCapabilityKey::new("test:living_only");
+        const ALL_FALLBACK: EntityCapabilityKey<dyn ResourceHandler<ItemResource>> =
+            EntityCapabilityKey::new("test:all_fallback");
+        const PRECEDENCE: EntityCapabilityKey<dyn ResourceHandler<ItemResource>> =
+            EntityCapabilityKey::new("test:family_precedence");
+
+        struct FamilyMod;
+        #[mod_api::__subscriptions]
+        impl Hooks for FamilyMod {
+            fn register(&self, r: &mut dyn Registrar, _: &crate::RegistrationContext) {
+                // One living-family provider covers all living entity types.
+                r.entity_capability(&LIVING_ONLY, LIVING_ENTITY_FAMILY, |_, _, ()| {
+                    Some(Box::new(Marked(10)))
+                });
+                // All-entities convenience helper covers every entity type.
+                r.entity_capability_all(&ALL_FALLBACK, |_, _, ()| Some(Box::new(Marked(20))));
+                // Register in reverse specificity order to verify tier precedence beats
+                // registration order: all < living < exact within each phase.
+                r.entity_capability_all(&PRECEDENCE, |_, _, ()| Some(Box::new(Marked(100))));
+                r.entity_capability(&PRECEDENCE, LIVING_ENTITY_FAMILY, |_, entity, ()| {
+                    // Decline for id 12 so lookup falls through to ALL_ENTITY_FAMILY.
+                    (entity.id() != 12).then(|| Box::new(Marked(200)) as _)
+                });
+                r.entity_capability(&PRECEDENCE, "test:golem", |_, entity, ()| {
+                    // Decline for id 11 so lookup falls through to LIVING_ENTITY_FAMILY.
+                    (entity.id() != 11).then(|| Box::new(Marked(300)) as _)
+                });
+                // before_game family provider beats game default (player inventory = 41),
+                // and before_game exact beats before_game living beats before_game all.
+                r.entity_capability_before_game(&ENTITY_ITEMS, ALL_ENTITY_FAMILY, |_, e, ()| {
+                    (e.id() == 20).then(|| Box::new(Marked(51)) as _)
+                });
+                r.entity_capability_before_game(&ENTITY_ITEMS, LIVING_ENTITY_FAMILY, |_, e, ()| {
+                    (e.id() == 21).then(|| Box::new(Marked(52)) as _)
+                });
+                r.entity_capability_before_game(&ENTITY_ITEMS, "minecraft:player", |_, e, ()| {
+                    (e.id() == 22).then(|| Box::new(Marked(53)) as _)
+                });
+            }
+        }
+
+        let mods: crate::Mods = vec![ModEntry::new("family", Box::new(FamilyMod))].into();
+        crate::__private::install(mods.clone());
+        install_parts(&mods, &crate::parts::tests::rule_schema(), |_| false).unwrap();
+        mark_game_thread();
+
+        assert!(has_entity_providers(&LIVING_ONLY));
+        assert!(has_entity_providers(&ALL_FALLBACK));
+
+        let mut host = FakeHost::new();
+        host.level.entity(1, "minecraft:zombie").living = true;
+        host.level.entity(2, "test:golem").living = true;
+        host.level.entity(3, "minecraft:oak_boat").living = false;
+        host.level.entity(10, "test:golem").living = true;
+        host.level.entity(11, "test:golem").living = true;
+        host.level.entity(12, "minecraft:zombie").living = true;
+        host.level.entity(20, "minecraft:player").living = true;
+        host.level.entity(21, "minecraft:player").living = true;
+        host.level.entity(22, "minecraft:player").living = true;
+        host.resolve_entity_types().unwrap();
+
+        let e = |id| EntityRef::new(WorldEpoch::new(1), id);
+        let size =
+            |host: &mut FakeHost,
+             entity: EntityRef,
+             key: &EntityCapabilityKey<dyn ResourceHandler<ItemResource>>| {
+                entity.capability(host, key, ()).map(|c| c.size(host))
+            };
+        let direct = |host: &mut FakeHost,
+                      entity: EntityRef,
+                      key: &EntityCapabilityKey<dyn ResourceHandler<ItemResource>>,
+                      game: bool| {
+            entity_providers(key, host, entity, ())
+                .and_then(|p| p.ask(host, game))
+                .map(|c| c.size(host))
+        };
+
+        // One living-family provider answers two different living types (vanilla + mod-added),
+        // and does not answer a non-living type.
+        assert_eq!(size(&mut host, e(1), &LIVING_ONLY), Some(10));
+        assert_eq!(size(&mut host, e(2), &LIVING_ONLY), Some(10));
+        assert_eq!(size(&mut host, e(3), &LIVING_ONLY), None);
+        assert_eq!(direct(&mut host, e(1), &LIVING_ONLY, false), Some(10));
+        assert_eq!(direct(&mut host, e(3), &LIVING_ONLY, false), None);
+
+        // All-entities family answers both living and non-living types.
+        assert_eq!(size(&mut host, e(1), &ALL_FALLBACK), Some(20));
+        assert_eq!(size(&mut host, e(3), &ALL_FALLBACK), Some(20));
+        assert_eq!(direct(&mut host, e(3), &ALL_FALLBACK, false), Some(20));
+        // An unreadable handle must not reach even the all-entities provider.
+        assert_eq!(direct(&mut host, e(99), &ALL_FALLBACK, false), None);
+        assert_eq!(size(&mut host, e(99), &ALL_FALLBACK), None);
+
+        // Tiered precedence: exact (300) > living (200) > all (100).
+        assert_eq!(size(&mut host, e(10), &PRECEDENCE), Some(300));
+        assert_eq!(size(&mut host, e(11), &PRECEDENCE), Some(200));
+        assert_eq!(size(&mut host, e(12), &PRECEDENCE), Some(100));
+        assert_eq!(size(&mut host, e(3), &PRECEDENCE), Some(100));
+        assert_eq!(direct(&mut host, e(10), &PRECEDENCE, false), Some(300));
+        assert_eq!(direct(&mut host, e(11), &PRECEDENCE, false), Some(200));
+        assert_eq!(direct(&mut host, e(12), &PRECEDENCE, false), Some(100));
+
+        // before_game family tiers beat game default (41 for player inventory).
+        assert_eq!(size(&mut host, e(20), &ENTITY_ITEMS), Some(51));
+        assert_eq!(size(&mut host, e(21), &ENTITY_ITEMS), Some(52));
+        assert_eq!(size(&mut host, e(22), &ENTITY_ITEMS), Some(53));
+        assert_eq!(direct(&mut host, e(20), &ENTITY_ITEMS, true), Some(51));
+        assert_eq!(direct(&mut host, e(21), &ENTITY_ITEMS, true), Some(52));
+        assert_eq!(direct(&mut host, e(22), &ENTITY_ITEMS, true), Some(53));
+
+        // Disabling the mod skips its family provider; re-enabling restores it.
+        assert!(crate::__private::set_mod_enabled("family", false));
+        assert_eq!(size(&mut host, e(1), &LIVING_ONLY), None);
+        assert_eq!(size(&mut host, e(3), &ALL_FALLBACK), None);
+        assert!(crate::__private::set_mod_enabled("family", true));
+        assert_eq!(size(&mut host, e(1), &LIVING_ONLY), Some(10));
+        assert_eq!(size(&mut host, e(3), &ALL_FALLBACK), Some(20));
+    }
+
+    #[test]
+    fn family_provider_disabling_an_exact_provider_keeps_the_next_enabled_answer() {
+        const KEY: EntityCapabilityKey<dyn ResourceHandler<ItemResource>> =
+            EntityCapabilityKey::new("test:changing_family");
+        struct First;
+        #[mod_api::__subscriptions]
+        impl Hooks for First {
+            fn register(&self, r: &mut dyn Registrar, _: &crate::RegistrationContext) {
+                r.entity_capability(&KEY, "minecraft:zombie", |_, _, ()| {
+                    panic!("the family provider disabled this mod")
+                });
+            }
+        }
+        struct Later;
+        #[mod_api::__subscriptions]
+        impl Hooks for Later {
+            fn register(&self, r: &mut dyn Registrar, _: &crate::RegistrationContext) {
+                r.entity_capability_before_game(&KEY, LIVING_ENTITY_FAMILY, |_, _, ()| {
+                    assert!(crate::__private::set_mod_enabled("first", false));
+                    None
+                });
+                r.entity_capability(&KEY, "minecraft:zombie", |_, _, ()| Some(Box::new(Marked(9))));
+            }
+        }
+        let mods: crate::Mods = vec![
+            ModEntry::new("first", Box::new(First)),
+            ModEntry::new("later", Box::new(Later)),
+        ]
+        .into();
+        crate::__private::install(mods.clone());
+        install_parts(&mods, &crate::parts::tests::rule_schema(), |_| false).unwrap();
+        mark_game_thread();
+        let mut host = FakeHost::new();
+        host.level.entity(1, "minecraft:zombie").living = true;
+        host.resolve_entity_types().unwrap();
+        let entity = EntityRef::new(WorldEpoch::new(1), 1);
+        let found = entity.capability(&mut host, &KEY, ()).unwrap();
+        assert_eq!((found.owner(), found.size(&mut host)), ("later".into(), 9));
+    }
+
+    #[test]
+    fn entity_capability_family_rejects_mismatched_handler_types_and_rolls_back_on_refusal() {
+        const SAME_AS_ENERGY: EntityCapabilityKey<dyn ResourceHandler<ItemResource>> =
+            EntityCapabilityKey::new("test:family_conflict");
+        const SAME_AS_ENERGY_OTHER: EntityCapabilityKey<dyn EnergyHandler, Option<Direction>> =
+            EntityCapabilityKey::new("test:family_conflict");
+
+        struct First;
+        #[mod_api::__subscriptions]
+        impl Hooks for First {
+            fn register(&self, r: &mut dyn Registrar, _: &crate::RegistrationContext) {
+                r.entity_capability(&SAME_AS_ENERGY, "minecraft:zombie", |_, _, ()| {
+                    Some(Box::new(Marked(1)))
+                });
+            }
+        }
+        struct Second;
+        #[mod_api::__subscriptions]
+        impl Hooks for Second {
+            fn register(&self, r: &mut dyn Registrar, _: &crate::RegistrationContext) {
+                r.entity_capability(&SAME_AS_ENERGY_OTHER, LIVING_ENTITY_FAMILY, |_, _, _| None);
+            }
+        }
+        let errors = install_parts(
+            &[
+                ModEntry::new("first", Box::new(First)),
+                ModEntry::new("second", Box::new(Second)),
+            ],
+            &crate::parts::tests::rule_schema(),
+            |_| false,
+        )
+        .unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("answered with two handler types")),
+            "{errors:?}"
+        );
+
+        const ROLLED_BACK: EntityCapabilityKey<dyn ResourceHandler<ItemResource>> =
+            EntityCapabilityKey::new("test:rolled_back_family");
+        struct RefusingMod;
+        #[mod_api::__subscriptions]
+        impl Hooks for RefusingMod {
+            fn register(&self, r: &mut dyn Registrar, ctx: &crate::RegistrationContext) {
+                r.entity_capability(&ROLLED_BACK, LIVING_ENTITY_FAMILY, |_, _, ()| {
+                    Some(Box::new(Marked(1)))
+                });
+                r.entity_capability_all(&ROLLED_BACK, |_, _, ()| Some(Box::new(Marked(2))));
+                ctx.refuse("nope");
+            }
+        }
+        let registrar = super::super::shared::register_all(
+            &[ModEntry::new("refusing", Box::new(RefusingMod))],
+            |_| false,
+        );
+        assert!(registrar.parts.entity_living_capabilities.is_empty());
+        assert!(registrar.parts.entity_all_capabilities.is_empty());
     }
 }
 

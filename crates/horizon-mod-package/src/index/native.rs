@@ -180,6 +180,7 @@ pub fn changes_game(
             world_control: _,
             level_reset: _,
             http: _,
+            microphone: _,
         } = native;
         for (empty, table) in [
             (mixin.is_empty(), "[[native.mixin]]"),
@@ -319,6 +320,7 @@ impl Bundle {
             version: Some(self.manifest.version.clone()),
             api: format!("native-1/{}/{}", native.horizon, native.mixins),
             game: Some(native.game.clone()),
+            jars: self.manifest.jar.clone(),
             ..Facts::default()
         }
     }

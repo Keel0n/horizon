@@ -148,8 +148,8 @@ space the pack's colours are in, and `frame.luminance` holds that space's lumina
 `fog = \"engine\"` (the default): Horizon mixes vanilla's fog over what the material and entity stages return. With
 `fog = \"pack\"` the pack fogs what its stages draw: Horizon skips its fog there, and scales the enchantment glint it
 adds after `entity` by `1 - vanilla_fog(position)`, as vanilla's fog over it would. What Horizon draws itself keeps
-vanilla's fog: items, particles, clouds, the sun and moon, the hand, block outlines, beams, the water mirror's terrain,
-and the fade of newly loaded terrain toward `frame.fog_color`. The sky, weather and post stages get no fog from Horizon
+vanilla's fog: clouds, the sun and moon, block outlines, beams, the water mirror's terrain, the fade of newly loaded
+terrain toward `frame.fog_color`, and, without an `[entity]` stage, items, particles and the hand. The sky, weather and post stages get no fog from Horizon
 either way. Every pack has `frame.fog_environment` and `frame.fog_render` (below) in every stage; a pack with the key
 also has, in every stage:
 
@@ -345,7 +345,12 @@ fn kept() -> String {
          or `scale`, isn't the last entry and doesn't advance `previous`. An ordinary pass lists what it `reads`, and its\n  \
          `output` may name a kept texture, which it draws at that texture's size.\n\
          - An option's `resets = \"view\"` clears the view's kept resources when the player changes it, `\"world\"` all\n  \
-         of them.\n\n\
+         of them.\n\
+         - `option = \"<option>\"` on `[[post]]`, `[[before_world]]` and `[[resource]]`: the entry runs only while that\n  \
+         option is not 0. A raster `[[post]]` pass left out is omitted from the chain and its `output` stays zeroed; a\n  \
+         compute or `[[before_world]]` pass left out is skipped before pipeline creation. A disabled resource\n  \
+         has no GPU allocation. Passes that read, write or use a gated resource as their output must use the\n  \
+         same option. The last `[[post]]` entry cannot have `option`. The option needs no WGSL `override`.\n\n\
          A pass lists every resource it uses: in `reads` this frame's `x` or last frame's `x_previous`, in `writes` (a\n\
          compute pass's) `x`, once. An `output` is its pass's write. Its prelude declares only what it lists, so a name\n\
          it doesn't list is the file's own, and using such a resource is refused as unlisted. The check also refuses a\n\
@@ -465,16 +470,22 @@ texture and the layer's opacity, or under `\"pack\"` on the returned alpha), the
 then fog (the pack's own under `[frame] fog = \"pack\"`). A pack without `[entity]` is drawn as before, and sees
 none of this stage's names; the rule for new names holds for the stage as for the others.
 
-**What the game draws through the stage so far: entities, block entities, items and particles** (`kind` 0, 1,
-2 and 4): dropped items and those in item frames and item displays, particles, and translucent ones (stained glass,
-ice, a slime block; spell and cloud particles) blended as Horizon blends them (Improved Transparency doesn't run
-under a Horizon pack). Under `[entity] surface = true` the translucent ones write the colour alone, not the surface.
-Until a later release brings them in, Horizon lights the rest itself, exactly as without the stage: what a block
-shows of an item (a campfire's food, a shelf's items), what flies as its item (a snowball, a potion, a fireball, an
-eye of ender), firework rockets, the fire on a burning entity, a guardian's beam, a lead's rope, name tags and text,
-and the first-person hand. Some draws stay Horizon's for good: beacon beams, the beams of
-End crystals, End portals and gateways, breaking cracks, energy swirls, lightning and other additive glows (a
-resource pack's glowing particles, the dragon's death rays).
+**What the game draws through the stage so far: entities, block entities, items, the hand and particles**
+(`kind` 0 to 4): dropped items and those in item frames and item displays, the first-person hand and what it holds
+(`kind` 3), particles, and translucent ones (stained glass, ice, a slime block; spell and cloud particles) blended as
+Horizon blends them (Improved Transparency doesn't run under a Horizon pack). Under `[entity] surface = true` the
+translucent ones and the hand write the colour alone, not the surface. Until a later release brings them in, Horizon
+lights the rest itself, exactly as without the stage: what a block shows of an item (a campfire's food, a shelf's
+items), what flies as its item (a snowball, a potion, a fireball, an eye of ender), firework rockets, the fire on a
+burning entity, a guardian's beam, a lead's rope, name tags and text. Some draws stay Horizon's for good: beacon
+beams, the beams of End crystals, End portals and gateways, breaking cracks, energy swirls, lightning and other
+additive glows (a resource pack's glowing particles, the dragon's death rays).
+
+The first-person hand is drawn where Horizon draws it, over the finished frame after the post stages, with its own
+projection and a depth of its own: `scene_depth` and the post stages don't see it, and temporal passes and upscaling
+leave it alone. What it holds has its item's `entity_material`, the arm 0. Where that frame isn't in the world's
+format and gamma (`[frame] blend = \"linear\"`), and with HDR output or frame generation, Horizon lights the hand
+itself, as without the stage.
 
 An item an entity holds or wears as its model (a sword in a hand, a block on a head) reaches the stage with the
 entity, unless its texture has see-through pixels (stained glass, ice, a slime block): that one is drawn with the
@@ -531,7 +542,7 @@ other stage does. `horizon-shader check` takes it; **the game doesn't draw it ye
   - `MOTION_NO_HISTORY` (3): every pixel on the first frame and after a gap (`frame.delta_time` 0), and a point last
     frame's camera had behind it. `delta` is 0.
 - The vectors come from the unjittered projections, so they line up with `scene_depth`.
-- Not covered: the first-person hand (drawn after the pack's tone map), translucent surfaces that write no depth
+- Not covered: the first-person hand (no vectors of its own), translucent surfaces that write no depth
   (translucent items, most particles, weather), and terrain moved by a `[vertex]` stage, whose last place Horizon
   doesn't know.
 
@@ -659,6 +670,11 @@ pub fn markdown() -> String {
                     only: what the post stage's `surface_at` reads for this point of an entity, as the material stage's \
                     (`data` the pack's own; the normal the triangle faces and 0, 0 unset). Its translucent entities store \
                     their frontmost point; the quads Horizon draws itself (beacon beams, End portals) store none.\n";
+            out += "- `fn entity_normal_map(uv: vec2<f32>) -> vec4<f32>`, `fn entity_specular_map(uv: vec2<f32>) -> vec4<f32>`, \
+                    under `[entity] entity_maps = true` only: the resource packs' LabPBR maps (`_n`, `_s`) beside the \
+                    texture at `input.uv`, one texel, nearest, laid out as `block_normal_map` and `block_specular_map` \
+                    read terrain's; (0.5, 0.5, 1, 1) and (0, 0, 0, 0) where the texture has none. A pack with the key \
+                    binds the maps at bindings 82 and 83, two more sampled textures in every stage.\n";
         }
         if kind != StageKind::Sky {
             out += "- `fn shadow_position(position: vec3<f32>) -> vec3<f32>`: where the camera-relative point `position` is\n  \
@@ -735,8 +751,10 @@ pub fn markdown() -> String {
          A pack runs only after it passes `horizon_shader_api::check` (the game when it loads a pack, the launcher before it\n\
          installs one, the registry's CI): each stage is parsed and validated by naga, checked against its signature and\n\
          the rules above, and translated for Vulkan (SPIR-V), Metal and DirectX 12 (HLSL) with its options at their\n\
-         defaults, minimums and maximums. Every option must be an `override` of its type in some stage; an `override`\n\
-         that is no option needs a default.\n\n\
+         defaults, minimums and maximums. Every option must be an `override` of its type in some stage unless it is read by\n\
+         `[shadow]`'s `resolution_option`, `distance_option` or `entities_option`, `[sky]`'s `moon_period_option` or\n\
+         `sun_path_rotation_option`, or the `option` of a `[[post]]`, `[[before_world]]` or `[[resource]]` entry.\n\
+         An `override` without a matching option needs a default.\n\n\
          ## Tables and constants\n\n\
          On Vulkan, a read of a module-level `const` array with an index known only at run time first stores the whole array\n\
          to a temporary, again on each turn of a loop, which can cost milliseconds a frame. Declare such a table\n\

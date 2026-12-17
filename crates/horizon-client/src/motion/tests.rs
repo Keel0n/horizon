@@ -416,6 +416,47 @@ fn auto_jump_detects_collidable_entities() {
 
 #[test]
 #[ignore = "daily"]
+fn piston_push_does_not_arm_auto_jump_for_passenger() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let entities = [
+        // Floor under the player so a downward piston push keeps on_ground = true.
+        Aabb::new(Vec3::new(9.0, 99.0, 9.0), Vec3::new(11.0, 100.0, 11.0)),
+        // Step obstacle directly ahead (+Z).
+        Aabb::new(Vec3::new(9.5, 100.0, 10.5), Vec3::new(10.5, 100.8, 11.5)),
+    ];
+    let mut run = |is_passenger| {
+        let mut player = PlayerMotion::new(resources, Vec3::new(10.0, 100.0, 10.0)).unwrap();
+        player.auto_jump_enabled = true;
+        player.ground.on_ground = true;
+        player.move_vector = [0.0, 1.0];
+        player.is_passenger = is_passenger;
+        MotionWorld {
+            tag_items: None,
+            block_registries: None,
+            loop_context: crate::test_resources::server_loop_context(),
+            damage_hooks: &crate::health::DamageHooks::NONE,
+            entities: &entities,
+            player: &mut player,
+            scene: &mut scene,
+            assets,
+            collision_binding: binding,
+            resources,
+            health: &resources.health,
+        }
+        .piston_push(Vec3::new(0.0, -0.1, 0.0))
+        .unwrap();
+        player.auto_jump_time
+    };
+    assert_eq!(run(true), 0, "passenger piston push must not arm auto-jump");
+    assert_eq!(run(false), 1, "unmounted piston push arms auto-jump");
+}
+
+#[test]
+#[ignore = "daily"]
 fn player_stands_walks_sneaks_and_jumps_on_ghast() {
     let Some(v) = crate::test_fixtures::vanilla() else {
         return;
@@ -1111,7 +1152,7 @@ fn standing_in_a_wither_rose_asks_for_its_effect() {
     assert_eq!(roses(&away), 0);
 }
 
-/// #8156: a window's own player carried by a boat does not travel, but it still freezes
+/// #8156: a window's own player carried by a boat still freezes
 /// in powder snow and thaws out of it (`LivingEntity.aiStep`), or the frostbite overlay,
 /// which reads `ticks_frozen`, never shows.
 #[test]
@@ -1132,7 +1173,7 @@ fn a_passenger_in_powder_snow_freezes_and_thaws() {
     let mut player = PlayerMotion::new(resources, in_snow).unwrap();
     player.client_side = true;
     let tick = |player: &mut PlayerMotion, scene: &mut World| {
-        MotionWorld {
+        let mut motion = MotionWorld {
             tag_items: None,
             block_registries: None,
             loop_context: crate::test_resources::server_loop_context(),
@@ -1144,9 +1185,9 @@ fn a_passenger_in_powder_snow_freezes_and_thaws() {
             collision_binding: binding,
             resources,
             health: &resources.health,
-        }
-        .passenger_block_effects_tick()
-        .unwrap();
+        };
+        motion.begin_passenger_tick(Default::default()).unwrap();
+        motion.passenger_movement_tick(Default::default()).unwrap();
     };
     // One tick of frost for each tick in powder snow, up to the 140 that freeze fully.
     for expected in 1..=5 {
@@ -2030,6 +2071,64 @@ fn a_spectator_entering_water_makes_no_splash() {
         assert_eq!(w.player.events.is_empty(), spectator);
     }
 }
+/// `Entity.random` supplies a splash, then a swim sound and the amethyst
+/// chime underfoot. The client level still owes the first sound its seed.
+#[test]
+#[ignore = "daily"]
+fn a_splash_and_wet_step_leave_the_level_draw_for_playback() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let mut scene = World::test_scene(&v.assets, &v.render, 2).unwrap();
+    scene.random.set_seed(42);
+    let next_seed = scene.random.clone().next_long();
+    let mut player = PlayerMotion::new(&v.motion, Vec3::new(20.5, 4.0, 20.5)).unwrap();
+    player.client_side = true;
+    player.random.set_seed(71);
+    let mut expected = player.random.clone();
+    let loop_context =
+        crate::test_resources::loop_context(horizon_world::native_load_context::LoopSide::Client);
+    let mut w = MotionWorld {
+        tag_items: None,
+        block_registries: None,
+        loop_context: &loop_context,
+        damage_hooks: &crate::health::DamageHooks::NONE,
+        entities: &[],
+        player: &mut player,
+        scene: &mut scene,
+        assets: &v.assets,
+        collision_binding: &v.collision,
+        resources: &v.motion,
+        health: &v.motion.health,
+    };
+    horizon_world::entity_fluid_tick::EntityFluidTickWorld::water_splash(&mut w).unwrap();
+    let splash = 1.0 + (expected.next_float() - expected.next_float()) * 0.4;
+    assert!(matches!(w.player.events[0], MotionEvent::Splash { pitch, .. } if pitch == splash));
+    // Width 0.6: 13 bubbles (x, z, vy) followed by 13 splashes (x, z).
+    for _ in 0..13 * 5 {
+        expected.next_double();
+    }
+    w.player.events.clear();
+    w.player.fluids.was_touching_water = true;
+    w.player.health.tick_count = 20;
+    let amethyst = v
+        .assets
+        .registry
+        .default_state("minecraft:amethyst_block")
+        .unwrap();
+    w.walking_step_sound(BlockPos::new(20, 3, 20), amethyst)
+        .unwrap();
+    let swim = 1.0 + (expected.next_float() - expected.next_float()) * 0.4;
+    let chime = 0.5 + 0.07 * expected.next_float() * 1.2;
+    assert!(matches!(
+        w.player.events.as_slice(),
+        [MotionEvent::Swim { pitch, .. }, MotionEvent::Emission { muffled: true, .. }, MotionEvent::Chime { pitch: last, .. }]
+            if *pitch == swim && *last == chime
+    ));
+    assert_eq!(w.player.random.next_long(), expected.next_long());
+    assert_eq!(w.scene.random.next_long(), next_seed);
+}
+
 /// A client's own fall (multiplayer, a LAN guest, single player on its
 /// server thread) plays its landing but never hurts it: only the server
 /// does (`Entity.hurt` on a client), so a server that cancels fall damage
@@ -2167,6 +2266,46 @@ fn a_server_copy_of_a_riptide_spin_counts_down_and_stands_again() {
     // Nothing to count once the spin is over.
     w.player.count_down_server_spin();
     assert_eq!(w.player.auto_spin_attack_ticks, 0);
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_held_pose_survives_update_player_pose() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let mut scene = World::test_scene(assets, render, 2).unwrap();
+    let mut player = PlayerMotion::new(resources, Vec3::new(20.5, 10.0, 20.5)).unwrap();
+    let mut w = MotionWorld {
+        tag_items: None,
+        block_registries: None,
+        loop_context: crate::test_resources::server_loop_context(),
+        damage_hooks: &crate::health::DamageHooks::NONE,
+        entities: &[],
+        player: &mut player,
+        scene: &mut scene,
+        assets,
+        collision_binding: binding,
+        resources,
+        health: &resources.health,
+    };
+    w.player
+        .set_held_pose(crate::pose::Pose::Swimming, true)
+        .unwrap();
+    w.update_player_pose().unwrap();
+    assert_eq!(w.player.pose, crate::pose::Pose::Swimming);
+    assert_eq!(w.player.dimensions.height, 0.6);
+    assert_eq!(w.player.dimensions.eye_height, 0.4);
+
+    // Clearing the hold lets the next update_player_pose restore the desired pose.
+    w.player
+        .set_held_pose(crate::pose::Pose::Swimming, false)
+        .unwrap();
+    w.update_player_pose().unwrap();
+    assert_eq!(w.player.pose, crate::pose::Pose::Standing);
+    assert_eq!(w.player.dimensions.height, 1.8);
+    assert_eq!(w.player.dimensions.eye_height, 1.62);
 }
 /// #3684: `/attribute @s minecraft:scale base set 0.1` on the server's
 /// copy of a player. `LivingEntity.tick`'s `refreshDirtyAttributes` runs
@@ -4097,4 +4236,115 @@ fn native_living_jump_forwards_jump_velocity() {
         crate::native_client_hooks::test_hooks::last_jump_velocity(),
         Some(expected)
     );
+}
+
+#[test]
+#[ignore = "daily"]
+fn move_player_displacement_error_rolls_back_player_and_queued_landing_writes() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let stone = assets.registry.default_state("minecraft:stone").unwrap();
+    scene.set(10, 63, 10, stone).unwrap();
+    let mut player = PlayerMotion::new(resources, Vec3::new(10.5, 65.0, 10.5)).unwrap();
+    player.velocity = Vec3::new(0.0, -0.5, 0.0);
+    player.fall_distance = 4.0;
+    let before = player.clone();
+
+    let _ = crate::block_contact::take_pending();
+    let earlier_pos = BlockPos::new(1, 64, 1);
+    crate::block_contact::landed(
+        stone,
+        earlier_pos,
+        vec![horizon_world::level::LandingWrite::DestroyBlock { drop: true }],
+    );
+
+    let gate = crate::move_gate::armed(
+        crate::test_resources::server_loop_context(),
+        player.entity_id as u32,
+        "minecraft:player",
+        MoverType::SelfMovement,
+        Vec3::new(0.0, -2.0, 0.0),
+    );
+    let mut world = MotionWorld {
+        tag_items: None,
+        block_registries: None,
+        loop_context: crate::test_resources::server_loop_context(),
+        damage_hooks: &crate::health::DamageHooks::NONE,
+        entities: &[],
+        player: &mut player,
+        scene: &mut scene,
+        assets,
+        collision_binding: binding,
+        resources,
+        health: &resources.health,
+    };
+    let err = world.move_player_displacement_with(&gate, |_| {
+        crate::block_contact::landed(
+            stone,
+            BlockPos::new(10, 63, 10),
+            vec![horizon_world::level::LandingWrite::DestroyBlock { drop: false }],
+        );
+        Err("simulated support refresh failure".into())
+    });
+    assert!(err.is_err());
+    assert_eq!(player.position, before.position);
+    assert_eq!(player.velocity, before.velocity);
+    assert_eq!(player.fall_distance, before.fall_distance);
+    assert_eq!(player.ground, before.ground);
+
+    let pending = crate::block_contact::take_pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0],
+        crate::block_contact::Pending::Landed(crate::block_contact::Landed {
+            state: stone,
+            position: earlier_pos,
+            writes: vec![horizon_world::level::LandingWrite::DestroyBlock { drop: true }],
+        })
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn predict_player_displacement_off_platform_clears_ground_and_supporting_block() {
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let stone = assets.registry.default_state("minecraft:stone").unwrap();
+    let platform = BlockPos::new(10, 63, 10);
+    scene
+        .set(platform.x, platform.y, platform.z, stone)
+        .unwrap();
+    let mut player = PlayerMotion::new(resources, Vec3::new(10.5, 64.0, 10.5)).unwrap();
+    player.client_side = true;
+    player.ground.on_ground = true;
+    player.ground.supporting_block = Some(platform);
+    player.ground.on_ground_no_blocks = false;
+
+    let mut world = MotionWorld {
+        tag_items: None,
+        block_registries: None,
+        loop_context: crate::test_resources::server_loop_context(),
+        damage_hooks: &crate::health::DamageHooks::NONE,
+        entities: &[],
+        player: &mut player,
+        scene: &mut scene,
+        assets,
+        collision_binding: binding,
+        resources,
+        health: &resources.health,
+    };
+    world
+        .predict_player_displacement(Vec3::new(2.0, 0.0, 0.0))
+        .unwrap();
+
+    assert_eq!(player.position, Vec3::new(12.5, 64.0, 10.5));
+    assert!(!player.ground.on_ground);
+    assert_eq!(player.ground.supporting_block, None);
+    assert!(!player.ground.on_ground_no_blocks);
 }

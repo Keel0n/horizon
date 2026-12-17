@@ -58,8 +58,6 @@ pub struct LightTables {
     /// what `light_chunk` stores per cell, so a cell costs 2 bytes and the
     /// flood fill never reads the (large) `cells` table.
     info: Vec<u32>,
-    /// `info`'s low 16 bits.
-    packed: Vec<u16>,
     /// `blocked(type_a, type_b, direction)` as a bit per direction.
     block_masks: Vec<u8>,
     /// Any state is [`Cell::dynamic`]: without one, no chunk waits to be asked.
@@ -84,7 +82,6 @@ impl LightTables {
             faces: 2,
             types: 1,
             info: Vec::new(),
-            packed: Vec::new(),
             block_masks: Vec::new(),
             dynamic: false,
         };
@@ -139,7 +136,6 @@ impl LightTables {
         }
         self.types = types;
         self.dynamic = self.cells.iter().any(|c| c.dynamic);
-        self.packed = info.iter().map(|&i| i as u16).collect();
         self.info = info;
         self.block_masks = block_masks;
     }
@@ -222,7 +218,7 @@ impl LightTables {
         tables.rebuild_cache();
         Ok(tables)
     }
-    /// Assembled tables (tests and benchmarks): derives the packed light cache.
+    /// Assembled tables (tests and benchmarks).
     #[cfg(test)]
     fn from_parts(cells: Vec<Cell>, occludes: Vec<bool>, faces: usize) -> Self {
         let mut tables = Self {
@@ -231,12 +227,16 @@ impl LightTables {
             faces,
             types: 0,
             info: Vec::new(),
-            packed: Vec::new(),
             block_masks: Vec::new(),
             dynamic: false,
         };
         tables.rebuild_cache();
         tables
+    }
+    /// `info`'s low 16 bits for `state`: the packed cell `light_chunk` stores.
+    #[inline(always)]
+    fn packed_of(&self, state: usize) -> u16 {
+        self.info[state] as u16
     }
     /// `LightEngine.shapeOccludes(from, to, direction)`.
     #[cfg(test)]
@@ -383,18 +383,14 @@ impl LightScratch {
 /// One section's values mapped to the packed light info, and the palette's
 /// info (`states_of`, kept between sections).
 struct SectionScratch {
-    stage: Box<[u16; 4096]>,
     stage32: Box<[u32; 4096]>,
     info: Vec<u32>,
-    packed: Vec<u16>,
 }
 impl SectionScratch {
     fn new() -> Self {
         Self {
-            stage: Box::new([0u16; 4096]),
             stage32: Box::new([0u32; 4096]),
             info: Vec::new(),
-            packed: Vec::new(),
         }
     }
 }
@@ -594,13 +590,25 @@ fn states_of(
         // A section of one state (the caller has skipped the air ones): a row
         // of the region is that state's info.
         let info = tables.info[section.blocks.get(0) as usize];
+        // Without `dynamic_light` every cell emits the state's own light, so
+        // a row fills at once instead of asking per cell; a dynamic state's
+        // cells can differ, so those still go through `at.emission`.
+        let uniform_emission =
+            (info > 0xFFFF && info & DYNAMIC == 0).then_some(((info >> 16) & 15) as u8);
         for ly in 0..16 {
             let mut p = at.row(ly << 4);
             let y = at.y + ly;
             for lz in 0..16 {
                 let z = at.z + lz;
                 states[p..p + 16].fill(info as u16);
-                if info > 0xFFFF {
+                if let Some(em) = uniform_emission {
+                    light[p..p + 16].fill(em);
+                    if em > 1 {
+                        for x in 0..16 {
+                            buckets[(em - 2) as usize].push(pack_pos(at.x + x, y, z));
+                        }
+                    }
+                } else if info > 0xFFFF {
                     for x in 0..16 {
                         let em = at.emission(info, ly << 8 | lz << 4 | x).min(15);
                         light[p + x] = em;
@@ -618,36 +626,43 @@ fn states_of(
     // once, a global palette's are state ids, which `tables.info` holds. Only
     // a section whose palette emits light (an info's high bits, `dynamic_light`
     // states included) needs the emission of each cell.
-    let (info, packed, emits) = match section.blocks.palette() {
+    let (info, emits) = match section.blocks.palette() {
         Some(list) => {
+            // One pass over the palette fills the map and the emits flag;
+            // two passes (extend, any) read every entry of a section's
+            // palette again for nothing.
             scratch.info.clear();
-            scratch
-                .info
-                .extend(list.iter().map(|&id| tables.info[id as usize]));
-            scratch.packed.clear();
-            scratch
-                .packed
-                .extend(scratch.info.iter().map(|&i| i as u16));
-            let emits = scratch.info.iter().any(|&i| i > 0xFFFF);
-            (&scratch.info[..], &scratch.packed[..], emits)
+            scratch.info.resize(list.len(), 0);
+            let mut emits = false;
+            for (info, &id) in scratch.info.iter_mut().zip(list.iter()) {
+                let cell_info = tables.info[id as usize];
+                *info = cell_info;
+                emits |= cell_info > 0xFFFF;
+            }
+            (&scratch.info[..], emits)
         }
-        None => (&tables.info[..], &tables.packed[..], true),
+        None => (&tables.info[..], true),
     };
     if emits {
         section
             .blocks
             .unpack_ids_mapped(&mut scratch.stage32[..], info);
+        // Fixed-size rows on both sides: the stage rows and the region row
+        // slices carry their length, so the per-cell indexing needs no
+        // bounds checks against the whole region or stage.
         for ly in 0..16 {
             let mut p = at.row(ly << 4);
             let y = at.y + ly;
-            for lz in 0..16 {
+            let (rows, _) = scratch.stage32[(ly << 8)..(ly << 8) + 256].as_chunks::<16>();
+            for (lz, row) in rows.iter().enumerate() {
                 let z = at.z + lz;
                 let i = (ly << 8) | (lz << 4);
+                let dest = &mut states[p..p + 16];
                 for x in 0..16 {
-                    let info = scratch.stage32[i + x];
-                    states[p + x] = info as u16;
-                    if info > 0xFFFF {
-                        let em = at.emission(info, i + x).min(15);
+                    let cell_info = row[x];
+                    dest[x] = cell_info as u16;
+                    if cell_info > 0xFFFF {
+                        let em = at.emission(cell_info, i + x).min(15);
                         light[p + x] = em;
                         if em > 1 {
                             buckets[(em - 2) as usize].push(pack_pos(at.x + x, y, z));
@@ -661,12 +676,15 @@ fn states_of(
     }
     section
         .blocks
-        .unpack_ids_mapped(&mut scratch.stage[..], packed);
+        .unpack_ids_mapped(&mut scratch.stage32[..], info);
     for ly in 0..16 {
         let mut p = at.row(ly << 4);
-        let (rows, _) = scratch.stage[(ly << 8)..(ly << 8) + 256].as_chunks::<16>();
+        let (rows, _) = scratch.stage32[(ly << 8)..(ly << 8) + 256].as_chunks::<16>();
         for row in rows {
-            states[p..p + 16].copy_from_slice(row);
+            // The low 16 bits of each info value, as `states` stores them.
+            for (dst, &src) in states[p..p + 16].iter_mut().zip(row.iter()) {
+                *dst = src as u16;
+            }
             p += W;
         }
     }
@@ -721,8 +739,13 @@ fn light_chunk_with_scratch(
 
     // Heights vary by whole sections. Growing geometrically for one taller
     // neighbour can leave nearly twice the region in every pooled scratch.
-    scratch.states.clear();
-    scratch.states.reserve_exact(total);
+    // `states_of` below writes every cell of the sections it visits, and the
+    // ranges it skips (above a chunk's top section, a missing chunk's
+    // columns, uniform-air sections) are cleared explicitly there, so the
+    // pooled states are not cleared whole: growing only zeroes the new tail.
+    if scratch.states.capacity() < total {
+        scratch.states.reserve_exact(total - scratch.states.len());
+    }
     scratch.states.resize(total, 0);
     scratch.light.clear();
     scratch.light.reserve_exact(total);
@@ -738,19 +761,36 @@ fn light_chunk_with_scratch(
         for (dz, row) in region.iter().enumerate() {
             let z_base = dz * 16;
             for (dx, chunk) in row.iter().enumerate() {
-                let Some(chunk) = chunk else { continue };
                 let x_base = dx * 16;
                 let ct = chunk_top[dz * 3 + dx];
-                for (si, section) in chunk.sections.iter().enumerate().take(ct) {
-                    if section.is_uniform(0) {
-                        continue;
+                // Above this chunk's top section (every column of a missing
+                // chunk, whose top is 0) nothing visits the cells, so they
+                // are cleared here instead of in the pooled states above.
+                for y in ct * 16..h {
+                    let y_off = y * (W * W);
+                    for lz in 0..16 {
+                        let row_start = y_off + (z_base + lz) * W + x_base;
+                        states[row_start..row_start + 16].fill(0);
                     }
+                }
+                let Some(chunk) = chunk else { continue };
+                for (si, section) in chunk.sections.iter().enumerate().take(ct) {
                     let at = At {
                         x: x_base,
                         y: si * 16,
                         z: z_base,
                         dynamic: &chunk.dynamic_emission,
                     };
+                    if section.is_uniform(0) {
+                        for ly in 0..16 {
+                            let mut p = at.row(ly << 4);
+                            for _ in 0..16 {
+                                states[p..p + 16].fill(0);
+                                p += W;
+                            }
+                        }
+                        continue;
+                    }
                     states_of(section, tables, at, states, light, buckets, section_scratch);
                 }
             }
@@ -1557,7 +1597,7 @@ fn lowest_sky_source(world: &Region<'_, '_>, tables: &LightTables, x: i32, z: i3
         return min_y;
     };
     let mut y = max_y - 1;
-    let mut top = tables.packed[section.get((15 << 8) | col_i) as usize];
+    let mut top = tables.packed_of(section.get((15 << 8) | col_i) as usize);
     while y > min_y {
         let next_y = y - 1;
         let next_s = ((next_y - min_y) >> 4) as usize;
@@ -1571,13 +1611,14 @@ fn lowest_sky_source(world: &Region<'_, '_>, tables: &LightTables, x: i32, z: i3
         // A section of one state that lets light through itself (the air of
         // a tall column) holds no source edge: go to its bottom block.
         if section.blocks.bits() == 0 {
-            let state = tables.packed[section.get(0) as usize];
+            let state = tables.packed_of(section.get(0) as usize);
             if state == top && !tables.packed_edge_occluded(top, top) {
                 y = layout.section_y(s);
                 continue;
             }
         }
-        let bottom = tables.packed[section.get((((next_y & 15) as usize) << 8) | col_i) as usize];
+        let bottom =
+            tables.packed_of(section.get((((next_y & 15) as usize) << 8) | col_i) as usize);
         if tables.packed_edge_occluded(top, bottom) {
             return y;
         }
@@ -1957,12 +1998,13 @@ fn relight_layer(
                         let ql = world.slots[to_slot].level_at(sky, to_i);
                         if ql < min_threshold {
                             let to_p =
-                                tables.packed[world.slots[to_slot].section.get(to_i) as usize];
+                                tables.packed_of(world.slots[to_slot].section.get(to_i) as usize);
                             let next = l.saturating_sub(((to_p & 0xF) as u8).max(1));
                             if next > ql {
                                 let fp = *from_p.get_or_insert_with(|| {
-                                    tables.packed
-                                        [world.slots[from_slot].section.get(from_i) as usize]
+                                    tables.packed_of(
+                                        world.slots[from_slot].section.get(from_i) as usize
+                                    )
                                 });
                                 if (fp | to_p) < 16 || !tables.packed_blocked(fp, to_p, $d) {
                                     world.slots[to_slot].set_level_at(sky, to_i, next);
@@ -3641,8 +3683,10 @@ pub(crate) mod tests {
     #[test]
     fn packed_tables_match_reference_occlusion_for_all_pairs() {
         let t = rich_tables();
-        for (a, &pa) in t.packed.iter().enumerate() {
-            for (b, &pb) in t.packed.iter().enumerate() {
+        for a in 0..t.info.len() {
+            let pa = t.packed_of(a);
+            for b in 0..t.info.len() {
+                let pb = t.packed_of(b);
                 assert_eq!(
                     t.packed_edge_occluded(pa, pb),
                     t.edge_occluded(a, b),

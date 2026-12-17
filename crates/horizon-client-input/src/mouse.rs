@@ -80,27 +80,6 @@ impl ScrollWheelHandler {
     }
 }
 
-/// The wheel value vanilla's `MouseHandler.onScroll` passes to the hotbar or
-/// the spectator menu for whole steps `(x, y)`: vertical steps win, and a
-/// horizontal-only scroll is negated.
-///
-/// MC-266429: on macOS, holding Shift turns a vertical wheel scroll into a
-/// horizontal one with the same sign, because the system swaps the axes for
-/// scroll views. Vanilla then negates it, so the hotbar moves backwards. With
-/// the Horizon fix on (`fix_enabled`, macOS only), a horizontal-only scroll
-/// while Shift is held keeps its sign, so the hotbar moves the way the wheel
-/// was turned. Every other case is vanilla's value.
-pub fn hotbar_wheel(x: i32, y: i32, shift_held: bool, fix_enabled: bool, macos: bool) -> i32 {
-    if y != 0 {
-        return y;
-    }
-    if fix_enabled && macos && shift_held {
-        x
-    } else {
-        -x
-    }
-}
-
 /// `MouseHandler.onScroll` with the spectator menu closed. Only vertical whole
 /// wheel steps adjust `Abilities.flyingSpeed`; horizontal scrolling does not.
 pub fn spectator_flying_speed(speed: f32, vertical_steps: i32) -> f32 {
@@ -367,12 +346,11 @@ pub fn mouse_position_after_grab_change(
     grab: bool,
     was_grabbed: bool,
     size: [u32; 2],
-    scale: f32,
-) -> Option<(f32, f32)> {
+) -> Option<(f64, f64)> {
     if grab == was_grabbed {
         None
     } else {
-        Some((size[0] as f32 / 2.0 / scale, size[1] as f32 / 2.0 / scale))
+        Some((f64::from(size[0]) / 2.0, f64::from(size[1]) / 2.0))
     }
 }
 
@@ -598,77 +576,25 @@ mod tests {
         assert_eq!(look.on_scroll(0.0, 0.7, false, 1.0), Some((1, (0, 1))));
     }
     #[test]
-    fn macos_shift_fix_inverts_only_the_swapped_horizontal_scroll() {
-        // MC-266429: a wheel scroll down is a vertical step of -1. macOS with
-        // Shift held reports it as a horizontal step of -1 instead, and vanilla
-        // negates a horizontal-only scroll, so the slot moves backwards.
-        let down = -1;
-        let up = 1;
-        // Off by default (and on every other platform, and without Shift),
-        // vanilla's negated horizontal value stands.
-        for (shift, enabled, macos) in [
-            (false, true, true),
-            (true, false, true),
-            (true, true, false),
-        ] {
-            assert_eq!(
-                hotbar_wheel(down, 0, shift, enabled, macos),
-                1,
-                "{shift} {enabled} {macos}"
-            );
-            assert_eq!(
-                hotbar_wheel(up, 0, shift, enabled, macos),
-                -1,
-                "{shift} {enabled} {macos}"
-            );
-        }
-        // On, on macOS, with Shift held: the swapped scroll keeps its sign, so
-        // it reads exactly like the vertical scroll it came from.
-        assert_eq!(hotbar_wheel(down, 0, true, true, true), down);
-        assert_eq!(hotbar_wheel(up, 0, true, true, true), up);
-        assert_eq!(
-            ScrollWheelHandler::next_selection(
-                f64::from(hotbar_wheel(down, 0, true, true, true)),
-                4,
-                9,
-            ),
-            5,
-            "scrolling down with Shift held moves to the next slot"
-        );
-        assert_eq!(
-            ScrollWheelHandler::next_selection(
-                f64::from(hotbar_wheel(down, 0, true, false, true)),
-                4,
-                9,
-            ),
-            3,
-            "with the fix off the same scroll is vanilla's, backwards"
-        );
-        // A scroll with a vertical part is vanilla's whatever the fix says.
-        assert_eq!(hotbar_wheel(down, up, true, true, true), up);
-        assert_eq!(hotbar_wheel(up, down, true, true, true), down);
-        assert_eq!(hotbar_wheel(0, 0, true, true, true), 0);
-    }
-    #[test]
     fn the_mouse_position_is_the_centre_when_the_grab_changes() {
         // A grab of a free pointer and a release of a grabbed one both put
         // the position at the window's centre (`MouseHandler.grabMouse`,
         // `MouseHandler.releaseMouse`).
         assert_eq!(
-            mouse_position_after_grab_change(true, false, [1920, 1080], 1.0),
+            mouse_position_after_grab_change(true, false, [1920, 1080]),
             Some((960.0, 540.0))
         );
         assert_eq!(
-            mouse_position_after_grab_change(false, true, [1920, 1080], 2.0),
-            Some((480.0, 270.0))
+            mouse_position_after_grab_change(false, true, [1281, 721]),
+            Some((640.5, 360.5))
         );
         // Without a change of the grab state the position stays where it is.
         assert_eq!(
-            mouse_position_after_grab_change(false, false, [1920, 1080], 1.0),
+            mouse_position_after_grab_change(false, false, [1920, 1080]),
             None
         );
         assert_eq!(
-            mouse_position_after_grab_change(true, true, [1920, 1080], 1.0),
+            mouse_position_after_grab_change(true, true, [1920, 1080]),
             None
         );
     }

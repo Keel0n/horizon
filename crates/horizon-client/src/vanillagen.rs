@@ -577,6 +577,10 @@ impl VanillaTerrain {
     pub fn set_mob_maps(&self, snapshot: &Arc<crate::neoforge_mob_maps::NeoForgeMobMaps>) {
         self.structure_mobs.set_mob_maps(snapshot);
     }
+    /// Publish this world's variant registries to future structure finalizations.
+    pub fn set_spawn_registries(&self, registries: &Arc<crate::mobs::finalize::SpawnRegistries>) {
+        self.structure_mobs.set_spawn_registries(registries);
+    }
     /// Reads what generated mobs are finalized with on a thread of its own
     /// (`StructureMobFinalizer::load_behind`).
     pub fn load_structure_mobs_behind(&self) {
@@ -725,6 +729,12 @@ impl VanillaTerrain {
         x: i32,
         z: i32,
     ) -> Vec<Arc<horizon_world::worldgen::structure::start::StructureStart>> {
+        // The cache the building path reads first, without the query lock
+        // or a worker checkout: spawning asks for the starts of the chunks
+        // around its players every attempt, and they are held already.
+        if let Some(cached) = self.cached_starts_at(x, z) {
+            return cached;
+        }
         let mut worker = self.query.lock().unwrap_or_else(|e| e.into_inner());
         let worker = worker.get_or_insert_with(|| self.generator.worker());
         worker.structure_starts(ChunkPos::new(x, z))
@@ -1497,40 +1507,28 @@ impl ChunkGenerator for VanillaTerrain {
             chunk.shape(&**shaper);
         }
         let mut out = chunk.column(self);
-        let (block_entities, pending_loot) = crate::structure_blocks::block_entities(&chunk);
-        out.block_entities = block_entities;
-        // The block entities Horizon does not model (decorated pots with their
-        // sherds and loot table) stay as placed, like a
-        // loaded chunk's.
-        let mut unmodelled: Vec<Tag> = chunk
-            .block_entities
-            .iter()
-            .filter(|(pos, _)| {
-                !out.block_entities
-                    .iter()
-                    .any(|(p, _)| *p == (pos[0], pos[1], pos[2]))
-            })
-            .filter_map(|(pos, nbt)| {
-                let id = crate::lan::chunks::block_entity_type(
-                    chunk.block_name(pos[0], pos[1], pos[2]),
-                )?;
-                let mut nbt = nbt.clone();
-                nbt.insert("id".into(), Tag::String(id.into()));
-                for (key, v) in ["x", "y", "z"].into_iter().zip(pos) {
-                    nbt.insert(key.into(), Tag::Int(*v));
-                }
-                Some(Tag::Compound(nbt))
-            })
-            .collect();
-        add_default_block_entities(&self.block_entity_types, &mut out, &mut unmodelled);
-        if !unmodelled.is_empty() || !pending_loot.is_empty() {
-            let mut extras = out
-                .saved
-                .take()
-                .map(Arc::unwrap_or_clone)
-                .unwrap_or_default();
-            extras.block_entities = unmodelled;
-            extras.pending_loot = pending_loot;
+        let had_saved = out.saved.is_some();
+        let mut extras = out
+            .saved
+            .take()
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default();
+        out.block_entities = crate::structure_blocks::promote(
+            &chunk.block_entities,
+            |x, y, z| chunk.block_name(x, y, z),
+            &mut out.block_names,
+            &mut extras,
+        );
+        add_default_block_entities(
+            &self.block_entity_types,
+            &mut out,
+            &mut extras.block_entities,
+        );
+        if had_saved
+            || !extras.block_entities.is_empty()
+            || !extras.block_entity_sources.is_empty()
+            || !extras.pending_loot.is_empty()
+        {
             out.saved = Some(Arc::new(extras));
         }
         let entities = std::mem::take(&mut chunk.entities);

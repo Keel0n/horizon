@@ -31,8 +31,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         orientation: Option<super::orientation::Orientation>,
         moved: bool,
     ) {
-        self.level
-            .observe_neighbor_changed(self.ticks, pos, state, changed, moved);
+        if self
+            .level
+            .observe_neighbor_changed(self.ticks, pos, state, changed, moved)
+            && self.state(pos) != state
+        {
+            return;
+        }
         if self.level.template_suppressed(state) {
             self.level.send_block_updated(pos);
             return;
@@ -335,12 +340,16 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
 
     /// `BlockState.affectNeighborsAfterRemoval`: the block's own class first, as an override's
     /// `super` call, then the updates a mod's part asked for, in the order it asked.
+    /// Vanilla takes a `ServerLevel`, so client-side levels skip it.
     pub fn affect_neighbors_after_removal(
         &mut self,
         state: BlockStateId,
         pos: BlockPos,
         moved: bool,
     ) {
+        if self.level.is_client_side() {
+            return;
+        }
         self.class_affect_neighbors_after_removal(state, pos, moved);
         let mut updates = Vec::new();
         self.level
@@ -446,9 +455,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         self.torch_notify_neighbors(pos, state);
                     }
                 }
-                // RedStoneWireBlock.affectNeighborsAfterRemoval takes a ServerLevel (#16864).
                 Class::RedstoneWire => {
-                    if !moved && !self.level.is_client_side() {
+                    if !moved {
                         for direction in Direction::ALL {
                             self.update_neighbors_at(rel(pos, direction), block);
                         }
@@ -792,6 +800,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         pos: BlockPos,
         on_ground: bool,
         feet_y: f64,
+        entity: u32,
     ) {
         let b = self.b;
         let state = self.state(pos);
@@ -800,6 +809,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             || b.table.text(state, b.props.tilt) != "none"
             || !(on_ground && feet_y > f64::from(pos.y) + f64::from(0.6875_f32))
             || self.has_neighbor_signal(pos)
+            || !self
+                .level
+                .allow_big_dripleaf_tilt(pos, state, "unstable", entity)
         {
             return;
         }
@@ -808,11 +820,17 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     /// `BigDripleafBlock.onProjectileHit`: FULL immediately, even while
     /// powered; setTiltAndScheduleTick plays the down sound and resets in 100.
-    pub(crate) fn big_dripleaf_projectile_hit(&mut self, pos: BlockPos) -> bool {
+    pub(crate) fn big_dripleaf_projectile_hit(&mut self, pos: BlockPos, projectile: u32) -> bool {
         let b = self.b;
         let state = self.state(pos);
         if !b.data(state).is(Class::BigDripleaf) {
             return false;
+        }
+        if !self
+            .level
+            .allow_big_dripleaf_tilt(pos, state, "full", projectile)
+        {
+            return true;
         }
         let next = b.table.set_text(state, b.props.tilt, "full");
         self.set_block(pos, next, 2);

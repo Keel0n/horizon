@@ -16,6 +16,14 @@ pub trait PlayersHost {
     /// outer players whose records are displaced return None.
     #[access(WorldOnly)]
     fn player(&self, uuid: u128) -> Option<PlayerRef>;
+    /// Side: both.
+    /// The player whose action a hook hears, as their state is swapped in
+    /// (`run_mod_command`, a guest packet turn, `PlayerRef::clone_item_stack`):
+    /// None outside such a hook. A read-only hook such as `clone_item_stack`
+    /// names the requesting player this way.
+    #[access(WorldOnly)]
+    #[game_method(native_acting_player)]
+    fn acting_player(&self) -> Option<PlayerRef>;
 }
 /// The server host's methods of the `players` area, implemented by the game and reached through [`ServerHost`].
 #[horizon_mod_api_macros::host_area]
@@ -50,6 +58,19 @@ pub trait PlayersServerHost {
     /// outside a `run_mod_command` listener.
     #[access(WorldOnly)]
     fn mod_command_raw(&self) -> Option<String>;
+    /// Side: server.
+    /// Fail the mod command whose `run_mod_command` listeners are running with
+    /// `message`, through normal command failure output: red failure text,
+    /// silent-source suppression, and `execute store result`/`success` of `0`.
+    /// The first failure recorded for a command wins: later calls for the same
+    /// command return `false` and keep the first message, so return
+    /// `Flow::Cancel` too to keep later listeners from running. Leaving the
+    /// failure unset and cancelling succeeds with result `1`; leaving both
+    /// unset reports an unknown command. True when this call recorded the
+    /// failure; false outside a `run_mod_command` listener, or when one is
+    /// already recorded.
+    #[access(WorldOnly)]
+    fn mod_command_fail(&mut self, message: Text) -> Result<bool, TextFormError>;
     /// Side: server.
     /// Read a real player's inventory by UUID. Reads live slots when they are online,
     /// or the existing player file after pending saves finish. Refuses while the
@@ -138,6 +159,16 @@ pub trait PlayersServerHost {
     /// [`Profiles::resolve_id`](crate::Profiles).
     #[access(WorldOnly)]
     fn profile_by_uuid(&self, uuid: u128) -> Option<GameProfile>;
+    /// Side: server.
+    /// The permission level, 0 to 4, a player with this UUID has or will get when they log in
+    /// (`PlayerList.getProfilePermissions`: the operators' level, the single-player owner's 4
+    /// when commands are allowed), for a mod that decides about a login in `player_login`,
+    /// before `player_permission_level` has a `PlayerRef` to ask. The record of a player who is
+    /// connected and not placed yet answers with the level it holds; for any other UUID it is the
+    /// level the server would give them now. None when no server is open to players, and on a
+    /// client.
+    #[access(WorldOnly)]
+    fn pre_login_permission_level(&self, uuid: u128) -> Option<u8>;
     /// Side: server.
     /// The whole saved player file of the player with this UUID (`players/data/<uuid>.dat`), as the
     /// vanilla player compound `PlayerDataStorage` loads, so a mod can copy or restore a player who
@@ -420,6 +451,110 @@ pub trait PlayersClientHost {
     /// True when the client has a local player; false otherwise.
     #[access(WorldOnly)]
     fn start_local_player_gliding(&mut self) -> bool;
+    /// Side: client.
+    /// The local player's chest armor stack (armor slot 1, container slot 501), `None` when
+    /// there is no logged-in client world or the chest armor slot is empty.
+    #[access(ClientSetup)]
+    fn local_chest_armor(&self) -> Option<ItemStack>;
+    /// Side: client.
+    /// Swap the local player's chest armor (container slot 501) with an inventory slot
+    /// `slot` (0..36) using pickup clicks, as a player dragging the chest armor would. True
+    /// when the swap was made (the chest armor stack changed); false, with nothing changed,
+    /// outside a logged-in client world, for a slot past the 36, for a spectator, while the
+    /// hand holds a stack, or when the creative screen or a non-inventory container (chest,
+    /// furnace, crafting table, etc.) is open — chest armor slot 501 is clickable only while
+    /// the player's own inventory menu is active. Horizon's default mode (integrated
+    /// singleplayer and multiplayer) runs over `remote`, so each click goes out as a
+    /// `ContainerClick`; otherwise the click is applied locally and nothing is sent. Returns
+    /// `true` only when the chest armor stack changed versus the value before the swap —
+    /// swapping two identical stacks returns `false`.
+    #[access(WorldOnly)]
+    fn swap_chest_armor(&mut self, slot: u8) -> bool;
+    /// Side: client.
+    /// The local player's view as yaw and pitch (degrees), in the same form
+    /// [`Self::set_local_rotation`] stores: yaw unwrapped (the server wraps it) and pitch
+    /// clamped to -90..90. This is the client's current live view angles: a mod set, one set by
+    /// the mouse each frame and one the server teleported alike all read back here. None outside
+    /// a client world; it sends nothing.
+    #[access(ClientSetup)]
+    fn local_rotation(&self) -> Option<[f32; 2]>;
+    /// Side: client.
+    /// The local player's selected hotbar slot (`Inventory.getSelectedSlot`), 0 to 8, the one
+    /// `ClientHost::select_hotbar_slot` chooses. None outside a logged-in client world. It reads
+    /// this window's player, sends no packet.
+    #[access(ClientSetup)]
+    fn local_selected_slot(&self) -> Option<u8>;
+    /// Side: client.
+    /// The local player's 36 main inventory slots (`Inventory.getItems`), hotbar first (0 to 8),
+    /// the off hand, armor, the crafting grid and the cursor excluded; each slot `None` when it is
+    /// empty. This is the client's own copy, as the hotbar and the inventory screen draw it, not
+    /// the server's. None outside a logged-in client world. It sends no packet.
+    #[access(ClientSetup)]
+    fn local_inventory(&self) -> Option<Vec<Option<ItemStack>>>;
+    /// Side: client.
+    /// Whether the local player glides with an elytra (`Player.isFallFlying`): the shared
+    /// fall-flying flag, which the server owns and syncs back. False outside a logged-in client
+    /// world; it reads this window's player and sends nothing.
+    #[access(ClientSetup)]
+    fn local_is_fall_flying(&self) -> bool;
+    /// Side: client.
+    /// Whether the local player swims (`Player.isSwimming`): the swimming state the game keeps
+    /// for the player's body, which the pose follows. False outside a logged-in client world; it
+    /// reads this window's player and sends nothing.
+    #[access(ClientSetup)]
+    fn local_is_swimming(&self) -> bool;
+    /// Side: client.
+    /// Whether the local player flies (`Abilities.flying`): creative flight, which the player's
+    /// abilities carry. False outside a logged-in client world; it reads this window's player and
+    /// sends nothing.
+    #[access(ClientSetup)]
+    fn local_is_flying(&self) -> bool;
+    /// Side: client.
+    /// Whether the local player stands on the ground (`Entity.onGround`): the last move's own
+    /// answer, as the game's movement writes it. False outside a logged-in client world; it reads
+    /// this window's player and sends nothing.
+    #[access(ClientSetup)]
+    fn local_is_on_ground(&self) -> bool;
+    /// Side: client.
+    /// Uses the local player's held item on the block at `pos` (`MultiPlayerGameMode
+    /// .performUseItemOn`), as a right click on that block does: the server gets the
+    /// `ServerboundUseItemOnPacket` for the hand (`offhand` for the off hand, the main hand
+    /// otherwise), the block `pos`, the face (`0..=5`; a face above `5` is refused, sending
+    /// nothing), the cursor at the centre of the block, not inside the block, and sequence 0
+    /// (a fixed sequence 0, not incremented per use). Nothing is predicted on this client: the
+    /// block's use, a placement and the arm swing follow the server's answer, as they do for a
+    /// click whose block the game cannot predict. True when the packet was queued for the
+    /// server; false, sending nothing, outside a logged-in client world, for a face above `5`,
+    /// or when a mod's `client_packet_send` cancels it. Horizon's default mode (integrated
+    /// singleplayer and multiplayer) runs over `remote`, so the `UseItemOn` packet is queued;
+    /// otherwise nothing is sent.
+    #[access(WorldOnly)]
+    fn send_use_item_on(&mut self, pos: [i32; 3], face: u8, offhand: bool) -> bool;
+    /// Side: client.
+    /// Asks the server to move the camera to the player `uuid` names, as the high and low
+    /// halves of its UUID (`ServerboundTeleportToEntityPacket`), the way the spectator menu's
+    /// Teleport to Player does: a spectator's request, which the server answers by attaching
+    /// the camera to that player. Refused, sending nothing, with no logged-in client world,
+    /// when the local player is not a spectator, or when a mod's `client_packet_send` cancels
+    /// it.
+    #[access(WorldOnly)]
+    fn send_spectator_teleport(&mut self, uuid: [u64; 2]) -> bool;
+    /// Side: client.
+    /// Swaps the local player's main inventory slots `slot_a` and `slot_b`
+    /// ([`Self::local_inventory`]'s order: the hotbar 0 to 8 first, then the
+    /// backpack 9 to 35), so a mod moves a stack between the backpack and the
+    /// hotbar the way a player moves it. True when the swap was made; false, with
+    /// nothing changed, outside a logged-in client world, for a slot outside
+    /// 0..36, for the same slot twice, for a spectator (its number keys open the
+    /// spectator menu) or while the hand holds a stack (the clicks need it empty),
+    /// or while the creative screen is open. A hotbar key swaps with one SWAP
+    /// click; two backpack slots use hotbar slot 0 as a 3-SWAP bridge (slot 0
+    /// restored). The swaps are not atomic: if a click fails or another mod
+    /// cancels it through `client_packet_send`, some slots may already have
+    /// changed. Works with chests, furnaces and crafting tables when both slots
+    /// map into the open menu (slot 501 is not required).
+    #[access(WorldOnly)]
+    fn swap_inventory_slots(&mut self, slot_a: u8, slot_b: u8) -> bool;
 }
 /// The handles' reads of the `players` area, implemented by the game and reached through [`Backend`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -559,10 +694,28 @@ pub trait PlayersBackend {
     /// Non-finite partial ticks return `None`; finite partials are not restricted.
     fn player_attack_strength_scale(&self, player: PlayerRef, partial: f32) -> Option<f32>;
     /// Side: server.
+    /// `LivingEntity.attackStrengthTicker`: ticks since the player's last attack or item swap,
+    /// read as an integer (not synced to clients). None for a stale or unavailable player.
+    #[access(WorldOnly)]
+    fn player_attack_strength_ticker(&self, player: PlayerRef) -> Option<i32>;
+    /// Side: server.
     /// `Player.takeXpDelay`: the ticks before the player can take the next
     /// experience orb.
     #[access(WorldOnly)]
     fn player_exp_cooldown(&self, player: PlayerRef) -> Option<u32>;
+    /// Side: server.
+    /// The player's `WardenSpawnTracker.cooldownTicks`: the ticks left
+    /// during which sculk shriekers they set off, or set off near them,
+    /// don't warn. `Some(0)` when no cooldown is running. None for a
+    /// stale, offline, or displaced player.
+    #[access(WorldOnly)]
+    fn player_warden_warning_cooldown(&self, player: PlayerRef) -> Option<u32>;
+    /// Side: server.
+    /// The player's `WardenSpawnTracker.warningLevel`: how close they are
+    /// to a warden spawn, as stored. None for a stale, offline, or
+    /// displaced player.
+    #[access(WorldOnly)]
+    fn player_warden_warning_level(&self, player: PlayerRef) -> Option<i32>;
     /// Side: both.
     /// The dimension and block of the player's last death
     /// (`Player.getLastDeathLocation`).
@@ -896,6 +1049,32 @@ pub trait PlayersBackend {
     /// with no connection (a fake player), and on a client.
     #[access(WorldOnly)]
     fn player_outbound_queue(&self, player: PlayerRef) -> Option<OutboundQueue>;
+    /// Side: both.
+    /// The four collision flags Java Edition 26.3 `Entity.move` leaves behind on a player:
+    /// horizontal, vertical, vertical below and minor horizontal. Copies retained player motion
+    /// without rescanning collisions. Covers the local player's client prediction and a
+    /// server-owned body (integrated-server host or fake player) that ran the local move path.
+    /// Returns `None` for connected server guests (including during their turn: packet moves
+    /// commit position and ground state, not all four flags), non-local players on a client,
+    /// stale/unavailable handles, and when no player body exists.
+    #[access(WorldOnly)]
+    fn player_collision_flags(&self, player: PlayerRef) -> Option<PlayerCollisionFlags>;
+    /// Side: both.
+    /// The supporting block retained from the player's last move (`Entity.mainSupportingBlockPos`)
+    /// without rescanning collisions. Returns `Some(Some(pos))` when supported, `Some(None)` when
+    /// the player is live with no retained support (for example airborne or before any move), and
+    /// `None` for a stale or unavailable player or a non-local player on a client.
+    #[access(WorldOnly)]
+    fn player_supporting_block(&self, player: PlayerRef) -> Option<Option<[i32; 3]>>;
+    /// Side: both.
+    /// The block the player stands on (`Entity.getOnPos()`): the retained supporting block when
+    /// present, otherwise the feet block offset downward by `1.0E-5F`, without rescanning
+    /// collisions. On a server, uses retained guest support when present and the guest's
+    /// authoritative position for the feet fallback even before any guest motion is stored; on a
+    /// client, uses local prediction. Returns `None` for a stale or unavailable player or a
+    /// non-local player on a client.
+    #[access(WorldOnly)]
+    fn player_on_block(&self, player: PlayerRef) -> Option<[i32; 3]>;
 }
 /// The handles' client reads of the `players` area, implemented by the game and reached through [`Backend`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -938,6 +1117,15 @@ pub trait PlayersClientBackendMut {
         settings: RecipeBookSettings,
     ) -> bool;
     /// Side: client.
+    /// Sets the local player's stored body yaw (`LivingEntity.setYBodyRot`)
+    /// without wrapping or overwriting `previous_body_yaw`. Returns `Ok(false)`
+    /// for a stale, non-local, or fake handle, outside a logged-in client
+    /// world, or for a non-finite `yaw`, and `Err(LevelWriteError::Unavailable)`
+    /// outside a writable phase.
+    #[access(WorldOnly)]
+    fn player_set_body_yaw(&mut self, player: PlayerRef, yaw: f32)
+    -> Result<bool, LevelWriteError>;
+    /// Side: client.
     /// Runs every mod's `anvil_update` listeners for the local client player at `pos` with
     /// `update`'s inputs, vanilla result and starting edits (`CommonHooks.onAnvilUpdate`).
     /// Returns `Some(updated)` with the listeners' edits, or `None` when a listener cancelled,
@@ -979,6 +1167,41 @@ pub trait PlayersBackendMut {
     #[access(WorldOnly)]
     /// Refuses text deeper than 512 component nodes before applying any changes.
     fn player_action_bar(&mut self, player: PlayerRef, line: Text) -> Result<bool, TextFormError>;
+    /// Side: server.
+    /// The big title in the middle of that player's screen, as `/title <player> title` shows it
+    /// (`ClientboundSetTitleTextPacket`), also inside a player's hook for the acting player;
+    /// false when they aren't on. It shows with the subtitle sent before it and fades by the
+    /// timings `player_title_times` set last.
+    #[access(WorldOnly)]
+    /// Refuses text deeper than 512 component nodes before applying any changes.
+    fn player_title(&mut self, player: PlayerRef, title: Text) -> Result<bool, TextFormError>;
+    /// Side: server.
+    /// The line under that player's title (`ClientboundSetSubtitleTextPacket`): the client keeps
+    /// it and shows it with the next title, as `/title <player> subtitle` does. False when they
+    /// aren't on.
+    #[access(WorldOnly)]
+    /// Refuses text deeper than 512 component nodes before applying any changes.
+    fn player_subtitle(&mut self, player: PlayerRef, subtitle: Text)
+    -> Result<bool, TextFormError>;
+    /// Side: server.
+    /// How that player's titles fade in, stay and fade out, in ticks, as `/title <player> times`
+    /// sets them (`ClientboundSetTitlesAnimationPacket`); a negative value keeps that timing
+    /// (`Gui.setTimes`). It applies to the title on screen now and the next ones. False when
+    /// they aren't on.
+    #[access(WorldOnly)]
+    fn player_title_times(
+        &mut self,
+        player: PlayerRef,
+        fade_in: i32,
+        stay: i32,
+        fade_out: i32,
+    ) -> bool;
+    /// Side: server.
+    /// Takes the title and subtitle off that player's screen (`ClientboundClearTitlesPacket`), as
+    /// `/title <player> clear` does; with `reset`, as `/title <player> reset`, also puts the
+    /// timings back to 10, 70 and 20 ticks. False when they aren't on.
+    #[access(WorldOnly)]
+    fn player_clear_title(&mut self, player: PlayerRef, reset: bool) -> bool;
     /// Side: server.
     /// The lines over and under that player's list of players (Tab):
     /// `ClientboundTabListPacket`, an empty text for none. False when they
@@ -1244,6 +1467,14 @@ pub trait PlayersBackendMut {
         entity: BlockEntityRef,
     ) -> Result<bool, BlockEntityError>;
     /// Side: server.
+    /// Opens this player's own ender inventory in a stock three-row chest screen, without
+    /// a block. Returns false for an unavailable, dead or displaced player, a busy open, or
+    /// a `container_opened` veto. In `use_item` the open completes as the turn ends, so the
+    /// first packet includes the result of the use. Replaces the old menu normally. There
+    /// is no block position, lid or block `ender_chest_opened` event.
+    #[access(WorldOnly)]
+    fn player_open_ender_chest(&mut self, player: PlayerRef) -> bool;
+    /// Side: server.
     /// Opens content mod menu type `menu` for a connected player from anywhere, with no
     /// block (`ServerPlayer.openMenu(provider, extraDataWriter)`): an item's use, an entity,
     /// a command. The menu replaces the one they had open. Its container slots show empty
@@ -1298,17 +1529,15 @@ pub trait PlayersBackendMut {
     /// on a click or shift-click on those slots, and an `ItemPlace::MenuSlot` write, go through
     /// that storage's own handler, journalled; the client sees ordinary synced slots, mirrored
     /// after each click and each write through an `ItemPlace` of that storage, never each tick.
-    /// A slot past `places` stays the mods' own (`native_menu_clicked`). The menu closes once a
-    /// place stops resolving (the backpack left the hand or the mod place, the entity is gone)
-    /// or a held or mod place's stack is no longer the one bound when the slots were backed,
-    /// checked before each click and at each change notice. A `MenuSlotPlace::HeldItem` locks
-    /// the inventory slot holding that stack while the menu is open, and a click that would take
-    /// a `MenuSlotPlace::ModItem` place's stack out of its place is undone, so neither can go
-    /// into itself. Backing again replaces the
-    /// places; a slot no longer backed (an empty list, a shorter one) is emptied, never left
-    /// holding the copy it showed. A [`MenuSlotBackRefusal`], and nothing changes, for a player
-    /// not online or a window that is not their open menu, a menu that is not a blockless mod
-    /// menu, more places than its container slots, or a place that doesn't resolve now.
+    /// A slot past `places` stays the mods' own (`native_menu_clicked`). [`MenuSlotPlace::Result`]
+    /// marks a take-only result slot; input changes fire `MenuPart::menu_slot_changed`. The menu
+    /// closes once a place stops resolving or a held/mod place's bound stack changes, checked
+    /// before each click and at each change notice. A `MenuSlotPlace::HeldItem` locks its hotbar
+    /// slot while open, and a click taking a `MenuSlotPlace::ModItem` stack out of its place is
+    /// undone, so neither can go into itself. Backing again replaces the places; a slot no longer
+    /// backed (an empty or shorter list) is emptied, never left holding the copy it showed. A
+    /// [`MenuSlotBackRefusal`], and nothing changes, for an offline player, wrong window,
+    /// non-blockless mod menu, more places than container slots, or an unresolved place.
     #[access(WorldOnly)]
     fn player_back_mod_menu_slots(
         &mut self,
@@ -1405,6 +1634,23 @@ pub trait PlayersBackendMut {
     #[access(WorldOnly)]
     fn player_set_exp_cooldown(&mut self, player: PlayerRef, ticks: u32) -> bool;
     /// Side: server.
+    /// Sets `LivingEntity.attackStrengthTicker` to `ticks` (not synced to clients).
+    /// False for a stale or unavailable player, or on a client.
+    #[access(WorldOnly)]
+    fn player_set_attack_strength_ticker(&mut self, player: PlayerRef, ticks: i32) -> bool;
+    /// Side: server.
+    /// `Player.attack(target)` for a connected or fake player, from its start, on `target`:
+    /// runs the engine's melee path without the packet's spectator, reach, border or kick checks
+    /// and without swinging the arm. Returns `Ok(true)` once past `cannotAttack`, `Ok(false)` when
+    /// canceled by `attack_entity` or stopped by `cannotAttack`, or `Err(AttackRefused)` when
+    /// refused before running.
+    #[access(WorldOnly)]
+    fn player_attack(
+        &mut self,
+        player: PlayerRef,
+        target: EntityRef,
+    ) -> Result<bool, AttackRefused>;
+    /// Side: server.
     /// Sets the player's `WardenSpawnTracker.cooldownTicks`: sculk shriekers
     /// they set off, or set off near them, don't warn for `ticks` ticks. Each
     /// player has a tracker of their own; the others' are unchanged.
@@ -1490,6 +1736,13 @@ pub trait PlayersBackendMut {
         location: Option<GlobalPos>,
     ) -> bool;
     /// Side: server.
+    /// `Player.setSimulationDistance`: tells that player's client how far around them entities are
+    /// simulated, from 2 to 32 chunks (`ClientboundSetSimulationDistancePacket`). Only their client
+    /// changes: the server's simulation distance and the other players keep theirs. False when the
+    /// value is outside 2 to 32 or the player is not on here.
+    #[access(WorldOnly)]
+    fn player_set_simulation_distance(&mut self, player: PlayerRef, chunks: i32) -> bool;
+    /// Side: server.
     /// `FoodData.eat(nutrition, saturationModifier)`: adds `nutrition` to
     /// the food level (0 to 20) and `nutrition * modifier * 2` to the
     /// saturation, which stays at most the food level.
@@ -1552,6 +1805,24 @@ pub trait PlayersBackendMut {
     /// running in that player's own turn): call it from the next `server_tick` instead.
     #[access(WorldOnly)]
     fn player_crafting_changed(&mut self, player: PlayerRef) -> bool;
+    /// Side: server.
+    /// The swap-hands key for a mod's call: the main-hand and off-hand stacks trade places, as
+    /// the F key does for a player who is not a spectator. The inventory sync tells the
+    /// client. Returns `true` when the hands were swapped. `false` for a spectator, a client,
+    /// and a stale or dead handle, with nothing changed. The call is not a key press: the
+    /// `player_swap_hands` hook is not heard for it, and it does not stop an item in use.
+    #[access(WorldOnly)]
+    fn player_swap_hands(&mut self, player: PlayerRef) -> bool;
+    /// Side: server.
+    /// `Player#dropItem(boolean)` (`Player.drop(true)`, the drop key): throws the player's
+    /// selected stack from their eyes along their view, the whole stack when `whole_stack` is
+    /// true and one item otherwise. It takes the same path as the drop key: a held item's
+    /// `on_dropped_by_player` part and listeners may keep the stack, and the removal is not
+    /// predicted by any client, so the next inventory sync shows it. Returns `true` when a
+    /// stack was thrown. `false` for an empty hand, a spectator, a stack kept by a part or a
+    /// listener, and a refused handle: a stale or dead player, or a client.
+    #[access(WorldOnly)]
+    fn player_drop_selected(&mut self, player: PlayerRef, whole_stack: bool) -> bool;
     /// Side: server.
     /// `Player.drop(stack, false, thrown_by_player)`: `stack` is thrown from the player's eyes
     /// along their view as an item entity, with the main hand swinging and `item_toss` asked
@@ -1645,6 +1916,16 @@ pub trait PlayersBackendMut {
         pitch: f32,
     ) -> bool;
     /// Side: server.
+    /// Applies the profile properties a mod set (`player_set_profile_property`) the way
+    /// SkinsRestorer's `applySkin` does: the other players get the player again as
+    /// `player_refresh` sends it, and the player's own client is sent their own entry in the player
+    /// list again, removed and added with the profile as it is now, so their own view of their
+    /// skin changes without a rejoin. A skin's cape and model parts are read from the same
+    /// entry. False for a stale or unavailable player, a fake player, and a player not placed in
+    /// a level yet (a login still under way).
+    #[access(WorldOnly)]
+    fn player_apply_skin(&mut self, player: PlayerRef) -> bool;
+    /// Side: server.
     /// The calling mod's chunk areas for this player, in place of the ones it asked before; an
     /// empty slice withdraws them, and other mods' areas stay. The engine keeps each area's
     /// chunks loaded with a ticket of its own (`Loaded`, or `Ticking` as a player's simulation
@@ -1698,14 +1979,59 @@ pub trait PlayersBackendMut {
         pos: [i32; 3],
         into_inventory: bool,
     ) -> bool;
+    /// Side: server.
+    /// Whether breaking the block at `pos` as this player would be stopped without changing the
+    /// level (`CommonHooks.fireBlockBreak`, asked where `ServerPlayerGameMode.destroyBlock` asks
+    /// it). Runs the player's break checks (a held item's `can_destroy_block`,
+    /// `blockActionRestricted` — spectator or adventure without a matching tool — and game master
+    /// blocks without the permission) and then `break_block` listeners as this player, without
+    /// removing the block or wearing the tool. Answers `Some(true)` when a check refuses the break
+    /// or a `break_block` listener cancels it, and `Some(false)` when it would proceed. A held
+    /// debug stick answers `Some(true)` as in vanilla (`DebugStickItem.canDestroyBlock`), without
+    /// selecting a property on the held stack. Shares the nesting limit of `destroy_block` (eight breaks or
+    /// asks inside one another on the server thread): a listener that asks again at the limit is
+    /// refused (`Some(true)`). None for a stale handle, a player who isn't here, is dead or is in
+    /// another level than the one in place, an unloaded block, and on a client.
+    #[access(WorldOnly)]
+    fn player_break_canceled(&mut self, player: PlayerRef, pos: [i32; 3]) -> Option<bool>;
+    /// Side: server.
+    /// Whether an `entity_place` listener would cancel this player placing `state` at `pos`
+    /// against the block at `pos` shifted by `face`'s opposite (`EventHooks.onBlockPlace`). Posts
+    /// `entity_place` as a single placement by this player of `state` at `pos` against that
+    /// neighbour, and answers `Some(true)` when a listener cancels it and `Some(false)` otherwise.
+    /// Nothing is placed and no game placement rule is checked (use `may_use_item_at` for the
+    /// game's own rule). Shares the nesting limit of `destroy_block` (eight breaks or asks inside
+    /// one another on the server thread): a listener that asks again at the limit is refused
+    /// (`Some(true)`). None for a stale handle, a player who isn't here, is dead or is in another
+    /// level than the one in place, an unloaded block, an unknown state, and on a client.
+    #[access(WorldOnly)]
+    fn player_place_canceled(
+        &mut self,
+        player: PlayerRef,
+        pos: [i32; 3],
+        face: BlockFace,
+        state: BlockState,
+    ) -> Option<bool>;
     /// Side: both.
-    /// Simulate one client movement tick for this server player without changing the player. Refuses stale, absent, dead, spectator or riding players and invalid input.
+    /// Simulate one client movement tick for this server player or fake player without
+    /// changing it. Refuses stale, absent, dead, spectator or riding players and invalid
+    /// input.
     #[access(WorldOnly)]
     fn player_simulate_move(
         &mut self,
         player: PlayerRef,
         input: PlayerInput,
     ) -> Option<SimulatedMove>;
+    /// Side: server.
+    /// Runs one movement tick of `input` on a fake player and keeps it: its position,
+    /// velocity, look, ground and sprint become the simulated ones, as a client's own move
+    /// would leave them, and the next call starts from there. A real player's client owns its
+    /// movement, so only a fake takes it; the level is read as `player_simulate_move` reads
+    /// it. None for a real player, a stale handle, an input refused there, and inside another
+    /// player's turn (a fake's own included) or while a guest is swapped in.
+    #[access(WorldOnly)]
+    fn player_apply_move(&mut self, player: PlayerRef, input: PlayerInput)
+    -> Option<SimulatedMove>;
     /// Side: server.
     /// Respawns a dead player as their client's Respawn button does
     /// (`ServerGamePacketListenerImpl.handleClientCommand`'s `PERFORM_RESPAWN`, then
@@ -1759,6 +2085,88 @@ pub trait PlayersBackendMut {
         state: BlockState,
     ) -> Result<(), PlayerWorldRefusal>;
     /// Side: server.
+    /// Points that player's view at `entity` (`ClientboundSetCameraPacket`), as a spectator's
+    /// click on an entity does, or with `None` back at the player. Only the client's view
+    /// changes: the server only remembers which entity a mod pointed the view at (a disguise change points it again), moves nothing and checks nothing, so
+    /// the game mode, position and chunks stay the player's own. The client follows an entity it
+    /// tracks and ignores one it does not have, so a mod points the camera from
+    /// `player_start_tracking` or at an entity the player sees. A client takes the view back on
+    /// its own when the entity goes, and the player's sneak key ends the view of a client in
+    /// spectator mode only, and only for a camera the server keeps: a view this call set on
+    /// a spectator the server has no camera for stays until the mod sends `None` (from a sneak
+    /// hook, for one). Refuses with `ViewerPresentationRefusal`: `Client`, `Stale`, `NoConnection`
+    /// and `StaleEntity`.
+    #[access(WorldOnly)]
+    fn player_set_camera_entity(
+        &mut self,
+        player: PlayerRef,
+        entity: Option<EntityRef>,
+    ) -> Result<(), ViewerPresentationRefusal>;
+    /// Side: server.
+    /// Sets the name the player's profile has in the Tab list entry other clients are sent
+    /// (`name` in `ClientboundPlayerInfoUpdatePacket`'s add-player entry), which their name tag
+    /// shows when no team or display name replaces it, or with `None` the real one again. Other
+    /// players see it once the player is sent to them again (`player_refresh`); chat, commands,
+    /// scoreboards, saves and `player_profile` keep the real name. A name is 1 to 16 characters
+    /// from the printable ASCII range 33..=126 (vanilla's `isValidPlayerName`). Refuses with
+    /// `ViewerPresentationRefusal`: `Client`, `Stale`, `NoConnection` and `InvalidName`.
+    #[access(WorldOnly)]
+    fn player_set_profile_name(
+        &mut self,
+        player: PlayerRef,
+        name: Option<&str>,
+    ) -> Result<(), ViewerPresentationRefusal>;
+    /// Side: server.
+    /// Shows that player alone `text` in place of the number of `target`'s score in the
+    /// objective the world shows in display slot `slot` (`list`, `sidebar`, `below_name`, or a
+    /// team colour's `sidebar.team.<colour>`): `ClientboundSetScorePacket` with a fixed number
+    /// format. `score` is the value the client holds the score at (it orders a sidebar); `None`
+    /// sends it with the objective's own format, which is how the real number shows again. The
+    /// server's scoreboard is untouched, and the next score update the server sends for that
+    /// holder shows the real number again. Refuses, sending nothing, with `ViewerPresentationRefusal`:
+    /// `Client`, `Stale`, `NoConnection`, `NoObjective` (no such slot, or nothing shown in it),
+    /// `EmptyTarget` and `TooLarge` (a text the network cannot carry).
+    #[access(WorldOnly)]
+    fn player_set_display_score_text(
+        &mut self,
+        player: PlayerRef,
+        slot: &str,
+        target: &str,
+        score: i32,
+        text: Option<Text>,
+    ) -> Result<(), ViewerPresentationRefusal>;
+    /// Side: server.
+    /// Shows that player alone `state` at `pos` with the block entity data `nbt`
+    /// (`ClientboundBlockUpdatePacket` then `ClientboundBlockEntityDataPacket`), for the data a
+    /// client draws from a block entity: a sign's text, a banner's patterns, a skull's profile,
+    /// a structure block's box. Like `player_show_block` the world is not changed and the real
+    /// block comes back when it or its chunk is next sent. Refuses, sending nothing, with
+    /// `ViewerPresentationRefusal`: `Client`, `Stale`, `NoConnection`, `UnknownState`,
+    /// `PositionNotSendable`, `NoBlockEntity` (a state whose block has no block entity) and
+    /// `TooLarge` (data past the network NBT limits).
+    #[access(WorldOnly)]
+    fn player_show_block_entity(
+        &mut self,
+        player: PlayerRef,
+        pos: [i32; 3],
+        state: BlockState,
+        nbt: Compound,
+    ) -> Result<(), ViewerPresentationRefusal>;
+    /// Side: server.
+    /// Sends that player the block the world has at `pos` in `level` now, as a
+    /// `ClientboundBlockUpdatePacket` (Paper's `Player.sendBlockChange` with the block's own
+    /// data): the undo of an earlier `show_block` at that position. The world is not changed.
+    /// Refuses, sending nothing, with `PlayerWorldRefusal`: `Client`, `Stale` (no player behind
+    /// the handle), `NoConnection` (a fake player), `StaleLevel` (a level of an earlier open of
+    /// the world), `OtherLevel` (not the level in place, where the player is), `OutOfWorld` (y
+    /// outside the world), `NotLoaded` (the chunk at `pos` is not loaded) and `PositionNotSendable`.
+    #[access(WorldOnly)]
+    fn player_revert_block_change(
+        &mut self,
+        player: PlayerRef,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Result<(), PlayerWorldRefusal>;
     /// Offers that player's client a resource pack while they play
     /// (`ClientboundResourcePackPushPacket`; Paper's `Player.sendResourcePacks`). The client
     /// downloads `pack.url`, checks it against `pack.sha1` when that is not empty, and asks the
@@ -1856,6 +2264,21 @@ pub trait PlayersBackendMut {
         stack: ItemStack,
     ) -> Result<(), PlayerDataRefusal>;
     /// Side: server.
+    /// Takes everything the player carries (`player_inventory_slots`' slots 0 to 42: main
+    /// inventory, armour, off hand, body and saddle) out of them in one write and returns it
+    /// as `player_inventory_slots` lists it, the slots now empty: a grave collecting a keep-
+    /// inventory player's items. It is the one write a dead player allows, as their inventory
+    /// is still theirs until they respawn; `player_set_inventory_slot` refuses `Dead`. The
+    /// client is sent the slots with the tick's inventory sync, and equipment effects follow
+    /// as for `player_set_inventory_slot`. Refuses, taking nothing: `Stale` (no online player
+    /// behind the handle) and `Client`. A player carrying nothing returns an empty list.
+    /// An open transaction journals this write; an abort restores the items.
+    #[access(WorldOnly)]
+    fn player_take_inventory(
+        &mut self,
+        player: PlayerRef,
+    ) -> Result<Vec<(u32, ItemStack)>, PlayerDataRefusal>;
+    /// Side: server.
     /// `PlayerEnderChestContainer.setItem(slot, stack)`: `stack` (None empties it) in ender
     /// chest slot `slot` (0 to 26). A player looking into their ender chest is sent the slot
     /// with the open menu's sync. Refuses as `player_set_inventory_slot` does, with
@@ -1909,6 +2332,37 @@ pub trait PlayersBackendMut {
     /// a client.
     #[access(WorldOnly)]
     fn player_set_advancements(&mut self, player: PlayerRef, json: &str) -> bool;
+    /// Side: server.
+    /// Awards a criterion of loaded advancement `id` to a server player
+    /// (`PlayerAdvancements.award`). With `criterion` `None` it grants each criterion not yet
+    /// granted, as `/advancement grant` does, but nothing at all once the advancement is done,
+    /// even if some of its criteria were never granted. Fires `player_advancement_progress`,
+    /// grants completion rewards and toasts in the player's own level when the advancement
+    /// becomes done, and queues the progress update to the player's client. Returns `true` if
+    /// progress changed (with `None`, whenever the advancement was not yet done); `false` for
+    /// an unknown advancement or criterion, an already-granted criterion, an advancement
+    /// already done when `criterion` is `None`, a fake/stale/unavailable player, or on a client.
+    #[access(WorldOnly)]
+    fn player_award_advancement(
+        &mut self,
+        player: PlayerRef,
+        id: &Identifier,
+        criterion: Option<&str>,
+    ) -> bool;
+    /// Side: server.
+    /// Revokes a criterion (or every granted criterion when `criterion` is `None`) of loaded
+    /// advancement `id` from a server player (`PlayerAdvancements.revoke`). Fires
+    /// `player_advancement_progress` for each revoked criterion and queues the update to the
+    /// player's client. Returns `true` if progress changed; `false` for an unknown advancement
+    /// or criterion, a target with nothing to revoke, a fake/stale/unavailable player, or on a
+    /// client.
+    #[access(WorldOnly)]
+    fn player_revoke_advancement(
+        &mut self,
+        player: PlayerRef,
+        id: &Identifier,
+        criterion: Option<&str>,
+    ) -> bool;
     /// Side: server.
     /// The player's live progress on one loaded advancement
     /// (`PlayerAdvancements.getOrStartProgress`), returning the same
@@ -2012,6 +2466,12 @@ pub trait PlayersBackendMut {
     #[access(WorldOnly)]
     fn player_select_entities(&mut self, player: PlayerRef, token: &str) -> Option<Vec<EntityRef>>;
     /// Side: server.
+    /// Sets whether a server player or guest is sneaking (`Player#setSneaking`): the shift-key
+    /// state the crouching pose and hitbox follow, as a guest's own sneak key sets it. A fake
+    /// player takes it too, which is how a bot is shown crouched. False for a stale handle, a
+    /// client, or a player the server does not hold in place.
+    #[access(WorldOnly)]
+    fn player_set_sneaking(&mut self, player: PlayerRef, sneaking: bool) -> bool;
     /// Runs every mod's `anvil_update` listeners for `player` at `pos` with `update`'s inputs,
     /// vanilla result and starting edits, in that player's turn (`CommonHooks.onAnvilUpdate`).
     /// Returns `Some(updated)` with the listeners' edits, or `None` when a listener cancelled,
@@ -2040,4 +2500,22 @@ pub trait PlayersBackendMut {
         pos: [i32; 3],
         include_data: bool,
     ) -> Option<ItemStack>;
+    /// Side: both.
+    /// `BlockBehaviour.getDestroyProgress(state, player, level, pos)` with `Player.getDestroySpeed`
+    /// and the `can_harvest_block`, `player_harvest_check` and `player_break_speed` hooks: the
+    /// share of `state` one tick of mining at `pos` removes using the player's selected hotbar
+    /// slot (never the offhand), efficiency, effects, block-break speed, submerged mining and the
+    /// on-ground penalty. Returns `0.0` for an unbreakable state (hardness `-1.0`); `pos` need not
+    /// currently hold `state`. On a client, answers for the local player only. Returns `None` for
+    /// a stale, unavailable or dead player, an unknown state, a level other than the one in place
+    /// (or than the player's own level), or a call from inside a `can_harvest_block`,
+    /// `player_harvest_check` or `player_break_speed` listener.
+    #[access(WorldOnly)]
+    fn player_destroy_progress(
+        &mut self,
+        player: PlayerRef,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockState,
+    ) -> Option<f32>;
 }

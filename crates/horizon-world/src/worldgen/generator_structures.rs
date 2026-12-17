@@ -15,12 +15,14 @@ use super::{
         stronghold::RingSearch,
     },
 };
-use horizon_core::{density::Beardifier, geometry::Direction, position::ChunkPos};
+use horizon_core::{
+    density::Beardifier, fast_hash::FxHashMap, geometry::Direction, position::ChunkPos,
+};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     sync::{
         Arc, Mutex, OnceLock, RwLock, TryLockError,
         atomic::{AtomicUsize, Ordering},
@@ -44,6 +46,9 @@ pub(super) struct StructureState {
     starts: StartCache,
     saved: OnceLock<Arc<super::generator::SavedStructureStarts>>,
     start_work: ChunkWork,
+    /// Builds another worker was already running when asked for: how much
+    /// queueing on chunk builds this generator has seen (see `references`).
+    contention: AtomicUsize,
     /// Concentric ring positions, computed on first use and shared with
     /// later generators of the same seed and dimension.
     rings: Arc<OnceLock<Rings>>,
@@ -179,6 +184,68 @@ const START_CACHE_LIMIT: usize = 262_144;
 /// player's surroundings hold some 20.
 const START_HELD_LIMIT: usize = 2_048;
 const START_SHARDS: usize = 64;
+/// Contended chunk builds a generator must have seen before `references`
+/// spends a wait on halo chunks instead of idling on the busy chunk's lock
+/// (see `help_halo`). Below this there is too little queueing to convert:
+/// the waiter is usually alone, and halo chunks past the window are rarely
+/// asked for next, so helping costs more than the wait it replaces.
+const HALO_HELP_GATE: usize = 32;
+/// Halo chunks one wait on a busy chunk may build at most. Bounds the
+/// speculation when the busy build is a long one: the waiter helps while
+/// blocked, then takes the old blocking wait.
+const HALO_HELP_CAP: usize = 256;
+/// Halo rings scanned for helping: just outside the 17x17 reference window
+/// (rings 9..=24 by Chebyshev distance from the chunk).
+const HALO_RING_MIN: i32 = 9;
+const HALO_RING_MAX: i32 = 24;
+
+/// The halo positions around a chunk in the order `references` used to
+/// materialise them: ring by ring outward, each ring's perimeter in
+/// `(dx, dz)` order. Generated on demand so a contended `references` call
+/// pays only for the candidates it actually scans: the positions are pure
+/// arithmetic on the centre, and most waits help for only a few builds (or
+/// none, while the gate is closed), so building the whole 2,112-entry ring
+/// list up front was pure overhead on every contended call.
+struct HaloCursor {
+    ring: i32,
+    dx: i32,
+    dz: i32,
+}
+impl HaloCursor {
+    fn new() -> Self {
+        Self {
+            ring: HALO_RING_MIN,
+            dx: -HALO_RING_MIN,
+            dz: -HALO_RING_MIN,
+        }
+    }
+    fn advance(&mut self) {
+        self.dz += 1;
+        if self.dz > self.ring {
+            self.dz = -self.ring;
+            self.dx += 1;
+            if self.dx > self.ring {
+                self.ring += 1;
+                self.dx = -self.ring;
+                self.dz = -self.ring;
+            }
+        }
+    }
+    fn next_position(&mut self, centre: ChunkPos) -> Option<ChunkPos> {
+        while self.ring <= HALO_RING_MAX {
+            let at = ChunkPos::new(
+                centre.x.wrapping_add(self.dx),
+                centre.z.wrapping_add(self.dz),
+            );
+            let on_ring = i32::max(self.dx.abs(), self.dz.abs()) == self.ring;
+            self.advance();
+            if on_ring {
+                return Some(at);
+            }
+        }
+        None
+    }
+}
 
 /// The built starts by chunk, in shards: a lookup locks one shard for
 /// reading. Each generated chunk reads the 289 start chunks around it
@@ -196,8 +263,8 @@ struct StartCache {
 }
 #[derive(Default)]
 struct StartShard {
-    new: HashMap<(i32, i32), Starts>,
-    old: HashMap<(i32, i32), Starts>,
+    new: FxHashMap<(i32, i32), Starts>,
+    old: FxHashMap<(i32, i32), Starts>,
     /// The chunks in `new` that hold a start.
     new_held: usize,
 }
@@ -287,49 +354,9 @@ impl StartCache {
     }
 }
 
-/// A structure's biome holder set in any form `crate::holder_set` reads. An
-/// absent field, an unknown biome or tag names nothing, and a list may also
-/// hold tags, as this reader always allowed.
-fn biome_set(
-    lookup: &impl crate::holder_set::HolderLookup<Id = BiomeId>,
-    value: &Value,
-) -> Result<BTreeSet<BiomeId>, super::DecodeError> {
-    let resolve = |set: &Value| {
-        crate::holder_set::resolve(set, lookup)
-            .map(|ids| ids.into_iter().collect::<BTreeSet<_>>())
-            .map_err(super::DecodeError::Registry)
-    };
-    match value {
-        Value::Array(list) => list.iter().filter(|value| value.is_string()).try_fold(
-            BTreeSet::new(),
-            |mut out, set| {
-                out.extend(resolve(set)?);
-                Ok::<_, super::DecodeError>(out)
-            },
-        ),
-        set @ (Value::String(_) | Value::Object(_)) => resolve(set),
-        _ => Ok(BTreeSet::new()),
-    }
-}
-struct StructureBiomes<'a>(&'a GeneratorData);
-impl crate::holder_set::HolderLookup for StructureBiomes<'_> {
-    type Id = BiomeId;
-    fn what(&self) -> &str {
-        "biome"
-    }
-    fn entry(&self, id: &str) -> Result<Vec<BiomeId>, String> {
-        Ok(self.0.biome_id(id).into_iter().collect())
-    }
-    fn tag(&self, tag: &str) -> Result<Vec<BiomeId>, String> {
-        let members = self.0.biome_tags.get(tag).into_iter().flatten();
-        Ok(members.filter_map(|biome| self.0.biome_id(biome)).collect())
-    }
-    fn all(&self) -> Result<Vec<BiomeId>, String> {
-        Ok((0..self.0.biome_names().len() as u32)
-            .map(BiomeId)
-            .collect())
-    }
-}
+#[path = "generator_structures/biome_set.rs"]
+mod biome_set;
+use biome_set::{StructureBiomes, biome_set};
 impl GeneratorData {
     pub(super) fn structure_biome_set(
         &self,
@@ -398,6 +425,7 @@ impl StructureState {
             starts: StartCache::new(),
             saved: OnceLock::new(),
             start_work: ChunkWork::new(),
+            contention: AtomicUsize::new(0),
             rings,
             ring_work: OnceLock::new(),
             ring_seed: None,
@@ -542,7 +570,6 @@ impl StructureState {
         for &si in &self.possible_sets {
             let set = &self.registry.sets[si];
             if set.spacing().is_none()
-                || StructureRegistry::potential_chunk(set, seed, chunk.x, chunk.z) != Some(chunk)
                 || !(self.registry).is_structure_chunk(set, seed, chunk.x, chunk.z, &rings)
             {
                 continue;
@@ -691,6 +718,10 @@ impl StructureState {
                         [x0, y0, z0],
                         [x1, y1, z1],
                     ),
+                    pieces_bounding_box: horizon_core::bounding_box::BoundingBox::new(
+                        [0; 3], [0; 3],
+                    ),
+                    has_settling_piece: false,
                     has_piece_beardifier: false,
                 }))
             })
@@ -840,8 +871,14 @@ impl StructureState {
         let work = self.start_work.at((chunk.x, chunk.z));
         let _work = match work.try_lock() {
             Ok(guard) => guard,
-            Err(TryLockError::WouldBlock) if !wait => return None,
-            Err(_) => work.lock().unwrap(),
+            Err(TryLockError::WouldBlock) if !wait => {
+                self.contention.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            Err(_) => {
+                self.contention.fetch_add(1, Ordering::Relaxed);
+                work.lock().unwrap()
+            }
         };
         if let Some(found) = self.starts.get((chunk.x, chunk.z)) {
             return Some(found);
@@ -1067,14 +1104,17 @@ impl StructureState {
                                 continue;
                             }
                             let (sx, sz) = (cx + spacing * dx, cz + spacing * dz);
-                            let Some(c) = StructureRegistry::potential_chunk(set, seed, sx, sz)
-                            else {
+                            let Some(c) = self.registry.potential_chunk(set, seed, sx, sz) else {
                                 continue;
                             };
-                            if !self
-                                .registry
-                                .is_structure_chunk(set, seed, c.x, c.z, spread_rings)
-                            {
+                            if !self.registry.candidate_allows_start(
+                                set,
+                                seed,
+                                c.x,
+                                c.z,
+                                spread_rings,
+                                true,
+                            ) {
                                 continue;
                             }
                             if let Some(name) = found_at(self, context, c) {
@@ -1095,6 +1135,51 @@ impl StructureState {
             }
         }
         best.map(|(_, n, p)| (n, p))
+    }
+    /// While another worker builds `at`, a chunk this window needs, build
+    /// starts for halo chunks (rings 9..=24 around `chunk`, nearest first)
+    /// instead of idling on the `at` lock: neighbouring chunks ask for those
+    /// next, and the cache keeps the first build whoever does it, so the work
+    /// is spent once rather than waited out by every worker queueing on the
+    /// same chunk (a large jigsaw start takes milliseconds to build). No
+    /// locks are held while helping, so there is no new lock ordering.
+    ///
+    /// Helping pays only under real contention, so it stays off until this
+    /// generator has seen HALO_HELP_GATE contended builds, and one wait
+    /// builds at most HALO_HELP_CAP halo chunks; the cursor only moves
+    /// forward within a `references` call, and with the halo exhausted the
+    /// caller takes the old blocking wait. Returns how many halo chunks
+    /// were built. Halo builds are ordinary `build_starts` calls for
+    /// deterministic per-chunk starts, arbitrated by the same work locks and
+    /// first-wins cache as window builds, so who builds a chunk first cannot
+    /// change the kept starts.
+    fn help_halo(
+        &self,
+        context: &mut impl super::structure::start::StartContext,
+        chunk: ChunkPos,
+        at: ChunkPos,
+        halo: &mut HaloCursor,
+    ) -> usize {
+        let mut helped = 0usize;
+        while helped < HALO_HELP_CAP
+            && self.contention.load(Ordering::Relaxed) >= HALO_HELP_GATE
+            && self.starts.get((at.x, at.z)).is_none()
+        {
+            let mut built = false;
+            while let Some(cand) = halo.next_position(chunk) {
+                if self.starts.get((cand.x, cand.z)).is_none()
+                    && self.build_starts(context, cand, false).is_some()
+                {
+                    built = true;
+                    break;
+                }
+            }
+            if !built {
+                break;
+            }
+            helped += 1;
+        }
+        helped
     }
     /// ChunkGenerator.createReferences: starts within 8 chunks whose box
     /// intersects this chunk's column.
@@ -1142,6 +1227,9 @@ impl StructureState {
             }
         }
         if busy_count > 0 {
+            // Help on halo chunks while waiting out each busy chunk (see
+            // `help_halo`); the cursor moves only forward within this call.
+            let mut halo = HaloCursor::new();
             let mut bi = 0usize;
             let mut slot_idx = 0usize;
             for sx in chunk.x - 8..=chunk.x + 8 {
@@ -1149,6 +1237,7 @@ impl StructureState {
                     let at = ChunkPos::new(sx, sz);
                     if bi < busy_count && busy[bi] == at {
                         bi += 1;
+                        self.help_halo(context, chunk, at, &mut halo);
                         let starts = self.starts_at(context, at);
                         push_intersecting(&mut out, starts.as_slice());
                     } else if let Some(starts) = deferred[slot_idx].take() {
@@ -1517,6 +1606,7 @@ mod tests {
             starts: StartCache::new(),
             saved: OnceLock::new(),
             start_work: ChunkWork::new(),
+            contention: AtomicUsize::new(0),
             rings: Arc::new(OnceLock::new()),
             ring_work: OnceLock::new(),
             ring_seed: None,
@@ -1751,6 +1841,7 @@ mod tests {
             starts: StartCache::new(),
             saved: OnceLock::new(),
             start_work: ChunkWork::new(),
+            contention: AtomicUsize::new(0),
             rings: Arc::new(OnceLock::new()),
             ring_work: OnceLock::new(),
             ring_seed: None,
@@ -2285,6 +2376,8 @@ mod tests {
                 references: 0,
                 pieces: Vec::new(),
                 bounding_box: horizon_core::bounding_box::BoundingBox::new([0; 3], [0; 3]),
+                pieces_bounding_box: horizon_core::bounding_box::BoundingBox::new([0; 3], [0; 3]),
+                has_settling_piece: false,
                 has_piece_beardifier: false,
             })])
         };
@@ -2613,6 +2706,7 @@ mod tests {
                 starts: StartCache::new(),
                 saved: OnceLock::new(),
                 start_work: ChunkWork::new(),
+                contention: AtomicUsize::new(0),
                 rings,
                 ring_work: OnceLock::new(),
                 ring_seed: None,
@@ -2637,6 +2731,10 @@ mod tests {
                             references: 0,
                             pieces: Vec::new(),
                             bounding_box,
+                            pieces_bounding_box: horizon_core::bounding_box::BoundingBox::new(
+                                [0; 3], [0; 3],
+                            ),
+                            has_settling_piece: false,
                             has_piece_beardifier: false,
                         })
                     })
@@ -2800,5 +2898,238 @@ mod tests {
                 (2, ChunkPos::new(8, 7)),
             ],
         );
+    }
+
+    /// The lazy halo cursor yields exactly the positions the materialised
+    /// ring list held, in the same order, for any centre.
+    #[test]
+    fn halo_cursor_matches_materialised_rings() {
+        for centre in [
+            ChunkPos::new(0, 0),
+            ChunkPos::new(3, -2),
+            ChunkPos::new(i32::MAX - 30, i32::MIN + 30),
+        ] {
+            let mut expected = Vec::new();
+            for r in 9i32..=24 {
+                for dx in -r..=r {
+                    for dz in -r..=r {
+                        if i32::max(dx.abs(), dz.abs()) == r {
+                            expected.push(ChunkPos::new(
+                                centre.x.wrapping_add(dx),
+                                centre.z.wrapping_add(dz),
+                            ));
+                        }
+                    }
+                }
+            }
+            let mut cursor = HaloCursor::new();
+            let mut got = Vec::new();
+            while let Some(at) = cursor.next_position(centre) {
+                got.push(at);
+            }
+            assert_eq!(got.len(), 2112, "sum of ring perimeters 9..=24");
+            assert_eq!(got, expected);
+            assert!(cursor.next_position(centre).is_none());
+        }
+    }
+
+    /// Helping stays off below the contention gate, builds halo chunks in
+    /// cursor order at the gate up to the per-wait cap, and does not help
+    /// for a chunk whose starts are already there.
+    #[test]
+    fn halo_helping_stays_off_below_the_gate_and_stops_at_the_cap() {
+        use crate::heightmap::HeightmapType;
+        use crate::registry::BlockRegistry;
+        use crate::worldgen::anchor::WorldGenerationContext;
+        use crate::worldgen::structure::{
+            StateTransforms, jigsaw::JigsawContext, mod_types::mod_structure_types,
+            start::NoiseColumnTarget,
+        };
+        use horizon_core::nbt::Tag;
+
+        struct Probe {
+            queried: Mutex<Vec<ChunkPos>>,
+        }
+        impl JigsawContext for Probe {
+            fn min_y(&self) -> i32 {
+                -64
+            }
+            fn max_y(&self) -> i32 {
+                320
+            }
+            fn base_height(&mut self, _x: i32, _z: i32, _kind: HeightmapType) -> i32 {
+                63
+            }
+            fn column_has_valid_biome(
+                &mut self,
+                _x: i32,
+                _z: i32,
+                _min_y: i32,
+                _max_y: i32,
+            ) -> bool {
+                true
+            }
+        }
+        impl StartContext for Probe {
+            fn is_old_chunk(&self, chunk: ChunkPos) -> bool {
+                self.queried.lock().unwrap().push(chunk);
+                false
+            }
+            fn seed(&self) -> i64 {
+                12345
+            }
+            fn sea_level(&self) -> i32 {
+                63
+            }
+            fn base_column(&mut self, _x: i32, _z: i32, _kind: HeightmapType) -> Vec<bool> {
+                unimplemented!("not called when possible_sets is empty")
+            }
+            fn base_columns_by(
+                &mut self,
+                _x: i32,
+                _z: i32,
+                _count: usize,
+                _kind: &dyn Fn(usize) -> HeightmapType,
+            ) -> Vec<Vec<bool>> {
+                unimplemented!("not called when possible_sets is empty")
+            }
+            fn noise_column_into(&mut self, _x: i32, _z: i32, _column: &mut dyn NoiseColumnTarget) {
+                unimplemented!("not called when possible_sets is empty")
+            }
+            fn cold_enough_to_snow(&mut self, _biome: BiomeId, _pos: [i32; 3]) -> bool {
+                unimplemented!("not called when possible_sets is empty")
+            }
+            fn generation(&self) -> WorldGenerationContext {
+                WorldGenerationContext::new(-64, 384, 63)
+            }
+            fn noise_biome(&mut self, _quart: [i32; 3]) -> BiomeId {
+                unimplemented!("not called when possible_sets is empty")
+            }
+            fn noise_biomes(&mut self, _quarts: &[[i32; 3]]) -> Vec<BiomeId> {
+                unimplemented!("not called when possible_sets is empty")
+            }
+            fn set_valid_biomes(&mut self, _biomes: Option<&BTreeSet<BiomeId>>) {
+                unimplemented!("not called when possible_sets is empty")
+            }
+        }
+
+        let names = ["minecraft:air", "minecraft:cave_air", "minecraft:void_air"];
+        let blocks: &'static BlockRegistry = Box::leak(Box::new(
+            BlockRegistry::from_nbt(&Tag::compound([
+                ("DataVersion", Tag::Int(crate::DATA_VERSION)),
+                (
+                    "states",
+                    Tag::List(
+                        names
+                            .iter()
+                            .map(|n| Tag::compound([("id", Tag::String((*n).into()))]))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "defaults",
+                    Tag::Compound(
+                        names
+                            .iter()
+                            .enumerate()
+                            .map(|(i, n)| ((*n).into(), Tag::Int(i as i32)))
+                            .collect(),
+                    ),
+                ),
+            ]))
+            .unwrap(),
+        ));
+        let make_state = |contention: usize| {
+            let registry = StructureRegistry::new(
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                BTreeMap::new(),
+                &|_| Ok(BTreeSet::new()),
+                mod_structure_types(),
+            )
+            .unwrap();
+            let resources = StructureResources::new(
+                blocks,
+                StateTransforms::default(),
+                std::path::Path::new("unused"),
+                BTreeMap::new(),
+                &BTreeMap::new(),
+            );
+            let bindings = FeatureBlockBindings::new(blocks, BTreeSet::new()).unwrap();
+            let rings = Arc::new(OnceLock::new());
+            rings.set(Rings::new()).unwrap();
+            StructureState {
+                registry,
+                resources: Arc::new(resources),
+                bindings,
+                possible_sets: Vec::new(),
+                by_step: vec![Vec::new(); crate::worldgen::structure::start::STEPS.len()],
+                starts: StartCache::new(),
+                saved: OnceLock::new(),
+                start_work: ChunkWork::new(),
+                contention: AtomicUsize::new(contention),
+                rings,
+                ring_work: OnceLock::new(),
+                ring_seed: None,
+                fixed_biome: false,
+                piece_filter: OnceLock::new(),
+                ring_zone_reach: None,
+                biome_names: crate::worldgen::structure_terrain::BiomeNames::new(&[]),
+            }
+        };
+
+        let centre = ChunkPos::new(0, 0);
+        let at = ChunkPos::new(1, 1);
+        let mut halo = HaloCursor::new();
+        let mut expected_halo = Vec::new();
+        while let Some(cand) = halo.next_position(centre) {
+            expected_halo.push(cand);
+        }
+
+        // Below the gate: nothing is built, whatever the cursor state.
+        let state = make_state(HALO_HELP_GATE - 1);
+        let mut probe = Probe {
+            queried: Mutex::new(Vec::new()),
+        };
+        assert_eq!(
+            state.help_halo(&mut probe, centre, at, &mut HaloCursor::new()),
+            0
+        );
+        assert!(
+            probe.queried.into_inner().unwrap().is_empty(),
+            "below the gate no halo build is even attempted"
+        );
+        let first = expected_halo[0];
+        assert!(state.starts.get((first.x, first.z)).is_none());
+
+        // At the gate: builds in cursor order and stops at the cap, without
+        // building the busy chunk itself.
+        let state = make_state(HALO_HELP_GATE);
+        let mut probe = Probe {
+            queried: Mutex::new(Vec::new()),
+        };
+        let helped = state.help_halo(&mut probe, centre, at, &mut HaloCursor::new());
+        assert_eq!(helped, HALO_HELP_CAP);
+        let queried = probe.queried.into_inner().unwrap();
+        assert_eq!(queried.as_slice(), &expected_halo[..HALO_HELP_CAP]);
+        for cand in &expected_halo[..HALO_HELP_CAP] {
+            assert!(state.starts.get((cand.x, cand.z)).is_some());
+        }
+        let beyond = expected_halo[HALO_HELP_CAP];
+        assert!(state.starts.get((beyond.x, beyond.z)).is_none());
+        assert!(state.starts.get((at.x, at.z)).is_none());
+
+        // Once the busy chunk's starts are there, helping stops at once.
+        state
+            .starts
+            .insert_first((at.x, at.z), Arc::new(Vec::new()));
+        let mut probe = Probe {
+            queried: Mutex::new(Vec::new()),
+        };
+        assert_eq!(
+            state.help_halo(&mut probe, centre, at, &mut HaloCursor::new()),
+            0
+        );
+        assert!(probe.queried.into_inner().unwrap().is_empty());
     }
 }

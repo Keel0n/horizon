@@ -117,6 +117,19 @@ fn the_options_sizing_the_shadow_map_need_no_override() {
         &manifest(""),
         "option \"shadow_size\": no stage declares `override shadow_size: u32`",
     );
+    // The engine draws the entities into the map or not: their option needs no override either.
+    let mut files = sample().files;
+    let text = manifest("resolution_option = \"shadow_size\"\nentities_option = \"mob_shadows\"\n");
+    let text = format!(
+        "{text}[[options]]\nid = \"mob_shadows\"\nname = \"Mob shadows\"\ntype = \"bool\"\n\
+         default = true\n"
+    );
+    files.insert(MANIFEST.into(), text.into_bytes());
+    let report = check(&Pack::from_files(files).unwrap()).unwrap();
+    assert_eq!(
+        report.shadow.unwrap().entities_option.as_deref(),
+        Some("mob_shadows")
+    );
 }
 
 #[test]
@@ -214,6 +227,33 @@ file = "post.wgsl"
 }
 
 #[test]
+fn naming_either_block_selection_field_declares_both() {
+    let manifest = r#"
+schema = 1
+id = "selection"
+name = "Selection"
+version = "1"
+api = "0.2"
+[[post]]
+file = "post.wgsl"
+"#;
+    for expression in [
+        "frame.selected_block",
+        "vec4<f32>(f32(frame.selected_block_material))",
+    ] {
+        let post = format!("fn post(input: PostInput) -> vec4<f32> {{ return {expression}; }}");
+        let files = [(MANIFEST, manifest), ("post.wgsl", post.as_str())]
+            .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+            .into();
+        let pack = Pack::from_files(files).unwrap();
+        check(&pack).unwrap();
+        let composed = horizon_shader_api::compose(&pack, StageKind::Post, "post.wgsl").text;
+        assert!(composed.contains("selected_block: vec4<f32>"));
+        assert!(composed.contains("selected_block_material: u32"));
+    }
+}
+
+#[test]
 fn naming_boss_battle_exposes_the_field() {
     let manifest = r#"
 schema = 1
@@ -242,6 +282,54 @@ file = "post.wgsl"
     check(&pack).unwrap();
     let composed = horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
     assert!(!composed.contains("boss_battle: u32"));
+}
+
+#[test]
+fn naming_any_player_field_exposes_the_group() {
+    let manifest = r#"
+schema = 1
+id = "player_state"
+name = "Player state"
+version = "1"
+api = "0.2"
+[[post]]
+file = "post.wgsl"
+"#;
+    for expression in [
+        "frame.health",
+        "frame.mood",
+        "f32(frame.is_gliding)",
+        "f32(frame.first_person)",
+    ] {
+        let post = format!(
+            "fn post(input: PostInput) -> vec4<f32> {{ return input.color * {expression}; }}"
+        );
+        let files = [(MANIFEST, manifest), ("post.wgsl", post.as_str())]
+            .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+            .into();
+        let pack = Pack::from_files(files).unwrap();
+        check(&pack).unwrap();
+        let composed =
+            horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+        assert!(composed.contains("health: f32"));
+        assert!(composed.contains("max_health: f32"));
+        assert!(composed.contains("food: f32"));
+        assert!(composed.contains("air: f32"));
+        assert!(composed.contains("armor: f32"));
+        assert!(composed.contains("mood: f32"));
+        assert!(composed.contains("is_hurt: u32"));
+        assert!(composed.contains("is_burning: u32"));
+        assert!(composed.contains("is_sneaking: u32"));
+        assert!(composed.contains("is_sprinting: u32"));
+        assert!(composed.contains("is_swimming: u32"));
+        assert!(composed.contains("is_gliding: u32"));
+        assert!(composed.contains("is_spectator: u32"));
+        assert!(composed.contains("is_invisible: u32"));
+        assert!(composed.contains("is_riding: u32"));
+        assert!(composed.contains("is_on_ground: u32"));
+        assert!(composed.contains("right_handed: u32"));
+        assert!(composed.contains("first_person: u32"));
+    }
 }
 
 #[test]
@@ -292,6 +380,37 @@ file = "post.wgsl"
         assert!(composed.contains("dynamic_light_count: u32"));
         assert!(!composed.contains("end_flash: f32"));
     }
+}
+
+#[test]
+fn naming_held_item_exposes_the_field() {
+    let manifest = r#"
+schema = 1
+id = "held_item"
+name = "Held item"
+version = "1"
+api = "0.2"
+[[post]]
+file = "post.wgsl"
+"#;
+    let post = "fn post(input: PostInput) -> vec4<f32> { return input.color * vec4<f32>(vec2<f32>(frame.held_item), 0.0, 1.0); }";
+    let files = [(MANIFEST, manifest), ("post.wgsl", post)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    let pack = Pack::from_files(files).unwrap();
+    check(&pack).unwrap();
+    let composed = horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+    assert!(composed.contains("held_item: vec2<u32>"));
+    assert!(!composed.contains("boss_battle: u32"));
+
+    let plain = "fn post(input: PostInput) -> vec4<f32> { return input.color; }";
+    let files = [(MANIFEST, manifest), ("post.wgsl", plain)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    let pack = Pack::from_files(files).unwrap();
+    check(&pack).unwrap();
+    let composed = horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+    assert!(!composed.contains("held_item: vec2<u32>"));
 }
 
 #[test]
@@ -447,17 +566,37 @@ fn only_a_material_that_calls_set_surface_needs_its_target() {
     let pack = Pack::from_files(files.clone()).unwrap();
     assert!(!calls(&pack));
     let material = pack.manifest.material.as_ref().unwrap().file.clone();
-    files.insert(
-        material,
-        b"override reflections: bool = true;
-fn material(input: MaterialInput) -> Surface {
-    set_surface(input.normal, 0.5, 7.0);
+    for (statement, expected) in [
+        ("set_surface(input.normal, 0.5, 7.0);", true),
+        ("set_surface (input.normal, 0.5, 7.0);", true),
+        ("set_surface /* note */ (input.normal, 0.5, 7.0);", true),
+        (
+            "set_surface /* outer /* nested */ end */ // args\n(input.normal, 0.5, 7.0);",
+            true,
+        ),
+        (
+            "let flags = Flags(1.0); let value = flags.set_surface;",
+            false,
+        ),
+        ("// set_surface(input.normal, 0.5, 7.0);", false),
+        ("/* set_surface(input.normal, 0.5, 7.0); */", false),
+    ] {
+        let source = format!(
+            "override reflections: bool = true;
+struct Flags {{ set_surface: f32 }}
+fn material(input: MaterialInput) -> Surface {{
+    {statement}
     return Surface(input.albedo);
-}
+}}
 "
-        .to_vec(),
-    );
-    assert!(calls(&Pack::from_files(files).unwrap()));
+        );
+        files.insert(material.clone(), source.into_bytes());
+        assert_eq!(
+            calls(&Pack::from_files(files.clone()).unwrap()),
+            expected,
+            "{statement}"
+        );
+    }
 }
 
 /// The sample with `[displacement]` added to its manifest and `material.wgsl` replaced.
@@ -616,11 +755,11 @@ fn a_pack_constructs_no_struct_horizon_hands_it() {
         [("tonemap.wgsl".into(), 2)],
         "{p:#?}"
     );
-    let fields: Vec<String> = horizon_shader_api::Frame::WGSL
-        .fields
-        .iter()
-        .map(|f| format!("{}()", f.ty))
-        .collect();
+    let fields: Vec<String> =
+        horizon_shader_api::Frame::declared(false, false, false, false, false, false)
+            .into_iter()
+            .map(|f| format!("{}()", f.ty))
+            .collect();
     let tonemap = format!(
         "const still = Frame({});\n\
          fn tonemap(input: TonemapInput) -> vec3<f32> {{ return input.color * still.headroom; }}\n",
@@ -630,7 +769,7 @@ fn a_pack_constructs_no_struct_horizon_hands_it() {
     assert_eq!(refused(&p, "Frame"), [("tonemap.wgsl".into(), 1)], "{p:#?}");
 
     let material = "fn material(input: MaterialInput) -> Surface {\n    \
-                    let again = MaterialInput(input.albedo, input.tint, input.light, input.lightmap, \
+                    let again = MaterialInput(input.albedo, input.tint, input.shade, input.ao, input.light, input.lightmap, \
                     input.position, input.uv, input.translucent, input.tags, input.material, input.screen, \
                     input.face, input.fluid, input.emission, input.normal, input.tangent, input.colored_light, \
                     input.displaced);\n    \
@@ -706,6 +845,16 @@ fn the_own_fog_fixture_passes() {
 fn entity_pack(entity: &str) -> Result<horizon_shader_api::Report, Vec<Problem>> {
     let manifest = "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n\
                     [entity]\nfile = \"entity.wgsl\"\nname = \"Mobs\"\n";
+    let files = [(MANIFEST, manifest), ("entity.wgsl", entity)]
+        .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
+        .into();
+    check(&Pack::from_files(files).unwrap())
+}
+
+/// A pack of the entity stage alone, with `[entity] entity_maps = true`.
+fn entity_maps_pack(entity: &str) -> Result<horizon_shader_api::Report, Vec<Problem>> {
+    let manifest = "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n\
+                    [entity]\nfile = \"entity.wgsl\"\nentity_maps = true\n";
     let files = [(MANIFEST, manifest), ("entity.wgsl", entity)]
         .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
         .into();
@@ -789,6 +938,25 @@ fn the_entity_stage_is_checked_like_the_material_s() {
         [("entity.wgsl".into(), 2)],
         "{p:#?}"
     );
+}
+
+/// `entity_normal_map` and `entity_specular_map` are there for a pack that sets
+/// `[entity] entity_maps`, which the renderer then binds (`entity_maps`), and only then:
+/// without the key they are unknown names, and a pack's own definition of one stands.
+#[test]
+fn an_entity_stage_has_the_atlas_maps_under_entity_maps() {
+    let reads = "fn entity(input: EntityInput) -> Surface {\n    \
+                 let n = entity_normal_map(input.uv);\n    \
+                 return Surface(input.albedo * entity_specular_map(input.uv).r * n.b);\n}\n";
+    assert!(entity_maps_pack(reads).unwrap().stages[0].entity_maps());
+    let plain = "fn entity(input: EntityInput) -> Surface { return Surface(input.albedo); }\n";
+    assert!(!entity_pack(plain).unwrap().stages[0].entity_maps());
+    assert!(entity_pack(reads).is_err(), "the helpers need the key");
+    let own = "fn entity_normal_map(uv: vec2<f32>) -> vec4<f32> {\n    \
+               return vec4<f32>(0.5, 0.5, 1.0, 1.0); }\n\
+               fn entity(input: EntityInput) -> Surface {\n    \
+               return Surface(entity_normal_map(input.uv));\n}\n";
+    assert!(!entity_pack(own).unwrap().stages[0].entity_maps());
 }
 
 /// `EntityInput.entity_material` is there for a pack whose files name it, and only then.

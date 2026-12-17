@@ -3,7 +3,7 @@
 use crate::mob_level::MobLevel;
 use horizon_client::{
     items::{ItemStack, Items},
-    mobs::{MobType, MobWorld, Seen, spawning::BiomeFacts},
+    mobs::{MobType, MobWorld, Seen, Who, villager_types::VillagerType},
     stations::StationData,
 };
 use horizon_core::{geometry::Vec3, position::BlockPos};
@@ -27,8 +27,8 @@ pub trait VillagerLevel: MobLevel {
     fn set_next_entity(&mut self, id: u32);
     /// The mod hooks for the mob at `from` having joined the level (`natural`: a natural spawn).
     fn mob_joined(&mut self, from: usize, natural: bool);
-    /// Biome facts at a position for `finalizeSpawn` and variant rules.
-    fn biome_facts(&self, x: i32, y: i32, z: i32) -> BiomeFacts;
+    /// The outfit mapped to the biome at this position.
+    fn biome_villager_type(&self, at: [i32; 3]) -> VillagerType;
     /// A mob of `kind` created without `finalizeSpawn`'s rolls: its id, unless it did not join.
     fn spawn_mob_raw(&mut self, kind: &str, at: [f64; 3], persistent: bool) -> Option<u32>;
     /// `Level.broadcastEntityEvent` of an event that draws particles about mob `id`.
@@ -48,8 +48,11 @@ pub trait VillagerLevel: MobLevel {
     fn composter_level(&self, pos: [i32; 3]) -> Option<i32>;
     /// `WorkAtComposter.compostItems` for the villager at `mob`.
     fn compost_items(&mut self, mob: usize, pos: [i32; 3]);
-    /// The player behind the last hurt of the mob `id`, as a UUID.
-    fn hurt_by_player_uuid(&self, id: u32) -> Option<[i32; 4]>;
+    /// The UUID of `attacker` for a hurt event on mob `id` when the queued hit
+    /// carries none of its own: players through the remembered (latest) player
+    /// credit, mobs through their own entity UUID. A player hit stamped with
+    /// its attacker's UUID when it landed is used as-is by the caller.
+    fn hurt_by_uuid(&mut self, id: u32, attacker: Who) -> Option<[i32; 4]>;
     /// The UUID of a player by connection (None for the host).
     fn player_uuid_of(&self, who: Option<u32>) -> Option<[i32; 4]>;
     /// The connection of the guest acting now, if any.

@@ -215,6 +215,14 @@ impl GoalCx<'_, '_> {
         self.position(entity).map(|p| [p.x, p.y, p.z])
     }
 
+    fn r_entity_previous_position(&self, entity: EntityRef) -> Option<[f64; 3]> {
+        match self.resolve(entity)? {
+            Resolved::Own => Some([self.m.previous.x, self.m.previous.y, self.m.previous.z]),
+            Resolved::Live(mob) => Some([mob.previous.x, mob.previous.y, mob.previous.z]),
+            _ => None,
+        }
+    }
+
     fn r_entity_block_position(&self, entity: EntityRef) -> Option<[i32; 3]> {
         self.position(entity)
             .map(|p| [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32])
@@ -239,6 +247,25 @@ impl GoalCx<'_, '_> {
             Resolved::Own => Some([self.m.yaw, self.m.head_pitch]),
             Resolved::Live(mob) => Some([mob.yaw, mob.head_pitch]),
             _ => None,
+        }
+    }
+
+    fn r_entity_previous_rotation(&self, entity: EntityRef) -> Option<[f32; 2]> {
+        match self.resolve(entity)? {
+            Resolved::Own => Some([self.m.previous_yaw, self.m.previous_head_pitch]),
+            Resolved::Live(mob) => Some([mob.previous_yaw, mob.previous_head_pitch]),
+            _ => None,
+        }
+    }
+
+    fn r_entity_is_alive(&self, entity: EntityRef) -> Option<bool> {
+        match self.resolve(entity)? {
+            Resolved::Own => Some(!self.m.removed && self.m.alive()),
+            Resolved::Live(mob) => Some(!mob.removed && mob.alive()),
+            Resolved::Player => self.w.selected_player().map(|p| p.alive),
+            Resolved::Seen(seen) => Some(seen.alive),
+            Resolved::Dragon(info) => Some(info.alive),
+            Resolved::Unavailable => None,
         }
     }
 
@@ -546,7 +573,7 @@ impl BehaviorCxBackend for GoalCx<'_, '_> {
         let epoch = host.epoch()?;
         let id = match who {
             Who::Mob(id) => id,
-            Who::Player => self.w.player_identity?.1,
+            Who::Player => self.w.selected_player_identity()?.1,
         };
         let entity = EntityRef::new(epoch, id);
         match self.resolve(entity)? {
@@ -583,6 +610,10 @@ impl BehaviorCxBackend for GoalCx<'_, '_> {
 impl mobs::part_goals::GoalHost for Game<'_> {
     fn epoch(&self) -> Option<mod_api::WorldEpoch> {
         self.native_lifecycle.epoch()
+    }
+
+    fn last_hurt_mob_record(&self, living: LivingRef) -> Option<(u32, i32)> {
+        self.native_last_hurt_mob(living)
     }
 
     fn merchant_is_live(&self, mob: &Mob) -> bool {
@@ -631,6 +662,26 @@ impl mobs::part_goals::GoalHost for Game<'_> {
             target,
             super::commands::Target::Player | super::commands::Target::Guest(_)
         ) && self.native_player_controls(mob, target)
+    }
+
+    fn mob_pick(
+        &self,
+        mob: &Mob,
+        level: mod_api::LevelRef,
+        from: [f64; 3],
+        to: [f64; 3],
+        fluids: mod_api::ClipFluid,
+    ) -> Option<mod_api::ClipHit> {
+        let (context, subject) = mob.clip_context();
+        let outcome = self.clip_with_context(
+            level,
+            from,
+            to,
+            mod_api::ClipBlock::Outline,
+            fluids,
+            (context, Some(subject)),
+        );
+        Self::clip_outcome_to_legacy_hit(outcome, from, to)
     }
 
     fn mob_tags(&self, mob: &Mob) -> Option<Vec<String>> {
@@ -682,6 +733,14 @@ impl mobs::part_goals::GoalHost for Game<'_> {
                 .and_then(|conn| self.player_entity_id_by_connection(conn))
                 .map(super::wire_entity_id_to_u32),
         )
+    }
+
+    fn living_entity_in_any_dimension(&self, id: u32) -> Option<EntityRef> {
+        Game::living_entity_in_any_dimension(self, id)
+    }
+
+    fn living_entity_by_uuid_in_any_dimension(&self, uuid: [i32; 4]) -> Option<EntityRef> {
+        Game::living_entity_by_uuid_in_any_dimension(self, uuid)
     }
 
     fn mob_target(&self, mob: &Mob, actor: &Mob, world: &MobWorld<'_>) -> Option<LivingRef> {

@@ -52,7 +52,7 @@ impl Game<'_> {
             return false;
         };
         let columns = super::mount_menu::mount_columns(&self.mobs[index]);
-        if !self.guest_may_open(conn, "minecraft:horse_inventory", None) {
+        if !self.guest_may_open(conn, "minecraft:horse_inventory", None, false) {
             return false;
         }
         // ServerPlayer.openMenu closes the menu that was open.
@@ -288,6 +288,9 @@ impl Game<'_> {
             .filter_map(|(c, p)| p.mount_window.as_ref().map(|m| (*c, m.window)))
             .collect();
         for (conn, window) in open {
+            if self.player_tick_canceled(conn) {
+                continue;
+            }
             let Some(host) = self.lan.as_ref() else {
                 return;
             };

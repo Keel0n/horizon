@@ -165,6 +165,9 @@ pub struct Manifest {
     /// 0.2, `[entity] surface`: the entity stage gets `set_surface` and writes the post stage's
     /// `scene_surface` where an entity shows, as the material stage does for solid terrain.
     pub entity_surface: bool,
+    /// 0.2, `[entity] entity_maps`: the entity stage gets `entity_normal_map` and
+    /// `entity_specular_map`, reading the shared atlas's LabPBR maps.
+    pub entity_maps: bool,
     /// `[frame] fog`.
     pub fog: Fog,
     /// `[frame] jitter`.
@@ -285,6 +288,10 @@ pub struct Shadow {
     /// replaces `distance`.
     #[serde(default)]
     pub distance_option: Option<String>,
+    /// A `bool` option entities cast into the map while it is on, if any: while it is off only
+    /// the terrain is drawn, and entities keep vanilla's round shadows as without a map.
+    #[serde(default)]
+    pub entities_option: Option<String>,
 }
 
 impl Default for Shadow {
@@ -297,6 +304,7 @@ impl Default for Shadow {
             option: None,
             resolution_option: None,
             distance_option: None,
+            entities_option: None,
         }
     }
 }
@@ -520,6 +528,10 @@ pub struct Stage {
     /// `scene_surface` where an entity shows (false when absent), `Manifest::entity_surface`.
     #[serde(default)]
     pub surface: Option<bool>,
+    /// 0.2, the entity stage only: whether it gets `entity_normal_map` and `entity_specular_map`
+    /// to the shared atlas's LabPBR maps (false when absent), `Manifest::entity_maps`.
+    #[serde(default)]
+    pub entity_maps: Option<bool>,
     /// The sky stage only: whether Minecraft's clouds still draw (true when absent); false for
     /// a pack whose sky draws its own.
     #[serde(default)]
@@ -582,6 +594,10 @@ pub struct Stage {
     /// 0.2, a compute pass only: the `[[resource]]` names it writes.
     #[serde(default)]
     pub writes: Vec<String>,
+    /// 0.2, a `[[post]]` or `[[before_world]]` entry only: the option that must not be 0 for the
+    /// pass to run.
+    #[serde(default)]
+    pub option: Option<String>,
 }
 
 /// The scales a post pass may draw at.
@@ -1010,6 +1026,20 @@ impl Manifest {
         }
         let entity_surface = raw.entity.as_ref().and_then(|s| s.surface) == Some(true);
         if raw
+            .sky
+            .iter()
+            .chain(&raw.material)
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.post)
+            .chain(&raw.tonemap)
+            .chain(&raw.before_world)
+            .any(|s| s.entity_maps.is_some())
+        {
+            return Err(err("`entity_maps` is a key of [entity] only".into()));
+        }
+        let entity_maps = raw.entity.as_ref().and_then(|s| s.entity_maps) == Some(true);
+        if raw
             .material
             .iter()
             .chain(&raw.vertex)
@@ -1021,6 +1051,20 @@ impl Manifest {
         {
             return Err(err(
                 "`scale` and `output` are keys of [[post]] only (and `scale` of [sky])".into(),
+            ));
+        }
+        if raw
+            .sky
+            .iter()
+            .chain(&raw.material)
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.tonemap)
+            .chain(&raw.entity)
+            .any(|s| s.option.is_some())
+        {
+            return Err(err(
+                "`option` is a key of [[post]], [[before_world]] and [[resource]] only".into(),
             ));
         }
         // `[sky] scale`: the sky is drawn at that share of the world's size and stretched over it.
@@ -1170,6 +1214,37 @@ impl Manifest {
                 return Err(err(format!("option {id:?} is declared twice")));
             }
             options.push(option);
+        }
+        // `option` names a declared option; the last `[[post]]` entry always draws the picture.
+        let declared = |id: &str| options.iter().any(|o| o.id == id);
+        for (i, p) in raw.post.iter().enumerate() {
+            let Some(id) = &p.option else { continue };
+            if !declared(id) {
+                return Err(err(format!("{}: option: `{id}` is no option", p.file)));
+            }
+            if i + 1 == raw.post.len() {
+                return Err(err(format!(
+                    "{}: the last [[post]] pass draws the picture: no `option`",
+                    p.file
+                )));
+            }
+        }
+        for p in &kept.before_world {
+            if let Some(id) = &p.option
+                && !declared(id)
+            {
+                return Err(err(format!("{}: option: `{id}` is no option", p.file)));
+            }
+        }
+        for r in &kept.resources {
+            if let Some(id) = &r.option
+                && !declared(id)
+            {
+                return Err(err(format!(
+                    "resource {:?}: option: `{id}` is no option",
+                    r.name
+                )));
+            }
         }
         // `RayHit` has a surface's tags and material id, as `MaterialInput` does.
         if !raw.tags.is_empty() && raw.material.is_none() && traced.is_none() {
@@ -1422,6 +1497,15 @@ impl Manifest {
             {
                 return Err(err(format!("shadow.option: `{id}` is no option")));
             }
+            if let Some(id) = &s.entities_option
+                && !options
+                    .iter()
+                    .any(|o| o.id == *id && matches!(o.kind, OptionKind::Bool { .. }))
+            {
+                return Err(err(format!(
+                    "shadow.entities_option: `{id}` is no bool option"
+                )));
+            }
             let resolution = |v: f64| v.fract() == 0.0 && SHADOW_RESOLUTIONS.contains(&(v as u32));
             if let Some(id) = &s.resolution_option
                 && !numbers_in(&options, id, resolution)
@@ -1546,6 +1630,7 @@ impl Manifest {
             material_coverage,
             entity_coverage,
             entity_surface,
+            entity_maps,
             fog,
             jitter,
             options,

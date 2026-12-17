@@ -80,7 +80,7 @@ The report is the [benchmark report format](benchmark-report.md): startup to the
 
 ## Reproduce it
 
-You need Horizon built (`cargo build --release -p horizon-game -p horizon-client-lib --bins`) and its resources prepared from your own copy of 26.3 (which also provides `.local/minecraft/26.3`, the vanilla client the driver starts), Java 25 with `javac`, and Python 3.11 or newer.
+You need Horizon built (`cargo build --release -p horizon-game -p horizon-ctl --bins`) and its resources prepared from your own copy of 26.3 (which also provides `.local/minecraft/26.3`, the vanilla client the driver starts), Java 25 with `javac`, and Python 3.11 or newer.
 
 ```sh
 python3 tools/perf_bench.py --game horizon --label horizon-mine
@@ -148,6 +148,40 @@ cargo test --locked --release -p horizon-world --lib level::fluids::tests::bench
 For a before/after comparison, use the same input, release profile, allocator
 and CPU affinity. Run the programs one at a time on an idle machine. Recheck
 their output counts; a faster run that did less work is not a baseline.
+
+### Mob tick microbenchmark
+
+Server benchmarks of mob ticking and natural spawning move by +-20% MSPT between runs: the mob count is whatever a live world rolled, and a shared VM drifts. `mob_tick_bench` instead builds one fixed world in-process — a flat stone floor with a grass patch and a pond, one player at the origin, and a seeded, fixed set of ~1500 persistent mobs (chickens, cows, sheep, pigs, zombies, skeletons, spiders, villagers, cod in the pond, bats) — and ticks the block, item and mob phases (`tick_blocks`, `tick_items`, `tick_mobs`, inside which `spawn_natural` runs). Each repeat resets the mob list, the level random, the game time and the entity-id counter to the same seed, so every repeat ticks an identical world: the program prints each repeat's entity count and state hash and fails (exit 2) if they differ. Phase times come from the tick spans (`creature_prepare`, `creature_loop`, the `creature_*` finish laps, `spawn_natural` and its `sn_*` laps, `tick_blocks`, `tick_items`), reported as ns/tick median, min and p90 over the repeats, plus the wall total. `--spawning off` sets the `spawn_mobs` gamerule off, which keeps the `spawn_natural` scan but makes no attempts.
+
+```sh
+cargo build --locked --release -p horizon-client --example mob_tick_bench --features mob-tick-bench
+./target/release/examples/mob_tick_bench --resources .local/horizon-client/26.3 \
+    [--mobs 1500] [--ticks 80] [--repeats 15] [--seed 1234] [--spawning on|off] [--json out.json]
+```
+
+On a Blacksmith testbox (the usual place for server numbers), copy the prepared resources over first, then build and run base and branch on the same box, alternately, with at least 10 repeats each, and compare medians:
+
+```sh
+cd "$(git rev-parse --show-toplevel)"
+blacksmith testbox warmup testbox.yml --ref testbox/agents --idle-timeout 15   # note the tbx_… id
+# copy .local/horizon-client/26.3 to ~/.local/horizon-client/26.3 on the box (see server benchmarks)
+blacksmith testbox run --id <id> "set -o pipefail; cargo build --locked --release -p horizon-client --example mob_tick_bench --features mob-tick-bench && ./target/release/examples/mob_tick_bench --resources ~/.local/horizon-client/26.3 --json ~/mob-base.json"
+# the same at the branch, then alternate base/branch runs a few times and take the medians
+blacksmith testbox stop --id <id>
+python3 tools/mob_tick_compare.py base.json branch.json   # per-phase median delta %
+```
+
+A phase whose median moves by more than the run-to-run spread of the same commit (check by running one build three times back to back) is VM noise, not a result. The harness lives in `crates/horizon-client/src/game/mobs/mob_tick_bench.rs` behind the `mob-tick-bench` feature, which no shipped build enables.
+
+### Structure reach microbenchmark
+
+Natural spawning asks which structures reach a position on every attempt (`structures::reaching`, reached from `reaches_in` via `mobs_at`), but neither bench above exercises it: `spawning_bench` stubs `structures_at` and `mob_tick_bench`'s fixture chunks carry no structure references. `structures_reach_bench` drives `reaching` directly over a fixed fixture (a 128-piece fortress, a bastion sharing its start chunk, an unwanted mineshaft and a settled shipwreck) at a fixed position sequence, hashing every reach result: the hash is the outcome gate for a change to the test (`--expect-hash` against a base run's hash), and `--small` (2000 probes, 1 repeat) is the callgrind mode for exact instruction counts. The harness lives in `crates/horizon-client/src/game/administration/structures_bench.rs` behind the `structures-reach-bench` feature, which no shipped build enables.
+
+```sh
+cargo build --locked --release -p horizon-client --example structures_reach_bench --features structures-reach-bench
+./target/release/examples/structures_reach_bench [--small] [--iters N] [--repeats N] [--expect-hash HASH] [--json]
+valgrind --tool=callgrind ./target/release/examples/structures_reach_bench --small
+```
 
 ## Frame pacing
 

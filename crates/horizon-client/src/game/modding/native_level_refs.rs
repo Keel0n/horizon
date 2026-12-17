@@ -18,8 +18,8 @@ use horizon_world::registry::BlockStateId;
 use mod_api::world::mod_chunk_tickets::ModTicket;
 use mod_api::{
     BlockHit, BlockTransformPreview, ChunkDeltaCursor, ChunkDeltas, ChunkRef, ChunkStatus,
-    ChunkTicket, ClipBlock, ClipFluid, DimensionKey, FullChunkStatus, Hand, LevelRef, LightLayer,
-    MapState, PlayerRef, RespawnData, TicketController, Vec3,
+    ChunkTicket, DimensionKey, FullChunkStatus, Hand, LevelRef, LightLayer, MapState, PlayerRef,
+    RespawnData, TicketController, Vec3,
 };
 
 fn block_pos([x, y, z]: [i32; 3]) -> BlockPos {
@@ -112,6 +112,27 @@ impl horizon_world::level::LevelAccess for FireOddsView<'_, '_> {
 }
 
 impl mod_api::LevelHost for FireOddsView<'_, '_> {
+    fn block_entity_data(&self, entity: mod_api::BlockEntityRef) -> Option<mod_api::Compound> {
+        use mod_api::__private::game::Fields;
+        let fields = entity.fields();
+        if fields.level != self.level {
+            return None;
+        }
+        let [x, y, z] = fields.position;
+        let key = (x, y, z);
+        if self.world.block_entities.generation(&key) != Some(fields.generation) {
+            return None;
+        }
+        let block_entity = self.world.block_entities.get(&key)?;
+        let block = &self
+            .game
+            .pack
+            .assets
+            .registry
+            .state(self.world.block(x, y, z))?
+            .name;
+        super::native_block_entity_refs::save_without_metadata(self.world, key, block_entity, block)
+    }
     fn block_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::BlockState> {
         use super::api_values::TryIntoApi;
         self.world.block(x, y, z).try_into_api().ok()
@@ -133,6 +154,14 @@ impl mod_api::LevelHost for FireOddsView<'_, '_> {
         use super::api_values::TryIntoApi;
         self.game.block_state_default(block)?.try_into_api().ok()
     }
+    fn state_property(&self, state: mod_api::BlockState, key: &str) -> Option<&str> {
+        use super::api_values::TryIntoEngine;
+        super::native_hooks::state_property(
+            self.game.pack.assets.registry,
+            state.try_into_engine(&()).ok()?,
+            key,
+        )
+    }
     fn state_string(&self, state: mod_api::BlockState) -> Option<String> {
         use super::api_values::TryIntoEngine;
         self.game
@@ -149,6 +178,9 @@ impl mod_api::LevelHost for FireOddsView<'_, '_> {
     }
     fn tags(&self) -> &dyn mod_api::Tags {
         self
+    }
+    fn block_states(&self) -> mod_api::BlockStates<'_> {
+        mod_api::BlockStates::of(self.game)
     }
     fn fluid_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::FluidState> {
         self.world
@@ -201,6 +233,16 @@ impl mod_api::LevelHost for FireOddsView<'_, '_> {
     }
     fn enabled_features(&self) -> mod_api::FeatureFlags {
         mod_api::FeatureFlags::new(self.game.enabled_feature_ids().clone())
+    }
+    fn has_item_capability(&self, pos: [i32; 3], side: Option<mod_api::Direction>) -> Option<bool> {
+        crate::game::machines::native_items::world_has_item_capability(
+            self.world,
+            self.game.pack.assets.registry,
+            Some(self.level),
+            self,
+            pos,
+            side,
+        )
     }
 }
 
@@ -496,9 +538,27 @@ impl Game<'_> {
     }
 
     /// The border of a resident server level, through the handle's lifetime check.
+    /// Returns the level's own border (active or parked), not a shared one.
     pub(super) fn level_world_border(&self, level: LevelRef) -> Option<[f64; 4]> {
         self.native_level_world(level)?;
-        Some(self.border.bounds())
+        let dim = super::Dim::from_id(level.dimension_id());
+        Some(self.border_of(dim).bounds())
+    }
+    /// `getDamagePerBlock` / `getSafeZone`: how strongly the border damages players past
+    /// the safe zone, and how far outside they are safe.
+    pub(super) fn level_world_border_damage(&self, level: LevelRef) -> Option<(f64, f64)> {
+        self.native_level_world(level)?;
+        let dim = super::Dim::from_id(level.dimension_id());
+        let border = self.border_of(dim);
+        Some((border.damage_per_block, border.safe_zone))
+    }
+    /// `getWarningBlocks` / `getWarningTime`: how near the border, in blocks, and how soon a
+    /// shrinking border reaches the player, in ticks, before their screen tints red.
+    pub(super) fn level_world_border_warning(&self, level: LevelRef) -> Option<(i32, i32)> {
+        self.native_level_world(level)?;
+        let dim = super::Dim::from_id(level.dimension_id());
+        let border = self.border_of(dim);
+        Some((border.warning_distance, border.warning_time))
     }
     /// The world a handle names now, or None for a stale or foreign one.
     pub(super) fn native_level_world(&self, level: LevelRef) -> Option<&World> {
@@ -534,18 +594,20 @@ impl Game<'_> {
             && level.dimension() == self.native_level_key())
         .then_some(&self.world)
     }
-    /// Find a loaded chunk in an open server level.
+    /// Find a loaded chunk in an open level: a server level in place or parked, or on a client
+    /// the level it shows or one it views.
     pub(super) fn chunk(&self, level: LevelRef, pos: [i32; 2]) -> Option<ChunkRef> {
-        self.native_level_world(level)?
+        self.native_level_view_world(level)?
             .chunks
             .contains_key(&(pos[0], pos[1]))
             .then_some(mod_api::__private::game::chunk_ref(level, pos))
     }
-    /// Every loaded chunk of an open server level as handles, ordered by chunk x then z. None
-    /// for a stale handle or on a client. Loads nothing.
+    /// Every loaded chunk of an open level as handles, ordered by chunk x then z: a server
+    /// level in place or parked, or on a client the level it shows or one it views. None for a
+    /// stale handle. Loads nothing.
     pub(super) fn level_loaded_chunks(&self, level: LevelRef) -> Option<Vec<ChunkRef>> {
         let mut positions: Vec<(i32, i32)> = self
-            .native_level_world(level)?
+            .native_level_view_world(level)?
             .chunks
             .keys()
             .copied()
@@ -592,7 +654,7 @@ impl Game<'_> {
             cursor, full, changes,
         ))
     }
-    /// Whether this chunk is loaded; false on a client or for a stale handle.
+    /// Whether this chunk is loaded (on a server or a client); false for a stale handle.
     pub(super) fn chunk_loaded(&self, chunk: ChunkRef) -> bool {
         self.chunk(chunk.level(), chunk.pos()).is_some()
     }
@@ -625,8 +687,12 @@ impl Game<'_> {
     /// `ChunkHolder.getFullStatus`: the loading track alone determines a resident chunk's status.
     pub(super) fn chunk_full_status(&self, chunk: ChunkRef) -> Option<FullChunkStatus> {
         let [x, z] = chunk.pos();
-        let (tickets, _) = self.resident_chunk_ticket_sources(chunk.level(), (x, z))?;
-        Some(match tickets.loading_level(x, z) {
+        let (tickets, streaming) = self.resident_chunk_ticket_sources(chunk.level(), (x, z))?;
+        let mut level = tickets.loading_level(x, z);
+        if streaming.has_unknown_ticket((x, z)) {
+            level = level.min(ticket_levels::FULL);
+        }
+        Some(match level {
             ..=ticket_levels::ENTITY_TICKING => FullChunkStatus::EntityTicking,
             ticket_levels::BLOCK_TICKING => FullChunkStatus::BlockTicking,
             ticket_levels::FULL => FullChunkStatus::Full,
@@ -652,6 +718,9 @@ impl Game<'_> {
         {
             push(controller.id(), forced_level);
         }
+        if streaming.has_unknown_ticket(pos) {
+            push("unknown", i32::from(ticket_levels::FULL));
+        }
         direct.sort_unstable_by(|a, b| (&a.kind, a.level).cmp(&(&b.kind, b.level)));
         Some(direct)
     }
@@ -663,7 +732,7 @@ impl Game<'_> {
         chunk: ChunkRef,
         block: mod_api::BlockKey,
     ) -> Option<Vec<i32>> {
-        let world = self.native_level_world(chunk.level())?;
+        let world = self.native_level_view_world(chunk.level())?;
         let [cx, cz] = chunk.pos();
         let loaded = world.chunks.get(&(cx, cz))?;
         let name = block.id(self);
@@ -972,6 +1041,27 @@ impl Game<'_> {
             Vec3::new(flow.x, flow.y, flow.z)
         })
     }
+    /// `LivingEntity.hasLineOfSight`'s clip between two points (collider shapes, no fluids):
+    /// whether it misses. None on unloaded columns or errors.
+    pub(super) fn level_line_of_sight(
+        &self,
+        level: LevelRef,
+        from: [f64; 3],
+        to: [f64; 3],
+    ) -> Option<bool> {
+        match self.level_clip_typed(
+            level,
+            from,
+            to,
+            mod_api::ClipBlock::Collider,
+            mod_api::ClipFluid::None,
+            mod_api::CollisionContext::Empty,
+        ) {
+            Ok(mod_api::ClipOutcome::Miss) => Some(true),
+            Ok(mod_api::ClipOutcome::Hit(_)) => Some(false),
+            _ => None,
+        }
+    }
     /// The block at `pos` without its properties: `minecraft:oak_stairs`.
     /// None as for `block_state`. API 381.
     pub(super) fn level_block(&self, level: LevelRef, pos: [i32; 3]) -> Option<mod_api::BlockKey> {
@@ -1159,6 +1249,18 @@ impl Game<'_> {
         self.native_level_read_world(level)
             .is_some_and(|w| w.is_loaded_at(pos[0], pos[1], pos[2]))
     }
+    pub(super) fn level_has_item_capability(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+        side: Option<mod_api::Direction>,
+    ) -> Option<bool> {
+        use mod_api::LevelHost;
+        if !self.level_in_place(level) {
+            return None;
+        }
+        super::native_level_signals::ReadLevel { game: self, level }.has_item_capability(pos, side)
+    }
     /// Whether `pos` is inside a village (`ServerLevel.isVillage`: within one section of an
     /// occupied village POI section, using the same occupied POI sections as raid logic).
     /// Reads already-loaded chunks only, without loading chunks or adding tickets.
@@ -1196,10 +1298,10 @@ impl Game<'_> {
             .is_loaded_at(pos[0], pos[1], pos[2])
             .then(|| world_brightness(world, layer, pos))
     }
-    /// `BlockAndTintGetter.canSeeSky`: the sky light at `pos` is full. None as for
-    /// `level_brightness`.
+    /// `BlockAndLightGetter.canSeeSky`: sky light is 15 (false without a sky layer).
     pub(super) fn level_can_see_sky(&self, level: LevelRef, pos: [i32; 3]) -> Option<bool> {
-        Some(self.level_brightness(level, LightLayer::Sky, pos)? >= 15)
+        let world = self.native_level_view_world(level)?;
+        Some(super::native_viewed_levels::world_can_see_sky(world, pos))
     }
     /// `LevelReader.canSeeSkyFromBelowWater`: at and above the level's sea level `canSeeSky`;
     /// below it, the sky seen at sea level and nothing on the way down that dampens light but
@@ -1271,7 +1373,7 @@ impl Game<'_> {
         {
             return false;
         }
-        self.after_commit(super::transactions::After::Capabilities((x, y, z)));
+        self.after_commit_here(super::transactions::After::Capabilities((x, y, z)));
         true
     }
     /// Apply one brush stroke to the brushable block entity at `pos` on `face`
@@ -1317,17 +1419,6 @@ impl Game<'_> {
             completed =
                 game.brush_block(pos, normal, super::brush::BrushTool::Explicit(tool), true);
         }) && completed
-    }
-    /// `LivingEntity.hasLineOfSight`'s clip between two points (collider shapes, no fluids):
-    /// whether it misses. None as for `level_clip`.
-    pub(super) fn level_line_of_sight(
-        &self,
-        level: LevelRef,
-        from: [f64; 3],
-        to: [f64; 3],
-    ) -> Option<bool> {
-        let hit = self.level_clip(level, from, to, ClipBlock::Collider, ClipFluid::None)?;
-        Some(hit.miss)
     }
     /// Whether `level` is a current handle on the server: what the world's own data (its
     /// respawn data and maps, shared by its levels) needs.
@@ -1583,6 +1674,17 @@ impl Game<'_> {
         let dim = super::Dim::from_id(level.dimension_id());
         self.dimension_type_of(dim).default_clock.as_ref()?;
         Some(self.command_clock_time(&self.level_clock_name(dim)))
+    }
+    /// The displayed client level's configured tick rate
+    /// (`ClientLevel.tickRateManager().tickrate()`), including while frozen.
+    pub(super) fn level_tick_rate(
+        &self,
+        level: LevelRef,
+    ) -> Result<Option<f32>, mod_api::LevelReadError> {
+        if self.native_client_level() != Some(level) {
+            return Ok(None);
+        }
+        Ok(Some(self.clock.rate()))
     }
 }
 
@@ -2064,8 +2166,12 @@ mod tests {
             let stale_epoch = WorldEpoch::new(level.epoch().get() + 1);
             let stale = LevelRef::new(stale_epoch, level.dimension());
             assert_eq!(stale.world_border(game), None);
+            assert_eq!(stale.world_border_damage(game), None);
+            assert_eq!(stale.world_border_warning(game), None);
             let unopened = LevelRef::new(level.epoch(), mod_api::DimensionKey::NETHER);
             assert_eq!(unopened.world_border(game), None);
+            assert_eq!(unopened.world_border_damage(game), None);
+            assert_eq!(unopened.world_border_warning(game), None);
             game.border.set_center([0.0, 0.0]);
             assert_eq!(level.world_border(game), Some([-20.0, -20.0, 20.0, 20.0]));
         });
@@ -3646,6 +3752,152 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn load_chunk_brings_a_lit_full_chunk_under_a_ticket_that_expires_after_a_tick() {
+        use crate::game::Dim;
+        use horizon_client::streaming::MAX_CHUNK_COORDINATE;
+        use mod_api::{
+            ChunkLoadEvent, ChunkStatus, FullChunkStatus, Hooks, ModEntry, ServerHost, WorldEpoch,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct Observer(Arc<Mutex<Vec<(String, [i32; 2], bool)>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Observer {
+            fn chunk_load(&self, host: &mut dyn ServerHost, event: &mut ChunkLoadEvent<'_>) {
+                let resident = host
+                    .level(event.dimension)
+                    .and_then(|lvl| lvl.chunk_ref(host, event.chunk))
+                    .is_some_and(|c| c.loaded(host));
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((event.dimension.to_owned(), event.chunk, resident));
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mods = vec![ModEntry::new(
+            "load_chunk_probe",
+            Box::new(Observer(seen.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_chunk_streaming(|game| {
+                let level = game.level(game.dim.id()).unwrap();
+                let target = [50, 50];
+                let chunk_ref = level.chunk_ref(game, target).unwrap();
+                assert!(!chunk_ref.loaded(game));
+
+                // Synchronously loads to FULL (resident + lit) and fires chunk_load before returning.
+                assert!(level.load_chunk(game, target));
+                assert!(chunk_ref.loaded(game));
+                assert_eq!(chunk_ref.status(game), Some(ChunkStatus::Full));
+                assert_eq!(chunk_ref.full_status(game), Some(FullChunkStatus::Full));
+                assert!(game.streaming.full_column_ready(&game.world, (50, 50)));
+                assert!(!game.streaming.forced.contains(&(50, 50)));
+
+                let target_loads: Vec<_> = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(dim, pos, _)| dim == "minecraft:overworld" && *pos == target)
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    target_loads,
+                    vec![("minecraft:overworld".to_owned(), target, true)],
+                    "chunk_load fires once for the target while resident before returning"
+                );
+
+                // Calling again while FULL returns true immediately without firing chunk_load again.
+                let before = seen.lock().unwrap().len();
+                assert!(level.load_chunk(game, target));
+                assert_eq!(seen.lock().unwrap().len(), before);
+
+                // Tick T+1: UNKNOWN ticket survives one purge, holding (50, 50) while neighbours unload.
+                // Ticket expiry is not physical unloading: the streaming sweep that unloads runs
+                // only on a view-area change or every eighth tick, so tick until it has run.
+                assert!(game.world.chunks.contains_key(&(51, 51)));
+                game.streaming.purge_unknown_tickets();
+                assert!(game.streaming.has_unknown_ticket((50, 50)));
+                for _ in 0..16 {
+                    game.update_world();
+                    if !game.world.chunks.contains_key(&(51, 51)) {
+                        break;
+                    }
+                }
+                assert!(game.world.chunks.contains_key(&(50, 50)));
+                assert!(!game.world.chunks.contains_key(&(51, 51)));
+
+                // Tick T+2: UNKNOWN ticket expires, and (50, 50) unloads at the next sweep.
+                game.streaming.purge_unknown_tickets();
+                assert!(!game.streaming.has_unknown_ticket((50, 50)));
+                for _ in 0..16 {
+                    game.update_world();
+                    if !game.world.chunks.contains_key(&(50, 50)) {
+                        break;
+                    }
+                }
+                assert!(!game.world.chunks.contains_key(&(50, 50)));
+
+                // Refusals: stale handle, out of bounds, paused streaming.
+                let stale =
+                    LevelRef::new(WorldEpoch::new(level.epoch().get() + 1), level.dimension());
+                assert!(!stale.load_chunk(game, [50, 50]));
+                assert!(!level.load_chunk(game, [MAX_CHUNK_COORDINATE + 1, 0]));
+                assert!(!level.load_chunk(game, [i32::MIN, 0]));
+                game.streaming.paused = true;
+                assert!(!level.load_chunk(game, [60, 60]));
+                game.streaming.paused = false;
+
+                // Parked level: works without switching game.dim and keeps idle level open.
+                game.enter_level(Dim::Nether).unwrap();
+                game.streaming.paused = false;
+                game.streaming.mesh = false;
+                game.streaming.radius = 0;
+                game.enter_level(Dim::Overworld).unwrap();
+                let nether = game.level("minecraft:the_nether").unwrap();
+                assert!(nether.load_chunk(game, [40, 40]));
+                assert_eq!(game.dim, Dim::Overworld);
+                let nether_chunk = nether.chunk_ref(game, [40, 40]).unwrap();
+                assert!(nether_chunk.loaded(game));
+                assert_eq!(nether_chunk.status(game), Some(ChunkStatus::Full));
+                assert!(
+                    game.levels
+                        .parked_of("minecraft:the_nether")
+                        .unwrap()
+                        .streaming
+                        .has_unknown_ticket((40, 40))
+                );
+                let nether_loads: Vec<_> = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(dim, pos, _)| dim == "minecraft:the_nether" && *pos == [40, 40])
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    nether_loads,
+                    vec![("minecraft:the_nether".to_owned(), [40, 40], true)]
+                );
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn load_chunk_refuses_clients() {
+        use super::super::native_entity_refs::tests::with_client_game;
+        use mod_api::WorldEpoch;
+
+        with_client_game(|game| {
+            let level = LevelRef::new(WorldEpoch::new(0), game.dim.key());
+            assert!(!level.load_chunk(game, [0, 0]));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn brush_block_advances_dusted_unpacks_loot_and_completes_on_tenth_stroke() {
         use horizon_client::chunk::Chunk;
         use horizon_client::containers::BlockEntity;
@@ -4110,10 +4362,116 @@ mod environment_read_tests {
             game.connect_local(client, "EnvironmentReadTest").unwrap();
             game.remote.as_mut().unwrap().logged_in = true;
             let level = game.level("minecraft:overworld").unwrap();
+            paint_biome(game, "minecraft:pale_garden");
+            let pos = [8.5, 64.0, 8.5];
             assert_eq!(
-                level.environment_float(game, "visual/sky_light_factor", [8.5, 64.0, 8.5]),
+                level.environment_float(game, "audio/music_volume", pos),
+                Some(0.0),
+                "the client's copy of the biome"
+            );
+            paint_biome(game, "minecraft:plains");
+            assert_eq!(
+                level.environment_float(game, "audio/music_volume", pos),
+                Some(1.0)
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn environment_values_are_typed_and_answer_for_a_clients_level() {
+        use crate::game::execution_role::ExecutionRole;
+        use horizon_protocol::connection::Pipe;
+        use mod_api::{EnvironmentValue as V, MoonPhase};
+
+        with_game(|game| {
+            let pos = [8.5, 64.0, 8.5];
+            let overworld = game.level("minecraft:overworld").unwrap();
+            paint_biome(game, "minecraft:plains");
+            game.world.weather.rain_level = (0.0, 0.0);
+            game.world.weather.thunder_level = (0.0, 0.0);
+            let read =
+                |game: &crate::game::Game<'_>, id: &str| overworld.environment_value(game, id, pos);
+            // Noon of the first day, then a day later: data/minecraft/timeline/moon.json.
+            game.world.day_time = 6000;
+            assert_eq!(
+                read(game, "visual/moon_phase"),
+                Some(V::MoonPhase(MoonPhase::FullMoon))
+            );
+            game.world.day_time = 4 * 24000 + 6000;
+            assert_eq!(
+                read(game, "minecraft:visual/moon_phase"),
+                Some(V::MoonPhase(MoonPhase::NewMoon))
+            );
+            game.world.day_time = 6000;
+            assert_eq!(
+                read(game, "visual/sky_light_factor"),
+                Some(V::Float(1.0)),
+                "a float as environment_float reads it"
+            );
+            // plains.json: #78a7ff, untouched at noon.
+            let plains = [0x78, 0xa7, 0xff].map(|c: u8| f32::from(c) / 255.0);
+            assert_eq!(read(game, "visual/sky_color"), Some(V::Rgb(plains)));
+            assert!(matches!(read(game, "visual/cloud_color"), Some(V::Rgba(_))));
+            assert_eq!(
+                read(game, "gameplay/water_evaporates"),
+                Some(V::Bool(false))
+            );
+            assert!(matches!(
+                read(game, "gameplay/eyeblossom_open"),
+                Some(V::TriState(_))
+            ));
+            assert_eq!(read(game, "gameplay/monsters_burn"), Some(V::Bool(true)));
+            for id in [
+                "audio/ambient_sounds",
+                "audio/background_music",
+                "gameplay/villager_activity",
+                "visual/nothing",
+                "other:visual/sky_color",
+            ] {
+                assert_eq!(read(game, id), None, "{id}");
+            }
+            game.enter_level(Dim::Nether).unwrap();
+            let nether = game.level("minecraft:the_nether").unwrap();
+            assert_eq!(
+                nether.environment_value(game, "gameplay/water_evaporates", pos),
+                Some(V::Bool(true))
+            );
+            assert_eq!(
+                read(game, "visual/sky_color"),
+                Some(V::Rgb(plains)),
+                "a parked level"
+            );
+            game.enter_level(Dim::Overworld).unwrap();
+
+            game.options.execution_role = ExecutionRole::Client;
+            game.options.dedicated = None;
+            let (client, _server) = Pipe::pair();
+            game.connect_local(client, "EnvironmentValueTest").unwrap();
+            assert_eq!(read(game, "visual/sky_color"), None, "not logged in yet");
+            game.remote.as_mut().unwrap().logged_in = true;
+            paint_biome(game, "minecraft:desert");
+            let level = game.level("minecraft:overworld").unwrap();
+            let read =
+                |game: &crate::game::Game<'_>, id: &str| level.environment_value(game, id, pos);
+            assert!(
+                matches!(read(game, "visual/fog_color"), Some(V::Rgb(_))),
+                "the client's own level"
+            );
+            assert_eq!(
+                read(game, "gameplay/water_evaporates"),
+                Some(V::Bool(false))
+            );
+            assert_eq!(
+                read(game, "gameplay/monsters_burn"),
                 None,
-                "server only"
+                "an attribute a server does not send"
+            );
+            assert!(
+                nether
+                    .environment_value(game, "visual/fog_color", pos)
+                    .is_none(),
+                "only the level the client is in"
             );
         });
     }

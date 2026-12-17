@@ -118,7 +118,7 @@ impl Game<'_> {
             mob.extra.trade.get_or_insert_default().offers = state.session.offers.clone();
         }
         let title = self.merchant_display_name(&state);
-        if !self.guest_may_open(conn, "minecraft:merchant", None) {
+        if !self.guest_may_open(conn, "minecraft:merchant", None, false) {
             self.merchant_closed(&mut state);
             return;
         }
@@ -306,12 +306,14 @@ impl Game<'_> {
         let mut session = gm.merchant.session.clone();
         self.merchant_sync_in(&mut session, gm.merchant.mob);
         let next_map = self.peek_map_id();
+        let map_pool = self.map_id_pool();
         let tag = |t: &str| self.structure_tag(t);
         let maps = super::trading::GameMaps {
             terrain: self.end.locator(),
             structure_tag: &tag,
             made: Default::default(),
             next_id: std::cell::Cell::new(next_map),
+            pool: map_pool,
         };
         let trade_env = merchant::TradeEnv {
             trades: &self.stations().trades,
@@ -331,7 +333,7 @@ impl Game<'_> {
             items: self.items(),
             recipes: self.recipes(),
             brewing: &self.stations().brewing,
-            banners: &self.stations().banners,
+            banners: self.active_banners(),
             station_recipes: &self.stations().recipes,
             stonecutting: None,
             enchantments: &self.stations().enchantments,
@@ -418,7 +420,7 @@ impl Game<'_> {
             });
         }
         gm.merchant.session = session;
-        self.drop_guest_items(gi, dropped);
+        self.drop_guest_items_thrown(gi, dropped);
         if refresh_offers || offers_refreshed {
             self.lan_send_offers(conn, &mut gm, true);
         }
@@ -761,6 +763,9 @@ impl Game<'_> {
                 host.play
                     .iter()
                     .filter_map(|(conn, p)| {
+                        if self.player_tick_canceled(*conn) {
+                            return None;
+                        }
                         let gm = p.merchant.as_ref()?;
                         let id = gm.merchant.mob?;
                         let g = host

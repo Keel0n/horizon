@@ -5,11 +5,12 @@
 //! dimension changes (spec 1.2).
 
 use horizon_client::camera::CameraFluid;
+use horizon_client::gfx::native_entity::EntityKind;
 use horizon_client::gfx::pack_uniforms::{PackInputs, PlayerStatus};
 use horizon_client::mod_list::ModList;
 use horizon_client::shader_options::ShaderOptions;
 use horizon_client::text::Text;
-use horizon_shaders::{BlockIds, Macros, Pack, Properties, dimension_folder_named};
+use horizon_shaders::{BlockIds, Macros, Pack, PlainIds, Properties, dimension_folder_named};
 
 use super::native_shaders::{fingerprint, outcome, refused, remember};
 use super::{Dim, Game};
@@ -111,12 +112,11 @@ pub(crate) struct PickedPack {
 impl PickedPack {
     /// What it asks of the renderer's frame.
     pub(crate) fn frame(self) -> horizon_client::gfx::FrameRequest {
-        horizon_client::gfx::FrameRequest {
-            linear_pack: self.linear.is_some(),
-            linear_blend: self.linear == Some(horizon_shader_api::Blend::Linear),
-            ray_tracing: self.ray_tracing,
-            shaders_pack: self.shaders_pack,
-        }
+        horizon_client::gfx::FrameRequest::new()
+            .with_linear_pack(self.linear.is_some())
+            .with_linear_blend(self.linear == Some(horizon_shader_api::Blend::Linear))
+            .with_ray_tracing(self.ray_tracing)
+            .with_shaders_pack(self.shaders_pack)
     }
 }
 
@@ -362,7 +362,7 @@ pub(in crate::game) fn synced_block_tags(
 }
 
 #[cfg(test)]
-mod block_tag_source_tests {
+mod tag_source_tests {
     use super::*;
     use horizon_protocol::registry::{Builtin, Dynamic, Ids};
 
@@ -404,13 +404,211 @@ mod block_tag_source_tests {
         let absent = resolve_block_tags(&ids, &fallback, Some((&builtin, &dynamic)));
         assert_eq!(absent.id("minecraft:oak_log", |_| None), Some(54));
     }
+
+    #[test]
+    fn synced_registries_override_world_tags_independently() {
+        let properties = Properties::parse("item.3=%group\nentity.4=%group", &Macros::standard());
+        let mut ids = PackIds {
+            items: BlockIds::parse_kind(&properties, "item").into_plain(),
+            entities: BlockIds::parse_kind(&properties, "entity").into_plain(),
+            ..Default::default()
+        };
+        let mut world = horizon_client::items::Items::empty();
+        let group = |member: &str| {
+            HashMap::from([("minecraft:group".into(), HashSet::from([member.to_owned()]))])
+        };
+        world.item_tags = group("minecraft:stick");
+        world.entity_type_tags = group("minecraft:pig").into();
+        let builtin = Builtin {
+            registries: HashMap::from([
+                (
+                    "minecraft:item".into(),
+                    Ids::from_names(vec!["minecraft:coal".into()]),
+                ),
+                (
+                    "minecraft:entity_type".into(),
+                    Ids::from_names(vec!["minecraft:cow".into()]),
+                ),
+            ]),
+        };
+        let mut dynamic = Dynamic::default();
+        dynamic.tags.insert("minecraft:item".into(), HashMap::new());
+        ids.bind_plain_tags(&world, Some((&builtin, &dynamic)));
+        assert_eq!(ids.items.id("minecraft:stick"), None);
+        assert_eq!(ids.entities.id("minecraft:pig"), Some(4));
+
+        dynamic.tags.clear();
+        dynamic.tags.insert(
+            "minecraft:entity_type".into(),
+            HashMap::from([("minecraft:group".into(), vec![-1, 0, 999])]),
+        );
+        ids.bind_plain_tags(&world, Some((&builtin, &dynamic)));
+        assert_eq!(ids.items.id("minecraft:stick"), Some(3));
+        assert_eq!(ids.entities.id("minecraft:pig"), None);
+        assert_eq!(ids.entities.id("minecraft:cow"), Some(4));
+    }
+}
+#[test]
+#[ignore = "daily"]
+fn entity_bodies_reach_the_pack_in_level_insertion_order() {
+    use super::native_entity_refs::tests::{prepare_entity_ticking_neighborhood, with_client_game};
+    use horizon_core::{geometry::Vec3, position::ChunkPos};
+
+    with_client_game(|game| {
+        game.options.execution_role = super::execution_role::ExecutionRole::IntegratedServer;
+        game.build_registries();
+        game.set_allow_commands(true);
+        prepare_entity_ticking_neighborhood(game, ChunkPos::new(0, 0));
+        let spawn = |game: &mut Game<'_>, command| {
+            assert!(game.as_console(|g| g.run_command(command)), "{command}");
+        };
+        spawn(game, "summon cow 1 64 6 {NoAI:1b}");
+        spawn(game, "summon oak_boat 2 64 6");
+        spawn(
+            game,
+            r#"summon item 3 64 6 {Item:{id:"minecraft:diamond",count:1}}"#,
+        );
+        // LocalPlayer joins here but its first pose isn't extracted until after
+        // the other spawns. The second frame recreates only its visual model.
+        game.resident_entities.local_player.renew();
+        game.player =
+            Some(super::PlayerMotion::new(game.motion, Vec3::new(4.0, 64.0, 6.0)).unwrap());
+        game.view.detached = true;
+        spawn(game, "summon chest_minecart 5 64 6");
+        spawn(game, "summon tnt 6 64 6 {fuse:3000}");
+        spawn(game, "summon end_crystal 7 64 6");
+        game.crystals[0].beam = Some([7, 70, 6]);
+        spawn(game, "summon pig 8 64 6 {NoAI:1b}");
+        // A far body must not contribute vertices or steal the next body's marks.
+        let far = Vec3::new(10000.0, 64.0, 6.0);
+        let kind = game.res.mob_types().get("minecraft:sheep").unwrap().clone();
+        game.mobs.push(super::Mob::new(10001, kind, far, 0.0));
+        spawn(game, "summon birch_boat 9 64 6");
+        spawn(game, "summon ender_dragon 10 70 6");
+        spawn(game, "summon dragon_fireball 11 64 6");
+        spawn(game, "summon tnt 12 64 6 {fuse:3000}");
+        // The farther map joins first but loses the only atlas slot. The nearer
+        // frame has no backing: the map itself must precede the next projectile.
+        game.maps.slots = super::atlas_slots::AtlasSlots::new(1);
+        for map_id in [8, 9] {
+            game.remote_map_item_data(&horizon_protocol::packets::play::MapItemData {
+                map_id,
+                scale: 0,
+                locked: false,
+                decorations: None,
+                patch: None,
+            });
+        }
+        spawn(
+            game,
+            r#"summon glow_item_frame 4 64 13 {Invisible:1b,Fixed:1b,Item:{id:"minecraft:filled_map",count:1,components:{"minecraft:map_id":8}}}"#,
+        );
+        spawn(
+            game,
+            r#"summon item_frame 4 64 4 {Invisible:1b,Fixed:1b,Item:{id:"minecraft:filled_map",count:1,components:{"minecraft:map_id":9}}}"#,
+        );
+        game.potions.add_remote_thrown(
+            10002,
+            "minecraft:lingering_potion",
+            Vec3::new(3.0, 64.0, 7.0),
+            Vec3::ZERO,
+        );
+        // Metadata changes its model but never the entity id seen by a pack.
+        game.potions.remote_thrown_item(
+            10002,
+            horizon_client::items::ItemStack::new("minecraft:purple_wool", 1),
+        );
+        let names = [
+            "cow",
+            "oak_boat",
+            "item",
+            "player",
+            "chest_minecart",
+            "tnt",
+            "end_crystal",
+            "end_crystal_beam",
+            "pig",
+            "birch_boat",
+            "ender_dragon",
+            "dragon_fireball",
+            "tnt",
+            "item_frame",
+            "lingering_potion",
+        ];
+        let ids = [90, 3, 40, 67, 13, 25, 11, 72, 8, 18, 14, 39, 25, 16, 82];
+        let entity_properties: String = names
+            .into_iter()
+            .zip(ids)
+            .map(|(name, id)| format!("entity.{id}=minecraft:{name}\n"))
+            .collect();
+        game.pack_ids = Some(PackIds {
+            entities: BlockIds::parse_kind(
+                &Properties::parse(&entity_properties, &Macros::standard()),
+                "entity",
+            )
+            .into_plain(),
+            ..Default::default()
+        });
+        let camera = glam::DVec3::new(4.5, 65., 0.5);
+        for _ in 0..2 {
+            game.maps.slots.next_frame();
+            game.player_model = None;
+            game.tick_player_model();
+            game.clear_entity_marks();
+            game.prepare_entity_culling(camera);
+            let mut out = Vec::new();
+            let mut additive = Vec::new();
+            game.joined_geometry(camera, 1., None, &mut out, &mut additive);
+            assert!(
+                !additive.is_empty(),
+                "the dragon's eyes keep their additive pass"
+            );
+            let spans = game.entity_spans.borrow();
+            let motion = game.entity_motion.borrow();
+            let drawn: Vec<_> = spans
+                .iter()
+                .filter(|s| (s.start as usize) < out.len())
+                .map(|s| {
+                    let m = motion
+                        .iter()
+                        .rev()
+                        .find(|m| m.0 <= s.start)
+                        .map_or(0, |m| m.1);
+                    (s.id, s.start, m)
+                })
+                .collect();
+            eprintln!("(pack id, first vertex, motion): {drawn:?}");
+            assert_eq!(drawn.iter().map(|d| d.0).collect::<Vec<_>>(), ids);
+            assert_eq!(drawn[12].1 - drawn[11].1, 4, "one fireball quad");
+            assert_eq!(drawn[14].1 - drawn[13].1, 4, "one invisible frame's map");
+            assert_eq!(game.maps.slots.show(&9), Some(0));
+            assert_eq!(game.maps.slots.show(&8), None);
+            // Hold a reader so this probe cannot itself populate a missing entry.
+            let renderer = &game.pack.item_renderer;
+            let ground = horizon_assets::item_model::DisplayContext::Ground;
+            let _reader = renderer.static_cache_for(ground).unwrap();
+            let model = renderer
+                .resolve_static("minecraft:purple_wool", ground)
+                .unwrap();
+            assert!(
+                std::sync::Arc::strong_count(&model) > 1,
+                "projectile model was not cached"
+            );
+            assert!(spans[3].player && !spans[3].hidden);
+            assert_eq!(drawn[3].2, Game::MOTION_OWN_PLAYER);
+            assert_eq!(drawn[7].2, 0, "beam must not inherit crystal motion");
+            for (slot, boat) in [1, 9].into_iter().zip(game.boats.iter()) {
+                assert_eq!(drawn[slot].2, Game::MOTION_OBJECT | u64::from(boat.id));
+            }
+        }
+    });
 }
 
 /// The ids a pack gives entities and block entities (4.1, 5.3), for the spans of the entity
 /// geometry.
 #[cfg_attr(test, derive(Default))]
 pub(super) struct PackIds {
-    entities: HashMap<String, i32>,
+    entities: PlainIds,
     blocks: BlockIds,
     layers: std::sync::Arc<horizon_client::mesher::BlockLayerTable>,
     /// `blockEntityId` by block state, filled as states are drawn.
@@ -420,7 +618,7 @@ pub(super) struct PackIds {
     missing_block: i32,
     /// `item.properties` (4.1) and the id of a held item the file lacks, or of an empty hand:
     /// −1, or 0 without the file (5.3).
-    items: HashMap<String, i32>,
+    items: PlainIds,
     missing_item: i32,
     /// `currentRenderedItemId` of each block item (`StateFacts::item` of its block's default
     /// state): that state's `block.properties` id, or 0.
@@ -435,6 +633,42 @@ pub(super) struct PackIds {
     old_lighting: bool,
     /// `separateAo`: `true` passes AO factor in vertex alpha and keeps pure tint in RGB.
     pub(super) separate_ao: bool,
+}
+
+impl PackIds {
+    /// As for blocks, a synced registry (even an empty one) replaces the world's tags.
+    /// This also covers integrated connections, where gameplay keeps its own item tables.
+    fn bind_plain_tags(
+        &mut self,
+        world: &horizon_client::items::Items,
+        synced: Option<(
+            &horizon_protocol::registry::Builtin,
+            &horizon_protocol::registry::Dynamic,
+        )>,
+    ) {
+        for (ids, registry, fallback) in [
+            (&mut self.items, "minecraft:item", &world.item_tags),
+            (
+                &mut self.entities,
+                "minecraft:entity_type",
+                world.entity_type_tags.as_ref(),
+            ),
+        ] {
+            if let Some((builtin, dynamic)) = synced
+                && let Some(names) = builtin.get(registry)
+                && let Some(tags) = dynamic.tags.get(registry)
+            {
+                ids.bind_tags(|tag| {
+                    tags.get(tag)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|&id| names.name(id))
+                });
+            } else {
+                ids.bind_tags(|tag| fallback.get(tag).into_iter().flatten().map(String::as_str));
+            }
+        }
+    }
 }
 
 impl Game<'_> {
@@ -631,13 +865,15 @@ impl Game<'_> {
                             biomes.list.iter().map(|b| b.name.as_str()).collect();
                         post.custom.set_biomes(&names);
                         let text = pack.read_text("block.properties").unwrap_or_default();
-                        let items = world_items!(self);
+                        let world = world_items!(self);
+                        let synced = self
+                            .remote
+                            .as_ref()
+                            .map(|r| (r.builtin.as_ref(), r.registries.as_ref()));
                         let ids = resolve_block_tags(
                             &BlockIds::parse(&Properties::parse(&text, &macros)),
-                            &items.block_tags,
-                            self.remote
-                                .as_ref()
-                                .map(|r| (r.builtin.as_ref(), r.registries.as_ref())),
+                            &world.block_tags,
+                            synced,
                         );
                         for note in &ids.notes {
                             log::warn!("shader pack {name}: block.properties: {note}");
@@ -664,9 +900,9 @@ impl Game<'_> {
                                 .collect(),
                         )
                         .into();
-                        let text = pack.read_text("entity.properties");
+                        let entity_text = pack.read_text("entity.properties");
                         let entities = BlockIds::parse_kind(
-                            &Properties::parse(text.as_deref().unwrap_or_default(), &macros),
+                            &Properties::parse(entity_text.as_deref().unwrap_or_default(), &macros),
                             "entity",
                         );
                         let text = pack.read_text("item.properties");
@@ -676,11 +912,11 @@ impl Game<'_> {
                         );
                         let block_items =
                             block_item_ids(self.res.facts(), self.pack.assets.registry, &ids);
-                        self.pack_ids = Some(PackIds {
+                        let mut pack_ids = PackIds {
                             layers,
                             block_items,
                             item_file: text.is_some(),
-                            items: items.plain(),
+                            items: items.into_plain(),
                             missing_item: if text.is_some() { -1 } else { 0 },
                             // OQ-21: on unless the pack turns it off.
                             old_hand_light: properties
@@ -695,12 +931,14 @@ impl Game<'_> {
                                 .get("oldLighting")
                                 .is_some_and(|v| v.trim() == "true"),
                             separate_ao,
-                            entities: entities.plain(),
-                            missing_entity: if text.is_some() { 65535 } else { 0 },
+                            entities: entities.into_plain(),
+                            missing_entity: if entity_text.is_some() { 65535 } else { 0 },
                             missing_block: if ids.is_empty() { 0 } else { 65535 },
                             blocks: ids.clone(),
                             block_states: RefCell::default(),
-                        });
+                        };
+                        pack_ids.bind_plain_tags(world, synced);
+                        self.pack_ids = Some(pack_ids);
                         let started_ids = std::time::Instant::now();
                         let table = terrain_state_ids(self.pack.assets.registry, &ids);
                         log::info!(
@@ -775,12 +1013,14 @@ impl Game<'_> {
             .get(&(at.x >> 4, at.z >> 4))
             .map(|c| c.biome(at.x, at.y, at.z));
         let (held_items, held_light) = self.held_for_pack();
+        let held_item = self.held_material_for_pack();
         let bolts = self.bolt_instances(camera);
         let status = self.pack_player_status();
         let (end_flash, end_flash_direction) = self.end_flash_for_pack(partial);
         let info = biome.map(|b| world_biomes!(self).get(b));
         let dimension = self.remote.as_ref().map(|r| &r.dimension);
         PackInputs {
+            selected_block: None,
             // `Level.getDefaultClockTime`: 0 in a dimension type with no default clock (the
             // Nether's has none), as Iris 1.11.7 reads `worldTime` there (probe pack).
             day_time: if dimension.is_some_and(|d| d.default_clock.is_none()) {
@@ -842,6 +1082,7 @@ impl Game<'_> {
             },
             mood: self.ambience.moodiness,
             boss_battle: self.boss_overlay.boss_battle(),
+            held_item,
             lightning_bolt_position: horizon_client::gfx::pack_uniforms::lightning_bolt_position(
                 camera, &bolts,
             ),
@@ -919,6 +1160,14 @@ impl Game<'_> {
             if let Some(renderer) = &mut self.renderer {
                 renderer.unload_shader_pack();
             }
+        } else if let Some(ids) = &mut self.pack_ids {
+            // Only uniforms change: no GPU tables or pipelines to invalidate.
+            ids.bind_plain_tags(
+                world_items!(self),
+                self.remote
+                    .as_ref()
+                    .map(|r| (r.builtin.as_ref(), r.registries.as_ref())),
+            );
         }
     }
 
@@ -985,9 +1234,22 @@ impl Game<'_> {
         self.pack_ids.as_ref().map_or(0, |ids| {
             rendered_item_id(
                 ids.block_items.get(item).copied(),
-                ids.items.get(item).copied(),
+                ids.items.id(item),
                 ids.item_file,
             )
+        })
+    }
+
+    /// The running Horizon pack's `[[entity_materials]]` ids for the items in the main hand
+    /// and off hand (`frame.held_item`), 0 where a hand is empty or no entry names its item.
+    fn held_material_for_pack(&self) -> [u32; 2] {
+        let Some(renderer) = self.renderer.as_ref() else {
+            return [0; 2];
+        };
+        [self.selected, super::shield::OFFHAND_SLOT].map(|slot| {
+            self.stack_in(slot).map_or(0, |stack| {
+                renderer.native_entity_material(&stack.item, EntityKind::Item)
+            })
         })
     }
 
@@ -1002,7 +1264,7 @@ impl Game<'_> {
         };
         let hands = [self.selected, super::shield::OFFHAND_SLOT].map(|slot| {
             let item = self.stack_in(slot).map(|s| &*s.item);
-            let id = item.and_then(|i| ids.items.get(i).copied());
+            let id = item.and_then(|i| ids.items.id(i));
             (
                 id.unwrap_or(ids.missing_item),
                 item.map_or(0, |i| i32::from(lum.of(i))),
@@ -1032,11 +1294,7 @@ impl Game<'_> {
     fn mark_entity_part(&self, start: usize, name: &str, translucent: bool) {
         self.mark_entity_material(start, name, false);
         let id = match &self.pack_ids {
-            Some(ids) => ids
-                .entities
-                .get(name)
-                .copied()
-                .unwrap_or(ids.missing_entity),
+            Some(ids) => ids.entities.id(name).unwrap_or(ids.missing_entity),
             None if native_spans() => name_id(name),
             None => return,
         };
@@ -1562,10 +1820,10 @@ mod native_pack_tests {
         remember(&path, fingerprint(&path), true);
         let shape = picked_pack_shape(&settings);
         assert_eq!(shape.linear, Some(Blend::Linear));
-        assert!(shape.frame().linear_blend);
+        assert!(shape.frame().linear_blend());
         std::fs::write(&manifest, text).unwrap();
         remember(&path, fingerprint(&path), true);
-        assert!(!picked_pack_shape(&settings).frame().linear_blend);
+        assert!(!picked_pack_shape(&settings).frame().linear_blend());
         settings.mods.disabled.insert("frame_owner".into());
         let shape = picked_pack_shape(&settings);
         assert_eq!(shape.linear, None);
@@ -1623,7 +1881,7 @@ mod native_pack_tests {
         });
         let mut asks = |path: &std::path::Path| {
             settings.horizon.shader_pack = path.to_string_lossy().into_owned();
-            picked_pack_shape(&settings).frame().ray_tracing
+            picked_pack_shape(&settings).frame().ray_tracing()
         };
         assert!(asks(&traced));
         assert!(asks(&package));
@@ -1659,7 +1917,7 @@ mod native_pack_tests {
             settings.horizon.hdr = hdr;
             remember_look(&path, fingerprint(&path), true, false, false);
             let running = picked_pack_shape(&settings).frame();
-            assert!(running.linear_pack);
+            assert!(running.linear_pack());
             // The stage fails while that version runs.
             remember_look(&path, fingerprint(&path), false, false, true);
             assert_eq!(picked_pack_shape(&settings).frame(), running, "{hdr:?}");

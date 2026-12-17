@@ -101,12 +101,17 @@ pub fn enter(id: &'static str, call: &'static str) -> crate::content::crash::Mod
     crate::mark_mod(id, call)
 }
 
+/// Query whether any enabled provider (mod or built-in) offers block capability `key` at
+/// `(pos, side)` on read-only view `level`, without constructing a handler or loading chunks.
+pub use crate::parts::has_block_capability;
+
 /// Install the process-wide ordered list of mods.
 pub fn install(mods: Mods) {
     crate::install(mods);
 }
 
 /// Whether an installed mod subscribes to `hook`.
+#[inline]
 pub fn listened(hook: HookId) -> bool {
     crate::listened(hook)
 }
@@ -432,6 +437,11 @@ pub mod built {
     pub fn instance_group_ref(generation: u64, slot: u32) -> crate::InstanceGroupRef {
         crate::InstanceGroupRef::from_parts(generation, slot).expect("published group generation")
     }
+    /// Wrap a slot in the retained prepared world text store.
+    pub fn prepared_world_text_ref(generation: u64, slot: u32) -> crate::PreparedWorldTextRef {
+        crate::PreparedWorldTextRef::from_parts(generation, slot)
+            .expect("published prepared world text generation")
+    }
     /// Wrap a slot in the model store's published generation.
     pub fn model_ref(generation: u64, slot: u32) -> crate::ModelRef {
         crate::ModelRef(generation, slot)
@@ -440,6 +450,10 @@ pub mod built {
     pub fn render_pipeline_ref(generation: u64, slot: u32) -> crate::RenderPipelineRef {
         crate::RenderPipelineRef::from_parts(generation, slot)
             .expect("published pipeline generation")
+    }
+    /// Wrap a memoized entity render type handle.
+    pub fn render_type_ref(id: u64) -> crate::RenderTypeRef {
+        crate::RenderTypeRef::from_id(id).expect("published render type handle")
     }
 }
 
@@ -468,6 +482,32 @@ pub mod game {
             size,
             controller,
         }
+    }
+
+    /// Apply a menu listener's replacement to storage, not through player slot rules.
+    pub fn replace_menu_storage(
+        host: &mut dyn ServerHost,
+        tx: &Transaction,
+        player: PlayerRef,
+        place: MenuSlotPlace,
+        stack: Option<&ItemStack>,
+    ) -> bool {
+        let Some((handler, slot)) = place.handler(host, player) else {
+            return false;
+        };
+        if slot >= handler.size(host) {
+            return false;
+        }
+        if let Some(current) = handler.resource(host, slot) {
+            let have = handler.amount(host, slot);
+            if handler.extract(host, tx, slot, &current, have) != have {
+                return false;
+            }
+        }
+        stack.is_none_or(|stack| {
+            let want = stack.count();
+            handler.insert(host, tx, slot, &ItemResource::of(stack), want) == want
+        })
     }
 
     /// A block entity handle the game names.
@@ -569,6 +609,17 @@ pub mod game {
                 generation: self.0,
                 slot: self.1,
             }
+        }
+    }
+
+    #[non_exhaustive]
+    pub struct RenderTypeRefFields {
+        pub id: u64,
+    }
+    impl Fields for RenderTypeRef {
+        type Fields<'a> = RenderTypeRefFields;
+        fn fields(&self) -> RenderTypeRefFields {
+            RenderTypeRefFields { id: self.0 }
         }
     }
 

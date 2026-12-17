@@ -37,6 +37,7 @@ use horizon_core::nbt::Tag;
 use schema::{Key, Ty, key, walk};
 pub use single::{
     MAX_DEPTH, UpgradeError, upgrade_block_entity, upgrade_block_state, upgrade_entity,
+    upgrade_item_stack,
 };
 pub use tables::{available as tables_available, set_resources};
 
@@ -45,6 +46,11 @@ pub const CURRENT: i32 = crate::DATA_VERSION;
 /// Data saved before this DataVersion needs fixes that are not ported. Every
 /// server fix is, down to the saves of 1.8, which have no DataVersion (read as -1).
 pub const OLDEST_SUPPORTED: i32 = -1;
+
+/// Whether the chunk biome fixer recognizes this numeric id without falling back to plains.
+pub fn is_legacy_biome_id(id: i32) -> bool {
+    fixes_cliffs::biome_by_id(id).is_some()
+}
 
 /// `Identifier.tryParse` validity, as `NamespacedSchema.ensureNamespaced` uses it.
 pub fn identifier(id: &str) -> Option<(String, String)> {

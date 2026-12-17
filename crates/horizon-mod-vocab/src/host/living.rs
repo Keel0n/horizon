@@ -122,18 +122,33 @@ pub trait LivingBackend {
     #[access(WorldOnly)]
     fn living_alive(&self, living: LivingRef) -> Option<bool>;
     /// Side: server.
+    /// `LivingEntity.getLastHurtMob` and `getLastHurtMobTimestamp`: the
+    /// last living target and this attacker's tick count at the attack.
+    /// An arrow or wind charge records contact even when damage is refused.
+    /// Unlike `last_attacker`, this has no timeout. None for no target,
+    /// a stale handle, an unavailable target, an armor stand or dragon
+    /// as the attacker, or a client.
+    #[access(WorldOnly)]
+    fn living_last_hurt_mob(&self, living: LivingRef) -> Option<(EntityRef, i32)>;
+    /// Side: server.
     /// `LivingEntity.getKillCredit`: the remembered player takes precedence,
-    /// even if the player cannot be resolved; otherwise the last hurting mob.
-    /// Unlike vanilla, a mob that changed dimension cannot be resolved.
+    /// even if the player cannot be resolved; otherwise the last hurting mob,
+    /// following it across loaded dimensions. A handle for an attacker now
+    /// in another dimension carries only its new entity id: the entity
+    /// reads resolve the current level only and answer None for it while
+    /// it is away.
     #[access(WorldOnly)]
     fn living_kill_credit(&self, living: LivingRef) -> Option<EntityRef>;
     /// Side: server.
     /// `LivingEntity.getLastHurtByMob`: the entity that last hurt this one,
     /// within a hundred ticks of the hurt (the window of
     /// `CombatTracker.getKiller`'s credit and a mob's hurt-by memory, as
-    /// `armadillo.rs` reads it). None for a stale handle, a window that has
-    /// passed, an attacker that is gone, an armor stand, the dragon or a
-    /// client.
+    /// `armadillo.rs` reads it). An attacker followed into another loaded
+    /// dimension answers with its new entity id; that handle carries only
+    /// the id, as the entity reads resolve the current level only and
+    /// answer None for it while it is away. None for a stale handle, a
+    /// window that has passed, an attacker that is gone, an armor stand,
+    /// the dragon or a client.
     #[access(WorldOnly)]
     fn living_last_attacker(&self, living: LivingRef) -> Option<EntityRef>;
     /// Side: server.
@@ -193,6 +208,20 @@ pub trait LivingBackend {
     /// body or saddle slot), or the handle is stale. API 382.
     #[access(WorldOnly)]
     fn living_equipment(&self, living: LivingRef, slot: EquipmentSlot) -> Option<ItemStack>;
+    /// Side: both.
+    /// The level of `enchantment` (`minecraft:frost_walker`) on the stack in `slot` as gameplay
+    /// sees it (`EnchantmentHelper.getItemEnchantmentLevel` on `getItemBySlot(slot)`, after the
+    /// mods' `get_enchantment_level`): 0 for an empty slot, a slot the entity does not have or an
+    /// enchantment the stack does not carry. Players, guests, mobs, armor stands and the dragon.
+    /// None for a stale handle, and for a player another region of the same server holds (its gear is
+    /// not read from here).
+    #[access(WorldOnly)]
+    fn living_enchantment_level(
+        &self,
+        living: LivingRef,
+        slot: EquipmentSlot,
+        enchantment: &str,
+    ) -> Option<u32>;
     /// Side: both.
     /// The stack in hand `hand` (`LivingEntity.getItemInHand`). API 382.
     #[access(WorldOnly)]

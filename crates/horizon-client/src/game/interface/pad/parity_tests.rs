@@ -123,6 +123,26 @@ fn keyboard_handoff_keeps_what_the_pad_holds() {
     });
 }
 
+/// Start is the menu key only while nothing is bound to it: a player who maps Start to an
+/// action gets that action in play, not the menu screen.
+#[test]
+#[ignore = "daily"]
+fn a_remapped_start_runs_its_action_in_play() {
+    playing(|game| {
+        game.settings
+            .controller
+            .bind("key.jump", Some(Button::Start));
+        pad_press(game, Button::Start, "key.jump");
+        assert!(
+            game.keys.held(Action::Jump),
+            "Start runs the action bound to it"
+        );
+        assert_eq!(game.screen, Screen::Playing, "the menu did not open");
+        pad_release(game, Button::Start);
+        assert!(!game.keys.held(Action::Jump), "the release ends the action");
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn pad_smooth_camera_binding_toggles_the_cinematic_camera() {
@@ -343,4 +363,63 @@ fn keyboard_handoff_keeps_the_attack_the_pad_holds() {
         game.release_keyboard_mouse();
         assert!(game.left);
     });
+}
+
+/// Splitscreen, turned on, leaves P1 the pad only if it plays with it.
+#[test]
+#[ignore = "daily"]
+fn the_last_press_while_playing_says_whether_the_pad_plays() {
+    use super::Played;
+    const PAD: Played<super::PadId> = Played::Pad(None);
+    const KEYS: Played<super::PadId> = Played::KeyboardMouse;
+    playing(|game| {
+        let tap = |game: &mut Game| {
+            game.pad.inject_button(Button::South, true);
+            game.poll_pads(&NoEventLoop);
+            game.pad.inject_button(Button::South, false);
+            game.poll_pads(&NoEventLoop);
+        };
+        let w = KeyCode::KeyW;
+        let click = |game: &mut Game| {
+            for down in [true, false] {
+                game.mouse_mapping(MouseButton::Left, down, Source::Keyboard)
+                    .unwrap();
+            }
+        };
+        assert_eq!(game.pad.played, KEYS, "untouched");
+        tap(game);
+        assert_eq!(game.pad.played, PAD);
+
+        // Held since before the pad's press, W only repeats.
+        game.mapped_key_event(w, true, false).unwrap();
+        assert_eq!(game.pad.played, KEYS);
+        tap(game);
+        game.mapped_key_event(w, true, true).unwrap();
+        assert_eq!(game.pad.played, PAD);
+        click(game);
+        assert_eq!(game.pad.played, KEYS, "the mouse too");
+        // The pad's held drop repeats its key.
+        let q = KeyCode::KeyQ;
+        game.mapped_key(q, true, true, q, Source::Pad).unwrap();
+        assert_eq!(game.pad.played, KEYS);
+
+        // In a menu neither says anything.
+        game.screen = Screen::Paused;
+        tap(game);
+        assert_eq!(game.pad.played, KEYS);
+        game.pad.played = PAD;
+        game.mapped_key_event(w, true, false).unwrap();
+        assert_eq!(game.pad.played, PAD);
+    });
+}
+
+#[test]
+fn the_pad_that_plays_is_not_the_last_one_touched() {
+    use super::Played;
+    let mut played = Played::Pad(Some(1));
+    played.gone(2);
+    assert_eq!(played.pad(), Some(1), "another one going says nothing");
+    played.gone(1);
+    assert_eq!(played.pad(), None, "its id may be another's now");
+    assert_eq!(Played::<usize>::KeyboardMouse.pad(), None);
 }

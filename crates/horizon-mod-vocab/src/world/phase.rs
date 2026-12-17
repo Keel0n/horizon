@@ -569,6 +569,7 @@ pub struct RegistrationData {
     /// The same load-owned behavior owners that supply the game's default providers.
     capability_coverage: Option<fn(crate::ProvidedBy, &str, &str) -> bool>,
     block_entity_coverage: Option<fn(&str, &str) -> bool>,
+    entity_living: Option<fn(&str) -> bool>,
 }
 
 impl RegistrationData {
@@ -585,6 +586,7 @@ impl RegistrationData {
             runtime,
             capability_coverage: None,
             block_entity_coverage: None,
+            entity_living: None,
             registries: registries
                 .into_iter()
                 .map(|(name, ids)| (name, ids.into()))
@@ -609,6 +611,11 @@ impl RegistrationData {
     ) -> Self {
         self.capability_coverage = Some(coverage);
         self.block_entity_coverage = Some(block_entity_coverage);
+        self
+    }
+    /// Bind the game's pure living-entity-type predicate for registration-time family coverage.
+    pub fn with_entity_living(mut self, entity_living: fn(&str) -> bool) -> Self {
+        self.entity_living = Some(entity_living);
         self
     }
     fn registry(&self, name: &str) -> Option<Arc<[String]>> {
@@ -649,6 +656,12 @@ pub(crate) fn block_entity_covers(kind: &str, block: &str) -> bool {
     registration_data()
         .and_then(|data| data.block_entity_coverage)
         .is_some_and(|coverage| coverage(kind, block))
+}
+
+pub(crate) fn game_entity_type_is_living(id: &str) -> bool {
+    registration_data()
+        .and_then(|data| data.entity_living)
+        .is_some_and(|is_living| is_living(id))
 }
 /// Read-only view of the startup package inventory, shared: cloning it copies no package.
 // no wire: zero-byte phase token: decoding rebinds the installed package inventory rather than transferring entries.
@@ -987,6 +1000,30 @@ pub trait LoopContext {
 
     /// The same loaded-mod view available during registration.
     fn mods(&self) -> LoadedMods;
+
+    /// Whether `item` is in the owning generation's merged item tag `tag`.
+    /// Returns `None` before authoritative item tags or keys are ready;
+    /// loaded unknown tags return `Some(false)`. Zero-allocation read.
+    fn is_in_tag(&self, item: crate::ItemKey, tag: crate::TagKey) -> Option<bool> {
+        let _ = (item, tag);
+        None
+    }
+
+    /// Number of items in the owning generation's merged item tag `tag`, in
+    /// authoritative source order. Returns `None` before item tags are ready;
+    /// loaded unknown tags return `Some(0)`. Zero-allocation read.
+    fn item_count(&self, tag: crate::TagKey) -> Option<usize> {
+        let _ = tag;
+        None
+    }
+
+    /// The `index`-th item in the owning generation's merged item tag `tag`, in
+    /// authoritative source order. Returns `None` before item tags are ready,
+    /// for unknown tags, or when `index` is out of bounds. Zero-allocation read.
+    fn item_at(&self, tag: crate::TagKey, index: usize) -> Option<crate::ItemKey> {
+        let _ = (tag, index);
+        None
+    }
 }
 
 /// Immutable resource-generation reads supplied by an owning loop.
@@ -995,6 +1032,21 @@ pub trait LoopReader: Sync {
     fn mod_recipe_property_contains(&self, set: &str, item: crate::ItemKey) -> bool {
         let _ = (set, item);
         false
+    }
+    /// Frozen item-tag membership from the owning generation.
+    fn is_in_tag(&self, item: crate::ItemKey, tag: crate::TagKey) -> Option<bool> {
+        let _ = (item, tag);
+        None
+    }
+    /// Number of items in an item tag in authoritative source order.
+    fn item_count(&self, tag: crate::TagKey) -> Option<usize> {
+        let _ = tag;
+        None
+    }
+    /// Indexed item in an item tag in authoritative source order.
+    fn item_at(&self, tag: crate::TagKey, index: usize) -> Option<crate::ItemKey> {
+        let _ = (tag, index);
+        None
     }
     /// Registry names in ID order.
     fn registry(&self, name: &str) -> Option<Arc<[String]>>;
@@ -1039,6 +1091,15 @@ impl LoopContext for OwningLoop<'_> {
     }
     fn mods(&self) -> LoadedMods {
         self.mods.clone()
+    }
+    fn is_in_tag(&self, item: crate::ItemKey, tag: crate::TagKey) -> Option<bool> {
+        self.source.is_in_tag(item, tag)
+    }
+    fn item_count(&self, tag: crate::TagKey) -> Option<usize> {
+        self.source.item_count(tag)
+    }
+    fn item_at(&self, tag: crate::TagKey, index: usize) -> Option<crate::ItemKey> {
+        self.source.item_at(tag, index)
     }
 }
 

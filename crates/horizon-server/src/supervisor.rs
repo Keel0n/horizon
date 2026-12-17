@@ -287,6 +287,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
     let mut watch: Option<Watch> = None;
     let (mut program, mut resources) = (program, resources);
     loop {
+        let backup_gate = shared.backing_up.lock().unwrap();
         // Read again before every start: edits to server.toml apply on the next restart, and so does a
         // switch to another release.
         let mut config = Config::load(dir)?;
@@ -318,6 +319,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
             ),
         );
         shared.set_phase(Phase::Starting);
+        drop(backup_gate);
         if force_stop.load(Ordering::SeqCst) {
             handle_force_stop(&shared);
             return Ok(());
@@ -1369,6 +1371,50 @@ mod tests {
                 want,
                 "code={code:?} not_up={not_up} restart={restart} shutdown={shutdown} stopping={stopping}"
             );
+        }
+    }
+
+    #[test]
+    fn conversion_journal_blocks_prepare_world_before_rewriting_server_toml() {
+        for with_native_marker in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "horizon-server-convert-gate-{with_native_marker}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            // server.toml asks for a prune: a prepare_world that ran it would rewrite the mode to off.
+            let toml_text = format!("{}\n[prune_chunks]\nmode = \"delete\"\n", config::TEMPLATE);
+            std::fs::write(dir.join("server.toml"), &toml_text).unwrap();
+            let config = Config::load(&dir).unwrap();
+            assert_eq!(
+                config.prune_chunks.mode,
+                horizon_server_launch::prune::Mode::Delete
+            );
+            let world = dir.join(&config.world.name);
+            std::fs::create_dir_all(&world).unwrap();
+            if with_native_marker {
+                std::fs::write(
+                    world.join(horizon_platform::world::world_storage::NATIVE_LEVEL),
+                    b"native",
+                )
+                .unwrap();
+            }
+            std::fs::write(
+                world.join(horizon_platform::world::world_storage::CONVERT_JOURNAL),
+                b"native\n",
+            )
+            .unwrap();
+            let shared = Shared::with_install(&dir, None);
+            let error = prepare_world(&shared, &dir, &config).unwrap_err();
+            assert!(error.contains("re-run the conversion"), "{error}");
+            assert!(error.contains("world was not opened"), "{error}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("server.toml")).unwrap(),
+                toml_text,
+                "prepare_world must refuse before rewriting server.toml"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
         }
     }
 

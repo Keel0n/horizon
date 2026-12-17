@@ -36,6 +36,12 @@ impl LevelAccess for GameLevel<'_> {
     fn redstone_experiments(&self) -> bool {
         self.redstone_experiments
     }
+    fn disable_rail_duplication(&self) -> bool {
+        self.exploits.disable_rail_duplication
+    }
+    fn disable_carpet_duplication(&self) -> bool {
+        self.exploits.disable_carpet_duplication
+    }
     fn place_sound_type(
         &self,
         pos: BlockPos,
@@ -91,22 +97,24 @@ impl LevelAccess for GameLevel<'_> {
         cancel
     }
     fn observe_neighbor_changed(
-        &self,
+        &mut self,
         ticks: &mut Ticks,
         pos: BlockPos,
         state: BlockStateId,
         changed: horizon_world::level::BlockId,
         moved: bool,
-    ) {
+    ) -> bool {
         if self.native_authoritative
             && api_values::block_state::block_listens(mod_api::HookId::NeighborChanged, state)
         {
             use api_values::TryIntoApi;
             let Ok(changed) = self.behaviours.table.default_state(changed).try_into_api() else {
-                return;
+                return false;
             };
             self.native_neighbor_changed(ticks, self.dimension, pos, state, changed.block(), moved);
+            return true;
         }
+        false
     }
     fn affect_neighbors_after_removal(
         &self,
@@ -237,6 +245,15 @@ impl LevelAccess for GameLevel<'_> {
     }
     fn allow_block_burn(&self, pos: BlockPos) -> bool {
         self.block_burn_allowed(pos)
+    }
+    fn allow_big_dripleaf_tilt(
+        &self,
+        pos: BlockPos,
+        state: BlockStateId,
+        tilt: &'static str,
+        entity: u32,
+    ) -> bool {
+        self.big_dripleaf_tilt_allowed(pos, state, tilt, entity)
     }
     fn allow_leaves_decay(&self, pos: BlockPos) -> bool {
         let mut cancel = false;
@@ -668,21 +685,39 @@ impl LevelAccess for GameLevel<'_> {
     #[allow(clippy::option_option)]
     fn before_state_for_placement(
         &self,
+        ticks: &Ticks,
         state: BlockStateId,
         context: &PlacementContext,
         fluid: FluidState,
         answer: &mut Option<Option<BlockStateId>>,
     ) {
-        if self.native_authoritative
-            && let Some(fluid) = native_world_read::api_fluid_state(fluid)
-        {
-            self.native_state_for_placement(self.dimension, state, context, fluid, answer);
+        // Asked on both sides, as vanilla asks `Block.getStateForPlacement`: a
+        // remote client predicts placement with any local mod part for the block.
+        if let Some(fluid) = native_world_read::api_fluid_state(fluid) {
+            super::mod_api_host::LevelView::new(self, ticks).native_state_for_placement(
+                self.dimension,
+                state,
+                context,
+                fluid,
+                answer,
+            );
         }
     }
-    fn before_can_survive(&self, pos: BlockPos, state: BlockStateId, survives: &mut Option<bool>) {
-        if self.native_authoritative {
-            self.native_can_survive(self.dimension, pos, state, survives);
-        }
+    fn before_can_survive(
+        &self,
+        ticks: &Ticks,
+        pos: BlockPos,
+        state: BlockStateId,
+        survives: &mut Option<bool>,
+    ) {
+        // Asked on both sides, as vanilla asks `BlockBehaviour.canSurvive`: a
+        // remote client predicts placement survival with any local mod part.
+        super::mod_api_host::LevelView::new(self, ticks).native_can_survive(
+            self.dimension,
+            pos,
+            state,
+            survives,
+        );
     }
     fn before_can_sustain_plant(
         &self,
@@ -918,6 +953,36 @@ impl LevelAccess for GameLevel<'_> {
     fn increased_fire_burnout(&self, pos: BlockPos) -> bool {
         self.biome_burns_out_fire(pos)
     }
+    /// `CREAKING_ACTIVE` at `pos` through the level dimension's gameplay
+    /// environment (dimension, biome and timeline layers), each timeline on
+    /// the clock it names, from the level's own clock totals.
+    fn creaking_active(&self, pos: BlockPos) -> Option<bool> {
+        let noise = self
+            .world
+            .chunks
+            .get(&(pos.x >> 4, pos.z >> 4))
+            .map(|c| &self.biomes.get(c.biome(pos.x, pos.y, pos.z)).attributes);
+        let clock = |name: &str| {
+            self.clock_times
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|&(_, total)| total)
+                .unwrap_or(0)
+        };
+        match self.environment.value_at(
+            "gameplay/creaking_active",
+            &clock,
+            (
+                if self.raining { 1.0 } else { 0.0 },
+                if self.thundering { 1.0 } else { 0.0 },
+            ),
+            noise,
+            None,
+        ) {
+            Some(horizon_world::environment_attributes::Value::Bool(active)) => Some(active),
+            _ => None,
+        }
+    }
     fn block_state(&self, pos: BlockPos) -> BlockStateId {
         self.world.block(pos.x, pos.y, pos.z)
     }
@@ -973,7 +1038,7 @@ impl LevelAccess for GameLevel<'_> {
         self.world.shape.max_y()
     }
     fn random(&mut self) -> &mut horizon_core::random::LegacyRandom {
-        &mut self.world.random
+        self.native_level_random()
     }
     fn game_time(&self) -> i64 {
         self.world.game_time
@@ -988,9 +1053,17 @@ impl LevelAccess for GameLevel<'_> {
         self.darken
     }
     fn sun_angle(&self, _pos: BlockPos) -> f32 {
+        let clock = |name: &str| {
+            self.clock_times
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|&(_, total)| total)
+                .unwrap_or(0)
+        };
         self.environment
             .sample(&horizon_client::environment::Sample {
                 day_time: self.world.day_time,
+                clock: Some(&clock),
                 ..Default::default()
             })
             .sun_angle
@@ -1001,13 +1074,23 @@ impl LevelAccess for GameLevel<'_> {
     /// (no layer answers) leaves the flower as it is.
     fn eyeblossom_open(&self, pos: BlockPos) -> Option<bool> {
         use horizon_world::environment_attributes::Value;
-        let noise = self.world.chunks.get(&(pos.x >> 4, pos.z >> 4)).map(|chunk| {
-            let info = self.biomes.get(chunk.biome(pos.x, pos.y, pos.z));
-            self.environment
-                .biome(&info.name)
-                .unwrap_or(&info.attributes)
-        });
-        let clock = |name: &str| self.clock_times.get(name).copied().unwrap_or(0);
+        let noise = self
+            .world
+            .chunks
+            .get(&(pos.x >> 4, pos.z >> 4))
+            .map(|chunk| {
+                let info = self.biomes.get(chunk.biome(pos.x, pos.y, pos.z));
+                self.environment
+                    .biome(&info.name)
+                    .unwrap_or(&info.attributes)
+            });
+        let clock = |name: &str| {
+            self.clock_times
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|&(_, total)| total)
+                .unwrap_or(0)
+        };
         let weather = if self.world.shape.sky_light
             && !self.world.shape.has_ceiling
             && self.dimension != LevelDimension::End

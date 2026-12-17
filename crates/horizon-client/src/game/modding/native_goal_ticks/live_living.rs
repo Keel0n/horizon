@@ -301,17 +301,47 @@ impl GoalCx<'_, '_> {
         Some(self.w.goal_host?.mob_is_climbing(mob))
     }
 
+    pub(super) fn r_living_last_hurt_mob(
+        &self,
+        living: LivingRef,
+    ) -> Option<(mod_api::EntityRef, i32)> {
+        let (id, tick) = if self.is_game_entity(living.entity()) {
+            self.w.goal_host?.last_hurt_mob_record(living)?
+        } else {
+            match self.resolve(living.entity())? {
+                Resolved::Own => self.m.last_hurt_mob?,
+                Resolved::Live(mob) => mob.last_hurt_mob?,
+                Resolved::Seen(seen) => seen.last_hurt_mob?,
+                _ => return None,
+            }
+        };
+        Some((self.lookup_entity(id)?, tick))
+    }
+
     pub(super) fn r_living_last_attacker(&self, living: LivingRef) -> Option<mod_api::EntityRef> {
         let mob = self.live_living_mob(living)?;
-        let who = mob
-            .ai
-            .last_hurt_by
-            .filter(|_| mob.age as i32 - mob.ai.last_hurt_by_time <= 100)?;
-        let id = match who {
-            crate::mobs::Who::Mob(id) => id,
-            crate::mobs::Who::Player => self.w.goal_host?.mob_player_credit(mob)??,
-        };
-        self.lookup_entity(id)
+        if (mob.age as i32).wrapping_sub(mob.ai.last_hurt_by_time) > 100 {
+            return None;
+        }
+        let host = self.w.goal_host?;
+        if let Some(who) = mob.ai.last_hurt_by {
+            return match who {
+                crate::mobs::Who::Mob(id) => {
+                    let epoch = host.epoch()?;
+                    if matches!(
+                        self.resolve(mod_api::EntityRef::new(epoch, id)),
+                        Some(Resolved::Unavailable)
+                    ) {
+                        return None;
+                    }
+                    self.lookup_entity(id)
+                        .or_else(|| host.living_entity_in_any_dimension(id))
+                }
+                crate::mobs::Who::Player => self.lookup_entity(host.mob_player_credit(mob)??),
+            };
+        }
+        let uuid = mob.ai.last_hurt_by_ref?;
+        host.living_entity_by_uuid_in_any_dimension(uuid)
     }
 
     pub(super) fn r_living_kill_credit(&self, living: LivingRef) -> Option<mod_api::EntityRef> {

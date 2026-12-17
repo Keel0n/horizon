@@ -303,6 +303,11 @@ impl ScreenBuild {
 pub(super) struct ScreenState {
     pub(super) observed: Option<ObservedScreen>,
     pub(super) build: ScreenBuildState,
+    /// Where client mods moved the open container screen's slots (`set_screen_slot`).
+    pub(super) slot_moves: super::screen_slot_moves::ScreenSlotMoves,
+    /// Control ids removed by `screen_init_post` listeners for the current
+    /// in-game screen initialization; cleared on every re-init.
+    pub(super) removed_children: std::collections::HashSet<String>,
 }
 
 /// One frame's `RenderInventoryMobEffects` answer and what it was taken for.
@@ -343,6 +348,11 @@ impl ScreenBuildState {
     /// A fresh overlay instance must build even when its kind is unchanged.
     pub(super) fn reopened(&mut self) {
         self.current = None;
+    }
+
+    /// The current build's GUI-scaled size, or `(0.0, 0.0)` when unbuilt.
+    pub(super) fn size(&self) -> (f32, f32) {
+        self.current.as_ref().map_or((0.0, 0.0), |b| b.size)
     }
 
     /// The answer this frame already took for `screen` in `space`, so a
@@ -499,6 +509,9 @@ impl Game<'_> {
     /// and drops it when it closes. A frame that changes neither builds
     /// nothing, so `observe_screen` calls it every frame.
     pub(super) fn build_screen(&mut self) {
+        // The mods' slot moves take effect here, before the layout is compared, so
+        // a frame draws and hit-tests one layout; a closed screen's moves go.
+        self.commit_screen_slots();
         let shown =
             self.screen != Screen::Playing || self.title.is_some() || self.screen_over_playing();
         // Gui.setScreen: KeyMapping.releaseAll, as the screen or overlay opens.

@@ -421,7 +421,7 @@ fn villager_events(
                     continue;
                 };
                 villager::ext_mut(&mut mobs[b]).eat_and_digest(items);
-                let Some((bed, variant)) = child else {
+                let Some((bed, inherited_from)) = child else {
                     continue;
                 };
                 mobs[b].extra.age = 6000;
@@ -431,7 +431,12 @@ fn villager_events(
                 let mut child = Mob::new(100_000 + index as u32, Arc::new(kind.clone()), p, 0.0);
                 child.persistent = true;
                 // The flat world is all plains (type 0).
-                child.extra.variant = variant.unwrap_or(0);
+                if let Some(id) = inherited_from {
+                    horizon_client::mobs::villager_types::VillagerType::of(
+                        &mobs[if id == partner { b } else { a }],
+                    )
+                    .apply(&mut child);
+                }
                 child.extra.profession = Default::default();
                 child.extra.age = -24000;
                 child.extra.bed = Some(bed);
@@ -439,6 +444,23 @@ fn villager_events(
                 child.random.set_seed(seed);
                 horizon_client::mobs::villager_brain::init(&mut child, w.game_time, day_time, seed);
                 born.push(child);
+            }
+            MobEvent::VillagerYieldJobSite {
+                from,
+                pos,
+                speed,
+                ref candidates,
+            } => {
+                let candidates = candidates.clone();
+                events.remove(i);
+                horizon_client::mobs::villager_brain::apply_yield_job_site(
+                    mobs,
+                    w,
+                    from,
+                    pos,
+                    speed,
+                    &candidates,
+                );
             }
             _ => i += 1,
         }
@@ -614,7 +636,7 @@ fn print_heart(
 /// The damage of a mob's direct hit on the player (others count as none).
 fn player_damage(e: &MobEvent) -> f32 {
     match e {
-        MobEvent::AttackPlayer(amount, _)
+        MobEvent::AttackPlayer(amount, ..)
         | MobEvent::CubeHurtPlayer { amount, .. }
         | MobEvent::Sting {
             target: Who::Player,
@@ -642,7 +664,7 @@ fn player_hurt(player: Option<&PlayerView>, e: &MobEvent) -> bool {
         return false;
     };
     match e {
-        MobEvent::AttackPlayer(amount, _)
+        MobEvent::AttackPlayer(amount, ..)
         | MobEvent::CubeHurtPlayer { amount, .. }
         | MobEvent::Sting {
             target: Who::Player,
@@ -1203,6 +1225,7 @@ pub fn main() -> horizon_client::Result<()> {
                 armor_cover: 0.0,
                 invisible: false,
                 spectator: false,
+                hidden: false,
                 on_climbable: false,
                 gold_armor: false,
                 hurt_by: None,
@@ -1246,6 +1269,10 @@ pub fn main() -> horizon_client::Result<()> {
                     teams: Default::default(),
                     professions: horizon_client::mobs::villager::profession_table(),
                     loop_context: crate::test_resources::server_loop_context(),
+                    behaviours: None,
+                    block_registries: None,
+                    enabled_features: None,
+                    api_level: None,
                     world: &world,
                     registry,
                     facts: &facts,
@@ -1380,7 +1407,9 @@ pub fn main() -> horizon_client::Result<()> {
                     .map_or([0.0; 3], |p| [p.position.x, p.position.y, p.position.z]);
                 mobs[i].damage(&mut test_level.level(), 1.0, Damage::player(at));
                 // Creaking.hurtServer: the heart's reaction, then the sway.
-                if let Some((home, by_player)) = creaking::take_hurt(&mut mobs[i], &w) {
+                if let Some((home, by_player)) =
+                    creaking::take_hurt(&mut mobs[i], w.world, &mut events)
+                {
                     if by_player && let Some((_, h)) = hearts.iter_mut().find(|(at, _)| *at == home)
                     {
                         let mut host = Host {
@@ -1672,6 +1701,7 @@ pub fn main() -> horizon_client::Result<()> {
                     test_level.random(),
                     &mut host,
                     &mut heart_events,
+                    creaking_heart::creaking_active(&w),
                 );
                 added.append(&mut host.added);
             }
@@ -1794,6 +1824,9 @@ pub fn main() -> horizon_client::Result<()> {
                 let _ = writeln!(out, "{t} leads {dropped_leads}");
             }
             for e in &events {
+                if s.name == "heart_hurt" && matches!(e, MobEvent::EntityEvent { event: 66, .. }) {
+                    let _ = writeln!(out, "{t} entity 66");
+                }
                 // Each sound with the `SoundSource` its packet carries: the
                 // name table's for a plain sound, else the one it names.
                 let sound = match e {

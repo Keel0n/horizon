@@ -36,6 +36,10 @@ fn ray_end(from: [f64; 3], look: [f64; 3], distance: f64) -> [f64; 3] {
     std::array::from_fn(|i| from[i] + look[i] * distance)
 }
 
+fn pick_vector([yaw, pitch]: [f32; 2], head_yaw: Option<f32>) -> [f64; 3] {
+    turned_view_vector(head_yaw.unwrap_or(yaw), pitch, 0.0)
+}
+
 fn corners(b: Aabb) -> [[f64; 3]; 2] {
     let axes = [Axis::X, Axis::Y, Axis::Z];
     [axes.map(|a| b.min(a)), axes.map(|a| b.max(a))]
@@ -132,6 +136,12 @@ impl Game<'_> {
     /// zero. On a client, another entity's is the motion the server last
     /// sent it (`Entity.lerpMotion`). API 379.
     pub(super) fn entity_velocity(&self, entity: EntityRef) -> Option<[f64; 3]> {
+        if let Some((id, write)) = self.native_lifecycle.entity_sections.player_write
+            && id == entity.id()
+            && self.native_lifecycle.epoch() == Some(entity.epoch())
+        {
+            return Some([write.velocity.x, write.velocity.y, write.velocity.z]);
+        }
         let t = self.native_entity_read_target(entity)?;
         if !self.is_logical_server() {
             // The client's copy: its own player's motion, and the motion the
@@ -312,6 +322,12 @@ impl Game<'_> {
     /// Whether the entity stands on a block (`Entity.onGround`). API
     /// 379.
     pub(super) fn entity_on_ground(&self, entity: EntityRef) -> Option<bool> {
+        if let Some((id, write)) = self.native_lifecycle.entity_sections.player_write
+            && id == entity.id()
+            && self.native_lifecycle.epoch() == Some(entity.epoch())
+        {
+            return Some(write.on_ground);
+        }
         let t = self.native_entity_target(entity)?;
         if let Some(p) = self.native_client_player(t) {
             return Some(p.ground.on_ground);
@@ -325,14 +341,16 @@ impl Game<'_> {
         )
     }
     /// The entity's box (`Entity.getBoundingBox`): its lowest and highest
-    /// corner. A display's corners both equal its position. None for the kinds
-    /// whose box Horizon doesn't keep (markers, End crystals, the dragon); a
-    /// dragon part's is its own. API 379.
+    /// corner. Tracked client copies include End crystals and resized displays.
+    /// A dragon part has its own box. None if no box is available. API 379.
     pub(super) fn entity_bounding_box(&self, entity: EntityRef) -> Option<[[f64; 3]; 2]> {
-        if !self.is_logical_server()
-            && let Some(bounds) = self.native_client_display_bounds(entity)
-        {
-            return Some(corners(bounds));
+        if !self.is_logical_server() {
+            if let Some(bounds) = self.native_client_display_bounds(entity) {
+                return Some(corners(bounds));
+            }
+            if let Some(bounds) = self.native_client_tracked_bounds(entity) {
+                return Some(corners(bounds));
+            }
         }
         let t = self.native_entity_read_target(entity)?;
         // The player in place: a client's own, or on the server the player whose turn runs. That
@@ -367,6 +385,11 @@ impl Game<'_> {
     /// The height of the entity's eyes above its feet (`Entity.getEyeHeight`).
     /// API 379.
     pub(super) fn entity_eye_height(&self, entity: EntityRef) -> Option<f64> {
+        if !self.is_logical_server()
+            && let Some(eye) = self.native_client_tracked_eye_height(entity)
+        {
+            return Some(eye);
+        }
         Some(self.target_eye_height(self.native_entity_read_target(entity)?))
     }
     /// Where the entity's eyes are (`Entity.getEyePosition`). API
@@ -388,53 +411,103 @@ impl Game<'_> {
         let [yaw, pitch] = self.entity_rotation(entity)?;
         Some(turned_view_vector(yaw, pitch, -90.0))
     }
-    /// `Entity.mainSupportingBlockPos` of an entity on the ground: the player's own, kept
-    /// as it moved, or the one `Entity.checkSupportingBlock` finds under the box of any
-    /// other that stands.
+    /// `Entity.mainSupportingBlockPos` of an entity on the ground: a player's, guest's, or
+    /// nonliving body's retained support (never rescanning collisions), or the one
+    /// `Entity.checkSupportingBlock` finds under the box of a standing mob or armor stand.
     fn native_supporting_block(&self, entity: EntityRef, t: Target) -> Option<BlockPos> {
         if t == Target::Player
             && let Some(player) = &self.player
         {
             return player.ground.supporting_block;
         }
+        if let Some(g) = self.native_target_guest(t) {
+            return g.motion.as_deref().and_then(|m| m.ground.supporting_block);
+        }
         if !self.entity_on_ground(entity)? {
             return None;
         }
-        let (position, bounds) = match self.native_target_guest(t) {
-            Some(g) => (
-                Vec3::new(g.position[0], g.position[1], g.position[2]),
-                g.bounds(),
-            ),
-            None => {
-                with_entity!(self, self.native_walk_entity(entity.id())?, e => (e.position(), e.bounds()))
-            }
-        };
+        let handle = self.native_walk_entity(entity.id())?;
+        if !matches!(handle, EntityHandle::Mob(_) | EntityHandle::ArmorStand(_)) {
+            return with_entity!(self, handle, e => e.move_support());
+        }
+        let (position, bounds) = with_entity!(self, handle, e => (e.position(), e.bounds()));
         self.supporting_block(position, bounds)
     }
     /// The block the entity stands on (`Entity.getOnPos`). API 379.
     pub(super) fn entity_on_block(&self, entity: EntityRef) -> Option<[i32; 3]> {
-        let t = self.native_entity_target(entity)?;
-        let [x, y, z] = self.entity_position(entity)?;
-        Some(on_block_position(
-            self.native_supporting_block(entity, t),
-            Vec3::new(x, y, z),
-        ))
+        if let Some(t) = self.native_entity_target(entity) {
+            let [x, y, z] = self.entity_position(entity)?;
+            return Some(on_block_position(
+                self.native_supporting_block(entity, t),
+                Vec3::new(x, y, z),
+            ));
+        }
+        // A player body (the integrated host, or the acting guest swapped into
+        // it) and hub guests also answer through their retained motion, as
+        // `PlayerRef::on_block` reads them, when no resident row names the
+        // handle. The epoch and entity id must name that body.
+        if self.native_lifecycle.epoch() == Some(entity.epoch()) {
+            if let Some(p) = &self.player
+                && u32::try_from(p.entity_id).ok() == Some(entity.id())
+            {
+                return Some(on_block_position(p.ground.supporting_block, p.position));
+            }
+            if let Some(host) = &self.lan
+                && let Ok(id) = i32::try_from(entity.id())
+                && let Some(g) = host.hub.guests.iter().find(|g| g.entity_id == id)
+            {
+                return Some(on_block_position(
+                    g.motion.as_deref().and_then(|m| m.ground.supporting_block),
+                    Vec3::new(g.position[0], g.position[1], g.position[2]),
+                ));
+            }
+        }
+        None
     }
-    /// What the entity looks at within `distance` blocks of its eyes: `Entity.pick`'s block
-    /// ray along the view vector, outlines and no fluids.
     pub(super) fn entity_pick(&self, entity: EntityRef, distance: f64) -> Option<ClipHit> {
-        if !(distance.is_finite() && distance >= 0.0) {
+        self.entity_pick_with_fluids(entity, distance, false)
+    }
+    /// View vector used by `Entity.pick`: living entities use head yaw
+    /// (`LivingEntity.getViewYRot(1.0F)`), non-living entities use entity yaw.
+    fn entity_pick_view_vector(&self, entity: EntityRef) -> Option<[f64; 3]> {
+        let target = self.native_entity_read_target(entity)?;
+        let rotation = self.target_rotation(target);
+        let head = match target {
+            Target::Mob(id) => self.mob_by_id(id).map(|mob| mob.head_yaw),
+            Target::Player | Target::Guest(_) => {
+                self.native_target_guest(target).map(|guest| guest.head_yaw)
+            }
+            _ => None,
+        };
+        Some(pick_vector(rotation, head))
+    }
+    /// What the entity looks at within `distance` blocks of its eyes: `Entity.pick(distance,
+    /// 1.0F, includeFluids)` along its view vector, outlines and optional fluids.
+    pub(super) fn entity_pick_with_fluids(
+        &self,
+        entity: EntityRef,
+        distance: f64,
+        include_fluids: bool,
+    ) -> Option<ClipHit> {
+        if !distance.is_finite() {
             return None;
         }
         let from = self.entity_eye_position(entity)?;
-        let to = ray_end(from, self.entity_view_vector(entity)?, distance);
-        self.level_clip(
+        let to = ray_end(from, self.entity_pick_view_vector(entity)?, distance);
+        let fluids = if include_fluids {
+            ClipFluid::Any
+        } else {
+            ClipFluid::None
+        };
+        let outcome = self.level_clip_typed(
             self.entity_level(entity)?,
             from,
             to,
             ClipBlock::Outline,
-            ClipFluid::None,
-        )
+            fluids,
+            mod_api::CollisionContext::Entity(entity),
+        );
+        Self::clip_outcome_to_legacy_hit(outcome, from, to)
     }
     /// The square of the distance from the entity's feet to `pos`
     /// (`Entity.distanceToSqr`). API 379.
@@ -506,6 +579,15 @@ mod tests {
 
     #[test]
     fn a_pick_ray_ends_a_distance_along_the_look() {
+        let look = super::pick_vector([90.0, 0.0], Some(0.0));
+        assert_near(look, [0.0, 0.0, 1.0]);
+        if let Ok(expected) = std::env::var("HORIZON_PICK_VECTOR") {
+            let mut xyz = expected.split_whitespace();
+            assert_near(
+                look,
+                std::array::from_fn(|_| xyz.next().unwrap().parse().unwrap()),
+            );
+        }
         assert_eq!(
             super::ray_end([1.0, 2.0, 3.0], [0.0, -1.0, 0.0], 4.5),
             [1.0, -2.5, 3.0]
@@ -513,6 +595,11 @@ mod tests {
         assert_eq!(
             super::ray_end([1.0, 2.0, 3.0], [0.6, 0.0, 0.8], 0.0),
             [1.0, 2.0, 3.0]
+        );
+        // Negative finite distances cast along `-view_vector`.
+        assert_eq!(
+            super::ray_end([1.0, 2.0, 3.0], [0.0, -1.0, 0.0], -2.5),
+            [1.0, 4.5, 3.0]
         );
     }
 
@@ -586,7 +673,19 @@ mod tests {
             let down = game.entity_pick(entity, 3.0).unwrap();
             assert_eq!((down.block, down.face), ([1, 64, 0], BlockFace::Up));
             assert_near(down.location, [1.5, 65.0, 0.5]);
+            // Negative finite distance casts along -view_vector (upward when looking down).
+            let up = game.entity_pick(entity, -1.0).unwrap();
+            assert!(up.miss);
+            // Head yaw drives living entity pick even when body yaw differs.
+            game.mobs[0].position = Vec3::new(0.5, 65.0, 0.5);
+            game.mobs[0].yaw = 90.0;
+            game.mobs[0].head_yaw = 0.0;
+            game.mobs[0].head_pitch = 0.0;
+            let head_hit = game.entity_pick(entity, 3.0).unwrap();
+            assert!(!head_hit.miss);
+            assert_eq!(head_hit.block, wall);
             // Looking down 45 degrees tilts the up vector forward.
+            game.mobs[0].yaw = 0.0;
             game.mobs[0].head_pitch = 45.0;
             assert_near(
                 game.entity_up_vector(entity).unwrap(),
@@ -596,9 +695,9 @@ mod tests {
                     std::f64::consts::FRAC_1_SQRT_2,
                 ],
             );
-            // A ray without a length, or with none, or from a stale handle: nothing.
-            assert!(game.entity_pick(entity, -1.0).is_none());
+            // A non-finite distance or stale handle returns nothing.
             assert!(game.entity_pick(entity, f64::NAN).is_none());
+            assert!(game.entity_pick(entity, f64::INFINITY).is_none());
             let stale = EntityRef::new(mod_api::WorldEpoch::new(entity.epoch().get() + 1), 40);
             assert!(game.entity_pick(stale, 3.0).is_none());
             assert!(game.entity_on_block(stale).is_none());
@@ -767,6 +866,62 @@ mod tests {
             let fake = game.fake_player(level, 2, "fake").unwrap().entity();
             assert!(game.entity_set_fall_distance(fake, 9.0));
             assert_eq!(*fake_fall(game), 9.0);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn player_set_sneaking_sets_a_guests_shift_key() {
+        fn fake_shift<'a>(game: &'a mut super::super::Game<'_>) -> &'a mut bool {
+            let host = game.lan.as_mut().unwrap();
+            let conn = host.hub.guests.iter().find(|g| g.uuid == 2).unwrap().conn;
+            &mut host
+                .hub
+                .guests
+                .motion_mut(conn)
+                .expect("a fake has a motion")
+                .shift_key_down
+        }
+        super::super::native_entity_refs::tests::with_game(|game| {
+            super::super::bossbars::audience_tests::add_real_and_fake(game);
+            game.options.dedicated = Some(Vec::new());
+            // A fake guest crouches, then stands.
+            let level = game.level(game.dim.id()).unwrap();
+            let fake = game.fake_player(level, 2, "fake").unwrap();
+            let guest_sneaking = |game: &mut super::super::Game<'_>| {
+                let host = game.lan.as_mut().unwrap();
+                host.hub
+                    .guests
+                    .iter()
+                    .find(|g| g.uuid == 2)
+                    .unwrap()
+                    .sneaking
+            };
+            assert!(game.player_set_sneaking(fake, true));
+            assert!(*fake_shift(game));
+            assert!(guest_sneaking(game));
+            assert!(game.player_set_sneaking(fake, false));
+            assert!(!*fake_shift(game));
+            assert!(!guest_sneaking(game));
+            // The acting guest (swapped in) moves its record too, not only the body.
+            let conn = game
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guests
+                .iter()
+                .find(|g| g.uuid == 2)
+                .unwrap()
+                .conn;
+            assert!(
+                game.as_guest(conn, |g| {
+                    assert!(g.player_set_sneaking(fake, true));
+                    guest_sneaking(g)
+                })
+                .unwrap()
+            );
+            assert!(guest_sneaking(game), "the record keeps the acting guest's sneak");
         });
     }
 

@@ -241,7 +241,10 @@ impl Split<'_> {
         }
         let mut taken = self.others_taken();
         let options = &self.host.options;
-        taken.insert(0, self.p1_name.get(Instant::now(), || options.player_name()));
+        taken.insert(
+            0,
+            self.p1_name.get(Instant::now(), || options.player_name()),
+        );
         for g in self.guests.iter_mut().filter(|g| on_profiles(&g.game)) {
             g.game.ui.options.split_profiles.taken = taken.clone();
         }
@@ -365,6 +368,12 @@ impl Split<'_> {
         guest.game.set_screen(crate::game::Screen::Playing);
         settings.extras.agent_control &= guest.game.options.control.is_some();
         guest.game.settings = settings;
+        // The profile's own touch layout, not the `.joining` scratch one the
+        // guest started with. Not `touch_settings_path()`: it reads the
+        // `OPTIONS` thread-local, which is set only around `start_guest`.
+        guest.game.touch_settings = horizon_client_render::touch::Settings::load(
+            &guest.options.with_file_name("horizon-touch.json"),
+        );
         guest.game.options.player_name = Some(name.clone());
         guest.game.apply_settings();
         let joined = match via {
@@ -531,7 +540,7 @@ impl Split<'_> {
                 None,
             )
         })?;
-        guest.renderer = Some(build_renderer(
+        let renderer = build_renderer(
             window.clone(),
             true,
             &guest.pack,
@@ -552,7 +561,11 @@ impl Split<'_> {
                 guest.settings.file.int("textureFiltering"),
                 guest.settings.file.int("maxAnisotropyBit"),
             ),
-        )?);
+        )?;
+        guest
+            .dynamic_textures
+            .set_max_side(renderer.max_texture_side());
+        guest.renderer = Some(renderer);
         guest.window = Some(window);
         guest.world_renderer_ready = true;
         guest.keyboard_mouse = false;
@@ -579,10 +592,8 @@ impl Split<'_> {
             let g = &mut self.guests[k];
             g.entered |= g.game.remote.is_some() && g.game.player.is_some();
             // In the world: a pad P1 gave up is this player's for good.
-            if g.entered
-                && let Some(id) = g.pad
-            {
-                self.p1_pad.joined(id);
+            if g.entered {
+                self.owners.entered(g.seat);
             }
             let g = &self.guests[k];
             // A player picking a profile has no connection yet.
@@ -623,12 +634,11 @@ impl Split<'_> {
             self.turn(0);
         }
         let guest = self.guests.remove(k);
+        // Its seat's look goes back to vanilla's, so the next player on the seat starts clean.
+        horizon_hooks::look::engine::reset(guest.seat - 1);
         // Gone before it got into the world: a pad P1 gave up goes back to P1.
-        if !guest.entered
-            && let Some(id) = guest.pad
-        {
-            self.restore_given_up_pad(id);
-        }
+        self.owners.left(guest.seat);
+        self.pad_effects();
         if self.focus > k + 1 {
             self.focus -= 1;
         }

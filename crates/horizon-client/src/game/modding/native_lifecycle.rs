@@ -68,17 +68,27 @@ pub(super) struct NativeLifecycle {
     /// The mods' delayed tasks (`schedule_task`): dropped whenever a world opens or closes.
     pub(super) tasks: SharedTasks,
     /// The mods' HTTP requests (`http_get`): dropped whenever a world opens or closes.
-    http: super::native_http::HttpQueue,
+    pub(super) http: super::native_http::SharedHttpQueue,
     /// The section `entity_entering_section` files each entity under, for this epoch's world.
     pub(super) entity_sections: super::entity_sections::EntitySections,
     pub(super) section_observer: super::entity_sections::observer_cache::ObserverCache,
     /// Tossed item entities `item_toss` is still asking about, innermost last: a join flush
     /// stops before them, so a cancel never takes back an entity already announced.
     pub(super) held_joins: Vec<u32>,
+    /// Tossed item entities a listener asked to hand back to the thrower if it cancels
+    /// (`item_entity_return_on_cancel`); each toss clears its own id once it is decided.
+    pub(super) return_on_cancel: Vec<u32>,
+    /// The stamp each id-assigning list had when a pass over it last left no entity without an id
+    /// (`Game::assign_pending_join_ids`): an unwritten list is not walked again.
+    pub(super) ids_assigned: [Option<horizon_client::join_seq::ListStamp>; 5],
     /// Item notices waiting for their join decision.
     pub(super) pending_item_spawns: Vec<(u32, String, i32, [f64; 3])>,
     /// The log has named the entity id exhaustion (`entity_ids_exhausted`).
     pub(super) ids_exhausted_told: bool,
+    /// Guest connections whose `entity_tick_pre` canceled their `ServerPlayer.tick` this tick.
+    pub(in crate::game) canceled_player_ticks: Vec<u32>,
+    /// Restrict shared camera and menu passes to the player inside its tick hooks.
+    pub(in crate::game) ticking_player: Option<u32>,
 }
 
 impl NativeLifecycle {
@@ -106,6 +116,7 @@ impl NativeLifecycle {
             ..a
         });
         self.tasks = from.tasks.clone();
+        self.http = from.http.clone();
     }
 
     /// The open starts: a fresh process-wide epoch, never reused.
@@ -246,11 +257,13 @@ impl Game<'_> {
         }
         self.attachment_indexes.clear();
         self.passages.retire_world();
+        self.creative_screen.invalidate_catalog();
         self.native_lifecycle
             .begin_open(self.native_lifecycle_authority());
     }
 
     pub(super) fn native_lifecycle_world_ready(&mut self) {
+        self.refresh_creative_catalog();
         if let Some(context) = self.native_lifecycle.world_open_ready() {
             self.native_server_started(context.authority == Authority::DedicatedServer);
         }
@@ -260,6 +273,7 @@ impl Game<'_> {
     pub(super) fn native_lifecycle_world_failed(&mut self, error_text: &str) {
         // The server levels that opened before the failure close first.
         if self.remote.is_none() {
+            horizon_client::logging::set_tap(false);
             self.native_levels_closing();
         }
         if let Some(context) = self.native_lifecycle.world_open_failed() {
@@ -273,6 +287,7 @@ impl Game<'_> {
     /// Report a server-loop or shutdown failure once and retire its epoch.
     pub(super) fn native_lifecycle_close_failed(&mut self, error_text: &str) {
         if self.remote.is_none() {
+            horizon_client::logging::set_tap(false);
             self.native_levels_closing();
         }
         if let Some(context) = self.native_lifecycle.world_close_failed() {
@@ -287,8 +302,10 @@ impl Game<'_> {
     /// without dispatching server lifecycle hooks.
     pub(super) fn native_lifecycle_world_closed(&mut self) {
         self.instance_groups.borrow_mut().clear();
+        self.prepared_world_texts.borrow_mut().clear();
         // Each server level closes after the final save (`LevelEvent.Unload`).
         if self.remote.is_none() {
+            horizon_client::logging::set_tap(false);
             self.native_levels_closing();
         }
         if let Some(context) = self.native_lifecycle.world_close_final() {

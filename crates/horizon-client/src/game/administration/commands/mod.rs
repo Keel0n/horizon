@@ -4,6 +4,7 @@ mod admin;
 mod clear;
 #[cfg(test)]
 mod clear_give_enchant_tests;
+mod clone;
 mod clone_payload;
 mod command_host;
 pub(super) mod compute;
@@ -635,6 +636,20 @@ impl Game<'_> {
             }
             Target::Mob(id) => self.mob_command_name(id),
             Target::Dragon(id) => self.dragon_command_name(id),
+            Target::General(id) => {
+                if let Some(name) = self
+                    .resident_entities
+                    .general
+                    .rows
+                    .iter()
+                    .find(|row| row.id == id)
+                    .and_then(|row| row.custom_name.as_ref())
+                {
+                    return name.clone();
+                }
+                let ty = self.target_type(Target::General(id));
+                Text::translate(&format!("entity.{}", ty.replace(':', ".")), &[])
+            }
             other => {
                 // Entity.getDisplayName: the CustomName component, else the type.
                 // An ominous item spawner keeps its compound in its own `raw`.
@@ -766,24 +781,45 @@ impl Game<'_> {
     ) -> Vec<(Target, f64)> {
         let level = self.experience.level;
         // A selector asks a candidate's type repeatedly; fill the mob id cache once for this
-        // selection so `target_type` does not scan every mob for every candidate.
-        if candidates.len() >= 4 && candidates.iter().any(|t| matches!(t, Target::Mob(_))) {
+        // selection so `target_type` does not scan every mob for every candidate, unless the
+        // cache already names every mob where it stands (the common case when one command
+        // block re-runs its selector every tick).
+        if candidates.len() >= 4
+            && candidates.iter().any(|t| matches!(t, Target::Mob(_)))
+            && !self.mob_index.covers(&self.mobs)
+        {
             self.mob_index.rebuild(&self.mobs);
         }
         let candidates = self.filter_alive_candidates(s, candidates);
-        // EntitySelector tests the type before any predicate. With no scores=
-        // or team= (whose holders may be made as they are read), the rest of
-        // the extra filter is a pure test of each candidate, so the ones of
-        // another type leave first: `@e[type=marker,tag=…]` no longer reads
-        // the tags of every falling block and item in the level.
-        let candidates = if !s.types.is_empty() && s.scores.is_empty() && s.teams.is_empty() {
-            candidates
-                .into_iter()
-                .filter(|&t| self.selector_types_match(s, &self.target_type(t)))
-                .collect()
-        } else {
-            candidates
-        };
+        // Resolve each candidate's type once, for this selection only: the
+        // type test below and the one in the loop used to build the string
+        // twice per candidate. With no `type=` the loop's test is vacuous
+        // and no candidate's type is read at all.
+        let mut types: Vec<std::borrow::Cow<'static, str>> = Vec::new();
+        let mut candidates = candidates;
+        if !s.types.is_empty() {
+            types = candidates
+                .iter()
+                .map(|&t| self.target_type_cow(t))
+                .collect();
+            // EntitySelector tests the type before any predicate. With no scores=
+            // or team= (whose holders may be made as they are read), the rest of
+            // the extra filter is a pure test of each candidate, so the ones of
+            // another type leave first: `@e[type=marker,tag=…]` no longer reads
+            // the tags of every falling block and item in the level.
+            if s.scores.is_empty() && s.teams.is_empty() {
+                let mut kept = Vec::with_capacity(candidates.len());
+                let mut kept_types = Vec::with_capacity(types.len());
+                for (t, ty) in candidates.into_iter().zip(types) {
+                    if self.selector_types_match(s, &ty) {
+                        kept.push(t);
+                        kept_types.push(ty);
+                    }
+                }
+                candidates = kept;
+                types = kept_types;
+            }
+        }
         // Scores, teams, tags, NBT, predicates and advancements are the only options that
         // need the extra filter. A type/distance selector skips its set: every candidate
         // already passes.
@@ -796,20 +832,25 @@ impl Game<'_> {
         let passing = needs_extra.then(|| self.selector_extra_filter(&candidates, s));
         candidates
             .into_iter()
-            .filter_map(|t| {
-                let p = self.target_position(t)?;
-                let ty = self.target_type(t);
-                if !self.selector_types_match(s, &ty) {
+            .enumerate()
+            .filter_map(|(i, t)| {
+                // `types` holds this candidate's type when the selector named any; with
+                // none named the test is vacuous and the "" here is never read. The type
+                // test is pure, so it runs before the position lookup it can spare a
+                // wrong-typed candidate.
+                let ty: &str = types.get(i).map_or("", |ty| ty.as_ref());
+                if !self.selector_types_match(s, ty) {
                     return None;
                 }
                 if !s.include_entities
                     && !t.is_player()
-                    && s.types.iter().all(|(w, n)| *n || w != &ty)
+                    && s.types.iter().all(|(w, n)| *n || w != ty)
                     && s.kind != 'e'
                     && s.kind != 'n'
                 {
                     return None;
                 }
+                let p = self.target_position(t)?;
                 for (name, neg) in &s.names {
                     let n = self.target_plain_name(t);
                     if (n == *name) == *neg {
@@ -847,8 +888,13 @@ impl Game<'_> {
                 {
                     return None;
                 }
-                // x_rotation is the pitch, y_rotation the yaw (getXRot, getYRot).
-                let [yaw, pitch] = self.target_rotation(t);
+                // x_rotation is the pitch, y_rotation the yaw (getXRot, getYRot). A
+                // selector with no rotation filter never reads a rotation.
+                let [yaw, pitch] = if s.x_rotation.is_some() || s.y_rotation.is_some() {
+                    self.target_rotation(t)
+                } else {
+                    [0.0; 2]
+                };
                 if let Some(range) = s.x_rotation
                     && !rotation_in(range, pitch)
                 {
@@ -890,7 +936,8 @@ impl Game<'_> {
         let original = self.level_candidates();
         // Counts preserve every occurrence, including nonwalk fallback targets.
         // The map is never iterated to choose order and is not an order store.
-        let mut remaining = std::collections::HashMap::<Target, usize>::new();
+        let mut remaining = horizon_client::fast_hash::FxHashMap::<Target, usize>::default();
+        remaining.reserve(original.len());
         for target in &original {
             *remaining.entry(*target).or_default() += 1;
         }
@@ -1182,6 +1229,7 @@ impl Game<'_> {
             id if id.starts_with("modprofile.") => self.cmd_modprofile(id),
             "debug" => self.cmd_debug(ctx),
             "jfr" => self.cmd_jfr(ctx),
+            "perf.start" | "perf.stop" => self.cmd_perf(id),
             "version" => self.cmd_version(),
             id if id.starts_with("test.") => self.cmd_test(id, ctx),
             "compute" => self.cmd_compute(ctx),
@@ -1334,16 +1382,6 @@ impl Game<'_> {
         }
         Ok(count)
     }
-    /// ItemStack.getDisplayName of one `item` with no components.
-    pub(super) fn item_display_name(&self, item: &str) -> Text {
-        self.stack_display_name(&ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: item.into(),
-            count: 1,
-            damage: 0,
-            extra: None,
-        })
-    }
     /// `Item.getDescriptionId`: a block item's is the block's. With neither key
     /// translated (a content mod item without a lang entry), the item is a block
     /// item when a block shares its id; vanilla then shows the untranslated key.
@@ -1362,54 +1400,19 @@ impl Game<'_> {
         }
     }
     /// `ItemStack.getHoverName` as `Text`: the custom name, a part's
-    /// `item_name`, else vanilla's hover name (potion contents, lodestone
-    /// compass, `item_name` component, written book title, shield color,
-    /// player head, ominous banner, or the item's translated name).
+    /// `item_name`, else vanilla's hover name (see
+    /// `stations::hover_name_text` for the vanilla order).
     pub(in crate::game) fn stack_hover_name_text(&self, s: &ItemStack) -> Text {
-        let item = &*s.item;
-        if let Some(c) = s.data().and_then(|data| data.custom_name.as_ref()) {
-            return horizon_client::component::name_text(c);
-        }
-        if let Some(name) = self.part_item_name(s) {
+        // A part's `item_name` sits between the custom name and vanilla's
+        // hover chain; `hover_name_text` itself reads the custom name first.
+        if s.data()
+            .and_then(|data| data.custom_name.as_ref())
+            .is_none()
+            && let Some(name) = self.part_item_name(s)
+        {
             return name;
         }
-        if let Some(key) = horizon_client::brewing::contents_name_key(s) {
-            // A potion's or tipped arrow's own name, over its `item_name`.
-            Text::translate(&key, &[])
-        } else if item == "minecraft:compass"
-            && s.data()
-                .is_some_and(|d| d.other("minecraft:lodestone_tracker").is_some())
-        {
-            // `CompassItem.getName`: a lodestone tracker names it, over `item_name`.
-            Text::translate("item.minecraft.lodestone_compass", &[])
-        } else if let Some(name) = s.item_name_text() {
-            // `ItemStack.getItemName`: the `item_name` component wins over the
-            // item's own name (`Item.getName`), so a datapack's or a server's
-            // renaming shows here as it does on the tooltip's first line, and
-            // a content mod's default name for its item as well.
-            name
-        } else if s
-            .data()
-            .is_some_and(|d| d.other("!minecraft:item_name").is_some())
-        {
-            Text::empty()
-        } else if let Some(title) = s
-            .data()
-            .and_then(|d| d.written.as_ref())
-            .map(|w| w.title.clone())
-            .filter(|t| !horizon_core::java_character::is_blank(t))
-        {
-            Text::literal(title)
-        } else if item == "minecraft:shield"
-            && let Some(color) = s.data().and_then(|d| d.base_color.as_deref())
-        {
-            // `ShieldItem.getName`: the banner's base colour names the shield.
-            Text::translate(&format!("item.minecraft.shield.{color}"), &[])
-        } else if let Some(head) = horizon_client::item_tooltip::player_head_name(s) {
-            head.text()
-        } else {
-            Text::translate(&self.item_description_key(item), &[])
-        }
+        horizon_client::stations::hover_name_text(&self.pack.names, s)
     }
     /// `ItemStack.getDisplayName`: the hover name (custom name in italics,
     /// a part's `item_name`, a written book's title, a potion's effect name,
@@ -1465,12 +1468,21 @@ impl Game<'_> {
         // A native mod's item can stack far past vanilla's 99: saturate rather
         // than overflow on a size near i32::MAX.
         let limit = max_stack.saturating_mul(100);
+        // The prototype stack (`input.createItemStack(1)`): the too-many
+        // error names it as the success messages do, components and all.
+        let prototype = ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
+            item: id.as_str().into(),
+            count: 1,
+            damage,
+            extra: extra.clone(),
+        };
         if count > limit {
             return Err(CommandError::new(Text::translate(
                 "commands.give.failed.toomanyitems",
                 &[
                     Text::literal(limit.to_string()),
-                    self.item_display_name(&id),
+                    self.stack_display_name(&prototype),
                 ],
             )));
         }
@@ -1516,13 +1528,7 @@ impl Game<'_> {
             });
         }
         // The prototype stack: one item.
-        let name = self.stack_display_name(&ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: id.as_str().into(),
-            count: 1,
-            damage,
-            extra: extra.clone(),
-        });
+        let name = self.stack_display_name(&prototype);
         let message = if targets.len() == 1 {
             Text::translate(
                 "commands.give.success.single",
@@ -1581,7 +1587,11 @@ impl Game<'_> {
             }
             target_entity_mut!(g, t, e => {
                 e.velocity_mut().y = 0.0;
-                e.set_on_ground(true);
+                e.set_ground_with_support(&mut horizon_client::collisions::SceneCollisions {
+                    world: &g.world,
+                    binding: g.collision,
+                    subject: None,
+                }, true);
             });
             // `Entity.setOnGround` runs `checkSupportingBlock(onGround, null)`
             // before it returns, so a mob's supporting block is settled at its
@@ -1634,8 +1644,9 @@ impl Game<'_> {
         pos: [f64; 3],
         rotation: Option<[f32; 2]>,
         turn_riders: bool,
+        reset_camera: bool,
     ) {
-        self.teleport_to_relative(t, pos, rotation, [false; 3], turn_riders);
+        self.teleport_to_relative(t, pos, rotation, [false; 3], turn_riders, reset_camera);
     }
     fn teleport_to_relative(
         &mut self,
@@ -1644,10 +1655,11 @@ impl Game<'_> {
         rotation: Option<[f32; 2]>,
         relative: [bool; 3],
         turn_riders: bool,
+        reset_camera: bool,
     ) {
         // An entity in another level is teleported in the level that holds it.
         let _ = self.in_target_level(t, |g| {
-            g.teleport_to_in_level(t, pos, rotation, relative, turn_riders)
+            g.teleport_to_in_level(t, pos, rotation, relative, turn_riders, reset_camera)
         });
     }
     pub(super) fn teleport_to_in_level(
@@ -1657,8 +1669,9 @@ impl Game<'_> {
         rotation: Option<[f32; 2]>,
         relative: [bool; 3],
         turn_riders: bool,
+        reset_camera: bool,
     ) {
-        let from = self.place_teleport_filed(t, pos, rotation, relative, turn_riders);
+        let from = self.place_teleport_filed(t, pos, rotation, relative, turn_riders, reset_camera);
         if let (Some(entity), Some(to)) = (self.network_entity_id(t), self.target_position(t))
             && let (true, Some(from)) = (self.options.dedicated.is_some(), from)
         {
@@ -1675,6 +1688,7 @@ impl Game<'_> {
         rotation: Option<[f32; 2]>,
         relative: [bool; 3],
         turn_riders: bool,
+        reset_camera: bool,
     ) -> Option<[f64; 3]> {
         use super::entity::Entity;
         let from = self.target_position(t);
@@ -1693,7 +1707,14 @@ impl Game<'_> {
             Target::General(_) => {}
             Target::Guest(_) => {
                 self.for_player(t, |g| {
-                    g.teleport_to_relative(Target::Player, pos, rotation, relative, turn_riders)
+                    g.teleport_to_relative(
+                        Target::Player,
+                        pos,
+                        rotation,
+                        relative,
+                        turn_riders,
+                        reset_camera,
+                    )
                 });
             }
             Target::Player => {
@@ -1708,6 +1729,16 @@ impl Game<'_> {
                 // `Entity.teleportSetPosition` reads `PositionMoveRotation.of(this)`
                 // after the wake.
                 let v = self.tp_wake(v, relative);
+                // ServerPlayer.teleportTo(resetCamera): after the wake and
+                // before the move, setCamera(this) hands the view back to the
+                // player, so the tick camera does not drag them to the watched
+                // entity again. `TeleportCommand.performTeleport` and
+                // `SpreadPlayersCommand` pass true. A guest acting through
+                // this swapped body keeps the host's camera: their own ends
+                // on the teleport counter in their tick (lan_camera.rs).
+                if reset_camera && self.lan_acting.is_none() {
+                    self.set_camera(None);
+                }
                 // ServerPlayer.teleport: removeVehicle before placing the player.
                 self.stop_riding();
                 // A server's player teleported within their level is placed at once;
@@ -2287,7 +2318,8 @@ impl Game<'_> {
                 if !self.teleport_across(t, level, pos, rotation, true, TeleportMotion::Stop)? {
                     // TeleportCommand.teleportToEntity: the destination's angles,
                     // which the riders turn to as well.
-                    self.teleport_to(t, pos, rotation, true);
+                    // TeleportCommand.performTeleport passes resetCamera=true.
+                    self.teleport_to(t, pos, rotation, true, true);
                     self.tp_lands(t);
                 }
             }
@@ -2401,7 +2433,8 @@ impl Game<'_> {
             )? {
                 continue;
             }
-            self.teleport_to_relative(t, pos, rotation, relative, turn_riders);
+            // TeleportCommand.performTeleport passes resetCamera=true.
+            self.teleport_to_relative(t, pos, rotation, relative, turn_riders, true);
             // LookAt.perform after a successful teleportTo.
             if let Some(f) = facing {
                 self.send_player_look_at(t, anchored_eyes, f, facing_entity);
@@ -3125,57 +3158,6 @@ impl Game<'_> {
             );
         }
     }
-    /// Install a command's table without rolling. Raw NBT reads keep it pending.
-    pub(super) fn take_loot_table(
-        &mut self,
-        key: (i32, i32, i32),
-        tag: &horizon_core::nbt::Tag,
-        entity: &mut horizon_client::containers::BlockEntity,
-    ) -> bool {
-        let pending = matches!(entity, horizon_client::containers::BlockEntity::Chest(_))
-            .then(|| horizon_client::save::PendingContainerLoot::from_tag(tag))
-            .flatten();
-        let mut changed = false;
-        self.world.with_chunk_extras(key, |extras| {
-            changed = extras.pending_loot.get(&key) != pending.as_ref();
-            extras.pending_loot.remove(&key);
-            extras.pending_loot.extend(pending.map(|p| (key, p)));
-        });
-        changed
-    }
-    /// Raw NBT inspection overlays metadata without unpacking the inventory.
-    pub(super) fn write_pending_loot(
-        world: &horizon_client::world::World,
-        key: (i32, i32, i32),
-        tag: &mut horizon_core::nbt::Tag,
-    ) {
-        if !matches!(
-            world.block_entities.get(&key),
-            Some(horizon_client::containers::BlockEntity::Chest(_))
-        ) {
-            return;
-        }
-        if let horizon_core::nbt::Tag::Compound(map) = tag {
-            map.remove(&"LootTable".into());
-            map.remove(&"LootTableSeed".into());
-            if let Some(pending) = world
-                .chunks
-                .get(&(key.0 >> 4, key.2 >> 4))
-                .and_then(|c| c.saved.as_ref())
-                .and_then(|s| s.pending_loot.get(&key))
-            {
-                let items = map.get(&"Items".into()).cloned();
-                pending.write_tags(map);
-                if world
-                    .block_entities
-                    .get(&key)
-                    .is_some_and(|e| e.slots().iter().any(Option::is_some))
-                {
-                    map.extend(items.map(|items| ("Items".into(), items)));
-                }
-            }
-        }
-    }
     fn cmd_fill(&mut self, ctx: &Context) -> R<i32> {
         let a = self.block_pos_arg(ctx, "from")?;
         let b = self.block_pos_arg(ctx, "to")?;
@@ -3319,212 +3301,6 @@ impl Game<'_> {
             return Err(err("commands.fill.failed", &[]));
         }
         self.feedback(Text::tr("commands.fill.success", &[&count]));
-        Ok(count)
-    }
-    /// `CloneCommands`: `from <sourceDimension>` is resolved as `begin` is
-    /// read, `to <targetDimension>` as `destination` is
-    /// (`DimensionArgument.getDimension`), each position checked loaded in its
-    /// own level (`BlockPosArgument.getLoadedBlockPos`): an unknown source fails
-    /// before an unknown target. The blocks are read in the source level and
-    /// placed in the target level. The command's own level is back in place,
-    /// whatever happened, before the command reports.
-    fn cmd_clone(&mut self, ctx: &Context) -> R<i32> {
-        let here = self.dim;
-        let result = self.clone_levels(ctx);
-        if self.dim != here {
-            self.enter_command_level(here);
-        }
-        if self.dim != here {
-            log::error!("/clone could not return to {}", here.id());
-            return Err(err("commands.clone.failed", &[]));
-        }
-        let count = result?;
-        self.feedback(Text::tr("commands.clone.success", &[&count]));
-        Ok(count)
-    }
-    fn clone_levels(&mut self, ctx: &Context) -> R<i32> {
-        let here = self.dim;
-        let source_level = self.command_source.map_or(self.dim, |s| s.dimension);
-        // The coordinates, from the command's own source, before any level moves.
-        let position = |name: &str| -> R<[i32; 3]> {
-            let c = self
-                .coords(ctx, name)
-                .ok_or_else(|| err("argument.pos.missing.int", &[]))?;
-            Ok(self.resolve_coords(&c).map(|v| v.floor() as i32))
-        };
-        let (a, b, dest) = (
-            position("begin")?,
-            position("end")?,
-            position("destination")?,
-        );
-        let from_dim = self.clone_dimension(ctx, "sourceDimension")?;
-        self.clone_loaded(from_dim, here, source_level, a)?;
-        self.clone_loaded(from_dim, here, source_level, b)?;
-        let to_dim = self.clone_dimension(ctx, "targetDimension")?;
-        self.clone_loaded(to_dim, here, source_level, dest)?;
-        self.clone_between(
-            ctx,
-            a,
-            b,
-            dest,
-            from_dim.unwrap_or(here),
-            to_dim.unwrap_or(here),
-        )
-    }
-    /// `BlockPosArgument.getLoadedBlockPos` (`Level.isInWorldBounds`) in the
-    /// level a dimension argument names, or, without one, the command's own.
-    fn clone_loaded(
-        &mut self,
-        dim: Option<Dim>,
-        here: Dim,
-        source_level: Dim,
-        p: [i32; 3],
-    ) -> R<()> {
-        match dim {
-            Some(dim) => self.clone_enter(dim)?,
-            None => {
-                self.clone_enter(here)?;
-                if source_level != self.dim {
-                    return Err(err("argument.pos.unloaded", &[]));
-                }
-            }
-        }
-        if !self.world.chunks.contains_key(&(p[0] >> 4, p[2] >> 4)) {
-            return Err(err("argument.pos.unloaded", &[]));
-        }
-        if p[1] < self.world.shape.min_y || p[1] >= self.world.shape.max_y() {
-            return Err(err("argument.pos.outofworld", &[]));
-        }
-        Ok(())
-    }
-    /// `DimensionArgument.getDimension`: a built-in dimension, or
-    /// `argument.dimension.invalid`; None when the argument is absent.
-    fn clone_dimension(&self, ctx: &Context, name: &str) -> R<Option<Dim>> {
-        let Some(Arg::Resource(id)) = ctx.get(name) else {
-            return Ok(None);
-        };
-        if !matches!(
-            id.as_str(),
-            "minecraft:overworld" | "minecraft:the_nether" | "minecraft:the_end"
-        ) {
-            return Err(err("argument.dimension.invalid", &[id]));
-        }
-        Ok(Some(Dim::from_id(id)))
-    }
-    /// Put `dim`'s level in place for the clone, or fail it when it cannot be.
-    fn clone_enter(&mut self, dim: Dim) -> R<()> {
-        if self.dim != dim {
-            self.enter_command_level(dim);
-        }
-        if self.dim != dim {
-            return Err(err("commands.clone.failed", &[]));
-        }
-        Ok(())
-    }
-    fn clone_between(
-        &mut self,
-        ctx: &Context,
-        a: [i32; 3],
-        b: [i32; 3],
-        dest: [i32; 3],
-        from_dim: Dim,
-        to_dim: Dim,
-    ) -> R<i32> {
-        let min = [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
-        let max = [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
-        let size = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
-        let dmax = [dest[0] + size[0], dest[1] + size[1], dest[2] + size[2]];
-        let overlap = (0..3).all(|i| dest[i] <= max[i] && dmax[i] >= min[i]);
-        let moving = ctx.has("move");
-        // Mode.canOverlap: only the normal mode refuses overlapping regions.
-        if !ctx.has("force") && !moving && from_dim == to_dim && overlap {
-            return Err(err("commands.clone.overlap", &[]));
-        }
-        let area = (0..3).map(|i| i64::from(size[i] + 1)).product::<i64>();
-        let vanilla_limit = self
-            .ui
-            .rules
-            .int_at(horizon_client::gamerules::vanilla::MAX_BLOCK_MODIFICATIONS);
-        let mut limit_override = None;
-        self.native_command_block_modification_limit(vanilla_limit, &mut limit_override);
-        let limit = limit_override.unwrap_or(vanilla_limit).max(1);
-        if area > i64::from(limit) {
-            return Err(err("commands.clone.toobig", &[&limit, &area]));
-        }
-        // CloneCommands.clone: every column of both boxes must be loaded, in each level.
-        self.clone_boxes_loaded([(from_dim, a, b), (to_dim, dest, dmax)])?;
-        // CloneCommands.clone: the destination level being a Debug world fails it.
-        if self.world_debug {
-            return Err(err("commands.clone.failed", &[]));
-        }
-        let filter = match ctx.get("filter") {
-            Some(Arg::Block(f)) => Some(f.clone()),
-            _ => None,
-        };
-        let masked = ctx.has("masked");
-        self.clone_enter(from_dim)?;
-        let mut copies = Vec::new();
-        for y in min[1]..=max[1] {
-            for z in min[2]..=max[2] {
-                for x in min[0]..=max[0] {
-                    let s = self.world.block(x, y, z);
-                    if masked && self.res.facts().is_air(s) {
-                        continue;
-                    }
-                    if let Some(f) = &filter
-                        && !self.block_matches(f, [x, y, z])
-                    {
-                        continue;
-                    }
-                    copies.push((
-                        [x, y, z],
-                        [
-                            dest[0] + x - min[0],
-                            dest[1] + y - min[1],
-                            dest[2] + z - min[2],
-                        ],
-                        s,
-                        self.clone_block_payload((x, y, z), moving),
-                    ));
-                }
-            }
-        }
-        if moving {
-            for (from, ..) in &copies {
-                self.place_state(*from, self.world.air, true, false)?;
-            }
-        }
-        self.clone_enter(to_dim)?;
-        let strict = ctx.has("strict");
-        // CloneCommands.clone sets every destination to a barrier first, so
-        // each copied state but a barrier counts as placed.
-        let barrier = self.pack.assets.registry.default_state("minecraft:barrier");
-        let mut count = 0;
-        for (_, to, s, payload) in copies {
-            self.discard_clone_loot(to);
-            self.place_state(to, s, strict, false)?;
-            // CloneCommands.clone counts a block only when Level.setBlock returned true.
-            if self.clone_writable(to) && Some(s) != barrier {
-                count += 1;
-            }
-            self.apply_clone_payload(to, payload, moving);
-        }
-        // LevelTicks.copyAreaFrom: the block ticks pending anywhere in the
-        // source box go to the same offset in the destination, before the
-        // command can fail on an empty count.
-        {
-            use horizon_core::position::BlockPos;
-            self.block_ticks.blocks.copy_area(
-                horizon_core::ticks::TickArea::new(
-                    BlockPos::new(min[0], min[1], min[2]),
-                    BlockPos::new(max[0], max[1], max[2]),
-                ),
-                BlockPos::new(dest[0] - min[0], dest[1] - min[1], dest[2] - min[2]),
-            );
-        }
-        if count == 0 {
-            return Err(err("commands.clone.failed", &[]));
-        }
         Ok(count)
     }
     /// AdvancementCommands.perform / performCriterion.
@@ -4343,14 +4119,81 @@ impl Game<'_> {
         out
     }
     /// ListPlayersCommand: every online player in join order (a single-player
-    /// owner is one of them), with the count and the max.
-    fn cmd_list(&mut self, ctx: &Context) -> R<i32> {
-        let players: Vec<(u128, String)> = self
-            .lan
-            .iter()
-            .flat_map(|h| h.hub.online_players())
-            .map(|g| (g.uuid, g.name.clone()))
-            .collect();
+    /// owner is one of them), including players held by worker regions, with the
+    /// count and the max. Non-privileged player callers do not see vanished
+    /// players they lack permission to see.
+    pub(in crate::game) fn cmd_list(&mut self, ctx: &Context) -> R<i32> {
+        self.sync_shared_player_visibility();
+        let source_is_player = self
+            .command_source
+            .map_or(self.lan_acting.is_some() || self.player.is_some(), |s| {
+                s.origin_player
+            });
+        let players: Vec<(u128, String)> = if source_is_player
+            && let Some(acting) = self.lan_acting
+        {
+            self.lan
+                .as_ref()
+                .and_then(|h| {
+                    h.hub
+                        .guest(acting)
+                        .map(|viewer| h.hub.visible_online_players(Some(viewer)))
+                })
+                .unwrap_or_default()
+        } else if let Some((remote_conn, permission)) = self
+            .regions
+            .remote_source
+            .as_ref()
+            .and_then(|s| s.conn.map(|conn| (conn, s.permission)))
+        {
+            let candidates = self
+                .lan
+                .as_ref()
+                .map(|h| h.hub.visible_online_players(None))
+                .unwrap_or_default();
+            let viewer_uuid = self.lan.as_ref().and_then(|h| {
+                h.hub.guest(remote_conn).map(|g| g.uuid).or_else(|| {
+                    h.hub
+                        .far_players()
+                        .into_iter()
+                        .find(|f| f.conn == remote_conn)
+                        .map(|f| f.uuid)
+                })
+            });
+            let mut visible = Vec::with_capacity(candidates.len());
+            for (uuid, name) in candidates {
+                let can_see = if viewer_uuid == Some(uuid)
+                    || self
+                        .lan
+                        .as_ref()
+                        .is_some_and(|h| h.hub.sees(permission, uuid))
+                {
+                    true
+                } else if let Some(viewer) = viewer_uuid
+                    && let Some(node) = self
+                        .lan
+                        .as_ref()
+                        .and_then(|h| h.hub.node_hidden.get(&uuid).cloned())
+                {
+                    self.kept_node_answer(&node, viewer)
+                        && !self
+                            .lan
+                            .as_ref()
+                            .is_some_and(|h| h.hub.is_refreshing(uuid))
+                } else {
+                    false
+                };
+                if can_see {
+                    visible.push((uuid, name));
+                }
+            }
+            visible
+        } else {
+            self.lan
+                .as_ref()
+                .map(|h| h.hub.visible_online_players(None))
+                .unwrap_or_default()
+        };
         let max = self
             .lan
             .as_ref()
@@ -4571,160 +4414,7 @@ mod enchant_player_tests;
 #[cfg(test)]
 mod fishing_bobber_selector_tests;
 #[cfg(test)]
-mod teleport_pitch_tests {
-    #[test]
-    #[ignore = "daily"]
-    fn teleport_and_rotate_resolve_pitch_at_their_own_boundary() {
-        use super::Target;
-        use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
-        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.to_path_buf(),
-            )),
-            None,
-        )
-        .unwrap();
-        let kind = game
-            .res
-            .mob_types()
-            .get("minecraft:zombie")
-            .unwrap()
-            .clone();
-        game.mobs.push(horizon_client::mobs::Mob::new(
-            42,
-            kind,
-            horizon_core::geometry::Vec3::new(0.0, 0.0, 0.0),
-            0.0,
-        ));
-        for (rotation, expected) in [
-            ([40.0, f32::NAN], [40.0, 20.0]),
-            ([f32::INFINITY, 30.0], [10.0, 30.0]),
-            ([40.0, f32::INFINITY], [40.0, 90.0]),
-            ([40.0, f32::NEG_INFINITY], [40.0, -90.0]),
-        ] {
-            game.yaw = 10.0;
-            game.pitch = 20.0;
-            game.teleport_to_in_level(Target::Player, [0.0; 3], Some(rotation), [false; 3], true);
-            assert_eq!([game.yaw, game.pitch], expected);
-            game.mobs[0].yaw = 10.0;
-            game.mobs[0].head_pitch = 20.0;
-            game.teleport_to_in_level(Target::Mob(42), [0.0; 3], Some(rotation), [false; 3], true);
-            assert_eq!([game.mobs[0].yaw, game.mobs[0].head_pitch], expected);
-        }
-        game.build_registries();
-        game.set_allow_commands(true);
-        for (command, expected) in [
-            ("rotate @e[type=minecraft:zombie,limit=1] 0 360", 90.0),
-            ("tp @e[type=minecraft:zombie,limit=1] 0 0 0 0 360", 0.0),
-            ("tp @e[type=minecraft:zombie,limit=1] 0 0 0 0 270", -90.0),
-        ] {
-            assert!(game.run_command(command), "{command}");
-            assert_eq!(game.mobs[0].head_pitch, expected, "{command}");
-        }
-        for (source, target, angle, expected) in [
-            (90.0, 90.0, "~100", 90.0),
-            (-90.0, -90.0, "~-100", -90.0),
-            (0.0, -90.0, "~100", -90.0),
-            (0.0, 90.0, "~-100", 90.0),
-        ] {
-            game.pitch = source;
-            game.mobs[0].head_pitch = target;
-            assert!(game.run_command(&format!(
-                "tp @e[type=minecraft:zombie,limit=1] 0 0 0 0 {angle}"
-            )));
-            assert_eq!(game.mobs[0].head_pitch, expected);
-        }
-        game.yaw = 190.0;
-        game.mobs[0].yaw = 170.0;
-        assert!(game.run_command("tp @e[type=minecraft:zombie,limit=1] 0 0 0 ~ ~"));
-        assert_eq!(game.mobs[0].yaw, 190.0, "relative yaw wraps the delta");
-
-        game.mobs[0].head_pitch = 360.0;
-        assert!(
-            game.run_command(
-                "tp @e[type=minecraft:zombie,limit=1] @e[type=minecraft:zombie,limit=1]"
-            )
-        );
-        assert_eq!(
-            game.mobs[0].head_pitch, 0.0,
-            "destination rotation wraps too"
-        );
-
-        let overflow = "9".repeat(400);
-        for (pitch, expected) in [(overflow.clone(), 90.0), (format!("-{overflow}"), -90.0)] {
-            assert!(game.run_command(&format!(
-                "rotate @e[type=minecraft:zombie,limit=1] 0 {pitch}"
-            )));
-            assert_eq!(game.mobs[0].head_pitch, expected);
-        }
-        for (yaw, pitch, expected) in [
-            ("40", overflow.as_str(), [40.0, 20.0]),
-            (overflow.as_str(), "30", [10.0, 30.0]),
-        ] {
-            game.mobs[0].yaw = 10.0;
-            game.mobs[0].head_pitch = 20.0;
-            assert!(game.run_command(&format!(
-                "tp @e[type=minecraft:zombie,limit=1] 0 0 0 {yaw} {pitch}"
-            )));
-            assert_eq!([game.mobs[0].yaw, game.mobs[0].head_pitch], expected);
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn teleport_to_the_current_position_marks_the_player_for_sync() {
-        use super::Target;
-        use crate::game::native_entity_refs::tests::with_game;
-        use horizon_client::motion::PlayerMotion;
-        use horizon_core::geometry::Vec3;
-
-        with_game(|game| {
-            let at = Vec3::new(0.5, 64.0, 0.5);
-            game.player = Some(PlayerMotion::new(game.motion, at).unwrap());
-
-            game.teleport_to_in_level(Target::Player, [at.x, at.y, at.z], None, [false; 3], false);
-
-            assert!(game.player.as_ref().is_some_and(|p| p.teleported));
-        });
-    }
-
-    #[test]
-    fn pitch_wraps_before_clamping() {
-        assert_eq!(super::entity_pitch(360.0), 0.0);
-        assert_eq!(super::entity_pitch(450.0), 90.0);
-        assert_eq!(super::entity_pitch(-360.0), 0.0);
-        assert_eq!(super::entity_pitch(-450.0), -90.0);
-        assert_eq!(super::entity_pitch(super::wrap_degrees(270.0)), -90.0);
-        assert_eq!(super::entity_pitch(super::wrap_degrees(-270.0)), 90.0);
-        assert_eq!(super::entity_pitch(super::wrap_degrees(360.0)), 0.0);
-        assert_eq!(super::entity_pitch(super::wrap_degrees(450.0)), 90.0);
-        assert_eq!(super::wrap_degrees(190.0), -170.0);
-        assert_eq!(super::wrap_degrees(540.0), -180.0);
-    }
-}
+mod teleport_pitch_tests;
 
 #[cfg(test)]
 mod difficulty_tests {
@@ -4992,6 +4682,7 @@ mod teleport_rider_tests {
                 Some([90.0, 0.0]),
                 [false; 3],
                 true,
+                false,
             );
             let vehicle = game.mobs.iter().find(|m| m.id == 42).unwrap();
             assert_eq!(vehicle.position, Vec3::new(10.0, 70.0, -4.0));
@@ -5011,6 +4702,7 @@ mod teleport_rider_tests {
                 Some([180.0, 0.0]),
                 [false; 3],
                 true,
+                false,
             );
             let rider = game.mobs.iter().find(|m| m.id == 43).unwrap();
             assert_eq!(rider.yaw, 210.0, "the rider turns by the vehicle's turn");
@@ -5021,6 +4713,7 @@ mod teleport_rider_tests {
                 Some([0.0, 0.0]),
                 [false; 3],
                 false,
+                false,
             );
             let rider = game.mobs.iter().find(|m| m.id == 43).unwrap();
             assert_eq!(
@@ -5029,7 +4722,14 @@ mod teleport_rider_tests {
             );
             // Entity.teleport's stopRiding(): a target that is itself a passenger
             // leaves its vehicle, or the next sync seats it where it was.
-            game.teleport_to_in_level(Target::Mob(43), [0.0, 64.0, 0.0], None, [false; 3], false);
+            game.teleport_to_in_level(
+                Target::Mob(43),
+                [0.0, 64.0, 0.0],
+                None,
+                [false; 3],
+                false,
+                false,
+            );
             let rider = game.mobs.iter().find(|m| m.id == 43).unwrap();
             assert_eq!(rider.extra.mount, None, "the teleported rider dismounted");
             assert_eq!(rider.position, Vec3::new(0.0, 64.0, 0.0));
@@ -5060,6 +4760,7 @@ mod teleport_rider_tests {
                 Some([40.0, 0.0]),
                 [false; 3],
                 true,
+                false,
             );
             let rider2 = game.mobs.iter().find(|m| m.id == 51).unwrap();
             assert_eq!(
@@ -5074,6 +4775,7 @@ mod teleport_rider_tests {
                 Some([50.0, 0.0]),
                 [false; 3],
                 true,
+                false,
             );
             let rider2 = game.mobs.iter().find(|m| m.id == 51).unwrap();
             assert_eq!(
@@ -5086,6 +4788,7 @@ mod teleport_rider_tests {
                 [10.0, 64.0, 10.0],
                 Some([0.0, 0.0]),
                 [false; 3],
+                false,
                 false,
             );
             let rider2 = game.mobs.iter().find(|m| m.id == 51).unwrap();

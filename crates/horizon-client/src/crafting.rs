@@ -323,6 +323,65 @@ pub enum Special {
     RepairItem,
 }
 impl Special {
+    /// The ingredients this recipe tests against its grid.
+    fn ingredients(&self) -> Vec<&Ingredient> {
+        match self {
+            Self::BannerDuplicate { banner, .. } => vec![banner],
+            Self::ShieldDecoration { banner, target, .. } => vec![banner, target],
+            Self::Transmute {
+                input, material, ..
+            } => vec![input, material],
+            Self::Dye { target, dye, .. } => vec![target, dye],
+            Self::Imbue {
+                source, material, ..
+            } => vec![source, material],
+            Self::BookCloning {
+                source, material, ..
+            } => vec![source, material],
+            Self::FireworkRocket {
+                shell, fuel, star, ..
+            } => vec![shell, fuel, star],
+            Self::FireworkStar {
+                dye,
+                fuel,
+                trail,
+                twinkle,
+                shapes,
+                ..
+            } => {
+                let mut ingredients = vec![dye, fuel, trail, twinkle];
+                ingredients.extend(shapes.iter().map(|(_, ingredient)| ingredient));
+                ingredients
+            }
+            Self::FireworkStarFade { dye, target, .. } => vec![dye, target],
+            Self::MapExtending { map, material, .. } => vec![map, material],
+            Self::DecoratedPot {
+                back,
+                left,
+                right,
+                front,
+                ..
+            } => vec![back, left, right, front],
+            Self::RepairItem => Vec::new(),
+        }
+    }
+    /// The result template, for the recipes that name one.
+    fn result(&self) -> Option<&Template> {
+        match self {
+            Self::BannerDuplicate { result, .. }
+            | Self::ShieldDecoration { result, .. }
+            | Self::Transmute { result, .. }
+            | Self::Dye { result, .. }
+            | Self::Imbue { result, .. }
+            | Self::BookCloning { result, .. }
+            | Self::FireworkRocket { result, .. }
+            | Self::FireworkStar { result, .. }
+            | Self::FireworkStarFade { result, .. }
+            | Self::MapExtending { result, .. }
+            | Self::DecoratedPot { result, .. } => Some(result),
+            Self::RepairItem => None,
+        }
+    }
     /// A data projection of this parse; concrete outputs still use `craft`.
     fn rule(&self) -> crate::crafting::RecipeRule {
         use crate::crafting::RecipeRule as Rule;
@@ -549,6 +608,42 @@ impl Special {
             _ => Vec::new(),
         }
     }
+}
+
+/// Warns about item ids in a recipe's ingredients or result that the item registry does not
+/// know. The recipe still loads for now: older recipes and test fixtures build against an
+/// empty registry, so refusal waits until those fixtures register their items.
+fn warn_unknown_recipe_items<'a>(
+    name: &str,
+    ingredients: impl IntoIterator<Item = &'a Ingredient>,
+    result: Option<&'a str>,
+    items: &Items,
+) {
+    let mut unknown: Vec<&'a str> = Vec::new();
+    for ingredient in ingredients {
+        unknown.extend(
+            ingredient
+                .items
+                .iter()
+                .map(String::as_str)
+                .filter(|id| items.get(id).is_none()),
+        );
+    }
+    if let Some(id) = result
+        && items.get(id).is_none()
+    {
+        unknown.push(id);
+    }
+    if unknown.is_empty() {
+        return;
+    }
+    unknown.sort_unstable();
+    unknown.dedup();
+    let plural = if unknown.len() == 1 { "" } else { "s" };
+    log::warn!(
+        "recipes: {name} names unknown item{plural}: {}",
+        unknown.join(", ")
+    );
 }
 /// One recipe-book display of a special recipe.
 pub struct BookDisplay {
@@ -1440,6 +1535,9 @@ pub struct ResolvedRecipe {
 #[derive(Default)]
 pub struct ResolvedSources {
     pub recipes: Vec<ResolvedRecipe>,
+    /// File errors travel with the successful sources until their item holders
+    /// can be bound against the owning generation's catalog.
+    pub(crate) errors: Vec<String>,
     // Both tables use the items of this owning load. Parse station rules once,
     // whether the crafting projection or the station tables are built first.
     stations: std::sync::OnceLock<Vec<Option<crate::stations::ParsedStationRecipe>>>,
@@ -1552,10 +1650,23 @@ impl ResolvedSources {
         context: &horizon_world::native_load_context::LoadContext,
     ) -> Result<Self> {
         let context = context.with_fluid_tags(horizon_items::items::fluid_tag_list(root, overlay)?);
-        Self::resolve(
-            horizon_items::recipe_sources::sources(root, overlay)?,
-            &context,
-        )
+        let mut errors = Vec::new();
+        let mut files = horizon_items::recipe_sources::collect_sources(root, overlay, &mut errors)?;
+        files.retain(|(name, file)| {
+            let Some(kind) = file["type"].as_str() else {
+                errors.push(format!(
+                    "recipe {}: missing serializer type",
+                    horizon_items::recipe_sources::source_path(name)
+                ));
+                return false;
+            };
+            if let Err(error) = mod_kinds::recipe_type(name, kind) {
+                errors.push(error);
+                return false;
+            }
+            true
+        });
+        Self::resolve_checked(files, &context, errors)
     }
     /// `load`, an unreadable recipe folder leaving no recipes.
     pub fn load_or_empty(
@@ -1572,16 +1683,24 @@ impl ResolvedSources {
     /// each mod ingredient in the recipes the loader parses (minecraft's own
     /// types; a mod's recipe types are its own to read).
     pub fn resolve(
-        mut sources: Vec<(String, Value)>,
+        sources: Vec<(String, Value)>,
         context: &horizon_world::native_load_context::LoadContext,
     ) -> Result<Self> {
-        // Every consumer keeps vanilla's resource-file registration order.
-        sources.sort_by_cached_key(|(name, _)| registration_key(name));
         check_recipe_types(
             sources
                 .iter()
                 .map(|(name, file)| (name.as_str(), file["type"].as_str())),
         )?;
+        Self::resolve_checked(sources, context, Vec::new())
+    }
+
+    fn resolve_checked(
+        mut sources: Vec<(String, Value)>,
+        context: &horizon_world::native_load_context::LoadContext,
+        errors: Vec<String>,
+    ) -> Result<Self> {
+        // Every consumer keeps vanilla's resource-file registration order.
+        sources.sort_by_cached_key(|(name, _)| registration_key(name));
         let listened = mod_api::__private::listened(mod_api::HookId::Ingredient);
         let recipes = sources
             .into_iter()
@@ -1651,6 +1770,7 @@ impl ResolvedSources {
             .collect();
         Ok(Self {
             recipes,
+            errors,
             property_additions: PropertyAdditions::ask(context),
             ..Self::default()
         })
@@ -1731,16 +1851,19 @@ impl Recipes {
         sources: Vec<(String, Value)>,
         context: &horizon_world::native_load_context::LoadContext,
     ) -> Result<Self> {
-        Self::from_resolved(
+        // A remote client's projection can contain items it doesn't own.
+        // Only a registry load binds the server's item holders.
+        Self::build(
             root,
             items,
             overlay,
             &ResolvedSources::resolve(sources, context)?,
+            false,
         )
     }
     /// The tables from the condition-selected recipes of one owning load. An unknown serializer
     /// vanilla's or an installed code mod's namespace claims refuses the generation, as that code
-    /// was to register it; a carried content mod's own type is skipped with the malformed files.
+    /// was to register it; a carried content mod's own type remains unread.
     /// root and overlay give the enchantment tags the tables keep.
     pub fn from_resolved(
         root: &Path,
@@ -1748,6 +1871,17 @@ impl Recipes {
         overlay: &PackOverlay,
         sources: &ResolvedSources,
     ) -> Result<Self> {
+        Self::build(root, items, overlay, sources, true)
+    }
+
+    fn build(
+        root: &Path,
+        items: &Items,
+        overlay: &PackOverlay,
+        sources: &ResolvedSources,
+        bind: bool,
+    ) -> Result<Self> {
+        let mut errors = sources.errors.clone();
         let readings = check_recipe_types(
             sources
                 .recipes
@@ -1825,7 +1959,13 @@ impl Recipes {
                 }
                 continue;
             }
-            if !Ingredient::validate_recipe(resolved, items, name) {
+            if bind {
+                if let Err(error) = Ingredient::validate_recipe(resolved, items, name) {
+                    errors.push(error);
+                    continue;
+                }
+            } else if let Err(error) = Ingredient::validate_projection(resolved, items) {
+                log::warn!("recipe {name} rejected: {error}");
                 continue;
             }
             let v = &**resolved;
@@ -1845,9 +1985,16 @@ impl Recipes {
                         .filter_map(|r| r.as_str().map(|s| s.chars().collect()))
                         .collect();
                     // `ShapedRecipePattern.Data`'s codec: one to three rows, all one width of at
-                    // most three; a recipe that breaks them is skipped with its message, not read.
+                    // most three. Report each refused pattern with its source.
                     if let Some(why) = pattern_error(&pattern) {
-                        log::error!("recipes: {name} skipped: {why}");
+                        if bind {
+                            errors.push(format!(
+                                "recipe {}: {why}",
+                                horizon_items::recipe_sources::source_path(name)
+                            ));
+                        } else {
+                            log::error!("recipes: {name} skipped: {why}");
+                        }
                         continue;
                     }
                     let pattern = shrink(&pattern);
@@ -2059,9 +2206,69 @@ impl Recipes {
                     by_type.entry(entry.kind.clone()).or_default().push(entry);
                 }
             }
+            if let Some(recipe) = &parsed {
+                let (ingredients, result) = match recipe {
+                    Recipe::Shaped { cells, result, .. } => (
+                        cells.iter().flatten().collect::<Vec<_>>(),
+                        result.item.as_deref(),
+                    ),
+                    Recipe::Shapeless {
+                        ingredients,
+                        result,
+                    } => (ingredients.iter().collect(), result.item.as_deref()),
+                    Recipe::Special(special) => (
+                        special.ingredients(),
+                        special.result().and_then(|result| result.item.as_deref()),
+                    ),
+                    Recipe::Mod(_) => (Vec::new(), None),
+                };
+                warn_unknown_recipe_items(name, ingredients, result, items);
+            }
+            if let Some(cook) = cooking.get(cooked) {
+                warn_unknown_recipe_items(
+                    name,
+                    std::iter::once(&cook.ingredient),
+                    Some(cook.result.item.as_ref()),
+                    items,
+                );
+            }
+            if let Some(station) = station.as_ref() {
+                let (ingredients, result) = match station {
+                    crate::stations::ParsedStationRecipe::Smithing(
+                        crate::stations::Smithing::Transform {
+                            template,
+                            base,
+                            addition,
+                            result,
+                            ..
+                        },
+                    ) => (
+                        [template.as_ref(), Some(base), addition.as_ref()]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>(),
+                        result.item.as_deref(),
+                    ),
+                    crate::stations::ParsedStationRecipe::Smithing(
+                        crate::stations::Smithing::Trim {
+                            template,
+                            base,
+                            addition,
+                            ..
+                        },
+                    ) => (vec![template, base, addition], None),
+                    crate::stations::ParsedStationRecipe::Stonecutting(recipe) => {
+                        (vec![&recipe.input], Some(recipe.result.item.as_ref()))
+                    }
+                };
+                warn_unknown_recipe_items(name, ingredients, result, items);
+            }
             if let Some(recipe) = parsed {
                 crafting.push((name.clone(), recipe));
             }
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("\n").into());
         }
         let curses = crate::items::load_tags(root, "enchantment", overlay)?
             .remove("minecraft:curse")
@@ -2185,7 +2392,7 @@ impl Recipes {
             return false;
         };
         if let Recipe::Mod(recipe) = recipe {
-            return recipe.assemble(grid, size).is_some();
+            return recipe.assemble(context, grid, size).is_some();
         }
         let Some(input) = Input::of(grid, size) else {
             return false;
@@ -2289,7 +2496,7 @@ impl CraftingRemainder for crate::items::Items {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     fn serialized<'a>(
         recipes: &'a super::Recipes,
         serializer: &str,
@@ -2309,6 +2516,27 @@ mod tests {
     use crate::banner::BannerLayer;
     use std::fs;
 
+    pub(crate) fn registry(names: &[&str]) -> Items {
+        let mut items = Items::empty();
+        items.items = Arc::new(
+            names
+                .iter()
+                .map(|name| {
+                    let id: Arc<str> = qualified(name).into();
+                    (
+                        id.clone(),
+                        crate::items::ItemInfo {
+                            id,
+                            max_stack: 64,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+        );
+        items
+    }
+
     /// A recipe type without a namespace, or with an empty one, is vanilla's, as
     /// `Identifier.parse` reads it: `crafting_shapeless` and `:crafting_shapeless` are
     /// `minecraft:crafting_shapeless`.
@@ -2324,7 +2552,7 @@ mod tests {
         };
         fs::write(folder.join("bare.json"), recipe("crafting_shapeless")).unwrap();
         fs::write(folder.join("empty.json"), recipe(":crafting_shapeless")).unwrap();
-        let items = Items::for_tests(Default::default());
+        let items = registry(&["stone", "stick"]);
         let load = crate::test_resources::server_load();
         let recipes = Recipes::load(root.path(), &items, &PackOverlay::NONE, &load).unwrap();
         assert_eq!(recipes.crafting.len(), 2);
@@ -2333,6 +2561,61 @@ mod tests {
             .map(|r| r.id.as_str())
             .collect();
         assert_eq!(ids, ["minecraft:bare", "minecraft:empty"]);
+    }
+
+    #[test]
+    fn recipes_naming_unknown_items_fail_the_load_together() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("data/minecraft/recipe");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("unknown_ingredient.json"),
+            r#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:unknown_item"],"result":{"id":"minecraft:stick"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            folder.join("unknown_result.json"),
+            r#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:stick"],"result":{"id":"minecraft:unknown_result"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            folder.join("known.json"),
+            r#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:stick"],"result":{"id":"minecraft:stick"}}"#,
+        )
+        .unwrap();
+        let mut items = Items::for_tests(Default::default());
+        let mut table = HashMap::new();
+        table.insert(
+            Arc::from("minecraft:stick"),
+            crate::items::ItemInfo {
+                id: Arc::from("minecraft:stick"),
+                ..Default::default()
+            },
+        );
+        items.items = Arc::new(table);
+
+        let error = Recipes::load(
+            root.path(),
+            &items,
+            &PackOverlay::NONE,
+            &crate::test_resources::server_load(),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+
+        assert!(
+            error.lines().any(|line| line.contains("unknown_ingredient")
+                && line.contains("minecraft:unknown_item")
+                && !line.contains("minecraft:stick")),
+            "{error}"
+        );
+        assert!(
+            error.lines().any(|line| line.contains("unknown_result")
+                && line.contains("minecraft:unknown_result")
+                && !line.contains("minecraft:stick")),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2353,16 +2636,24 @@ mod tests {
             .unwrap();
         }
 
-        let items = Items::for_tests(Default::default());
-        let recipes = Recipes::load(
+        let items = registry(&["stone", "stick"]);
+        let error = Recipes::load(
             root.path(),
             &items,
             &PackOverlay::NONE,
             &crate::test_resources::server_load(),
         )
-        .unwrap();
-
-        assert!(recipes.crafting.is_empty());
+        .err()
+        .unwrap()
+        .to_string();
+        for file in ["item.json", "tag.json"] {
+            assert!(
+                error
+                    .lines()
+                    .any(|line| line.contains(file) && line.contains("invalid ingredient object")),
+                "{error}"
+            );
+        }
     }
 
     /// ItemStackTemplate.apply applies the result patch after the input patch.
@@ -2481,7 +2772,7 @@ mod tests {
             "result": {"id": "minecraft:stick", "count": 4}
         }"##;
         fs::write(root.join("data/mymod/recipe/treated.json"), recipe).unwrap();
-        let items = Items::for_tests(HashMap::new());
+        let items = registry(&["oak_planks", "birch_planks", "stick"]);
         let recipes = Recipes::load(
             &root,
             &items,
@@ -2568,7 +2859,7 @@ mod tests {
             ],
             ..ResolvedSources::default()
         };
-        let items = Items::for_tests(HashMap::new());
+        let items = registry(&["stone", "stick"]);
         let recipes =
             Recipes::from_resolved(&std::env::temp_dir(), &items, &PackOverlay::NONE, &sources)
                 .unwrap();
@@ -2599,10 +2890,6 @@ mod tests {
                         r#"{"type":"minecraft:stonecutting","ingredient":"minecraft:stone","result":{"id":"minecraft:stick","count":2}}"#,
                     ),
                     named(
-                        "invalid",
-                        r#"{"type":"minecraft:stonecutting","ingredient":"minecraft:stone","result":{"id":"minecraft:stick","count":100}}"#,
-                    ),
-                    named(
                         "smith",
                         r#"{"type":"minecraft:smithing_transform","template":"minecraft:stick","base":"minecraft:stone","addition":"minecraft:iron_ingot","result":{"id":"minecraft:diamond"}}"#,
                     ),
@@ -2618,7 +2905,7 @@ mod tests {
                 ],
                 ..ResolvedSources::default()
             };
-            let items = Items::for_tests(HashMap::new());
+            let items = registry(&["stone", "stick", "iron_ingot", "diamond"]);
             let root = std::env::temp_dir();
             let recipes =
                 Recipes::from_resolved(&root, &items, &PackOverlay::NONE, &sources).unwrap();
@@ -2696,7 +2983,7 @@ mod tests {
 
     #[test]
     fn recipe_template_patch_survives_special_and_smithing_parse() {
-        let items = Items::for_tests(HashMap::new());
+        let items = registry(&["diamond", "white_banner", "shield", "stone"]);
         let template = r#"{"id":"minecraft:diamond","count":2,"components":{"minecraft:custom_data":{"rule":1}}}"#;
         let named = |name: &str, json: String| {
             let file = Arc::new(serde_json::from_str::<Value>(&json).unwrap());
@@ -2819,7 +3106,26 @@ mod tests {
                 .collect(),
             ..ResolvedSources::default()
         };
-        let items = Items::for_tests(HashMap::new());
+        let items = registry(&[
+            "test:banner",
+            "test:shield",
+            "test:target",
+            "test:dye",
+            "test:result",
+            "test:source",
+            "test:material",
+            "test:shell",
+            "test:fuel",
+            "test:star",
+            "test:trail",
+            "test:twinkle",
+            "test:shape",
+            "test:map",
+            "test:back",
+            "test:left",
+            "test:right",
+            "test:front",
+        ]);
         let recipes =
             Recipes::from_resolved(&std::env::temp_dir(), &items, &PackOverlay::NONE, &sources)
                 .unwrap();
@@ -3085,7 +3391,7 @@ mod tests {
                     cutting("vanilla-iron"),
                 )
                 .unwrap();
-                let items = Items::for_tests(HashMap::new());
+                let items = registry(&["stone", "stone_bricks"]);
                 let error = Recipes::load(
                     &root,
                     &items,
@@ -3192,7 +3498,7 @@ mod tests {
             br#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:flint"],"result":"minecraft:stick"}"#,
         )
         .unwrap();
-        let items = Items::for_tests(HashMap::new());
+        let items = registry(&["flint", "stick"]);
         let recipes = Recipes::load(
             &root,
             &items,
@@ -3633,15 +3939,12 @@ mod crafting_remainder_tests {
             None,
         ];
         let calls = std::cell::Cell::new(0);
-        let remainder = recipes.remainders("copy", &grid, 2, &|_| {
+        let ctx = crate::test_resources::server_loop_context();
+        let remainder = recipes.remainders(ctx, "copy", &grid, 2, &|_| {
             calls.set(calls.get() + 1);
             None
         });
-        assert_eq!(
-            calls.get(),
-            1,
-            "the source book's recipe copy ends the search"
-        );
+        assert_eq!(calls.get(), 1, "source book copy ends search");
         assert_eq!(remainder, vec![Some(book), None, None, None]);
         let written = remainder[0]
             .as_ref()

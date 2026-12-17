@@ -8,7 +8,7 @@
 //! (vanilla's `LocalChannel`, which an integrated server's player uses).
 use crate::{Error, Result, buf::Reader, crypto::Cfb8, frame};
 use std::{
-    io::{Read, Write},
+    io::{IoSlice, Read, Write},
     net::{Shutdown, SocketAddr, TcpStream},
     sync::{
         Arc,
@@ -48,6 +48,18 @@ impl Stream {
             Self::Detached => Ok(()),
         }
     }
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(timeout),
+            Self::Memory(_) | Self::Detached => Ok(()),
+        }
+    }
+    fn write_timeout(&self) -> std::io::Result<Option<Duration>> {
+        match self {
+            Self::Tcp(s) => s.write_timeout(),
+            Self::Memory(_) | Self::Detached => Ok(None),
+        }
+    }
     fn shutdown(&self) {
         match self {
             Self::Tcp(s) => {
@@ -75,6 +87,20 @@ impl Write for Stream {
             Self::Detached => Err(detached()),
         }
     }
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write_vectored(bufs),
+            Self::Memory(p) => {
+                let mut total = 0;
+                for buf in bufs {
+                    p.write_all(buf)?;
+                    total += buf.len();
+                }
+                Ok(total)
+            }
+            Self::Detached => Err(detached()),
+        }
+    }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.flush(),
@@ -98,6 +124,11 @@ pub struct Counters {
     pub bytes_in: AtomicI64,
     pub bytes_out: AtomicI64,
 }
+
+/// Above this capacity a drained reader gives its buffer back instead of retaining
+/// the peak of the largest burst for the connection's life (the next fill resizes
+/// from empty as usual).
+const RELEASE_CAPACITY: usize = 1 << 20;
 
 pub struct ConnReader {
     memory: bool,
@@ -126,6 +157,16 @@ impl Closer {
     }
 }
 
+/// What a server-side mod changes in one connection's outgoing play packets: a per-player view of the
+/// level, a filter. It runs on the connection's network thread, as each packet is framed; the places a
+/// packet names are in reach through [`crate::places::places_mut`].
+pub trait ClientboundRewriter: Send + Sync {
+    /// Whether this rewriter looks at play packets of type `id` at all: only those are decoded.
+    fn wants(&self, id: i32) -> bool;
+    /// Change `packet` in place; false drops it, so the client never hears of it.
+    fn rewrite(&self, packet: &mut crate::packets::play::Clientbound) -> bool;
+}
+
 pub struct ConnWriter {
     memory: bool,
     stream: Stream,
@@ -136,6 +177,11 @@ pub struct ConnWriter {
     adapter: Option<Arc<crate::adapter::Session>>,
     /// Set on a server for a client of an older release: what is sent is renumbered.
     older_client: Option<Arc<crate::adapter::ClientSession>>,
+    /// Set on a server by a mod (`ClientboundRewriter`): what is sent is rewritten or dropped first.
+    rewriter: Option<Arc<dyn ClientboundRewriter>>,
+    /// The payload codecs the rewriter decodes custom payloads with (registered channels may
+    /// exceed the discard cap an unregistered one has).
+    rewriter_codecs: Option<Arc<crate::packets::custom_payload::PayloadCodecs>>,
 }
 /// `InetAddress.getByName` under Java's default `java.net.preferIPv6Addresses=false`: IPv4
 /// addresses first, whatever order the system resolver gives (macOS lists IPv6 first). Vanilla
@@ -302,6 +348,8 @@ impl Connection {
                 counters,
                 adapter: None,
                 older_client: None,
+                rewriter: None,
+                rewriter_codecs: None,
             },
         })
     }
@@ -430,6 +478,11 @@ impl ConnReader {
         self.memory
     }
 
+    /// No bytes remain from a partial frame when the peer closes.
+    pub fn at_frame_boundary(&self) -> bool {
+        self.start == self.end
+    }
+
     /// Block until a whole packet arrives: (id, payload).
     pub fn recv(&mut self) -> Result<(i32, Vec<u8>)> {
         self.recv_with(false).map(|(id, payload, _)| (id, payload))
@@ -542,7 +595,15 @@ impl ConnReader {
         }
         let frame = self.start + prefix..self.start + wanted;
         self.start = frame.end;
-        Ok(match self.packet(frame, keep_frame)? {
+        let packet = self.packet(frame, keep_frame)?;
+        if self.start == self.end && self.buffer.capacity() > RELEASE_CAPACITY {
+            // Drained after a burst: give the peak-sized buffer back. The packet owns
+            // its bytes, so nothing unconsumed is lost by resetting to empty.
+            self.buffer.clear();
+            self.buffer.shrink_to_fit();
+            (self.start, self.end) = (0, 0);
+        }
+        Ok(match packet {
             Some(packet) => {
                 self.counters.received.fetch_add(1, Ordering::Relaxed);
                 Next::Packet(packet)
@@ -688,6 +749,11 @@ impl Framing {
     }
 }
 impl ConnWriter {
+    /// An offline wire fixture must never process encrypted frames.
+    pub fn encrypted(&self) -> bool {
+        self.encrypt.is_some()
+    }
+
     /// Remove this exact writer, leaving an explicitly disconnected placeholder.
     pub fn take(&mut self) -> Self {
         let placeholder = Self {
@@ -698,6 +764,8 @@ impl ConnWriter {
             counters: self.counters.clone(),
             adapter: None,
             older_client: None,
+            rewriter: None,
+            rewriter_codecs: None,
         };
         std::mem::replace(self, placeholder)
     }
@@ -760,10 +828,13 @@ impl ConnWriter {
     /// older release ([`Connection::serve_older`]), none when it has no such packet, and what the packet brought
     /// with it (a boat's wood, an experience orb's value) after it; the body itself otherwise.
     pub fn for_client<'a>(&self, body: &'a [u8]) -> Result<Vec<std::borrow::Cow<'a, [u8]>>> {
+        let Some(body) = self.rewritten(body)? else {
+            return Ok(Vec::new());
+        };
         match &self.older_client {
-            None => Ok(vec![std::borrow::Cow::Borrowed(body)]),
+            None => Ok(vec![body]),
             Some(client) => Ok(client
-                .clientbound_all(body)?
+                .clientbound_all(&body)?
                 .into_iter()
                 .map(std::borrow::Cow::Owned)
                 .collect()),
@@ -773,13 +844,107 @@ impl ConnWriter {
     pub fn older_client(&self) -> Option<crate::adapter::ServerVersion> {
         self.older_client.as_ref().map(|s| s.version)
     }
-    /// The client is of this release: its bodies go out as they are ([`Self::for_client`]).
+    /// The client is of this release and no mod rewrites what it is sent: its bodies go out as they are
+    /// ([`Self::for_client`]).
     pub fn for_client_is_plain(&self) -> bool {
-        self.older_client.is_none()
+        self.older_client.is_none() && self.rewriter.is_none()
+    }
+    /// Rewrite what this connection sends with `rewriter` from now on (a server's play connection),
+    /// decoding custom payloads with `codecs`, the connection's registered channels.
+    pub fn set_rewriter(
+        &mut self,
+        rewriter: Arc<dyn ClientboundRewriter>,
+        codecs: Option<Arc<crate::packets::custom_payload::PayloadCodecs>>,
+    ) {
+        self.rewriter = Some(rewriter);
+        self.rewriter_codecs = codecs;
+    }
+    /// Prepared `contents` (a body already through [`Self::contents`], as a published payload is) as
+    /// the rewriter leaves it, in order: the same bytes when there is none or it doesn't want the
+    /// packet, nothing when it drops it, and otherwise the contents of the bodies this connection's
+    /// client takes for the rewritten packet, as [`Self::for_client`] adapts them (none when an
+    /// older client has no such packet).
+    pub fn rewritten_contents<'a>(
+        &self,
+        contents: &'a [u8],
+    ) -> Result<Vec<std::borrow::Cow<'a, [u8]>>> {
+        if self.rewriter.is_none() {
+            return Ok(vec![std::borrow::Cow::Borrowed(contents)]);
+        }
+        let threshold = if self.memory { None } else { self.threshold };
+        let body = crate::frame::body(contents, threshold, &mut crate::frame::Inflater::default())?;
+        let body = match &body {
+            crate::frame::Body::Plain(start) => &contents[*start..],
+            crate::frame::Body::Inflated(body) => &body[..],
+        };
+        // A published body is already in an older client's numbering
+        // (`PlayerSender::body_for_client`): the rewriter reads it under this release's id, and what
+        // it makes goes back down. Published bodies are plugin messages, whose layout every release
+        // shares; only the id differs.
+        let pinned;
+        let body = match &self.older_client {
+            None => body,
+            Some(client) => {
+                let mut r = crate::buf::Reader::new(body);
+                let id = r.varint()?;
+                let Some(up) = client.version.clientbound_id(crate::State::Play, id) else {
+                    return Ok(vec![std::borrow::Cow::Borrowed(contents)]);
+                };
+                let mut out = Vec::with_capacity(body.len() + 1);
+                crate::buf::write_varint(&mut out, up);
+                out.extend_from_slice(&body[body.len() - r.remaining()..]);
+                pinned = out;
+                &pinned[..]
+            }
+        };
+        Ok(match self.rewritten(body)? {
+            None => Vec::new(),
+            Some(std::borrow::Cow::Borrowed(_)) => vec![std::borrow::Cow::Borrowed(contents)],
+            // A rewriter may make another packet than the payload it read, whose layout differs
+            // by release: an older client's bodies are adapted as `for_client` adapts them.
+            Some(std::borrow::Cow::Owned(packet)) => {
+                let bodies = match &self.older_client {
+                    None => vec![packet],
+                    Some(client) => client.clientbound_all(&packet)?,
+                };
+                bodies
+                    .iter()
+                    .map(|body| Ok(std::borrow::Cow::Owned(self.contents(body)?)))
+                    .collect::<Result<_>>()?
+            }
+        })
+    }
+    /// `body` as the rewriter leaves it: itself when there is none or it doesn't want the packet, `None`
+    /// when it drops it.
+    fn rewritten<'a>(&self, body: &'a [u8]) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
+        let Some(rewriter) = &self.rewriter else {
+            return Ok(Some(std::borrow::Cow::Borrowed(body)));
+        };
+        let mut reader = crate::buf::Reader::new(body);
+        let id = reader.varint()?;
+        if !rewriter.wants(id) {
+            return Ok(Some(std::borrow::Cow::Borrowed(body)));
+        }
+        let payload = &body[body.len() - reader.remaining()..];
+        let mut packet = match &self.rewriter_codecs {
+            Some(codecs) => {
+                crate::packets::play::Clientbound::decode_with_payload_codecs(id, payload, codecs)?
+            }
+            None => crate::packets::play::Clientbound::decode(id, payload)?,
+        };
+        if !rewriter.rewrite(&mut packet) {
+            return Ok(None);
+        }
+        // What the rewriter made is checked as anything sent is.
+        let encoded = match &self.rewriter_codecs {
+            Some(codecs) => packet.try_encode_with_payload_codecs(codecs)?,
+            None => packet.try_encode()?,
+        };
+        Ok(Some(std::borrow::Cow::Owned(encoded)))
     }
     /// Send one packet body (VarInt id + payload).
     pub fn send(&mut self, body: &[u8]) -> Result<()> {
-        if self.older_client.is_some() {
+        if !self.for_client_is_plain() {
             for body in self.for_client(body)? {
                 self.send_contents(&self.contents(&body)?)?;
             }
@@ -798,6 +963,60 @@ impl ConnWriter {
     }
     /// Send a frame whose contents [`Self::contents`] made for this transport.
     pub fn send_contents(&mut self, contents: &[u8]) -> Result<()> {
+        if self.encrypt.is_none() {
+            // No cipher needs the contiguous frame: the length header (on the
+            // stack) and the contents go out in one vectored write, with no
+            // per-packet allocation or copy of the contents.
+            let mut head = [0u8; 8];
+            let head_len = if self.memory {
+                head.copy_from_slice(&(contents.len() as u64).to_le_bytes());
+                8
+            } else {
+                let mut v = contents.len() as u32;
+                let mut n = 0;
+                loop {
+                    if v & !0x7F == 0 {
+                        head[n] = v as u8;
+                        n += 1;
+                        break;
+                    }
+                    head[n] = (v as u8 & 0x7F) | 0x80;
+                    v >>= 7;
+                    n += 1;
+                }
+                n
+            };
+            self.count_frames(1, (head_len + contents.len()) as i64);
+            let (mut head_at, mut body_at) = (0, 0);
+            while head_at < head_len || body_at < contents.len() {
+                let bufs = [
+                    IoSlice::new(&head[head_at..head_len]),
+                    IoSlice::new(&contents[body_at..]),
+                ];
+                let n = match self.stream.write_vectored(&bufs) {
+                    Ok(n) => n,
+                    // As `write_all` does: an interrupted write wrote
+                    // nothing, so retry with the same offsets instead of
+                    // failing the send.
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "failed to write whole frame",
+                    )
+                    .into());
+                }
+                if n <= head_len - head_at {
+                    head_at += n;
+                } else {
+                    body_at += n - (head_len - head_at);
+                    head_at = head_len;
+                }
+            }
+            return Ok(());
+        }
         let mut framed = Vec::with_capacity(contents.len() + 3);
         self.frame_into(contents, &mut framed);
         self.stream.write_all(&framed)?;
@@ -864,6 +1083,12 @@ impl ConnWriter {
         self.counters
             .bytes_out
             .fetch_add((out.len() - at) as i64, Ordering::Relaxed);
+    }
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        Ok(self.stream.set_write_timeout(timeout)?)
+    }
+    pub fn write_timeout(&self) -> Result<Option<Duration>> {
+        Ok(self.stream.write_timeout()?)
     }
     pub fn shutdown(&self) {
         self.stream.shutdown();
@@ -941,6 +1166,288 @@ mod tests {
         );
     }
 
+    /// Moves every place a block update or a chunk forget names one chunk along X, and drops sounds.
+    struct EastAndQuiet;
+    impl ClientboundRewriter for EastAndQuiet {
+        fn wants(&self, id: i32) -> bool {
+            use crate::ids::play::clientbound::*;
+            [BLOCK_UPDATE, FORGET_LEVEL_CHUNK, SOUND].contains(&id)
+        }
+        fn rewrite(&self, packet: &mut crate::packets::play::Clientbound) -> bool {
+            if matches!(packet, crate::packets::play::Clientbound::Sound(_)) {
+                return false;
+            }
+            crate::places::places_mut(packet, |place| match place {
+                crate::places::Place::Block(p) => p[0] += 16,
+                crate::places::Place::Chunk { x, .. } => *x += 1,
+                _ => {}
+            });
+            true
+        }
+    }
+
+    /// A registered channel's payload past the discard cap of an unregistered one (1 MiB) reaches
+    /// the rewriter on the prepared path: it is decoded with the connection's codecs.
+    #[test]
+    fn a_rewriter_reads_a_large_registered_payload() {
+        use crate::packets::custom_payload::{
+            CustomPayload, PayloadCodecs, PayloadFlow, PayloadProtocol,
+        };
+        use crate::packets::play::Clientbound;
+        struct Mark;
+        impl ClientboundRewriter for Mark {
+            fn wants(&self, id: i32) -> bool {
+                id == crate::ids::play::clientbound::CUSTOM_PAYLOAD
+            }
+            fn rewrite(&self, packet: &mut Clientbound) -> bool {
+                if let Clientbound::CustomPayload(p) = packet {
+                    p.data.push(7);
+                }
+                true
+            }
+        }
+        let codecs = Arc::new(PayloadCodecs::from_channels([(
+            "test:big".into(),
+            PayloadProtocol::Play,
+            PayloadFlow::ToClient,
+        )]));
+        let size = crate::packets::custom_payload::CLIENTBOUND_LIMIT + 1;
+        let body = Clientbound::CustomPayload(CustomPayload {
+            channel: "test:big".into(),
+            data: vec![1; size],
+        })
+        .try_encode_with_payload_codecs(&codecs)
+        .unwrap();
+        let mut w = writer(false);
+        let prepared = w.contents(&body).unwrap();
+        // Without the codecs the payload is refused as an unregistered one would be.
+        w.set_rewriter(Arc::new(Mark), None);
+        assert!(w.rewritten_contents(&prepared).is_err());
+        w.set_rewriter(Arc::new(Mark), Some(codecs.clone()));
+        let out = w.rewritten_contents(&prepared).unwrap().remove(0);
+        let body = match crate::frame::body(
+            &out,
+            if w.memory { None } else { w.threshold },
+            &mut crate::frame::Inflater::default(),
+        )
+        .unwrap()
+        {
+            crate::frame::Body::Plain(start) => out[start..].to_vec(),
+            crate::frame::Body::Inflated(body) => body,
+        };
+        let mut r = crate::buf::Reader::new(&body);
+        let id = r.varint().unwrap();
+        let packet = Clientbound::decode_with_payload_codecs(
+            id,
+            &body[body.len() - r.remaining()..],
+            &codecs,
+        )
+        .unwrap();
+        assert!(matches!(packet, Clientbound::CustomPayload(p) if p.data.len() == size + 1));
+    }
+
+    /// A published body for an older client is in that client's numbering: the rewriter reads it
+    /// under this release's id and what it makes goes back down. 1.21.4 numbers custom_payload one
+    /// up from 26.3.
+    #[test]
+    fn a_rewriter_reads_an_older_clients_published_payload() {
+        use crate::packets::custom_payload::CustomPayload;
+        use crate::packets::play::Clientbound;
+        struct Mark;
+        impl ClientboundRewriter for Mark {
+            fn wants(&self, id: i32) -> bool {
+                id == crate::ids::play::clientbound::CUSTOM_PAYLOAD
+            }
+            fn rewrite(&self, packet: &mut Clientbound) -> bool {
+                if let Clientbound::CustomPayload(p) = packet {
+                    p.data.push(7);
+                }
+                true
+            }
+        }
+        let version = crate::adapter::ServerVersion::V1_21_4;
+        let body = Clientbound::CustomPayload(CustomPayload {
+            channel: "test:small".into(),
+            data: vec![1, 2],
+        })
+        .encode();
+        let down = version
+            .clientbound_body_down(crate::State::Play, body)
+            .unwrap();
+        let older_id = crate::buf::Reader::new(&down).varint().unwrap();
+        assert_ne!(older_id, crate::ids::play::clientbound::CUSTOM_PAYLOAD);
+        let mut w = writer(false);
+        w.older_client = Some(Arc::new(crate::adapter::ClientSession::in_play(version)));
+        w.set_rewriter(Arc::new(Mark), None);
+        let prepared = w.contents(&down).unwrap();
+        let out = w.rewritten_contents(&prepared).unwrap().remove(0);
+        let threshold = if w.memory { None } else { w.threshold };
+        let body = match crate::frame::body(&out, threshold, &mut crate::frame::Inflater::default())
+            .unwrap()
+        {
+            crate::frame::Body::Plain(start) => out[start..].to_vec(),
+            crate::frame::Body::Inflated(body) => body,
+        };
+        let mut r = crate::buf::Reader::new(&body);
+        assert_eq!(r.varint().unwrap(), older_id);
+        let packet = Clientbound::decode(
+            crate::ids::play::clientbound::CUSTOM_PAYLOAD,
+            &body[body.len() - r.remaining()..],
+        )
+        .unwrap();
+        assert!(matches!(packet, Clientbound::CustomPayload(p) if p.data == [1, 2, 7]));
+    }
+
+    /// A rewriter that turns an older client's published payload into another packet, whose
+    /// layout differs by release (an entity's velocity): the prepared route adapts it to the
+    /// client's release as `for_client` does, not only its id.
+    #[test]
+    fn a_rewritten_payload_becomes_the_older_clients_own_packet() {
+        use crate::packets::custom_payload::CustomPayload;
+        use crate::packets::play::{AddEntity, Clientbound};
+        fn spawn() -> Clientbound {
+            Clientbound::AddEntity(AddEntity {
+                id: 5,
+                uuid: 9,
+                kind: 100,
+                position: [1.5, 64.0, -3.25],
+                velocity: [0.25, 0.5, -0.125],
+                pitch: 0,
+                yaw: 64,
+                head_yaw: 64,
+                data: 0,
+            })
+        }
+        struct Spawn;
+        impl ClientboundRewriter for Spawn {
+            fn wants(&self, id: i32) -> bool {
+                id == crate::ids::play::clientbound::CUSTOM_PAYLOAD
+            }
+            fn rewrite(&self, packet: &mut Clientbound) -> bool {
+                *packet = spawn();
+                true
+            }
+        }
+        let version = crate::adapter::ServerVersion::V1_21_4;
+        let session = Arc::new(crate::adapter::ClientSession::in_play(version));
+        let payload = Clientbound::CustomPayload(CustomPayload {
+            channel: "test:small".into(),
+            data: vec![1, 2],
+        })
+        .encode();
+        let down = version
+            .clientbound_body_down(crate::State::Play, payload)
+            .unwrap();
+        let mut w = writer(false);
+        w.older_client = Some(session.clone());
+        w.set_rewriter(Arc::new(Spawn), None);
+        let prepared = w.contents(&down).unwrap();
+        let out = w.rewritten_contents(&prepared).unwrap();
+        let expected: Vec<_> = session
+            .clientbound_all(&spawn().encode())
+            .unwrap()
+            .iter()
+            .map(|body| w.contents(body).unwrap())
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(out.iter().map(|c| c.to_vec()).collect::<Vec<_>>(), expected);
+        // Not just the id renumbered: the older layout differs from this release's.
+        let renumbered = version
+            .clientbound_body_down(crate::State::Play, spawn().encode())
+            .unwrap();
+        assert_ne!(expected[0], w.contents(&renumbered).unwrap());
+    }
+
+    /// Prepared contents, compressed or not, go through the rewriter as a body does: rewritten,
+    /// dropped, or the same bytes when it doesn't want them.
+    #[test]
+    fn a_rewriter_sees_prepared_contents_too() {
+        use crate::packets::play::{BlockUpdate, Clientbound, SetChunkCacheCenter, Sound};
+        let mut w = writer(false);
+        let center = w
+            .contents(
+                &Clientbound::SetChunkCacheCenter(SetChunkCacheCenter { x: 2, z: 3 }).encode(),
+            )
+            .unwrap();
+        assert!(matches!(
+            w.rewritten_contents(&center).unwrap()[..],
+            [std::borrow::Cow::Borrowed(_)]
+        ));
+        w.set_rewriter(Arc::new(EastAndQuiet), None);
+        assert!(
+            matches!(&w.rewritten_contents(&center).unwrap()[..], [std::borrow::Cow::Borrowed(b)] if *b == &center[..])
+        );
+        let block = Clientbound::BlockUpdate(BlockUpdate {
+            pos: [6, 64, 2],
+            state: 1,
+        })
+        .encode();
+        let moved = Clientbound::BlockUpdate(BlockUpdate {
+            pos: [22, 64, 2],
+            state: 1,
+        })
+        .encode();
+        let prepared = w.contents(&block).unwrap();
+        let out = w.rewritten_contents(&prepared).unwrap().remove(0);
+        assert_eq!(&out[..], &w.contents(&moved).unwrap()[..]);
+        // Over the threshold the contents are compressed: still read and rewritten.
+        w.threshold = Some(1);
+        let prepared = w.contents(&block).unwrap();
+        let out = w.rewritten_contents(&prepared).unwrap().remove(0);
+        assert_eq!(&out[..], &w.contents(&moved).unwrap()[..]);
+        let sound = Clientbound::Sound(Sound {
+            sound: (1, None),
+            source: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+            volume: 1.0,
+            pitch: 1.0,
+            seed: 0,
+        })
+        .encode();
+        assert!(
+            w.rewritten_contents(&w.contents(&sound).unwrap())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_rewriter_changes_or_drops_what_it_wants_and_leaves_the_rest() {
+        use crate::packets::play::{BlockUpdate, Clientbound, SetChunkCacheCenter, Sound};
+        let mut w = writer(false);
+        let center = Clientbound::SetChunkCacheCenter(SetChunkCacheCenter { x: 2, z: 3 }).encode();
+        assert!(w.for_client_is_plain());
+        w.set_rewriter(Arc::new(EastAndQuiet), None);
+        assert!(!w.for_client_is_plain());
+        let block = Clientbound::BlockUpdate(BlockUpdate {
+            pos: [6, 64, 2],
+            state: 1,
+        })
+        .encode();
+        let out = w.for_client(&block).unwrap();
+        let mut r = crate::buf::Reader::new(&out[0]);
+        let id = r.varint().unwrap();
+        let moved = Clientbound::decode(id, &out[0][out[0].len() - r.remaining()..]).unwrap();
+        assert!(matches!(moved, Clientbound::BlockUpdate(b) if b.pos == [22, 64, 2]));
+        // Not wanted: the same bytes, not decoded again.
+        let out = w.for_client(&center).unwrap();
+        assert!(matches!(&out[..], [std::borrow::Cow::Borrowed(b)] if *b == &center[..]));
+        let sound = Clientbound::Sound(Sound {
+            sound: (1, None),
+            source: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+            volume: 1.0,
+            pitch: 1.0,
+            seed: 0,
+        })
+        .encode();
+        assert!(w.for_client(&sound).unwrap().is_empty());
+    }
+
     fn writer(encrypted: bool) -> ConnWriter {
         ConnWriter {
             memory: false,
@@ -950,6 +1457,8 @@ mod tests {
             counters: Arc::default(),
             adapter: None,
             older_client: None,
+            rewriter: None,
+            rewriter_codecs: None,
         }
     }
 
@@ -1232,6 +1741,130 @@ mod tests {
             connection.reader.counters.received.load(Ordering::Relaxed),
             2
         );
+    }
+
+    #[test]
+    fn a_drained_reader_releases_a_burst_sized_buffer() {
+        let (pipe, _peer) = Pipe::pair();
+        let mut connection = Connection::local(pipe);
+        connection.reader.memory = false;
+        let big: Vec<u8> = (0..(1 << 20)).map(|i| (i % 251) as u8).collect();
+        let mut body = vec![0xac, 0x02]; // Packet id 300, two-byte VarInt.
+        body.extend_from_slice(&big);
+        let framed = frame::encode(&body, None).unwrap();
+        assert!(framed.len() > (1 << 20));
+        let mut input = &framed[..];
+        while connection.reader.read_from(&mut input).unwrap() > 0 {}
+        assert!(
+            connection.reader.buffer.capacity() > (1 << 20),
+            "the burst was buffered whole"
+        );
+        assert_eq!(connection.reader.buffered().unwrap(), Some((300, big)));
+        assert_eq!(
+            connection.reader.buffer.capacity(),
+            0,
+            "a drained burst buffer is released, not retained for the connection's life"
+        );
+        // The next frame after the release still decodes byte for byte.
+        let small = frame::encode(&[7, 9, 8], None).unwrap();
+        let mut small_input = &small[..];
+        while connection.reader.read_from(&mut small_input).unwrap() > 0 {}
+        assert_eq!(connection.reader.buffered().unwrap(), Some((7, vec![9, 8])));
+    }
+
+    #[test]
+    fn a_buffer_at_or_below_the_release_capacity_is_kept_when_drained() {
+        let (pipe, _peer) = Pipe::pair();
+        let mut connection = Connection::local(pipe);
+        connection.reader.memory = false;
+        let body: Vec<u8> = std::iter::once(42)
+            .chain((0..256_000).map(|i| (i % 251) as u8))
+            .collect();
+        let framed = frame::encode(&body, None).unwrap();
+        assert!(framed.len() <= (1 << 20));
+        let mut input = &framed[..];
+        while connection.reader.read_from(&mut input).unwrap() > 0 {}
+        let capacity = connection.reader.buffer.capacity();
+        assert!(capacity > 0 && capacity <= RELEASE_CAPACITY, "{capacity}");
+        assert_eq!(
+            connection
+                .reader
+                .buffered()
+                .unwrap()
+                .map(|(id, p)| (id, p.len())),
+            Some((42, 256_000))
+        );
+        assert_eq!(
+            connection.reader.buffer.capacity(),
+            capacity,
+            "at or below the release capacity a drained buffer is kept"
+        );
+    }
+
+    #[test]
+    fn a_partially_consumed_buffer_is_not_released() {
+        let (pipe, _peer) = Pipe::pair();
+        let mut connection = Connection::local(pipe);
+        connection.reader.memory = false;
+        let big: Vec<u8> = (0..(1 << 20)).map(|i| (i % 251) as u8).collect();
+        let mut body = vec![0xac, 0x02];
+        body.extend_from_slice(&big);
+        let mut framed = frame::encode(&body, None).unwrap();
+        framed.extend(frame::encode(&[7, 9, 8], None).unwrap());
+        let mut input = &framed[..];
+        while connection.reader.read_from(&mut input).unwrap() > 0 {}
+        let capacity = connection.reader.buffer.capacity();
+        assert!(capacity > (1 << 20), "the burst was buffered whole");
+        assert_eq!(connection.reader.buffered().unwrap(), Some((300, big)));
+        assert_eq!(
+            connection.reader.buffer.capacity(),
+            capacity,
+            "unconsumed bytes remain, so the buffer is kept"
+        );
+        assert_eq!(connection.reader.buffered().unwrap(), Some((7, vec![9, 8])));
+        assert_eq!(
+            connection.reader.buffer.capacity(),
+            0,
+            "once the last buffered packet is taken the burst buffer is released"
+        );
+    }
+
+    #[test]
+    fn releasing_the_buffer_does_not_disturb_decryption() {
+        let (pipe, _peer) = Pipe::pair();
+        let mut connection = Connection::local(pipe);
+        connection.reader.memory = false;
+        connection.reader.threshold = Some(256);
+        connection.reader.decrypt = Some(Cfb8::new(&[7; 16], &[9; 16]));
+        let mut writer = writer(true);
+        // Incompressible, so the framed contents themselves pass the release capacity.
+        let mut seed = 0x1234_5678u32;
+        let payload: Vec<u8> = (0..(1 << 20) + 4096)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed >> 24) as u8
+            })
+            .collect();
+        let mut body = vec![42u8];
+        body.extend_from_slice(&payload);
+        let contents = writer.contents(&body).unwrap();
+        let mut framed = Vec::new();
+        writer.frame_into(&contents, &mut framed);
+        assert!(framed.len() > (1 << 20), "{}", framed.len());
+        let mut input = &framed[..];
+        while connection.reader.read_from(&mut input).unwrap() > 0 {}
+        assert!(connection.reader.buffer.capacity() > (1 << 20));
+        assert_eq!(connection.reader.buffered().unwrap(), Some((42, payload)));
+        assert_eq!(connection.reader.buffer.capacity(), 0);
+        // The cipher state is not in the buffer: the next encrypted packet still reads.
+        let contents = writer.contents(&[7, 9, 8]).unwrap();
+        let mut framed = Vec::new();
+        writer.frame_into(&contents, &mut framed);
+        let mut input = &framed[..];
+        while connection.reader.read_from(&mut input).unwrap() > 0 {}
+        assert_eq!(connection.reader.buffered().unwrap(), Some((7, vec![9, 8])));
     }
 
     #[test]

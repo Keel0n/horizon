@@ -59,6 +59,8 @@ fn with_driven_horse(test: impl FnOnce(&mut Game<'_>, &mut ConnReader)) {
         let remote = game.remote.as_mut().unwrap();
         remote.joined = true;
         remote.first_passenger = true;
+        game.streaming
+            .insert_remote(&mut game.world, horizon_client::chunk::Chunk::empty(0, 0));
         game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
         let kind = game.res.mob_types().get("minecraft:horse").unwrap().clone();
         let mut horse = Mob::new(7, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
@@ -77,6 +79,17 @@ fn with_driven_horse(test: impl FnOnce(&mut Game<'_>, &mut ConnReader)) {
 #[ignore = "daily"]
 fn a_corrected_vehicle_keeps_its_speed_and_answers_with_its_place() {
     with_driven_horse(|game, reader| {
+        let m = &mut game.mobs[0];
+        (m.yaw, m.head_pitch, m.on_ground) = (90.0, 10.0, true);
+        let S::MoveVehicle(current) = &game.remote_vehicle_packets()[0] else {
+            panic!("missing driven mount report");
+        };
+        assert_eq!(current.position, [0.5, 64.0, 0.5]);
+        assert_eq!(
+            (current.yaw, current.pitch, current.on_ground),
+            (90.0, 10.0, true)
+        );
+
         game.handle_packet(C::MoveVehicle(play::MoveVehicle {
             position: [2.5, 65.0, 0.5],
             yaw: 450.0,
@@ -160,7 +173,7 @@ fn a_teleported_driven_mount_takes_the_packets_motion() {
         }))
         .unwrap();
         let m = &game.mobs[0];
-        assert_eq!(m.position, Vec3::new(3.5, 64.0, 0.5));
+        assert_eq!(m.position, Vec3::new(0.5, 64.0, 0.5));
         assert_eq!(
             m.velocity,
             Vec3::new(0.1, 0.5, 0.0),
@@ -170,6 +183,29 @@ fn a_teleported_driven_mount_takes_the_packets_motion() {
             sent_moves(reader).is_empty(),
             "a move vanilla interpolates isn't answered"
         );
+
+        // Stepping precedes the horse's own travel: the first tick covers
+        // 1/3 of the path plus the 0.1 of horizontal motion in the packet.
+        game.remote_ride(Keys::default(), 7).unwrap();
+        assert!(
+            (game.mobs[0].position.x - 1.6).abs() < 1.0e-6,
+            "{:?}",
+            game.mobs[0].position
+        );
+        let S::MoveVehicle(report) = &game.remote_vehicle_packets()[0] else {
+            panic!("missing horse report");
+        };
+        assert_eq!(report.position, [3.5, 64.0, 0.5]);
+        game.remote_ride(Keys::default(), 7).unwrap();
+        let S::MoveVehicle(report) = &game.remote_vehicle_packets()[0] else {
+            panic!("missing horse report");
+        };
+        assert!((report.position[0] - 3.6).abs() < 1.0e-6, "{report:?}");
+        game.remote_ride(Keys::default(), 7).unwrap();
+        let S::MoveVehicle(report) = &game.remote_vehicle_packets()[0] else {
+            panic!("missing horse report");
+        };
+        assert_eq!(report.position, game.mobs[0].position.components());
 
         // Over 64 blocks it is snapped, and the snap is answered.
         game.handle_packet(C::TeleportEntity(play::TeleportEntity {
@@ -185,5 +221,248 @@ fn a_teleported_driven_mount_takes_the_packets_motion() {
         let moves = sent_moves(reader);
         assert_eq!(moves.len(), 1, "{moves:?}");
         assert_eq!(moves[0].position, [103.5, 64.0, 0.5]);
+    });
+}
+
+/// `handleMoveVehicle` walks to `getRootVehicle`: the mount this client
+/// drives rides a root horse, so the correction snaps the root (and
+/// answers with its place), not the mount below it. A NoAI root's
+/// `Mob.getControllingPassenger` fallback gives no controller, and a root
+/// whose first passenger is someone else gives the mount below it none
+/// either, so corrections for those are ignored.
+#[test]
+#[ignore = "daily"]
+fn a_corrected_root_vehicle_above_the_driven_mount_is_snapped_and_answered() {
+    with_driven_horse(|game, reader| {
+        let kind = game.res.mob_types().get("minecraft:horse").unwrap().clone();
+        let mut root = Mob::new(8, kind, Vec3::new(10.5, 64.0, 0.5), 0.0);
+        root.velocity = Vec3::new(0.0, 0.0, -0.4);
+        // As `SetPassengers` seats it: the driven mount is the root's
+        // first passenger, its controller.
+        root.extra.rider = Some(7);
+        game.mobs.push(root);
+        game.mobs[0].extra.mount = Some(8);
+        game.handle_packet(C::MoveVehicle(play::MoveVehicle {
+            position: [20.5, 65.0, 0.5],
+            yaw: 90.0,
+            pitch: 0.0,
+        }))
+        .unwrap();
+        assert_eq!(game.mobs[1].position, Vec3::new(20.5, 65.0, 0.5));
+        assert_eq!(
+            game.mobs[1].velocity,
+            Vec3::new(0.0, 0.0, -0.4),
+            "absSnapTo keeps the root's motion"
+        );
+        assert_eq!(
+            game.mobs[0].position,
+            Vec3::new(0.5, 64.0, 0.5),
+            "the driven mount below the root is not snapped"
+        );
+        let moves = sent_moves(reader);
+        assert_eq!(moves.len(), 1, "answered once, at once: {moves:?}");
+        assert_eq!(moves[0].position, [20.5, 65.0, 0.5]);
+
+        game.mobs[1].no_ai = true;
+        game.handle_packet(C::MoveVehicle(play::MoveVehicle {
+            position: [30.5, 65.0, 0.5],
+            yaw: 0.0,
+            pitch: 0.0,
+        }))
+        .unwrap();
+        assert_eq!(game.mobs[1].position, Vec3::new(20.5, 65.0, 0.5));
+        assert!(sent_moves(reader).is_empty(), "a NoAI root is not answered");
+
+        game.mobs[1].no_ai = false;
+        game.mobs[1].extra.rider = Some(999);
+        game.handle_packet(C::MoveVehicle(play::MoveVehicle {
+            position: [30.5, 65.0, 0.5],
+            yaw: 0.0,
+            pitch: 0.0,
+        }))
+        .unwrap();
+        assert_eq!(game.mobs[1].position, Vec3::new(20.5, 65.0, 0.5));
+        assert!(
+            sent_moves(reader).is_empty(),
+            "a root whose first passenger is not the driven mount is not answered"
+        );
+    });
+}
+
+/// `setValuesFromPositionPacket` puts the driven mount's old position and
+/// rotations through the packet's relative rules too: a relative axis
+/// advances the old values by the same change, an absolute one snaps them.
+#[test]
+#[ignore = "daily"]
+fn a_relative_teleport_of_the_driven_mount_advances_its_old_place() {
+    use play::relative::{X, X_ROT, Y_ROT, Z};
+    with_driven_horse(|game, _reader| {
+        let m = &mut game.mobs[0];
+        m.previous = Vec3::new(0.25, 63.5, 0.75);
+        m.yaw = 20.0;
+        m.previous_yaw = 15.0;
+        m.head_pitch = 10.0;
+        m.previous_head_pitch = 5.0;
+        game.handle_packet(C::TeleportEntity(play::TeleportEntity {
+            id: 7,
+            position: [101.0, 70.0, -1.0],
+            delta: [0.0; 3],
+            yaw: 30.0,
+            pitch: 12.0,
+            relatives: X | Z | Y_ROT | X_ROT,
+            on_ground: false,
+        }))
+        .unwrap();
+        let m = &game.mobs[0];
+        assert_eq!(m.position, Vec3::new(101.5, 70.0, -0.5));
+        assert_eq!(
+            m.previous,
+            Vec3::new(101.25, 70.0, -0.25),
+            "X and Z keep the tick's movement, Y snaps"
+        );
+        assert_eq!((m.yaw, m.previous_yaw), (50.0, 45.0));
+        assert_eq!((m.head_pitch, m.previous_head_pitch), (22.0, 17.0));
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn driven_mount_tracks_relative_targets_through_corrections() {
+    with_driven_horse(|game, reader| {
+        let teleport = |x, yaw, pitch| {
+            C::TeleportEntity(play::TeleportEntity {
+                id: 7,
+                position: [x, 64.0, 0.5],
+                delta: [0.0; 3],
+                yaw,
+                pitch,
+                relatives: play::relative::X | play::relative::Y_ROT | play::relative::X_ROT,
+                on_ground: false,
+            })
+        };
+        game.handle_packet(teleport(3.0, 20.0, 40.0)).unwrap();
+        game.handle_packet(teleport(3.0, 15.0, 60.0)).unwrap();
+        game.handle_packet(C::EntityPositionSync(play::EntityPositionSync {
+            id: 7,
+            path: play::PositionPath::Linear([27.5, 65.0, 0.5]),
+            yaw: 80.0,
+            pitch: 0.0,
+            on_ground: true,
+        }))
+        .unwrap();
+        game.handle_packet(C::MoveVehicle(play::MoveVehicle {
+            position: [6.5, 64.0, 0.5],
+            yaw: 0.0,
+            pitch: 0.0,
+        }))
+        .unwrap();
+        let replies = sent_moves(reader);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].position, [6.5, 64.0, 0.5]);
+        assert_eq!(
+            (replies[0].yaw, replies[0].pitch, replies[0].on_ground),
+            (35.0, 90.0, false)
+        );
+        assert_eq!(game.mobs[0].position.x, 0.5);
+        game.remote_ride(Keys::default(), 7).unwrap();
+        assert!((game.mobs[0].position.x - 1.5).abs() < 1.0e-6);
+        // A far teleport calls setPos, not interpolation.cancel(). The
+        // immediate reply still carries the outstanding destination.
+        game.handle_packet(teleport(65.0, 0.0, 0.0)).unwrap();
+        assert_eq!(game.mobs[0].position.x, 71.5);
+        assert_eq!(sent_moves(reader)[0].position, [6.5, 64.0, 0.5]);
+        game.handle_packet(C::MoveVehicle(play::MoveVehicle {
+            position: [8.5, 64.0, 0.5],
+            yaw: 12.0,
+            pitch: 0.0,
+        }))
+        .unwrap();
+        assert_eq!(sent_moves(reader)[0].position, [8.5, 64.0, 0.5]);
+        game.remote_ride(Keys::default(), 7).unwrap();
+        assert_eq!(game.mobs[0].position.x, 8.5);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_reused_mount_id_does_not_inherit_the_previous_riders_travel() {
+    with_driven_horse(|game, _| {
+        game.handle_packet(C::TeleportEntity(play::TeleportEntity {
+            id: 7,
+            position: [3.5, 64.0, 0.5],
+            delta: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            relatives: 0,
+            on_ground: false,
+        }))
+        .unwrap();
+        // AddEntity can replace the old vehicle without a separate removal.
+        game.riding = None;
+        game.spawn_entity(7, 42, "minecraft:horse", [9.5, 64.0, 0.5], [0.0; 3]);
+        game.handle_packet(C::EntityPositionSync(play::EntityPositionSync {
+            id: 7,
+            path: play::PositionPath::Linear([12.5, 64.0, 0.5]),
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: true,
+        }))
+        .unwrap();
+        for x in [10.5, 11.5, 12.5] {
+            game.tick_remote().unwrap();
+            let at = game.mobs[0].position.x;
+            assert!((at - x).abs() < 1.0e-6, "replacement at {at}, expected {x}");
+        }
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn driven_boat_eases_while_reporting_the_destination() {
+    with_driven_horse(|game, reader| {
+        game.mobs.clear();
+        let mut boat =
+            crate::game::boats::Boat::new(9, "oak".into(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+        boat.no_gravity = true;
+        game.boats.push(boat);
+        game.riding = Some(9);
+        let teleport = || {
+            C::TeleportEntity(play::TeleportEntity {
+                id: 9,
+                position: [3.5, 64.0, 0.5],
+                delta: [0.0; 3],
+                yaw: 60.0,
+                pitch: 15.0,
+                relatives: 0,
+                on_ground: false,
+            })
+        };
+        game.handle_packet(teleport()).unwrap();
+        assert!(sent_moves(reader).is_empty());
+        for tick in 1..=3 {
+            if tick == 2 {
+                game.handle_packet(teleport()).unwrap();
+                game.handle_packet(C::MoveVehicle(play::MoveVehicle {
+                    position: [3.5, 64.0, 0.5],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                }))
+                .unwrap();
+                assert_eq!(sent_moves(reader)[0].yaw, 60.0);
+            }
+            game.remote_ride(Keys::default(), 7).unwrap();
+            let boat = &game.boats[0];
+            assert_eq!(boat.previous.x, f64::from(tick) - 0.5);
+            assert_eq!(boat.position.x, f64::from(tick) + 0.5);
+            assert_eq!(
+                (boat.yaw, boat.pitch),
+                (20.0 * tick as f32, 5.0 * tick as f32)
+            );
+            let S::MoveVehicle(report) = &game.remote_vehicle_packets()[0] else {
+                panic!("missing boat report");
+            };
+            assert_eq!(report.position, [3.5, 64.0, 0.5]);
+            assert_eq!((report.yaw, report.pitch), (60.0, 15.0));
+        }
     });
 }

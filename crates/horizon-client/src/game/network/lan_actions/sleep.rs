@@ -124,7 +124,7 @@ impl Game<'_> {
             let mut wake_immediately = gone;
             // Player.tick's bed-rule check precedes living-entity continuation.
             if keep_sleeping && bed_exists {
-                let problem = self.sleep_problem(true, true);
+                let problem = self.sleep_problem(head, true);
                 let mut may_continue = None;
                 if let Some(name) = name.as_deref() {
                     self.native_can_continue_sleeping(
@@ -139,7 +139,7 @@ impl Game<'_> {
                 keep_sleeping = may_continue.unwrap_or(problem.is_none());
             }
             if keep_sleeping {
-                let problem = self.sleep_problem(bed_exists, false);
+                let problem = self.sleep_problem(head, false);
                 let mut may_continue = None;
                 if let Some(name) = name.as_deref() {
                     self.native_can_continue_sleeping(
@@ -201,7 +201,7 @@ impl Game<'_> {
             }
         }
         if let Some(host) = &self.lan {
-            let away = host.hub.away_sleep;
+            let away = host.hub.away_sleep_for(self.dim.id());
             active += away.0;
             sleeping += away.1;
             deep += away.2;
@@ -228,13 +228,17 @@ impl Game<'_> {
 
     /// `SleepStatus.sleepersNeeded`.
     pub(super) fn sleepers_needed(&self, active: i64) -> i64 {
-        let percent = i64::from(
-            self.ui
-                .rules
-                .int_at(horizon_client::gamerules::vanilla::PLAYERS_SLEEPING_PERCENTAGE)
-                .max(0),
-        );
-        ((active * percent + 99) / 100).max(1)
+        let raw_percent = self
+            .ui
+            .rules
+            .int_at(horizon_client::gamerules::vanilla::PLAYERS_SLEEPING_PERCENTAGE);
+        let percent = i64::from(raw_percent.max(0));
+        let mut needed = ((active * percent + 99) / 100).max(1);
+        if raw_percent <= 100 && mod_api::__private::listened(mod_api::HookId::SleepersNeeded) {
+            self.native_sleepers_needed(self.dim.id(), raw_percent, active, &mut needed);
+            needed = needed.clamp(1, active.max(1));
+        }
+        needed
     }
 
     /// `SleepStatus.areEnoughSleeping` and `areEnoughDeepSleeping` over the
@@ -258,7 +262,11 @@ impl Game<'_> {
             .lan
             .as_ref()
             .is_some_and(|host| host.hub.guests.simulation_iter().any(|g| host.hub.here(g)));
-        if !host_here && !guests_here {
+        let away_here = self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.away_sleep_for(self.dim.id()).0 > 0);
+        if !host_here && !guests_here && !away_here {
             return;
         }
         let (active, sleeping, _) = self.sleep_counts();
@@ -275,16 +283,16 @@ impl Game<'_> {
             return;
         }
         // ServerLevel.canSleepThroughNights.
-        if self
+        let percentage = self
             .ui
             .rules
-            .int_at(horizon_client::gamerules::vanilla::PLAYERS_SLEEPING_PERCENTAGE)
-            > 100
-        {
+            .int_at(horizon_client::gamerules::vanilla::PLAYERS_SLEEPING_PERCENTAGE);
+        if percentage > 100 {
             return;
         }
         let needed = self.sleepers_needed(active);
-        let text = if sleeping >= needed {
+        let skipping = sleeping >= needed;
+        let mut text = if skipping {
             horizon_client::text::Text::translate("sleep.skipping_night", &[])
         } else {
             horizon_client::text::Text::translate(
@@ -295,6 +303,28 @@ impl Game<'_> {
                 ],
             )
         };
+        if mod_api::__private::listened(mod_api::HookId::SleepStatusAnnounce)
+            && let Ok(mut line) = horizon_client_lib::api_text::to_api(&text)
+        {
+            let mut canceled = false;
+            let dimension = self.dim.id();
+            self.native_sleep_status_announce(mod_api::__private::SleepStatusAnnounceCall {
+                dimension,
+                sleeping,
+                active,
+                percentage,
+                needed,
+                skipping,
+                line: &mut line,
+                canceled: &mut canceled,
+            });
+            if canceled {
+                return;
+            }
+            if let Ok(replaced) = horizon_client_lib::api_text::to_engine(&line) {
+                text = replaced;
+            }
+        }
         if let Some(host) = self.lan.as_ref() {
             host.hub
                 .overlay_message_here(horizon_client::lan::data::component_nbt(&text.component()));
@@ -333,27 +363,53 @@ impl Game<'_> {
     }
 
     /// `PlayerList.broadcastSystemMessage` of the advancements guests made
-    /// (their own actions, commands and ticks).
+    /// (their own actions, commands and ticks). Hidden/vanished players'
+    /// announcements are scoped to the player themselves and viewers who can see them.
     pub(in crate::game) fn announce_guest_advancements(&mut self) {
         if self.lan.is_none() {
             return;
         }
-        for text in std::mem::take(&mut self.adv.announced) {
+        for (player, text) in std::mem::take(&mut self.adv.announced) {
+            let hidden = player.filter(|uuid| {
+                self.lan
+                    .as_ref()
+                    .is_some_and(|host| host.hub.hidden.contains_key(uuid))
+            });
+            let content = horizon_client::lan::data::component_nbt(&text.component());
             if let Some(host) = self.lan.as_mut() {
-                host.hub
-                    .system_message(horizon_client::lan::data::component_nbt(&text.component()));
+                if let Some(uuid) = player {
+                    host.hub.system_message_about(uuid, content, |_| true);
+                } else {
+                    host.hub.system_message(content);
+                }
             }
             if self.options.dedicated.is_none() {
-                self.system_message(text);
-            } else {
+                let host_uuid = self
+                    .level
+                    .player_uuid
+                    .map(horizon_client::lan::playerdata::ints_uuid);
+                let host_sees = hidden.is_none_or(|uuid| {
+                    host_uuid == Some(uuid)
+                        || self
+                            .lan
+                            .as_ref()
+                            .is_some_and(|host| host.hub.sees(self.ui.registries.permission, uuid))
+                });
+                if host_sees {
+                    self.system_message(text);
+                }
+            } else if hidden.is_none() {
                 // `PlayerList.broadcastSystemMessage`'s other half:
-                // `MinecraftServer.sendSystemMessage` logs the line.
+                // `MinecraftServer.sendSystemMessage` logs the line only when broadcast to everyone.
                 crate::game::dedicated::log("INFO", &format!("System chat: {}", text.plain()));
             }
         }
     }
 }
 
+#[cfg(test)]
+#[path = "tests/sleep_hooks_tests.rs"]
+mod sleep_hooks_tests;
 #[cfg(test)]
 #[path = "tests/sleep_level_tests.rs"]
 mod sleep_level_tests;
@@ -403,8 +459,9 @@ mod sleep_status_tests {
 
         crate::game::native_guest_turn_tests::with_guests(|game| {
             game.options.dedicated = Some(Vec::new());
-            game.adv.announced.push(Text::literal(
-                "guest12 has made the advancement [Stone Age]",
+            game.adv.announced.push((
+                Some(12),
+                Text::literal("guest12 has made the advancement [Stone Age]"),
             ));
             let console =
                 crate::game::dedicated::capture_log(|| game.announce_guest_advancements());
@@ -412,6 +469,28 @@ mod sleep_status_tests {
                 console,
                 ["System chat: guest12 has made the advancement [Stone Age]"]
             );
+            assert!(game.adv.announced.is_empty());
+        });
+    }
+
+    /// A hidden guest's advancement announcement does not reach public chat or the dedicated
+    /// server's public `System chat:` log; only the hidden player and viewers who can see them
+    /// receive it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_hidden_guests_advancement_is_scoped_and_stays_off_public_console() {
+        use horizon_client::text::Text;
+
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.lan.as_mut().unwrap().hub.hidden.insert(12, 3);
+            game.adv.announced.push((
+                Some(12),
+                Text::literal("guest12 has made the advancement [Stone Age]"),
+            ));
+            let console =
+                crate::game::dedicated::capture_log(|| game.announce_guest_advancements());
+            assert!(console.is_empty(), "unexpected console log: {console:?}");
             assert!(game.adv.announced.is_empty());
         });
     }

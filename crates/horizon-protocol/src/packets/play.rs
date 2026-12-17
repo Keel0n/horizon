@@ -2,9 +2,9 @@
 use crate::{
     Error, Result,
     buf::{
-        Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, Long, LpVec3, Nbt,
-        Opt, OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, TrustedNbt, UByte, Uuid, VarInt,
-        VarLong, VarVec3i, Vec3d, Writer,
+        Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, ListN, Long, LpVec3,
+        Nbt, Opt, OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, TrustedNbt, UByte, Uuid,
+        VarInt, VarLong, VarVec3i, Vec3d, Writer,
     },
     chunk::{ChunkData, LightData},
     entity_data::{EntityData, Particle, Value},
@@ -23,6 +23,7 @@ use horizon_core::nbt::Tag;
 
 mod advancements;
 mod commands;
+mod debug;
 mod hud;
 mod maps;
 mod merchant;
@@ -30,6 +31,10 @@ mod player_info;
 mod waypoints;
 pub use advancements::{Advancement, AdvancementDisplay, SeenAdvancements, UpdateAdvancements};
 pub use commands::{ARGUMENT_TYPES, ArgumentProperties, CommandNode, Commands, MAX_COMMAND_NODES};
+pub use debug::{
+    DebugBlockValue, DebugChunkValue, DebugEntityValue, DebugEvent, DebugEventPacket, DebugSample,
+    DebugSubscriptionRequest, DebugUpdate, debug_subscription, remote_debug_sample_type,
+};
 pub use hud::{
     BossAction, BossEvent, NumberFormat, ResetScore, SetDisplayObjective, SetObjective,
     SetPlayerTeam, SetScore, TeamParameters,
@@ -1122,6 +1127,11 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     GameRuleValues(GameRuleValues) = GAME_RULE_VALUES,
     HurtAnimation(HurtAnimation) = HURT_ANIMATION,
     DamageEvent(DamageEvent) = DAMAGE_EVENT,
+    DebugBlockValue(DebugBlockValue) = DEBUG_BLOCK_VALUE,
+    DebugChunkValue(DebugChunkValue) = DEBUG_CHUNK_VALUE,
+    DebugEntityValue(DebugEntityValue) = DEBUG_ENTITY_VALUE,
+    DebugEvent(DebugEventPacket) = DEBUG_EVENT,
+    DebugSample(DebugSample) = DEBUG_SAMPLE,
     KeepAlive(KeepAlive) = KEEP_ALIVE,
     InitializeBorder(InitializeBorder) = INITIALIZE_BORDER,
     LevelChunkWithLight(LevelChunkWithLight) = LEVEL_CHUNK_WITH_LIGHT,
@@ -1297,7 +1307,11 @@ packet!(ChangeDifficultyRequest { difficulty: i32 => VarInt });
 packet!(LockDifficulty { locked: bool => Bool });
 // ServerboundPlayerAbilitiesPacket: only whether the player flies (2).
 packet!(PlayerAbilitiesRequest { flags: i8 => Byte });
-packet!(SetGameRule { entries: Vec<GameRuleEntry> => List<GameRuleEntry> });
+/// Maximum entries accepted in a serverbound `SetGameRule` packet.
+/// Vanilla 26.3 defines ~55 game rules; 512 leaves ample headroom for custom or
+/// modded rules while bounding decode allocation.
+pub const MAX_SET_GAME_RULE_ENTRIES: usize = 512;
+packet!(SetGameRule { entries: Vec<GameRuleEntry> => ListN<GameRuleEntry, MAX_SET_GAME_RULE_ENTRIES> });
 packet!(ChunkBatchReceived { chunks_per_tick: f32 => Float });
 packet!(
     /// ServerboundClientCommandPacket.Action: 0 respawn, 1 request stats, 2 request game rules.
@@ -1672,6 +1686,7 @@ packet_enum!(Serverbound, crate::ids::play::serverbound {
     CookieResponse(CookieResponse) = COOKIE_RESPONSE,
     CustomPayload(CustomPayload) = CUSTOM_PAYLOAD => super::custom_payload::ServerboundPlayPayload,
     CustomClickAction(CustomClickAction) = CUSTOM_CLICK_ACTION,
+    DebugSubscriptionRequest(DebugSubscriptionRequest) = DEBUG_SUBSCRIPTION_REQUEST,
     EditBook(EditBook) = EDIT_BOOK,
     Interact(Interact) = INTERACT,
     KeepAlive(KeepAlive) = KEEP_ALIVE,

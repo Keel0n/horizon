@@ -73,8 +73,8 @@ GpuWarnlistManager.getAllWarnings	missing		minor: no GPU driver warnlist; Horizo
 GpuWarnlistManager.compilePatterns	missing		minor: no GPU driver warnlist patterns
 GpuWarnlistManager.parseJson	missing		minor: no GPU driver warnlist JSON
 GpuWarnlistManager.Preparations.matchAny	missing		minor: no GPU driver warnlist matching
-LevelEventHandler.playJukeboxSong	port	crates/horizon-client/src/game/blocks/jukebox.rs::Game::start_song	song starts and the now-playing overlay is shown
-LevelEventHandler.stopJukeboxSong	port	crates/horizon-client/src/game/blocks/jukebox.rs::Game::stop_song	song sound stops for that jukebox
+LevelEventHandler.playJukeboxSong	port	crates/horizon-client/src/game/blocks/jukebox.rs::Game::play_song	song starts and the now-playing overlay is shown
+LevelEventHandler.stopJukeboxSong	port	crates/horizon-client/src/game/blocks/jukebox.rs::Game::stop_sound	song sound stops for that jukebox
 LevelRenderer.<init>	port	crates/horizon-client-render/src/gfx.rs::Renderer::new	targets, pipelines and buffers built once
 LevelRenderer.submitFeatures	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	entities, block entities, crumbling, particles, outline and gizmos are submitted and drawn in the frame
 LevelRenderer.repositionCamera	port	crates/horizon-client-render/src/gfx/resident.rs::camera_column	camera section column that the section grid is centred on; gap: minor: world border invalidation is not part of it
@@ -90,7 +90,7 @@ LevelRenderer.prepareChunkRenders	port	crates/horizon-client-render/src/gfx.rs::
 LevelRenderer.performTransientBlockRemovals	inline	crates/horizon-client/src/game/blocks/transient_blocks.rs::add_transient_block	transient blocks are tracked and dropped by that list
 LevelRenderer.prepareChunkRendersIndirect	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	indirect draw arguments written and multi-draw issued
 LevelRenderer.compileSections	port	crates/horizon-client-render/src/streaming.rs::Streaming::update	section meshing jobs queued for dirty sections nearest the camera
-LevelRenderer.submitEntities	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	entity models drawn with their batches
+LevelRenderer.submitEntities	port	crates/horizon-client/src/game/interface/entity_draw.rs::Game::joined_geometry	submit bodies in ClientLevel insertion order before block entities; the GPU batches are separate
 LevelRenderer.submitBlockEntities	port	crates/horizon-client-render/src/gfx.rs::Renderer::block_entities	block entity list submitted for drawing
 LevelRenderer.submitBlockDestroyAnimation	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_frame	crumbling overlay drawn on the block being broken
 LevelRenderer.submitTransientBlocks	port	crates/horizon-client/src/game/blocks/transient_blocks.rs::Game::transient_block_geometry	the packet is handled and the block is drawn

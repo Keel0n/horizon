@@ -366,8 +366,12 @@ pub struct Ext {
     pub sleeping_pos: Option<[i32; 3]>,
     /// `GOLEM_DETECTED_RECENTLY` expires at this game time.
     pub golem_until: i64,
-    /// The `last_hurt_by_time` of the player's hit already counted.
-    pub hurt_seen: i32,
+    /// Pending attackers from accepted hits (`Villager.setLastHurtByMob`),
+    /// drained in order by `villager_reputation_tick`. The option is the
+    /// hitting player's UUID, stamped by the game when the hit lands (the
+    /// engine's `Who::Player` carries no identity); mob hits leave it unset
+    /// and resolve through the mob's own UUID.
+    pub pending_hurt_by: Vec<(super::Who, Option<[i32; 4]>)>,
     /// A zombie villager's cure under way.
     pub cure: Option<super::zombie_villager::Cure>,
     /// `CanContinueSleepingEvent.mayContinueSleeping`, set by the game before the tick
@@ -519,7 +523,7 @@ pub fn gift_table(m: &Mob, maps: &crate::neoforge_mob_maps::NeoForgeMobMaps) -> 
 /// or a mod's item with the component counts, as one with vanilla's four does;
 /// an item the registry lacks feeds nothing.
 pub fn food_points(items: &Items, item: &str) -> i32 {
-    items.villager_food(item).unwrap_or(0)
+    crate::gameplay_knobs::villager_food_points(items, item, items.villager_food(item).unwrap_or(0))
 }
 /// The farmer's `requestedItems` (`VillagerProfession.FARMER`). Food is picked
 /// up and traded separately, through its villager food value.
@@ -617,6 +621,19 @@ pub(crate) fn load_container(
 }
 
 impl Ext {
+    /// Stamp `uuid` onto the newest queued player hit that has no player yet:
+    /// the hit that just landed, whose `Who::Player` the game has now named.
+    /// Older queued hits keep the identities they were stamped with.
+    pub fn stamp_pending_hurt_by_player(&mut self, uuid: [i32; 4]) {
+        if let Some((_, stamped)) = self
+            .pending_hurt_by
+            .iter_mut()
+            .rev()
+            .find(|(who, uuid)| *who == super::Who::Player && uuid.is_none())
+        {
+            *stamped = Some(uuid);
+        }
+    }
     /// `countFoodPointsInInventory`, by the food values of `items`.
     pub fn food_in_inventory(&self, items: &Items) -> i32 {
         self.inventory

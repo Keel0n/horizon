@@ -73,10 +73,10 @@ InBedChatScreen.onPlayerWokeUp	port	crates/horizon-client/src/game/interface/cha
 LevelLoadingScreen.updateNarratedWidget	port	crates/horizon-client/src/game/interface/screen_info.rs::level_loading	loading.progress with the server progress floored to a percent, in the title's place, said again every 2 s
 LevelLoadingScreen.extractChunksForRendering	port	crates/horizon-client-render/src/level_loading.rs::draw	chunk status colours; gap: minor: the debug red centre square is not drawn
 LevelLoadingScreen.getNetherPortalSprite	port	crates/horizon-client-render/src/hud_overlays.rs::portal_overlay	draws the block/nether_portal sprite
-LoadingOverlay.extractRenderState	port	crates/horizon-client/src/game.rs::Game::render	the reload screen's progress bar; gap: player: no Mojang logo and no fade in or out
-LoadingOverlay.tick	port	crates/horizon-client/src/game/world/server_packs.rs::Game::tick_server_packs	finishes the reload; gap: minor: no fade-out before it finishes
-LoadingOverlay.isReadyToFadeOut	missing		minor: no one-second fade-in before the reload can finish
-LoadingOverlay.extractProgressBar	port	crates/horizon-client-render/src/level_loading.rs::draw_progress	200 by 2 bar; gap: minor: no fade alpha
+LoadingOverlay.extractRenderState	port	crates/horizon-client-render/src/level_loading.rs::ReloadOverlay::frame	eased bar and separate fade stages over the current screen
+LoadingOverlay.tick	port	crates/horizon-client/src/game/world/packs/mod.rs::Game::drive_pack_reload	applies the result and starts the fade unless recovery replaces the overlay
+LoadingOverlay.isReadyToFadeOut	port	crates/horizon-client-render/src/level_loading.rs::ReloadOverlay::ready_to_finish	one second after the first in-game overlay frame
+LoadingOverlay.extractProgressBar	port	crates/horizon-client-render/src/level_loading.rs::draw_bar	logo-width fill and border fade together
 LoadingOverlay.LogoTexture.loadContents	skip:other		Horizon ships no Mojang logo (title_edition.rs)
 ManageServerScreen.init	port	crates/horizon-client/src/multiplayer.rs::Screen::buttons	name and address fields, resource packs cycle, Done and Cancel (Screen::Edit arm)
 ManageServerScreen.resize	skip:ui		layout only; Screen::Edit keeps its fields
@@ -119,7 +119,7 @@ RecoverWorldDataScreen.buildInfo	port	crates/horizon-client/src/title.rs::recove
 RecoverWorldDataScreen.collectIssue	port	crates/horizon-client/src/title.rs::recover_issues	the level.dat and level.dat_old issues the screen and the restore both read (save::level_dat_issue)
 RecoverWorldDataScreen.repositionElements	port	crates/horizon-client/src/title.rs::recover_buttons_top	the column of title, message, issues, the restore row and Back, 8 apart, centred; the widgets themselves are built in Title::buttons
 RecoverWorldDataScreen.getNarrationMessage	port	crates/horizon-client/src/title.rs::Title::narration	Mode::Recover: recover_world.title then recover_world.message with the folder name
-Screen.extractRenderStateWithTooltipAndSubtitles	port	crates/horizon-client/src/game.rs::Game::hud_layers	draws the current screen's layer and tooltips; unsure about subtitles
+Screen.extractRenderStateWithTooltipAndSubtitles	port	crates/horizon-client/src/game/interface/hud.rs::Game::hud_layers	draws the current screen's layer and tooltips; unsure about subtitles
 Screen.setInitialFocus	skip:ui		keyboard focus starts on the first widget; Horizon draws its own focus
 Screen.isInputCaptured	port	crates/horizon-client/src/title.rs::Title::has_caret_field	gap: minor: only the title screen's text fields
 Screen.addWidget	skip:ui		widget list plumbing; Horizon draws each screen from its own state

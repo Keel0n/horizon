@@ -369,6 +369,44 @@ fn an_update_in_place_is_silent_and_another_item_is_an_equip() {
     });
 }
 
+/// A grave takes everything a player carries in one call, a dead player included: the list is
+/// `inventory_slots`' (slot numbers and stacks), the slots are empty afterwards, and a second take
+/// finds nothing.
+#[test]
+#[ignore = "daily"]
+fn take_inventory_empties_every_slot_and_works_on_a_dead_player() {
+    with_guests(|game| {
+        let b = game.players().server_players()[1];
+        let stone = stack(game, r#"{id:"minecraft:stone",count:5}"#);
+        let boots = stack(game, r#"{id:"minecraft:iron_boots",count:1}"#);
+        assert_eq!(b.set_inventory_slot(game, 3, Some(stone.clone())), Ok(()));
+        assert_eq!(b.set_inventory_slot(game, 36, Some(boots.clone())), Ok(()));
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .guests
+            .update_connection(13, |g| g.dead = true);
+        assert_eq!(
+            b.take_inventory(game),
+            Ok(vec![(3, stone), (36, boots)]),
+            "the slots as `inventory_slots` lists them"
+        );
+        assert_eq!(b.inventory_slots(game), Some(Vec::new()));
+        assert_eq!(b.take_inventory(game), Ok(Vec::new()));
+        let index = game
+            .lan
+            .as_ref()
+            .unwrap()
+            .hub
+            .guests
+            .connection_index(13)
+            .unwrap();
+        game.lan.as_mut().unwrap().hub.guests.remove(index);
+        assert_eq!(b.take_inventory(game), Err(PlayerDataRefusal::Stale));
+    });
+}
+
 /// A stack goes out of one inventory (`server_take_inventory_stack`) and into another (`server_give_inventory_stack`)
 /// with the caller between them, as a move whose halves run in two regions does. Each half refuses on its own,
 /// writing nothing; a player another region holds is `Elsewhere` for every read and write, never their old file.
@@ -471,6 +509,34 @@ fn a_stack_is_taken_from_one_player_and_given_to_another_and_a_far_player_is_els
         assert_eq!(
             game.server_move_inventory_stack(&request),
             Err(Error::Elsewhere)
+        );
+    });
+}
+
+/// A stack mods can't be handed (an item id the registry doesn't know, as a removed mod leaves
+/// in a save) is left out of both inventory reads, and the rest is still read; a take hands over
+/// only the rest, so that stack stays in its slot.
+#[test]
+#[ignore = "daily"]
+fn an_unknown_item_leaves_the_rest_of_the_inventory_readable() {
+    with_guests(|game| {
+        let b = game.players().server_players()[1];
+        let blade = stack(game, BLADE);
+        assert_eq!(b.set_inventory_slot(game, 8, Some(blade.clone())), Ok(()));
+        let host = game.lan.as_mut().unwrap();
+        let index = host.hub.guests.iter().position(|g| g.conn == 13).unwrap();
+        host.hub.guests.update(index, |g| {
+            g.inventory[9] = Some(horizon_client::items::ItemStack::new("missing:item", 1));
+        });
+        assert_eq!(b.inventory_slots(game), Some(vec![(8, blade.clone())]));
+        assert_eq!(b.inventory(game), Some(vec![blade.clone()]));
+        assert_eq!(b.take_inventory(game), Ok(vec![(8, blade)]));
+        let g = guest(game, 13);
+        assert!(g.inventory[8].is_none(), "the blade was taken");
+        assert_eq!(
+            g.inventory[9].as_ref().map(|s| s.item.as_ref()),
+            Some("missing:item"),
+            "the unknown stack stays"
         );
     });
 }

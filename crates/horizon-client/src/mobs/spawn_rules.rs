@@ -39,6 +39,10 @@ pub trait SpawnLevel {
     /// `getHeight(WORLD_SURFACE, x, z)`: above the highest non-air block.
     fn world_surface(&self, x: i32, z: i32) -> i32;
     fn peaceful(&self) -> bool;
+    /// `EntityType.isAllowedInPeaceful` for `entity` (of species `s`).
+    fn allowed_in_peaceful(&self, _entity: &str, s: Species) -> bool {
+        allowed_in_peaceful(s)
+    }
     fn dimension_type(&self) -> &DimensionFacts;
     /// The `gameplay/surface_slime_spawn_chance` environment attribute.
     fn surface_slime_chance(&self, x: i32, y: i32, z: i32) -> f32;
@@ -193,6 +197,41 @@ fn immune_tag(s: Species) -> Option<&'static str> {
         _ => None,
     }
 }
+/// The species of a vanilla entity type id (`minecraft:zombie`), or `None` for an id that has
+/// no spawn species.
+pub fn species_of_vanilla_id(id: &str) -> Option<Species> {
+    static BY_ID: std::sync::LazyLock<std::collections::HashMap<&'static str, Species>> =
+        std::sync::LazyLock::new(|| {
+            super::species::ALL
+                .iter()
+                .map(|d| (d.name, d.species))
+                .collect()
+        });
+    BY_ID.get(id.strip_prefix("minecraft:")?).copied()
+}
+/// `BlockState.isValidSpawn(level, pos, type)` for a block state alone (from its name and
+/// exported spawn flags).
+pub fn spawn_state_valid(s: Species, block_name: &str, state_flags: u16) -> bool {
+    if block_name == "minecraft:magma_block" {
+        return fire_immune(s);
+    }
+    let bit = match s {
+        Species::Ocelot | Species::Parrot => data::VALID_SPAWN_LEAVES,
+        Species::PolarBear => data::VALID_SPAWN_ICE,
+        _ => data::VALID_SPAWN,
+    };
+    state_flags & bit != 0
+}
+/// `BlockState.isValidSpawn` for a state id, reading its block name and spawn flags from the
+/// tables.
+pub fn is_valid_spawn_on(
+    s: Species,
+    facts: &BlockFacts,
+    mob_data: &data::MobData,
+    state: BlockStateId,
+) -> bool {
+    spawn_state_valid(s, &facts.get(state).name, mob_data.state(state).flags)
+}
 /// `BlockState.isValidSpawn(level, pos, type)` for the block at a position.
 pub fn is_valid_spawn<L: SpawnLevel>(s: Species, l: &L, x: i32, y: i32, z: i32) -> bool {
     // One read of the block: its name and its flags come from the same state.
@@ -331,7 +370,7 @@ pub fn check_spawn_rules<L: SpawnLevel>(
     random: &mut impl RandomSource,
     at: [i32; 3],
 ) -> bool {
-    if !allowed_in_peaceful(s) && l.peaceful() {
+    if l.peaceful() && !l.allowed_in_peaceful(entity, s) {
         return false;
     }
     let [x, y, z] = at;
@@ -938,6 +977,8 @@ mod mod_spawn_rule_tests {
         /// What the hook is told the rule answered, and what it answers.
         heard: RefCell<Vec<bool>>,
         hook: Option<bool>,
+        peaceful: bool,
+        peaceful_overrides: std::collections::HashMap<String, bool>,
     }
     impl Flat {
         fn new(rules: &[(&str, SpawnPlacementRule)]) -> Self {
@@ -965,6 +1006,8 @@ mod mod_spawn_rule_tests {
                 biome_tags: vec!["test:haunted"],
                 heard: RefCell::default(),
                 hook: None,
+                peaceful: false,
+                peaceful_overrides: Default::default(),
             }
         }
         /// `SpawnPlacements.checkSpawnRules` for a type of the zombie species.
@@ -1022,7 +1065,13 @@ mod mod_spawn_rule_tests {
             1
         }
         fn peaceful(&self) -> bool {
-            false
+            self.peaceful
+        }
+        fn allowed_in_peaceful(&self, entity: &str, s: Species) -> bool {
+            self.peaceful_overrides
+                .get(entity)
+                .copied()
+                .unwrap_or_else(|| allowed_in_peaceful(s))
         }
         fn dimension_type(&self) -> &DimensionFacts {
             DimensionFacts::vanilla("minecraft:overworld").unwrap()
@@ -1145,6 +1194,69 @@ mod mod_spawn_rule_tests {
         );
     }
 
+    #[test]
+    fn spawn_state_valid_handles_leaves_ice_magma_and_species_lookup() {
+        assert!(spawn_state_valid(
+            Species::Zombie,
+            "minecraft:stone",
+            data::VALID_SPAWN
+        ));
+        assert!(!spawn_state_valid(
+            Species::Zombie,
+            "minecraft:stone_slab",
+            0
+        ));
+        // Leaves admit ocelots and parrots, not zombies.
+        assert!(spawn_state_valid(
+            Species::Ocelot,
+            "minecraft:oak_leaves",
+            data::VALID_SPAWN_LEAVES
+        ));
+        assert!(spawn_state_valid(
+            Species::Parrot,
+            "minecraft:oak_leaves",
+            data::VALID_SPAWN_LEAVES
+        ));
+        assert!(!spawn_state_valid(
+            Species::Zombie,
+            "minecraft:oak_leaves",
+            data::VALID_SPAWN_LEAVES
+        ));
+        // Ice admits polar bears, not zombies.
+        assert!(spawn_state_valid(
+            Species::PolarBear,
+            "minecraft:ice",
+            data::VALID_SPAWN_ICE
+        ));
+        assert!(!spawn_state_valid(
+            Species::Zombie,
+            "minecraft:ice",
+            data::VALID_SPAWN_ICE
+        ));
+        // Magma blocks admit only fire-immune species.
+        assert!(spawn_state_valid(
+            Species::Blaze,
+            "minecraft:magma_block",
+            data::VALID_SPAWN
+        ));
+        assert!(!spawn_state_valid(
+            Species::Zombie,
+            "minecraft:magma_block",
+            data::VALID_SPAWN
+        ));
+        // Species lookup resolves vanilla mob ids and rejects non-mob ids.
+        assert_eq!(
+            species_of_vanilla_id("minecraft:zombie"),
+            Some(Species::Zombie)
+        );
+        assert_eq!(
+            species_of_vanilla_id("minecraft:polar_bear"),
+            Some(Species::PolarBear)
+        );
+        assert_eq!(species_of_vanilla_id("minecraft:arrow"), None);
+        assert_eq!(species_of_vanilla_id("zombie"), None);
+    }
+
     /// `NaturalSpawner.isValidEmptySpawnBlock` also rejects a signal source.
     /// The torch cell carries the export's encoding (the signal bit set, the
     /// zombie's empty-spawn bit clear) and, in this fixture, the fire tag, so
@@ -1157,5 +1269,45 @@ mod mod_spawn_rule_tests {
         torch.flags = (torch.flags & !data::VALID_EMPTY_SPAWN) | data::SIGNAL_SOURCE;
         assert!(!is_valid_empty_spawn(Species::Blaze, &level, 9, 2, 0));
         assert!(is_valid_empty_spawn(Species::Blaze, &level, 0, 2, 0));
+    }
+
+    #[test]
+    fn allowed_in_peaceful_overrides_species_and_short_circuits_placement_predicate() {
+        let mut level = Flat::new(&[
+            ("ruby:friendly_zombie", rule(SpawnLight::Bright)),
+            ("ruby:evil_pig", rule(SpawnLight::Bright)),
+        ]);
+        level.peaceful = true;
+        level
+            .peaceful_overrides
+            .insert("ruby:friendly_zombie".into(), true);
+        level
+            .peaceful_overrides
+            .insert("ruby:evil_pig".into(), false);
+        // Hostile template overridden to allowed_in_peaceful: true passes in Peaceful.
+        assert!(check_spawn_rules(
+            "ruby:friendly_zombie",
+            Species::Zombie,
+            &level,
+            Reason::Natural,
+            &mut LegacyRandom::new(7),
+            [0, 1, 0],
+        ));
+        assert_eq!(level.heard.borrow().len(), 1);
+        // Peaceful template overridden to allowed_in_peaceful: false is refused before
+        // running its placement predicate or invoking the placement check hook.
+        assert!(!check_spawn_rules(
+            "ruby:evil_pig",
+            Species::Pig,
+            &level,
+            Reason::Natural,
+            &mut LegacyRandom::new(7),
+            [0, 1, 0],
+        ));
+        assert_eq!(
+            level.heard.borrow().len(),
+            1,
+            "disallowed type must not evaluate placement hook"
+        );
     }
 }

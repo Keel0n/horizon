@@ -9,7 +9,7 @@ use horizon_core::fast_hash::FxHashMap;
 pub use json::BlockStateJsonCodec;
 pub(crate) use json::java_integer;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
     io,
     sync::{
@@ -87,15 +87,9 @@ fn cacheable_saved_state(tag: &Tag) -> bool {
 /// The string-valued entries of a compound tag field, lossily decoded: a
 /// missing or non-compound field reads as no entries, and a non-string
 /// value is skipped (an invalid value for its property).
-fn string_properties(tag: &Tag, key: &str) -> Vec<(String, String)> {
-    match tag.get(key) {
-        Some(Tag::Compound(map)) => map
-            .iter()
-            .filter_map(|(k, v)| match v {
-                Tag::String(v) => Some((k.to_string_lossy(), v.to_string_lossy())),
-                _ => None,
-            })
-            .collect(),
+pub fn string_properties(tag: &Tag, key: &str) -> Vec<(String, String)> {
+    match tag {
+        Tag::Compound(map) => horizon_core::nbt::string_properties(map, key),
         _ => Vec::new(),
     }
 }
@@ -131,10 +125,12 @@ impl BlockRegistry {
         let Some(Tag::Compound(defaults)) = tag.get("defaults") else {
             return Err(invalid("missing registry defaults"));
         };
-        let states = entries
-            .iter()
-            .map(BlockState::from_nbt)
-            .collect::<io::Result<_>>()?;
+        // Exact capacity: collecting through `Result` grows geometrically,
+        // and the oversized buffer would sit beside the tree being read.
+        let mut states = Vec::with_capacity(entries.len());
+        for entry in entries {
+            states.push(BlockState::from_nbt(entry)?);
+        }
         let defaults = defaults
             .iter()
             .map(|(name, id)| {
@@ -199,10 +195,17 @@ impl BlockRegistry {
         let mut strings = crate::block_state_properties::SharedStrings::default();
         for (i, mut state) in states.into_iter().enumerate() {
             state.properties.share(&mut strings);
-            if result.id(&state).is_some() {
+            // One hash for the duplicate check and the index insert (the
+            // check mirrors `Data::id` over the states indexed so far).
+            let key = state_key(&state);
+            let duplicate = match result.ids.get(&key) {
+                Some(&existing) if result.states[existing as usize] == state => true,
+                _ => result.collided.contains_key(&state),
+            };
+            if duplicate {
                 return Err(invalid("duplicate block registry state"));
             }
-            match result.ids.entry(state_key(&state)) {
+            match result.ids.entry(key) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(i as u32);
                 }
@@ -226,11 +229,14 @@ impl BlockRegistry {
             }
             result.defaults.insert(name, BlockStateId(id as u32));
         }
-        let names: BTreeSet<_> = result.states.iter().map(|s| &s.name).collect();
-        if names.len() != result.defaults.len()
-            || names
-                .iter()
-                .any(|name| !result.defaults.contains_key(*name))
+        // Every default was checked above against the state at its id, so
+        // defaults are already a subset of the state names; requiring every
+        // state name to be a default key makes the two sets equal, with no
+        // temporary set of every name.
+        if result
+            .states
+            .iter()
+            .any(|s| !result.defaults.contains_key(&s.name))
         {
             return Err(invalid("registry is missing block defaults"));
         }
@@ -300,6 +306,10 @@ impl BlockRegistry {
     }
     pub fn default_state(&self, name: &str) -> Option<BlockStateId> {
         self.data.defaults.get(name).copied()
+    }
+    /// Every registered block id (`minecraft:stone`, ...).
+    pub fn block_names(&self) -> impl Iterator<Item = &str> {
+        self.data.defaults.keys().map(String::as_str)
     }
 
     /// Resolve `name` with a supplied property set the way vanilla 26.3's
@@ -408,14 +418,28 @@ impl BlockRegistry {
         let default = self
             .default_state(&descriptor.name)
             .ok_or_else(|| invalid("unknown block name"))?;
-        let mut state = self.state(default).unwrap().clone();
-        for (key, value) in &descriptor.properties {
-            if !state.properties.contains_key(key) {
+        let default = self.state(default).unwrap();
+        for key in descriptor.properties.keys() {
+            if !default.properties.contains_key(key) {
                 return Err(invalid("unknown block property"));
             }
-            state.properties.insert(key.clone(), value.clone());
         }
-        self.id(&state)
+        // The default's pairs with the descriptor's supplied values borrowed in: no
+        // clone of the default state (name, map and per-property strings) per entry.
+        let properties: Vec<(&str, &str)> = default
+            .properties
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.as_str(),
+                    descriptor
+                        .properties
+                        .get(key)
+                        .map_or(value.as_str(), String::as_str),
+                )
+            })
+            .collect();
+        self.id_by_properties(&descriptor.name, &properties)
             .ok_or_else(|| invalid("invalid block property value"))
     }
 }
@@ -730,6 +754,47 @@ mod tests {
         );
         assert_eq!(registry.tolerant_state_id("test:nope", &[]), None);
     }
+    #[test]
+    fn strict_resolve_supplies_defaults_and_rejects_bad_entries() {
+        let registry = registry();
+        let resolve = |name: &str, properties: &[(&str, &str)]| {
+            let descriptor = BlockState::from_nbt(&state(name, properties)).unwrap();
+            registry.resolve(&descriptor)
+        };
+        assert_eq!(resolve("minecraft:stone", &[]).unwrap(), BlockStateId(1));
+        assert_eq!(resolve("test:log", &[]).unwrap(), BlockStateId(3));
+        assert_eq!(
+            resolve("test:log", &[("axis", "z")]).unwrap(),
+            BlockStateId(4)
+        );
+        assert_eq!(
+            resolve("test:door", &[("open", "true"), ("facing", "north")]).unwrap(),
+            BlockStateId(7)
+        );
+        assert_eq!(
+            resolve("test:door", &[("open", "true")]).unwrap(),
+            BlockStateId(7)
+        );
+        assert!(
+            resolve("minecraft:nope", &[])
+                .unwrap_err()
+                .to_string()
+                .contains("unknown block name")
+        );
+        assert!(
+            resolve("test:log", &[("bogus", "x")])
+                .unwrap_err()
+                .to_string()
+                .contains("unknown block property")
+        );
+        assert!(
+            resolve("test:log", &[("axis", "bogus")])
+                .unwrap_err()
+                .to_string()
+                .contains("invalid block property value")
+        );
+    }
+
     #[test]
     fn saved_cache_is_bounded_and_registry_local_under_concurrency() {
         let registry = registry();

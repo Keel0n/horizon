@@ -699,9 +699,24 @@ impl Game<'_> {
         }
     }
 
+    /// `LivingEntity.getLastHurtMob` and `LivingEntity.getLastHurtMobTimestamp`.
+    pub(super) fn living_last_hurt_mob(&self, living: LivingRef) -> Option<(EntityRef, i32)> {
+        let (id, tick) = self.native_last_hurt_mob(living)?;
+        Some((self.entity(id)?, tick))
+    }
+
+    pub(super) fn native_last_hurt_mob(&self, living: LivingRef) -> Option<(u32, i32)> {
+        match self.native_living_target(living)? {
+            Target::Player => self.combat.last_hurt_mob,
+            Target::Guest(conn) => self.guest_combat.get(&conn)?.last_hurt_mob,
+            Target::Mob(id) => self.mob_by_id(id).filter(|m| !m.removed)?.last_hurt_mob,
+            _ => None,
+        }
+    }
+
     /// `LivingEntity.getKillCredit`: the remembered player takes precedence,
-    /// even if the player cannot be resolved; otherwise the last hurting mob.
-    /// Unlike vanilla, a mob that changed dimension cannot be resolved.
+    /// even if the player cannot be resolved; otherwise the last hurting mob,
+    /// following it across loaded dimensions.
     pub(super) fn living_kill_credit(&self, living: LivingRef) -> Option<EntityRef> {
         let credit = match self.native_living_target(living)? {
             Target::Player => self.combat.player_credit(self.world.game_time),
@@ -723,56 +738,23 @@ impl Game<'_> {
     /// `LivingEntity.getLastHurtByMob`: the entity that last hurt this one,
     /// within a hundred ticks of the hurt (the window of
     /// `CombatTracker.getKiller`'s credit and a mob's hurt-by memory, as
-    /// `armadillo.rs` reads it). None for a stale handle, a window that has
-    /// passed, an attacker that is gone, an armor stand, the dragon or a
-    /// client.
+    /// `armadillo.rs` reads it), following a mob attacker across loaded
+    /// dimensions. None for a stale handle, a window that has passed, an
+    /// attacker that is gone, an armor stand, the dragon or a client.
     pub(super) fn living_last_attacker(&self, living: LivingRef) -> Option<EntityRef> {
         match self.native_living_target(living)? {
-            Target::Player => self
-                .combat
-                .kill_credit(self.world.game_time)
-                .and_then(|id| self.entity(id)),
-            Target::Guest(conn) => self
-                .guest_combat
-                .get(&conn)?
-                .kill_credit(self.world.game_time)
-                .and_then(|id| self.entity(id)),
-            Target::Mob(id) => {
-                let m = self.mobs.iter().find(|m| m.id == id && !m.removed)?;
-                let who =
-                    m.ai.last_hurt_by
-                        .filter(|_| m.age as i32 - m.ai.last_hurt_by_time <= 100)?;
-                let attacker = match who {
-                    Who::Mob(id) => Some(id),
-                    // A player's hurt carries no id in `Who`: the hit's
-                    // record names the player (`last_hurt_by_player`), the
-                    // hub the guest's entity. The acting guest is resolved
-                    // without the hub, which their turn takes out; the
-                    // host's own record is displaced for that turn — the
-                    // guest's body stands in as `player`, so the host's id
-                    // is out of reach (the same None the other players'
-                    // handles read while the hub is out).
-                    Who::Player => {
-                        let conn =
-                            self.resolve_player_credit(*self.last_hurt_by_player.get(&id)?)?;
-                        match conn {
-                            None if self.lan_acting.is_some() => None,
-                            None => Some(self.player.as_ref()?.entity_id as u32),
-                            Some(conn) if self.lan_acting == Some(conn) => {
-                                Some(self.lan_acting_entity?)
-                            }
-                            Some(conn) => Some(
-                                self.lan
-                                    .iter()
-                                    .flat_map(|h| h.hub.guests.iter())
-                                    .find(|g| g.conn == conn)?
-                                    .entity_id as u32,
-                            ),
-                        }
-                    }
-                }?;
-                self.entity(attacker)
+            Target::Player => {
+                let (id, uuid) = self.combat.kill_credit_ref(self.world.game_time)?;
+                self.living_attacker_entity(id, uuid)
             }
+            Target::Guest(conn) => {
+                let (id, uuid) = self
+                    .guest_combat
+                    .get(&conn)?
+                    .kill_credit_ref(self.world.game_time)?;
+                self.living_attacker_entity(id, uuid)
+            }
+            Target::Mob(id) => self.mob_last_attacker_entity(id),
             _ => None,
         }
     }
@@ -929,6 +911,26 @@ impl Game<'_> {
         broken
     }
 
+    /// The gameplay level of `enchantment` on the stack in `slot`
+    /// (`EnchantmentHelper.getItemEnchantmentLevel(enchantment, getItemBySlot(slot))`): 0 when the
+    /// slot is empty or missing, None for a stale handle.
+    pub(super) fn living_enchantment_level(
+        &self,
+        living: LivingRef,
+        slot: EquipmentSlot,
+        enchantment: &str,
+    ) -> Option<u32> {
+        let stack = match self.native_living_read_target(living)? {
+            // A mob keeps a loot table's enchantments in its gear overlay, which `equipment_stacks`
+            // leaves out for a plain single stack: `equipment_stack` merges it.
+            Target::Mob(id) => {
+                let mob = self.mobs.iter().find(|m| m.id == id)?;
+                horizon_client::mobs::finalize::equipment_stack(mob, world_equipment_slot(slot))
+            }
+            _ => self.living_equipment(living, slot),
+        };
+        Some(stack.map_or(0, |stack| stack.enchantment_level(enchantment)))
+    }
     /// The stack in hand `hand` (`LivingEntity.getItemInHand`). API 382.
     pub(super) fn living_hand_item(&self, living: LivingRef, hand: Hand) -> Option<ItemStack> {
         self.living_equipment(living, hand_slot(hand))
@@ -1975,6 +1977,7 @@ mod tests {
             game.lan_acting_uuid = Some(456);
             assert_eq!(pig_living.last_attacker(game), None);
         });
+        super::assert_kill_credit_and_last_attacker_follow_mob_attacker_across_dimensions();
     }
 
     #[test]
@@ -2390,6 +2393,54 @@ mod tests {
             let count = |name: &str| events.iter().filter(|e| e.ends_with(name)).count();
             assert_eq!(count("minecraft:equip"), 3);
             assert_eq!(count("minecraft:unequip"), 2);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn enchantment_level_reads_a_mobs_worn_stack() {
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let kind = game.res.mob_types().get("minecraft:zombie").unwrap().clone();
+            game.mobs.push(Mob::new(31, kind, Vec3::ZERO, 0.0));
+            let zombie = game.living(game.entity(31).unwrap()).unwrap();
+            assert_eq!(
+                game.living_enchantment_level(zombie, EquipmentSlot::Feet, "minecraft:frost_walker"),
+                Some(0),
+                "an empty slot reads 0"
+            );
+            let mut boots = ItemStack::new("minecraft:iron_boots", 1);
+            boots.data_mut().enchantments = vec![("minecraft:frost_walker".into(), 2)];
+            assert!(game.living_set_equipment(zombie, EquipmentSlot::Feet, Some(boots)));
+            assert_eq!(
+                zombie.enchantment_level(game, EquipmentSlot::Feet, "minecraft:frost_walker"),
+                Some(2)
+            );
+            assert_eq!(
+                game.living_enchantment_level(zombie, EquipmentSlot::Feet, "minecraft:protection"),
+                Some(0)
+            );
+            assert_eq!(
+                game.living_enchantment_level(zombie, EquipmentSlot::Head, "minecraft:frost_walker"),
+                Some(0)
+            );
+            // A loot table's enchanted boots live in the gear overlay of a plain stack.
+            let skeleton = game.res.mob_types().get("minecraft:skeleton").unwrap().clone();
+            let mut mob = Mob::new(32, skeleton, Vec3::ZERO, 0.0);
+            horizon_client::mobs::finalize::set_item(&mut mob, horizon_client::mobs::finalize::FEET, "minecraft:iron_boots");
+            horizon_client::mobs::finalize::set_slot_enchantments(
+                &mut mob,
+                horizon_client::mobs::finalize::FEET,
+                vec![("minecraft:frost_walker".into(), 3)],
+            );
+            game.mobs.push(mob);
+            let skeleton = game.living(game.entity(32).unwrap()).unwrap();
+            assert_eq!(
+                skeleton.enchantment_level(game, EquipmentSlot::Feet, "minecraft:frost_walker"),
+                Some(3),
+                "the overlay's level"
+            );
         });
     }
 
@@ -3373,3 +3424,5 @@ mod sitting_pose_tests {
         });
     }
 }
+
+include!("native_living_refs/kill_credit_dimensions.rs");

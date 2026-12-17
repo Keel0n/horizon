@@ -112,12 +112,12 @@ fn a_written_slot_is_what_the_open_ender_chest_menu_shows_and_clicks() {
         let old = api_item(game, r#"{id:"minecraft:ender_pearl",count:5}"#).unwrap();
         let new = api_item(game, BOOK).unwrap();
         let hub = &mut game.lan.as_mut().unwrap().hub;
-        hub.open_container(
+        hub.open_menu_window(
             13,
             "minecraft:generic_9x3",
             None,
             horizon_core::nbt::Tag::String("test".into()),
-            (1, 64, 1),
+            None,
             Slots::Ender,
             vec![None; 27],
             None,
@@ -178,6 +178,65 @@ fn a_write_while_the_local_ender_chest_is_open_survives_closing_it() {
     });
 }
 
+/// A block entity replaced under the open ender chest is not the open copy: while the
+/// original entity is still there a save picks up its live copy, but after a replacement
+/// neither a save nor closing copies the replacement over the player's items, and a slot
+/// write lands in the player's inventory only.
+#[test]
+#[ignore = "daily"]
+fn a_replaced_ender_chest_entity_does_not_overwrite_the_open_copy() {
+    use horizon_client::containers::BlockEntity;
+    with_guests(|game| {
+        let key = (1, 64, 1);
+        let pearl = horizon_client::items::ItemStack::new("minecraft:ender_pearl", 5);
+        let diamond = horizon_client::items::ItemStack::new("minecraft:diamond", 2);
+        let written = horizon_client::items::ItemStack::new("minecraft:stone", 1);
+        game.ender_items = vec![None; 27];
+        game.ender_items[3] = Some(pearl.clone());
+        game.open_ender_chest(key);
+        if let Some(BlockEntity::Chest(open)) = game.world.block_entities.get_mut(&key) {
+            open[3] = Some(diamond.clone());
+        }
+        game.sync_level();
+        assert_eq!(
+            game.ender_items[3],
+            Some(diamond.clone()),
+            "the open copy is what a save sees"
+        );
+        let before = game.world.block_entities.generation(&key);
+        let mut replacement = vec![None; 27];
+        replacement[3] = Some(pearl.clone());
+        game.world
+            .block_entities
+            .replace(key, BlockEntity::Chest(replacement));
+        assert_ne!(
+            game.world.block_entities.generation(&key),
+            before,
+            "a replacement is a new instance"
+        );
+        assert!(game.slot_set(
+            &super::commands::items::Slot::Ender(3),
+            Some(written.clone())
+        ));
+        let Some(BlockEntity::Chest(current)) = game.world.block_entities.get(&key) else {
+            panic!("the replacement copy")
+        };
+        assert_eq!(current[3], Some(pearl), "the replacement is untouched");
+        game.sync_level();
+        assert_eq!(
+            game.ender_items[3],
+            Some(written.clone()),
+            "a save keeps the player's items"
+        );
+        game.close_ender_chest();
+        assert_eq!(
+            game.ender_items[3],
+            Some(written),
+            "closing keeps the player's items"
+        );
+    });
+}
+
 /// `SimpleContainer.setItem`: a stack written to an ender chest slot is limited to the
 /// container max, `min(99, stack.getMaxStackSize())` — 100 dirt become 64, 2 shields 1,
 /// as the GUI path already did through the menu's put. The stack's own effective max
@@ -210,8 +269,8 @@ fn an_over_max_stack_written_to_an_ender_slot_is_limited_to_the_container_max() 
     });
 }
 
-/// An ender chest opened by one guest is heard with that guest's UUID and position; a chest is
-/// not heard.
+/// Only an ender chest reports a menu owner, although both chests open the same screen.
+/// Only a successful ender chest open is heard by the post hook.
 #[test]
 #[ignore = "daily"]
 fn an_ender_chest_open_is_heard_and_a_chest_open_is_not() {
@@ -234,27 +293,132 @@ fn an_ender_chest_open_is_heard_and_a_chest_open_is_not() {
             );
         }
         let guest_uuid = game.lan.as_ref().unwrap().hub.guest(12).unwrap().uuid;
-        let seen = Arc::new(Mutex::new(Vec::<(u128, [i32; 3])>::new()));
-        struct Enders(Arc<Mutex<Vec<(u128, [i32; 3])>>>);
+        type Open = (u128, String, Option<[i32; 3]>, Option<String>);
+        #[derive(Default)]
+        struct Seen {
+            opening: Vec<Open>,
+            opened: Vec<(u128, [i32; 3])>,
+        }
+        struct Enders(Arc<Mutex<Seen>>);
         #[mod_api::__subscriptions]
         impl mod_api::Hooks for Enders {
+            fn container_opening(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::ContainerOpeningEvent<'_>,
+            ) -> mod_api::Flow {
+                let mut seen = self.0.lock().unwrap();
+                let owner = event.menu_owner.map(str::to_owned);
+                // Veto the second ender chest attempt, with the regular chest still open.
+                let repeat = owner.is_some() && seen.opening.iter().any(|open| open.3.is_some());
+                seen.opening
+                    .push((event.player, event.kind.to_owned(), event.pos, owner));
+                if repeat {
+                    mod_api::Flow::Cancel
+                } else {
+                    mod_api::Flow::Continue
+                }
+            }
+
             fn ender_chest_opened(
                 &self,
                 _: &mut dyn mod_api::ServerHost,
                 event: &mut mod_api::EnderChestOpenedEvent,
             ) {
-                self.0.lock().unwrap().push((event.player, event.pos));
+                self.0
+                    .lock()
+                    .unwrap()
+                    .opened
+                    .push((event.player, event.pos));
             }
         }
-        let listener = Enders(seen.clone());
+        struct StopLegacy;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for StopLegacy {
+            fn container_opened(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                _: &mut mod_api::ContainerOpenedEvent<'_>,
+            ) -> mod_api::Flow {
+                mod_api::Flow::Cancel
+            }
+        }
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let window = |game: &super::Game<'_>, pos| {
+            let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+            let menu = guest.menu.as_ref().unwrap();
+            assert_eq!(menu.pos, Some(pos));
+            assert_eq!(&*menu.registry_id, "minecraft:generic_9x3");
+            menu.window
+        };
+        let ender_key = (ender[0], ender[1], ender[2]);
+        let chest_key = (chest[0], chest[1], chest[2]);
         mod_platform::testing::with_mods(
-            vec![mod_api::ModEntry::new("enders", Box::new(listener))].into(),
+            vec![mod_api::ModEntry::new(
+                "enders",
+                Box::new(Enders(seen.clone())),
+            )]
+            .into(),
             || {
-                game.open_block_menu(12, (ender[0], ender[1], ender[2]));
-                game.guest_close_all(12);
-                game.open_block_menu(12, (chest[0], chest[1], chest[2]));
+                assert!(game.lan_open_container(12, ender_key));
+                let ender_window = window(game, ender_key);
+                assert!(game.lan_open_container(12, chest_key));
+                let chest_window = window(game, chest_key);
+                assert_ne!(chest_window, ender_window);
+                assert!(game.lan_open_container(12, ender_key));
+                assert_eq!(window(game, chest_key), chest_window);
             },
         );
-        assert_eq!(*seen.lock().unwrap(), vec![(guest_uuid, ender)]);
+        let chest_window = window(game, chest_key);
+        mod_platform::testing::with_mods(
+            vec![
+                mod_api::ModEntry::new("enders", Box::new(Enders(seen.clone()))),
+                mod_api::ModEntry::new("stop_legacy", Box::new(StopLegacy)),
+            ]
+            .into(),
+            || {
+                assert!(game.lan_open_container(12, ender_key));
+                assert_eq!(window(game, chest_key), chest_window);
+            },
+        );
+        let seen = seen.lock().unwrap();
+        let generic = "minecraft:generic_9x3";
+        assert_eq!(
+            seen.opening,
+            vec![
+                (
+                    guest_uuid,
+                    generic.into(),
+                    Some(ender),
+                    Some("guest12".into())
+                ),
+                (guest_uuid, generic.into(), Some(chest), None),
+                (
+                    guest_uuid,
+                    generic.into(),
+                    Some(ender),
+                    Some("guest12".into())
+                ),
+            ]
+        );
+        assert_eq!(seen.opened, vec![(guest_uuid, ender)]);
+    });
+}
+
+/// A stack mods can't be handed (an item id the registry doesn't know) is left out of the ender
+/// chest read, and the rest is still read.
+#[test]
+#[ignore = "daily"]
+fn an_unknown_item_leaves_the_rest_of_the_ender_chest_readable() {
+    with_guests(|game| {
+        let b = game.players().server_players()[1];
+        let pearls = api_item(game, r#"{id:"minecraft:ender_pearl",count:16}"#).unwrap();
+        assert_eq!(b.set_ender_chest_slot(game, 1, Some(pearls.clone())), Ok(()));
+        let host = game.lan.as_mut().unwrap();
+        let index = host.hub.guests.iter().position(|g| g.conn == 13).unwrap();
+        host.hub.guests.update(index, |g| {
+            g.ender_items[0] = Some(horizon_client::items::ItemStack::new("missing:item", 1));
+        });
+        assert_eq!(b.ender_chest(game), Some(vec![(1, pearls)]));
     });
 }

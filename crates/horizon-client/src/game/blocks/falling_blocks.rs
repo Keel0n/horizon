@@ -124,13 +124,17 @@ impl Game<'_> {
     /// fall is forgotten.
     fn falling_block_landed(&mut self, f: &mut FallingBlock) {
         if f.fall_distance > 0.0 {
-            let bounds = horizon_client::falling_block::bounds(f.position);
-            if let Some(distance) =
-                self.non_living_fall_on(f.id, f.position, bounds, f.fall_distance)
-            {
+            let bounds = f.bounds();
+            if let Some(distance) = self.non_living_fall_on(
+                f.id,
+                f.position,
+                bounds,
+                f.support.supporting_block,
+                f.fall_distance,
+            ) {
                 self.falling_block_impact(f, distance);
             }
-            self.post_landing_event(f.position, bounds, false);
+            self.post_landing_event(f.position, f.support.supporting_block, false);
         }
         f.fall_distance = 0.0;
     }
@@ -240,7 +244,7 @@ impl Game<'_> {
         let movement = horizon_client::move_gate::entities_resolve_with_context(
             &mut gate,
             &mut collisions,
-            horizon_client::falling_block::bounds(f.position),
+            f.bounds(),
             wanted,
             0.0,
             false,
@@ -251,13 +255,24 @@ impl Game<'_> {
             f.position.y + movement.y,
             f.position.z + movement.z,
         );
-        let on_ground = wanted.y < 0.0 && movement.y != wanted.y;
-        f.on_ground = on_ground;
         if movement.y < 0.0 {
             f.fall_distance -= f64::from(movement.y as f32);
         }
         let from = f.position;
         f.position = next;
+        if !gate.skipped() {
+            f.on_ground = wanted.y < 0.0 && movement.y != wanted.y;
+            horizon_client::entities::check_body_support(
+                &mut collisions.blocks,
+                f.position,
+                horizon_client::falling_block::bounds(f.position),
+                f.on_ground,
+                Some(movement),
+                None,
+                &mut f.support,
+            );
+        }
+        let on_ground = !gate.skipped() && f.on_ground;
         // Entity.move stops it on the axes it collided on.
         if movement.x != wanted.x {
             f.velocity.x = 0.0;
@@ -276,22 +291,30 @@ impl Game<'_> {
         // drags it. Entity.move records the move unless it was blocked short
         // of a tiny one.
         let moved = movement.length_squared();
-        let recorded = moved > 1.0e-7 || wanted.length_squared() - moved < 1.0e-7;
+        let recorded =
+            !gate.skipped() && (moved > 1.0e-7 || wanted.length_squared() - moved < 1.0e-7);
         let world = &self.world;
         let facts = self.res.facts();
         let (registry, collision) = (self.pack.assets.registry, self.collision);
         let mut tops = Vec::new();
-        let stuck = horizon_client::falling_block::apply_effects_from_blocks(
-            from,
-            f.position,
-            recorded.then_some(wanted),
+        let dims = horizon_client::pose::Dimensions::from_array(f.dims());
+        let effects = horizon_client::falling_block::apply_effects_from_blocks_of(
+            horizon_client::falling_block::Effects {
+                bounds: move |p| dims.bounds(p),
+                from,
+                to: f.position,
+                original: recorded.then_some(wanted),
+            },
             &mut f.velocity,
             &mut f.fall_distance,
             &mut tops,
             |p| {
                 use horizon_client::falling_block::Inside;
-                if &*facts.get(world.block(p.x, p.y, p.z)).name == "minecraft:cobweb" {
+                let name = &*facts.get(world.block(p.x, p.y, p.z)).name;
+                if name == "minecraft:cobweb" {
                     Inside::Cobweb
+                } else if name == "minecraft:lava_cauldron" {
+                    Inside::LavaCauldron
                 } else if let Some(column) =
                     horizon_client::motion::bubble_column_at(world, registry, facts, collision, p)
                 {
@@ -301,8 +324,54 @@ impl Game<'_> {
                 }
             },
         );
-        if let Some(multiplier) = stuck {
+        if let Some(multiplier) = effects.stuck {
             f.stuck = multiplier;
+        }
+        // `LavaCauldronBlock.entityInside`: ignite before hurt. A falling
+        // block skips baseTick; `FallingBlockEntity.hurtServer` always
+        // returns false, so there is no burn sound, drop or early discard.
+        let mut sync_velocity = false;
+        if self.remote.is_none() && effects.lava_cauldrons != 0 {
+            use horizon_core::nbt::{Compound, Tag};
+            let raw = &mut f
+                .saved
+                .get_or_insert_with(|| {
+                    Box::new((self.uuid_for(f.id), Tag::Compound(Compound::new())))
+                })
+                .1;
+            if let Tag::Compound(fields) = raw {
+                fields.remove(&"TicksFrozen".into());
+                let fire = fields
+                    .get(&"Fire".into())
+                    .and_then(horizon_client::nbt_path::int_value);
+                if fire.unwrap_or(0) < 300 {
+                    fields.insert("Fire".into(), Tag::Short(300));
+                }
+            }
+            let vanilla = horizon_client::entity_nbt::flag(raw, "Invulnerable")
+                || horizon_client::save::number(raw.get("invulnerable_time")).unwrap_or(0) > 0;
+            for _ in 0..effects.lava_cauldrons {
+                let source = horizon_client::health::HurtSource {
+                    damage_type: "minecraft:lava",
+                    causing: 0,
+                    direct: 0,
+                    position: None,
+                };
+                sync_velocity |= !self.native_nonliving_invulnerable(
+                    f.id,
+                    "minecraft:falling_block",
+                    source,
+                    vanilla,
+                );
+            }
+            let top = horizon_client::falling_block::bounds(f.position)
+                .max_position()
+                .y;
+            if self.in_rain(f.position, top)
+                && let Tag::Compound(fields) = raw
+            {
+                fields.remove(&"Fire".into());
+            }
         }
         for pos in tops {
             self.bubble_column_particles(pos);
@@ -310,7 +379,7 @@ impl Game<'_> {
         self.entity_powder_snow_particles(
             from,
             f.position,
-            horizon_client::falling_block::bounds(f.position),
+            f.bounds(),
             f.velocity,
             false,
         );
@@ -319,10 +388,11 @@ impl Game<'_> {
         let teleported = self.falling_through_portal(f);
         // FallingBlockEntity.forceTickAfterTeleportToDuplicate: crossing
         // either way through the End deliberately keeps the source's final
-        // placement/drop branch, even though the source entity was removed.
+        // placement/drop branch, even though the source entity was removed,
+        // unless `[exploits] disable_gravity_block_duplication = true`.
         if let Some(target) = teleported
-            && self.dim != Dim::End
-            && target != Dim::End
+            && (self.exploits.disable_gravity_block_duplication
+                || (self.dim != Dim::End && target != Dim::End))
         {
             return Ok(FallStep::Gone);
         }
@@ -366,6 +436,22 @@ impl Game<'_> {
         }
         // Entity.scale(getAirDrag()): 0.98F, widened before it scales motion.
         f.velocity = horizon_client::entity_rules::scale_air_drag(f.velocity);
+        // `Entity.markHurt` sets syncVelocity even though hurtServer
+        // returns false. Only a continuing fall has a tracker to update.
+        if sync_velocity
+            && teleported.is_none()
+            && let Some(host) = &self.lan
+        {
+            use horizon_protocol::packets::play::{Clientbound, SetEntityMotion};
+            let id = f.id as i32;
+            host.hub.send_to_tracking(
+                id,
+                &Clientbound::SetEntityMotion(SetEntityMotion {
+                    id,
+                    velocity: f.velocity.components(),
+                }),
+            );
+        }
         Ok(if teleported.is_some() {
             FallStep::Gone
         } else {

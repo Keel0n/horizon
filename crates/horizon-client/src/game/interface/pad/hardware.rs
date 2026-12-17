@@ -427,7 +427,10 @@ impl Pads {
     /// gets adaptive triggers or the lightbar: it has no output path for those yet.
     pub(in crate::game) fn release_hardware(&mut self) {
         if self.devices.started {
-            self.devices.gilrs = None;
+            // Its ids mean nothing to the next reader; the router's outlive this.
+            if let Some(id) = self.devices.gilrs.take().and(self.played.pad()) {
+                self.played.gone(id);
+            }
             self.devices.started = false;
             self.devices.active = None;
             self.devices.known.clear();
@@ -443,6 +446,11 @@ impl Pads {
         }
     }
 
+    /// The pad last touched.
+    pub(super) fn active(&self) -> Option<PadId> {
+        self.devices.active
+    }
+
     /// Drain gilrs' events and read the active pad (opening gilrs the first time).
     pub(super) fn read(&mut self) -> PadState {
         self.start();
@@ -451,6 +459,7 @@ impl Pads {
         };
         let active = self.devices.active;
         self.peaks = [[0.0; 2]; 2];
+        self.seen = gamepad::Seen::default();
         while let Some(gilrs::Event { id, event, .. }) = gilrs.next_event() {
             use gilrs::EventType as E;
             // The furthest each stick of the active pad leant between the events, which a read
@@ -480,12 +489,15 @@ impl Pads {
                 E::Disconnected => {
                     log::info!("Controller disconnected: {}", describe(&gilrs.gamepad(id)));
                     self.devices.known.retain(|known| *known != id);
+                    self.played.gone(id);
                     self.devices.heard.retain(|heard| *heard != id);
                     self.connections.push(Connection::Disconnected {
                         active: self.devices.active == Some(id),
                     });
                     if self.devices.active == Some(id) {
                         self.devices.active = None;
+                        // It may be back under its id before this read ends.
+                        self.seen = gamepad::Seen::broken();
                     }
                     if let Some(output) = &self.devices.output {
                         output.scan();
@@ -501,6 +513,16 @@ impl Pads {
             if touched(&event, &gilrs.gamepad(id)) {
                 self.devices.active = Some(id);
                 log_first_input(&mut self.devices.heard, id, &gilrs.gamepad(id));
+            }
+            if self.devices.active != Some(id) {
+                continue;
+            }
+            if active != Some(id) {
+                // It took over from another pad.
+                self.seen = gamepad::Seen::broken();
+            }
+            if moves(&event) {
+                self.seen.see(&state_of(&gilrs.gamepad(id)));
             }
         }
         // Another pad, or none: its A going away isn't a release.
@@ -542,6 +564,27 @@ impl Pads {
             .unwrap_or(xbox::Target::ANY);
         state_of(&pad)
     }
+}
+
+/// What `id`'s events passed through, begun at its first.
+fn seen_by(seen: &mut Vec<(PadId, gamepad::Seen)>, id: PadId) -> &mut gamepad::Seen {
+    let i = match seen.iter().position(|(pad, _)| *pad == id) {
+        Some(i) => i,
+        None => {
+            seen.push((id, gamepad::Seen::default()));
+            seen.len() - 1
+        }
+    };
+    &mut seen[i].1
+}
+
+/// The event can change what `state_of` reads.
+fn moves(event: &gilrs::EventType) -> bool {
+    use gilrs::EventType as E;
+    matches!(
+        event,
+        E::ButtonPressed(..) | E::ButtonReleased(..) | E::ButtonChanged(..) | E::AxisChanged(..)
+    )
 }
 
 /// The furthest each stick leant: `sticks` (left, right) where they lean further than `peaks`.
@@ -651,6 +694,8 @@ pub(in crate::game) struct PadRouter {
     rumbles: Vec<(gilrs::ff::Effect, Instant)>,
     /// The furthest each pad's sticks leant since the last `events` (`Pads::peaks`).
     peaks: Vec<(PadId, [[f32; 2]; 2])>,
+    /// What each pad's events passed through since the last `events` (`Pads::seen`).
+    seen: Vec<(PadId, gamepad::Seen)>,
     /// Each player's own output while several play: gilrs' force feedback has no trigger
     /// motors, so a guest's vibration would move the grips alone. One link per pad, dropped
     /// when the pad goes or the router hands the reader back.
@@ -671,15 +716,17 @@ impl PadRouter {
     /// first. A compositor can count who holds a pad to pause its own use of it (KWin's pointer
     /// emulation), and that count goes wrong when readers overlap: gilrs opens a pad twice at
     /// once, which inotify can merge into one event, and closes it twice apart (#9730).
-    pub(in crate::game) fn adopt(&mut self, pads: &mut Pads) {
-        if !self.started
-            && let Some(gilrs) = pads.devices.gilrs.take()
-        {
-            self.started = true;
-            self.gilrs = Some(gilrs);
-            // The same reader, the same pads: the log has named these.
-            self.heard = std::mem::take(&mut pads.devices.heard);
+    /// The pad P1 plays with (`Played`), as it takes over: still P1's, whichever was touched in a
+    /// menu since. None with P1 on the keyboard and mouse: its pad is offered to join.
+    pub(in crate::game) fn adopt(&mut self, pads: &mut Pads) -> Option<PadId> {
+        if self.started {
+            return None;
         }
+        self.gilrs = Some(pads.devices.gilrs.take()?);
+        self.started = true;
+        // The same reader, the same pads: the log has named these.
+        self.heard = std::mem::take(&mut pads.devices.heard);
+        pads.played.pad().filter(|id| self.connected(*id))
     }
 
     /// Play on pad `id` what its player's turn asked for, and let finished vibrations go.
@@ -773,8 +820,8 @@ impl PadRouter {
         }
     }
 
-    /// Routing ends: P1 gets the reader back, open as it was.
-    pub(in crate::game) fn hand_back(&mut self, pads: &mut Pads) {
+    /// Routing ends: P1 gets the reader back, open as it was, and plays on with `owner`.
+    pub(in crate::game) fn hand_back(&mut self, pads: &mut Pads, owner: Option<PadId>) {
         self.started = false;
         // Its players' own outputs stop with it: dropping a link stops its motors.
         self.xbox.clear();
@@ -784,6 +831,7 @@ impl PadRouter {
             pads.devices.heard = heard;
             pads.devices.gilrs = Some(gilrs);
             pads.devices.started = true;
+            pads.devices.active = owner;
         }
     }
 
@@ -847,6 +895,7 @@ impl PadRouter {
         };
         let mut events = Vec::new();
         self.peaks.clear();
+        self.seen.clear();
         while let Some(gilrs::Event { id, event, .. }) = gilrs.next_event() {
             if matches!(event, gilrs::EventType::AxisChanged(..)) {
                 let sticks = sticks_of(&gilrs.gamepad(id));
@@ -854,6 +903,10 @@ impl PadRouter {
                     Some((_, peaks)) => keep_peaks(peaks, sticks),
                     None => self.peaks.push((id, sticks)),
                 }
+            }
+            if moves(&event) {
+                let state = state_of(&gilrs.gamepad(id));
+                seen_by(&mut self.seen, id).see(&state);
             }
             if touched(&event, &gilrs.gamepad(id)) {
                 log_first_input(&mut self.heard, id, &gilrs.gamepad(id));
@@ -875,6 +928,8 @@ impl PadRouter {
                     self.heard.retain(|heard| *heard != id);
                     // The others' links that gave up get their tries back, as the solo reader's.
                     self.xbox.iter().for_each(|(_, link)| link.scan());
+                    // It may be back under its id before these events end.
+                    *seen_by(&mut self.seen, id) = gamepad::Seen::broken();
                     events.push(PadEvent::Gone(id));
                 }
                 gilrs::EventType::Connected => {
@@ -888,7 +943,7 @@ impl PadRouter {
         events
     }
 
-    pub(in crate::game) fn connected(&self, id: PadId) -> bool {
+    fn connected(&self, id: PadId) -> bool {
         self.gilrs
             .as_ref()
             .is_some_and(|g| g.connected_gamepad(id).is_some())
@@ -908,6 +963,14 @@ impl PadRouter {
             .iter()
             .find(|(pad, _)| *pad == id)
             .map_or([[0.0; 2]; 2], |(_, peaks)| *peaks)
+    }
+
+    /// What the pad's events passed through since the last `events`.
+    pub(in crate::game) fn seen(&self, id: PadId) -> gamepad::Seen {
+        self.seen
+            .iter()
+            .find(|(pad, _)| *pad == id)
+            .map_or_else(Default::default, |(_, seen)| seen.clone())
     }
 
     /// The pad's state now (released when it is gone).
@@ -1295,7 +1358,7 @@ mod one_reader_tests {
         assert!(router.started, "so the router won't open a second");
 
         pads.release_hardware();
-        router.hand_back(&mut pads);
+        router.hand_back(&mut pads, None);
         assert!(router.gilrs.is_none());
         assert!(pads.devices.gilrs.is_some(), "P1 holds it again");
         assert!(pads.devices.started, "so P1 won't open a second");
@@ -1318,7 +1381,7 @@ mod one_reader_tests {
         router.report_status(&mut pads, None);
         assert!(backend(&pads), "the router's reader counts");
 
-        router.hand_back(&mut pads);
+        router.hand_back(&mut pads, None);
         assert!(pads.devices.routed.is_none(), "P1 reads its own again");
         assert!(backend(&pads));
     }

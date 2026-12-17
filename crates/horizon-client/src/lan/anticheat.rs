@@ -25,6 +25,19 @@ const KICK_COOLDOWN_WINDOW: Duration = Duration::from_secs(30 * 60);
 /// [`AFTER_STALL`] hub ticks after it (2 s at 20 a second), while the backlog it left is heard.
 const STALL: Duration = Duration::from_millis(250);
 const AFTER_STALL: u64 = 40;
+/// Rolling MSPT above this threshold (ms) suppresses anticheat kicks and bans so server or
+/// region lag does not punish honest players.
+const LAG_MSPT_THRESHOLD_MS: f64 = 40.0;
+/// Number of recent tick durations averaged for rolling MSPT (1 s at 20 TPS).
+const MSPT_WINDOW: usize = 20;
+
+#[derive(Clone, Copy)]
+struct KickCooldown {
+    kicks: u32,
+    last_kick: Instant,
+    blocked_until: Instant,
+    last_check: Option<Check>,
+}
 
 pub struct Anticheat {
     pub config: Config,
@@ -33,18 +46,28 @@ pub struct Anticheat {
     log: Arc<Mutex<Option<LogWriter>>>,
     /// The players' kicks by check, read from `strikes` at the first kick.
     strikes: Arc<Mutex<Option<StrikeStore>>>,
-    /// Recent kicks per player UUID: `(kicks_in_window, last_kick, blocked_until)`. Shared with the
-    /// regions' anticheats, as `strikes` is: a kick in a region counts at their next login.
-    kick_cooldowns: Arc<Mutex<HashMap<u128, (u32, Instant, Instant)>>>,
+    /// Recent kicks per player UUID: kick count in the window, last kick time, cooldown expiry,
+    /// and the check that triggered the last kick. Shared with the regions' anticheats, as
+    /// `strikes` is: a kick in a region counts at their next login.
+    kick_cooldowns: Arc<Mutex<HashMap<u128, KickCooldown>>>,
     /// The backlog credit of players who left, with the hub tick they left on, for
     /// [`prediction::LAG_FLOOR_EVERY`]: a reconnect doesn't hand a client a new one. Shared with
     /// the regions' anticheats: a player may leave from a region and be admitted by the server hub.
     lag_credits: Arc<Mutex<HashMap<u128, (LagCredit, u64)>>>,
     /// When the previous server tick started, for the timer's balance.
     pub(super) last_tick: Option<Instant>,
-    /// The hub tick up to which the timer flags nothing: a server tick over [`STALL`] has just
-    /// handed the client's ticks of the stall in a heap.
+    /// Number of ticks this hub's anticheat has observed via [`Hub::anticheat_tick`].
+    /// Tracked per-hub so post-stall grace expires on resident regions too, where `Hub::ticks`
+    /// does not advance via `Hub::poll`.
+    ticks: u64,
+    /// The anticheat tick up to which the timer flags nothing and kicks/bans are suppressed:
+    /// a server or region tick over [`STALL`] has just handed the client's ticks of the stall
+    /// in a heap.
     stalled_until: u64,
+    /// Rolling window of recent tick execution durations (ms) for lag-based kick/ban suppression.
+    tick_ms_samples: [f64; MSPT_WINDOW],
+    tick_ms_len: usize,
+    tick_ms_cursor: usize,
     tick_rate: f32,
     /// `[anticheat.recorder]`, when it is on.
     pub recorder: Option<Box<super::recorder::Recorder>>,
@@ -70,7 +93,11 @@ impl Anticheat {
             kick_cooldowns: Arc::default(),
             lag_credits: Arc::default(),
             last_tick: None,
+            ticks: 0,
             stalled_until: 0,
+            tick_ms_samples: [0.0; MSPT_WINDOW],
+            tick_ms_len: 0,
+            tick_ms_cursor: 0,
             tick_rate: 20.0,
         }
     }
@@ -85,14 +112,54 @@ impl Anticheat {
             tick_rate: self.tick_rate,
             kick_cooldowns: Arc::clone(&self.kick_cooldowns),
             lag_credits: Arc::clone(&self.lag_credits),
-            // Stall state is this hub's own ticking: a region's ticks are its own.
+            // Stall and MSPT state are this hub's own ticking: a region's ticks are its own.
             last_tick: None,
+            ticks: 0,
             stalled_until: 0,
+            tick_ms_samples: [0.0; MSPT_WINDOW],
+            tick_ms_len: 0,
+            tick_ms_cursor: 0,
             // One recorder per server, in the server hub's anticheat (main's AC-4): a region's
             // flags are not windowed, and its turns fall back to each guest's own record
             // (`lan::recorder::play_turn`), so prediction checks still run there.
             recorder: None,
         }
+    }
+
+    /// Records the execution duration of a completed server or region tick.
+    pub(super) fn record_tick_duration(&mut self, duration: Duration) {
+        let ms = duration.as_secs_f64() * 1000.0;
+        self.tick_ms_samples[self.tick_ms_cursor] = ms;
+        self.tick_ms_cursor = (self.tick_ms_cursor + 1) % MSPT_WINDOW;
+        if self.tick_ms_len < MSPT_WINDOW {
+            self.tick_ms_len += 1;
+        }
+        if duration > STALL {
+            self.stalled_until = self
+                .stalled_until
+                .max(self.ticks.saturating_add(AFTER_STALL));
+        }
+    }
+
+    /// Rolling average tick execution time in milliseconds over the last [`MSPT_WINDOW`] ticks,
+    /// or `0.0` before any tick duration has been recorded.
+    pub(super) fn mspt_ms(&self) -> f64 {
+        if self.tick_ms_len == 0 {
+            return 0.0;
+        }
+        let sum: f64 = self.tick_ms_samples[..self.tick_ms_len].iter().sum();
+        sum / self.tick_ms_len as f64
+    }
+
+    /// Whether this hub is currently stalled (`> 250 ms`) or inside the post-stall grace window.
+    pub(super) fn is_stalled(&self) -> bool {
+        self.ticks < self.stalled_until || self.last_tick.is_some_and(|t| t.elapsed() > STALL)
+    }
+
+    /// Whether this hub is lagging enough to suppress anticheat kicks and bans
+    /// (`MSPT > 40.0 ms`, an active `> 250 ms` stall, or the post-stall grace window).
+    pub(super) fn is_lagging(&self) -> bool {
+        self.is_stalled() || self.mspt_ms() > LAG_MSPT_THRESHOLD_MS
     }
 
     /// A guest admitted at hub tick `now`: one that left within [`prediction::LAG_FLOOR_EVERY`]
@@ -133,7 +200,7 @@ impl Anticheat {
     }
     /// Records an anticheat kick for `uuid` and returns the reconnect cooldown to enforce
     /// (0 on the 1st kick in 30m, then 1m, 5m, 15m on repeat kicks).
-    fn record_kick_cooldown(&mut self, uuid: u128, now: Instant) -> Duration {
+    fn record_kick_cooldown(&mut self, uuid: u128, check: Option<Check>, now: Instant) -> Duration {
         let mut cooldowns = self
             .kick_cooldowns
             .lock()
@@ -141,8 +208,8 @@ impl Anticheat {
         let prev = cooldowns
             .get(&uuid)
             .copied()
-            .filter(|&(_, last, _)| now.saturating_duration_since(last) <= KICK_COOLDOWN_WINDOW)
-            .map_or(0, |(n, _, _)| n);
+            .filter(|entry| now.saturating_duration_since(entry.last_kick) <= KICK_COOLDOWN_WINDOW)
+            .map_or(0, |entry| entry.kicks);
         let kicks = prev.saturating_add(1);
         let wait = match kicks {
             0 | 1 => Duration::ZERO,
@@ -150,21 +217,32 @@ impl Anticheat {
             3 => Duration::from_secs(300),
             _ => Duration::from_secs(900),
         };
-        cooldowns.insert(uuid, (kicks, now, now + wait));
+        cooldowns.insert(
+            uuid,
+            KickCooldown {
+                kicks,
+                last_kick: now,
+                blocked_until: now + wait,
+                last_check: check,
+            },
+        );
         wait
     }
 
-    /// Remaining reconnect cooldown for `uuid`, if any.
-    fn reconnect_wait(&mut self, uuid: u128, now: Instant) -> Option<Duration> {
+    /// Remaining reconnect cooldown and last kicked check for `uuid`, if any.
+    fn reconnect_wait(&mut self, uuid: u128, now: Instant) -> Option<(Duration, Option<Check>)> {
         let mut cooldowns = self
             .kick_cooldowns
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let &(_, last, until) = cooldowns.get(&uuid)?;
-        if until > now {
-            return Some(until.saturating_duration_since(now));
+        let entry = *cooldowns.get(&uuid)?;
+        if entry.blocked_until > now {
+            return Some((
+                entry.blocked_until.saturating_duration_since(now),
+                entry.last_check,
+            ));
         }
-        if now.saturating_duration_since(last) > KICK_COOLDOWN_WINDOW {
+        if now.saturating_duration_since(entry.last_kick) > KICK_COOLDOWN_WINDOW {
             cooldowns.remove(&uuid);
         }
         None
@@ -369,10 +447,11 @@ impl Hub {
         let Some(ac) = self.anticheat.as_deref_mut() else {
             return;
         };
+        ac.ticks = ac.ticks.saturating_add(1);
         let now = Instant::now();
         let elapsed = ac.last_tick.replace(now).map(|t| now - t);
         if elapsed.is_some_and(|e| e > STALL) {
-            ac.stalled_until = self.ticks + AFTER_STALL;
+            ac.stalled_until = ac.stalled_until.max(ac.ticks.saturating_add(AFTER_STALL));
         }
         if !ac.config.runs(Check::Timer) {
             return;
@@ -392,6 +471,14 @@ impl Hub {
             }
             g.anticheat.timer.elapse(ms, &ac.config.timer);
         });
+    }
+
+    /// Records how long this hub's server or region tick took to execute, for lag-based
+    /// anticheat kick/ban suppression.
+    pub fn anticheat_record_tick_duration(&mut self, duration: Duration) {
+        if let Some(ac) = self.anticheat.as_deref_mut() {
+            ac.record_tick_duration(duration);
+        }
     }
 
     /// ServerboundClientTickEndPacket: one client tick spent.
@@ -433,8 +520,7 @@ impl Hub {
         let (rate, config) = (ac.tick_rate, &ac.config.timer);
         // A tick end heard while the server is stuck in a tick (the client's ticks of a stall
         // handled before the next tick credits its time), or just after one, is no fast client.
-        let stalled =
-            self.ticks < ac.stalled_until || ac.last_tick.is_some_and(|t| t.elapsed() > STALL);
+        let stalled = ac.is_stalled();
         if let Some(ahead) = self
             .guests
             .update(i, |g| g.anticheat.timer.tick_end(rate, config))
@@ -815,17 +901,19 @@ impl Hub {
                 g.name.clone(),
             )
         });
+        let lag_suppressed = v.kick && ac.is_lagging();
+        let kick = v.kick && !lag_suppressed;
         if let Some(recorder) = ac.recorder.as_deref_mut() {
             let conn = self.guests[i].conn;
-            recorder.flag(conn, check.name(), weight, v.vl, v.setback, v.kick, ticks);
+            recorder.flag(conn, check.name(), weight, v.vl, v.setback, kick, ticks);
         }
         let ban_after = ac.config.actions(check).ban_after;
-        let (kicks, ban, cooldown) = if v.kick {
+        let (kicks, ban, cooldown) = if kick {
             let (k, b) = ac.strike(uuid, check);
             let wait = if b {
                 Duration::ZERO
             } else {
-                ac.record_kick_cooldown(uuid, Instant::now())
+                ac.record_kick_cooldown(uuid, Some(check), Instant::now())
             };
             (k, b, wait)
         } else {
@@ -834,11 +922,21 @@ impl Hub {
         let warned;
         let action = if ban {
             ", banned"
-        } else if v.kick && ban_after > 0 {
+        } else if kick && ban_after > 0 {
             warned = format!(", kicked ({kicks} of {ban_after} before a ban)");
             &warned
-        } else if v.kick {
+        } else if kick {
             ", kicked"
+        } else if lag_suppressed {
+            if v.setback && check == Check::Combat {
+                ", attacks dropped, kick suppressed (server lag)"
+            } else if v.setback && check == Check::Ground {
+                ", claim dropped, kick suppressed (server lag)"
+            } else if v.setback {
+                ", sent back, kick suppressed (server lag)"
+            } else {
+                ", kick suppressed (server lag)"
+            }
         } else if v.setback && check == Check::Combat {
             ", attacks dropped"
         } else if v.setback && check == Check::Ground {
@@ -854,29 +952,22 @@ impl Hub {
             v.vl
         );
         ac.write_log(&line);
+        let send_alerts = ac.config.alerts;
+        let alert_level = ac.config.alert_level;
         // A kick or a ban is always told, so an operator can undo one that was wrong.
         if v.alert || v.kick {
             events.push(HostEvent::Warn(format!("[Anticheat] {line}")));
-            if ac.config.alerts {
-                let level = ac.config.alert_level;
+            if send_alerts {
                 let content = Tag::compound([
                     ("text", Tag::String(JavaString::from("[Anticheat] "))),
                     ("color", Tag::String(JavaString::from("red"))),
                     ("extra", Tag::List(vec![text(&line, "gray")])),
                 ]);
-                let packet = horizon_protocol::packets::play::Clientbound::SystemChat(
-                    horizon_protocol::packets::play::SystemChat {
-                        content,
-                        overlay: false,
-                    },
+                self.system_message_to_guests(
+                    content,
+                    |o| o.permission >= alert_level,
+                    |e| e.permission >= alert_level && e.chat_visibility != 2,
                 );
-                for op in self
-                    .guests
-                    .iter()
-                    .filter(|o| o.placed && o.permission >= level)
-                {
-                    op.send(&packet);
-                }
             }
         }
         if ban {
@@ -886,8 +977,8 @@ impl Hub {
                 name,
                 reason: format!("Horizon anticheat: {}", check.name()),
             });
-        } else if v.kick {
-            self.anticheat_kick_with_wait(self.guests[i].conn, cooldown);
+        } else if kick {
+            self.anticheat_kick_with_wait(self.guests[i].conn, Some(check), cooldown);
         } else if v.setback
             && !matches!(check, Check::Combat | Check::Ground)
             && self.guests[i].awaiting_teleport.is_none()
@@ -927,42 +1018,49 @@ impl Hub {
             }
             self.resend_teleport(i, back.map(|(at, _)| at));
         }
-        v.setback || v.kick
+        v.setback || kick
     }
 
     /// Disconnects `conn` for the anticheat.
-    pub fn anticheat_kick(&mut self, conn: u32) {
-        self.kick(conn, text("Kicked by the server's anticheat", "white"));
+    pub fn anticheat_kick(&mut self, conn: u32, check: Option<Check>) {
+        let msg = format_kick_message(check, Duration::ZERO);
+        self.kick(conn, text(&msg, "white"));
     }
 
-    fn anticheat_kick_with_wait(&mut self, conn: u32, wait: Duration) {
-        if wait.is_zero() {
-            self.anticheat_kick(conn);
-        } else {
-            let msg = format!(
-                "Kicked by the server's anticheat. Try again in {}.",
-                format_cooldown(wait)
-            );
-            self.kick(conn, text(&msg, "white"));
-        }
+    fn anticheat_kick_with_wait(&mut self, conn: u32, check: Option<Check>, wait: Duration) {
+        let msg = format_kick_message(check, wait);
+        self.kick(conn, text(&msg, "white"));
     }
 
     /// Rejects a reconnecting `conn` if `uuid` is still inside its escalating anticheat kick
     /// cooldown. Returns `true` when rejected.
     pub fn anticheat_reject_cooldown(&mut self, conn: u32, uuid: u128) -> bool {
-        let Some(wait) = self
+        let Some((wait, check)) = self
             .anticheat
             .as_deref_mut()
             .and_then(|ac| ac.reconnect_wait(uuid, Instant::now()))
         else {
             return false;
         };
-        let msg = format!(
-            "Kicked by the server's anticheat. Try again in {}.",
-            format_cooldown(wait)
-        );
+        let msg = format_kick_message(check, wait);
         self.kick(conn, text(&msg, "white"));
         true
+    }
+}
+
+fn format_kick_message(check: Option<Check>, wait: Duration) -> String {
+    match (check, wait.is_zero()) {
+        (Some(check), true) => format!("Kicked by the server's anticheat: {}.", check.kick_hint()),
+        (Some(check), false) => format!(
+            "Kicked by the server's anticheat: {}. Try again in {}.",
+            check.kick_hint(),
+            format_cooldown(wait)
+        ),
+        (None, true) => "Kicked by the server's anticheat.".to_owned(),
+        (None, false) => format!(
+            "Kicked by the server's anticheat. Try again in {}.",
+            format_cooldown(wait)
+        ),
     }
 }
 
@@ -1280,14 +1378,20 @@ mod tests {
         let mut ac = Anticheat::new(Config::default());
         let t0 = Instant::now();
         // 1st kick: no cooldown so an isolated lag kick is painless.
-        assert_eq!(ac.record_kick_cooldown(42, t0), Duration::ZERO);
+        assert_eq!(
+            ac.record_kick_cooldown(42, Some(Check::Combat), t0),
+            Duration::ZERO
+        );
         assert!(ac.reconnect_wait(42, t0).is_none());
-        // 2nd, 3rd, 4th kicks within 30m escalate: 60s -> 300s -> 900s.
+        // 2nd, 3rd, 4th kicks within 30m escalate: 60s -> 300s -> 900s, keeping the latest check.
         let t1 = t0 + Duration::from_secs(10);
-        assert_eq!(ac.record_kick_cooldown(42, t1), Duration::from_secs(60));
-        assert!(
-            ac.reconnect_wait(42, t1 + Duration::from_secs(30))
-                .is_some()
+        assert_eq!(
+            ac.record_kick_cooldown(42, Some(Check::Ground), t1),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            ac.reconnect_wait(42, t1 + Duration::from_secs(30)),
+            Some((Duration::from_secs(30), Some(Check::Ground)))
         );
         assert!(
             ac.reconnect_wait(42, t1 + Duration::from_secs(61))
@@ -1295,13 +1399,137 @@ mod tests {
         );
 
         let t2 = t1 + Duration::from_secs(70);
-        assert_eq!(ac.record_kick_cooldown(42, t2), Duration::from_secs(300));
+        assert_eq!(
+            ac.record_kick_cooldown(42, Some(Check::Timer), t2),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            ac.reconnect_wait(42, t2 + Duration::from_secs(60)),
+            Some((Duration::from_secs(240), Some(Check::Timer)))
+        );
         let t3 = t2 + Duration::from_secs(310);
-        assert_eq!(ac.record_kick_cooldown(42, t3), Duration::from_secs(900));
+        assert_eq!(
+            ac.record_kick_cooldown(42, Some(Check::Blatant), t3),
+            Duration::from_secs(900)
+        );
 
         // After 30m clean window, resets back to 1st kick (0s).
         let t4 = t3 + KICK_COOLDOWN_WINDOW + Duration::from_secs(1);
-        assert_eq!(ac.record_kick_cooldown(42, t4), Duration::ZERO);
+        assert_eq!(
+            ac.record_kick_cooldown(42, Some(Check::Prediction), t4),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn kick_message_includes_check_reason_and_optional_wait() {
+        assert_eq!(
+            format_kick_message(Some(Check::Combat), Duration::ZERO),
+            "Kicked by the server's anticheat: invalid combat actions (disable combat or auto-attack mods)."
+        );
+        assert_eq!(
+            format_kick_message(Some(Check::Timer), Duration::from_secs(60)),
+            "Kicked by the server's anticheat: client tick speed mismatch (disable timer/speed mods). Try again in 1m."
+        );
+        for check in [Check::Ground, Check::Prediction, Check::Blatant] {
+            assert_eq!(
+                format_kick_message(Some(check), Duration::from_secs(90)),
+                "Kicked by the server's anticheat: invalid movement (disable movement or flight mods). Try again in 1m 30s."
+            );
+        }
+        assert_eq!(
+            format_kick_message(None, Duration::ZERO),
+            "Kicked by the server's anticheat."
+        );
+        assert_eq!(
+            format_kick_message(None, Duration::from_secs(60)),
+            "Kicked by the server's anticheat. Try again in 1m."
+        );
+    }
+
+    #[test]
+    fn hub_kick_and_cooldown_reconnect_carry_check_reason() {
+        let (mut hub, _rx) = crate::lan::hub::tests::hub_with_a_guest();
+        let mut config = Config {
+            log: String::new(),
+            strikes: String::new(),
+            ..Config::default()
+        };
+        config.combat.kick = 1.0;
+        config.ground.kick = 1.0;
+        hub.set_anticheat(config);
+
+        let conn = hub.guests[0].conn;
+        let uuid = hub.guests[0].uuid;
+
+        // 1st kick: includes the check's reason with no cooldown wait, and preserves server log format.
+        let mut events = Vec::new();
+        hub.flag(
+            0,
+            Check::Combat,
+            1.0,
+            "attacked without swinging",
+            &mut events,
+        );
+        assert_eq!(
+            hub.guests[0].left_reason,
+            "Kicked by the server's anticheat: invalid combat actions (disable combat or auto-attack mods)."
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            HostEvent::Warn(line)
+                if line == "[Anticheat] Bob failed combat (VL 1.0): attacked without swinging, kicked"
+        )));
+
+        // 2nd kick within the cooldown window: includes the new check's reason and 1m wait.
+        hub.guests.update(0, |g| {
+            g.left_reason.clear();
+            g.disconnect_pending = false;
+        });
+        events.clear();
+        hub.flag(
+            0,
+            Check::Ground,
+            1.0,
+            "claims the ground in the air",
+            &mut events,
+        );
+        assert_eq!(
+            hub.guests[0].left_reason,
+            "Kicked by the server's anticheat: invalid movement (disable movement or flight mods). Try again in 1m."
+        );
+
+        // Reconnect during the cooldown keeps the same helpful reason alongside the remaining wait.
+        hub.guests.update(0, |g| {
+            g.left_reason.clear();
+            g.disconnect_pending = false;
+        });
+        assert!(hub.anticheat_reject_cooldown(conn, uuid));
+        assert!(
+            hub.guests[0].left_reason.starts_with(
+                "Kicked by the server's anticheat: invalid movement (disable movement or flight mods). Try again in "
+            ),
+            "unexpected cooldown message: {}",
+            hub.guests[0].left_reason
+        );
+
+        // When no check is stored on the cooldown entry, reconnect falls back cleanly.
+        let ac = hub.anticheat.as_deref_mut().unwrap();
+        let now = Instant::now();
+        ac.record_kick_cooldown(99, None, now);
+        ac.record_kick_cooldown(99, None, now);
+        hub.guests.update(0, |g| {
+            g.left_reason.clear();
+            g.disconnect_pending = false;
+        });
+        assert!(hub.anticheat_reject_cooldown(conn, 99));
+        assert!(
+            hub.guests[0]
+                .left_reason
+                .starts_with("Kicked by the server's anticheat. Try again in "),
+            "unexpected fallback message: {}",
+            hub.guests[0].left_reason
+        );
     }
 
     #[test]

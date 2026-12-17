@@ -51,7 +51,7 @@ thread_local! {
 impl Game<'_> {
     /// `chunk_heightmap`: the 256 column heights of a loaded chunk, `x + z * 16`.
     pub(super) fn chunk_heightmap(&self, chunk: ChunkRef, kind: Heightmap) -> Option<Vec<i16>> {
-        let world = self.native_level_world(chunk.level())?;
+        let world = self.native_level_view_world(chunk.level())?;
         let [cx, cz] = chunk.pos();
         if !world.chunks.contains_key(&(cx, cz)) {
             return None;
@@ -104,6 +104,7 @@ impl Game<'_> {
                     && !self.world.chunks.contains_key(&(x, z))
                     && !self.streaming.commanded().contains(&(x, z))
                     && !self.streaming.mod_tickets().holds((x, z))
+                    && !self.chunk_owned_elsewhere((x, z))
             })
             .collect();
         let stamp = std::time::SystemTime::now()
@@ -216,6 +217,23 @@ impl Game<'_> {
             }
         }
         true
+    }
+
+    /// `level_load_chunk`: synchronously load or generate `pos` to `FULL` (resident and lit) in
+    /// any open server level, holding it under a 1-tick `UNKNOWN` ticket and firing `chunk_load`
+    /// before returning.
+    pub(super) fn level_load_chunk(&mut self, level: LevelRef, pos: [i32; 2]) -> bool {
+        if !self.is_logical_server()
+            || !horizon_client::streaming::chunk_pos_is_valid(pos[0], pos[1])
+            || !self.level_handle_current(level)
+        {
+            return false;
+        }
+        let dimension = level.dimension_id();
+        if dimension != self.dim.id() && self.levels.parked_of(dimension).is_none() {
+            return false;
+        }
+        self.load_full_chunk(dimension, (pos[0], pos[1]))
     }
 }
 

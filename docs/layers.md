@@ -105,7 +105,7 @@ public API that mods, desktop-class ports and the Horizon layer build on.
 - **Exposes what vanilla already uses.** FOV changes, potion effects, the player's state, screens, rendering
   hooks and so on become public API with stable types (arismoko/horizon#1608's patterns). Then a mod, a port or a
   Horizon feature builds on them instead of editing or copying engine code.
-- **Examples:** `horizon-shader-api`, `horizon-shaders`, `horizon-optifine` (`cem/`), `horizon-polytone`,
+- **Examples:** `horizon-shader-api`, `horizon-shaders`, `horizon-optifine` (`cem/`), `horizon-polytone`, `horizon-pack-formats`,
   `horizon-hdr`, `horizon-dualsense`, `horizon-mods`, `horizon-anticheat`, `horizon-mcp`,
   `horizon-theme`. Still in engine crates today: `game/mod_api_host.rs`, `game/native_*.rs`, `shader_ui.rs`,
   `hdr_calibration.rs`.
@@ -217,7 +217,7 @@ and Parts registration state; it is not yet a stateless or unsafe-free interface
 | A place mods, ports or Horizon can hook into | engine + platform | an extension point in the engine crate, naming no type from above; its public face in the platform |
 | A mod hook or host interface | engine + platform | `horizon-mod-vocab` owns the engine vocabulary and dispatch; `horizon-mod-api` re-exports it for mods and owns guest transport |
 | A mod package format | engine + platform | shared engine data in `horizon-mod-package`, exposed to products by `horizon-platform` |
-| A shader or resource pack format vanilla doesn't read | platform | `horizon-shaders`, `horizon-optifine`, `horizon-polytone`, or a new platform crate |
+| A shader or resource pack format vanilla doesn't read | platform | `horizon-shaders`, `horizon-optifine`, `horizon-polytone`, `horizon-pack-formats` (the glue on the engine's extension points), or a new platform crate |
 | A dedicated server option (anticheat, the word list behind `text_allowed`) | platform | `horizon-anticheat`, `horizon-chat-filter` |
 | Moderation policy, such as mutes or a chat filter | mod | server mods: `punishments` and `chat_guard` in horizon-mods ([mutes](mutes.md)) |
 | Controller support: a device, bindings, glyphs, pad menus | platform | the pad modules, on the engine's input hooks ([Controllers](#controllers-splitscreen-replays-and-ui-pages)) |
@@ -420,6 +420,8 @@ pub enum Row {
     Slider { label: &'static str, value: f32, text: Label },   // value in 0..=1
     Button { label: &'static str, active: bool, half: bool, footer: bool },  // Row::button(..).half()...
     Key { label: &'static str, key: String },                 // a binding: `key.keyboard.z`
+    PadBind { label: &'static str, action: &'static str },   // Row::pad_bind(..): a controller binding, by action
+    Read { label: &'static str, value: Label },               // Row::read(..): a value to read, nothing acts on it
     Text { text: String, quiet: bool, groups: bool },         // Row::text(..): white or grey, wrapped
     Space(u8),                                                // GUI pixels, on a page drawn as a screen
     Field { label: &'static str, text: String, max: usize },  // Row::field(..).max(n): an EditBox, on a page drawn as a screen
@@ -437,6 +439,9 @@ pub fn connect(address: impl Into<String>);                   // from a Title pa
   button, `.half()` puts two side by side, `.footer()` sets one beside Done on a page drawn as its own screen,
   `.quiet()` greys text, `.groups()` breaks it only between `-`-separated groups (an invite code). In the options
   shell, text is notes and space is nothing.
+- `Row::pad_bind` shows a gameplay action's controller button; a press waits for the next controller button,
+  as the controller settings do, and the game binds it. `Row::read` shows a value beside its label and nothing
+  acts on it.
 - `Title` is the title screen's Friends icon slot (vanilla's `CommonButtons.friends`), not a new row: the icon
   keeps its place and look at every GUI scale, and opens the first page registered there as a form drawn as Join a
   Friend is (`multiplayer/page.rs`): the title, the rows from y 53 (a field's grey label, its 200-wide box 11
@@ -659,11 +664,16 @@ fails when:
   `cargo horizon-mod update` already reports signature-hash changes for declared internals;
 - any other generated file differs. With `--allow-added`, a new catalog hook may add its own guest dispatch and update
   the catalog and its own new hook-notes sections; existing guest dispatch must match after accounting for the new
-  hook and generated helper numbering. A new host call may add its own guest forwarder: a wasm guest links a call
+  hook and generated helper numbering. A version-bumped hook named by a new surface change note in
+  `crates/horizon-mod-vocab/changes/` may change its own guest dispatch arm; every other arm must still match (by
+  record rank), and the surface report checks that the bump's breaking change is noted. A new host call may add its own guest forwarder: a wasm guest links a call
   by its name and signature hash, so the import positions after it may move, as may the record numbers of the types
   after one it brings in, as long as they keep their order. A handler trait (a mod's object the game calls back,
-  `Arc<dyn Trait>`) that an added call takes may add its own view line and its methods' dispatch arms; an existing
-  handler's stay as they were. Every other forwarder stays as it was.
+  `Arc<dyn Trait>`) that an added call takes may add its own view line and its methods' dispatch arms. A new
+  method on an existing held object must add both its named import and the matching dispatch arm with a fresh
+  id for that receiver and method. A global hook can add an `ItemPart` override under the same `HookId`
+  (`part = "item"`): only the dispatch id and receiver of the new arm may differ from the global arm. The
+  global arm and every other existing view, forwarder and dispatch arm stay as they were.
 
 A generated registration line for a new `crates/horizon-mod-api/src/parts/<name>.rs` module is accepted with that new source file.
 
@@ -671,7 +681,9 @@ An additive API change may correct existing generated prose if `tools/mod_api_ho
 exact revision: `OLD_SHA256 NEW_SHA256 #ISSUE ## Heading`. Hash each section's UTF-8 text as returned by the
 checker's `note_sections` (include its heading but not trailing newline characters). The preamble, heading and
 order still have to match; new sections still require a new hook. The list does not exempt any catalog or guest
-dispatch changes.
+dispatch changes. A hook a new change note names (`hook:<name>` or `method:Hooks::<name>` under
+`crates/horizon-mod-vocab/changes/`) may change its own dispatch arm under that note — the surface gate
+judges whether the change is breaking — but every other hook's arm must still match the base.
 
 The removal list is the only way an internal may go: one line per path, as `internals.json` writes it, then the issue
 (`horizon_mod_package::manifest::inject::Inject  #19576`). To retire some of a path's entries, name their kind, their
@@ -781,7 +793,7 @@ mechanical steps (checks, M1–M4) continue meanwhile. M5 and M6 started on 2026
 | M5 | Horizon's in-game parts (extras, cosmetics, emotes, Discord, Friends, ping, benchmark upload, official server) leave `horizon-client` for Horizon crates linked into the official build through platform hooks | client, client-lib → cosmetics, friends, telemetry, bench | started 2026-11-09 |
 | M6 | The engine crates stop depending on platform crates: the renderer's shader-pack, pack-format, HDR and theme code moves behind engine extension points; the mod host and agent control move to platform crates; controllers, splitscreen, replay recording and the UI page API move to platform crates on the engine's input-source, compositor and screen hooks; the launcher and `horizon-server` reach the engine through platform API (done, #13905) | the engine → platform and Horizon → engine exceptions | started 2026-11-09; HDR's part with NikitaMGrimm, below |
 | P | Optional, longer: gameplay into the portable crates. `Game` holds the world and its presentation (renderer, screens, particles, sound): split its state module by module, turn gameplay's direct particle and sound calls into level events as vanilla's server sends them, then move each clean module into `horizon-gameplay` (server side) or `horizon-client-gameplay` (client only) | | any time, small PRs |
-| R | The Horizon layer moves to its own repository and ships in every official download (the table above) | | after the split, Ludovic's call |
+| R | The Horizon layer moves to its own repository and ships in every official download (the table above) | | after the split, the council's call |
 
 HDR in M6: moving HDR behind engine extension points moves the frame pipeline (float targets, tone mapping,
 present). NikitaMGrimm leads HDR, so that part is planned with them and comes after HDR's step 5 (float targets on

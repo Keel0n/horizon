@@ -320,6 +320,80 @@ fn icons_are_a_texture_name_or_a_colour() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// On Linux, Java's `FileChannel.tryLock` is a record lock, which `flock` alone
+/// does not see; the copy takes both, so a Java instance's open world is refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn copying_refuses_a_world_java_has_a_record_lock_on() {
+    use std::os::fd::AsRawFd;
+    let root = scratch("copy-java-lock");
+    let (home, data) = (root.join("home"), root.join("data"));
+    player_home(&home);
+    let source = create_in(&home, &data, "Source", None, None).unwrap();
+    let world = source.home.join("saves/Java");
+    fs::create_dir_all(&world).unwrap();
+    fs::write(world.join("level.dat"), b"level").unwrap();
+    let java = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(world.join("session.lock"))
+        .unwrap();
+    let whole = libc::flock {
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    // SAFETY: `java` is open for as long as the call.
+    assert_eq!(
+        unsafe { libc::fcntl(java.as_raw_fd(), libc::F_OFD_SETLK, &whole) },
+        0,
+        "java's record lock is taken"
+    );
+    assert!(
+        create_in(&home, &data, "Copy", Some(&source), None).is_err(),
+        "java's open world is not copied"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Copying an instance whose world the game has open is refused instead of
+/// copying a world it is still writing, and the copy never carries the lock.
+#[test]
+fn copying_an_instance_whose_world_the_game_has_open_is_refused() {
+    let root = scratch("copy-open-world");
+    let (home, data) = (root.join("home"), root.join("data"));
+    player_home(&home);
+    let source = create_in(&home, &data, "Source", None, None).unwrap();
+    let world = source.home.join("saves/World");
+    fs::create_dir_all(world.join("region")).unwrap();
+    fs::write(world.join("level.dat"), b"level").unwrap();
+    fs::write(world.join("region/r.0.0.mca"), [7u8; 64]).unwrap();
+    {
+        let _game = crate::worlds::lock_world(&world).unwrap();
+        assert!(
+            create_in(&home, &data, "Copy", Some(&source), None).is_err(),
+            "an open world is not copied"
+        );
+        assert!(
+            !list_in(&home, &data).iter().any(|i| i.name == "Copy"),
+            "no instance is made"
+        );
+    }
+    let copy = create_in(&home, &data, "Copy", Some(&source), None).unwrap();
+    assert_eq!(
+        fs::read(copy.home.join("saves/World/level.dat")).unwrap(),
+        b"level"
+    );
+    assert!(
+        !copy.home.join("saves/World/session.lock").exists(),
+        "the lock file stays out of the copy"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
 /// A duplicate plays the same build as its source: the pin, the channel, the
 /// native profile and the launch settings come along — otherwise the copy
 /// defaults to Nightly and opens the just-copied worlds in another build.
@@ -1461,4 +1535,84 @@ fn component_prefix_matching_is_componentwise_and_folds_case_only_on_windows() {
             None
         );
     }
+}
+
+/// A manually created `instances/horizon` folder lists beside the default
+/// instance under the same id: both entries show the one saved meta.
+#[test]
+fn a_manual_horizon_folder_shares_the_defaults_saved_meta() {
+    let root = scratch("manual-horizon");
+    let (home, data) = (root.join("home"), root.join("data"));
+    fs::create_dir_all(home.join(OWN).join(DEFAULT)).unwrap();
+    let mut store = Store::default();
+    store.instances.insert(
+        DEFAULT.into(),
+        Meta {
+            name: Some("Main".into()),
+            group: Some("Mine".into()),
+            version: Some("v0.1.0".into()),
+            ..Default::default()
+        },
+    );
+    store.save(&data).unwrap();
+    let all = list_in(&home, &data);
+    let shared: Vec<&Instance> = all.iter().filter(|i| i.id == DEFAULT).collect();
+    assert_eq!(shared.len(), 2, "the default and the manual folder");
+    for instance in shared {
+        assert_eq!(instance.name, "Main");
+        assert_eq!(instance.group.as_deref(), Some("Mine"));
+        assert_eq!(instance.version.as_deref(), Some("v0.1.0"));
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Only JSON whitespace may precede the store object: a form feed is not
+/// JSON whitespace, so a store starting with one stays refused.
+#[test]
+fn a_store_starting_with_a_form_feed_is_refused() {
+    let root = scratch("form-feed-store");
+    let data = root.join("data");
+    put(&data.join(FILE), "\x0c{\"instances\":{}}");
+    assert!(Store::load(&data)
+        .unwrap_err()
+        .contains("expected a JSON object"));
+    put(&data.join(FILE), " \t\r\n{\"instances\":{}}");
+    assert!(Store::load(&data).unwrap().instances.is_empty());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn copied_registry_packs_and_a_manual_port_keep_their_pins() {
+    let root = scratch("shared-pack-ids");
+    player_home(&root);
+    let packs = root.join("horizon-packs");
+    fs::create_dir_all(packs.join("cozy-copy")).unwrap();
+    fs::copy(
+        packs.join("cozy/pack.json"),
+        packs.join("cozy-copy/pack.json"),
+    )
+    .unwrap();
+    let mut store = Store::default();
+    for id in ["port:small-pack", "pack:cozy"] {
+        store.instances.insert(
+            id.into(),
+            Meta {
+                group: Some("Mine".into()),
+                version: Some("v0.1.0".into()),
+                ..Default::default()
+            },
+        );
+    }
+    // Supply the manual folder directly: Windows forbids ':' in file names.
+    let all = list_with_store(&root, vec!["port:small-pack".into()], &mut store, true);
+    for id in ["port:small-pack", "pack:cozy"] {
+        let shared: Vec<_> = all.iter().filter(|i| i.id == id).collect();
+        assert_eq!(shared.len(), 2);
+        for instance in shared {
+            assert_eq!(instance.group.as_deref(), Some("Mine"));
+            assert_eq!(instance.version.as_deref(), Some("v0.1.0"));
+        }
+    }
+    assert!(store.instances.is_empty());
+    fs::remove_dir_all(&root).unwrap();
 }

@@ -569,7 +569,7 @@ impl Game<'_> {
         };
         self.block_can_place(*p, *i, stack.unwrap_or(&air))
     }
-    fn block_container_size(&self, p: [i32; 3]) -> Option<usize> {
+    pub(super) fn block_container_size(&self, p: [i32; 3]) -> Option<usize> {
         // A decorated pot is a one-slot ContainerSingleItem kept in its
         // saved tag, outside world.block_entities.
         if self.pot_data(p).is_some() {
@@ -586,7 +586,7 @@ impl Game<'_> {
         };
         (size > 0).then_some(size)
     }
-    fn block_slot_set(&mut self, p: [i32; 3], i: usize, stack: Option<ItemStack>) -> bool {
+    fn block_slot_set(&mut self, p: [i32; 3], i: usize, mut stack: Option<ItemStack>) -> bool {
         let key = (p[0], p[1], p[2]);
         let Some(size) = self.block_container_size(p).filter(|&size| i < size) else {
             return false;
@@ -599,14 +599,20 @@ impl Game<'_> {
                 .is_some_and(|m| m.contains(&*s.item))
         });
         let recipes = world_recipes!(self);
+        let items = world_items!(self);
         // `ChiseledBookShelfBlockEntity.setItem`: the slot written is the one
         // `updateState` takes, even when its occupancy does not change.
         let mut shelf_slot = None;
         match self.world.block_entities.get_mut(&key) {
             Some(BlockEntity::Furnace(f)) if i == 0 => {
-                f.set_input(&self.loop_context, recipes, stack)
+                f.set_input(&self.loop_context, recipes, items, stack)
             }
             Some(BlockEntity::Furnace(f)) => {
+                // `AbstractFurnaceBlockEntity.setItem` limits every slot it
+                // stores, not only the input `set_input` above restarts on.
+                if let Some(stack) = &mut stack {
+                    crate::furnace::limit_size(items, stack);
+                }
                 f.items[i] = stack;
                 self.world.mark_dirty((p[0] >> 4, p[2] >> 4));
                 return true;
@@ -749,6 +755,30 @@ impl Game<'_> {
             return self.slot_set_by_command(slot, stack);
         }
         let mut stack = self.ender_limited(slot, stack);
+        // `AbstractFurnaceBlockEntity.setItem` stores
+        // `stack.limitSize(getMaxStackSize(stack))` (99 over the stack's own
+        // maximum), in the input slot `set_input` restarts cooking on and in
+        // every other slot alike. Cap a furnace-bound stack before the mint
+        // is prepared, so the audit and velocity accounting report the count
+        // actually stored, not the over-limit source count. Other containers
+        // keep their own limits in `block_slot_set`.
+        let block = match slot {
+            Slot::Block(pos, _) => Some(*pos),
+            Slot::Guest(_, inner) => match &**inner {
+                Slot::Block(pos, _) => Some(*pos),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(pos) = block
+            && matches!(
+                self.world.block_entities.get(&(pos[0], pos[1], pos[2])),
+                Some(BlockEntity::Furnace(_))
+            )
+            && let Some(stack) = &mut stack
+        {
+            crate::furnace::limit_size(world_items!(self), stack);
+        }
         let event = stack
             .as_mut()
             .and_then(|stack| self.prepare_command_slot_mint(slot, stack, original));
@@ -895,8 +925,13 @@ impl Game<'_> {
                     Some(slot) => {
                         *slot = stack.clone();
                         // An open ender chest menu shows a copy, which closing copies back
-                        // over `ender_items`: the write goes into the copy as well.
-                        if let Some(key) = self.ender_open
+                        // over `ender_items`: the write goes into the copy as well. Only
+                        // mirror into the copy when it is still the same block entity;
+                        // a replacement keeps its own contents.
+                        if let Some((key, expected)) = self.ender_open
+                            && expected.is_none_or(|generation| {
+                                self.world.block_entities.generation(&key) == Some(generation)
+                            })
                             && let Some(BlockEntity::Chest(items)) =
                                 self.world.block_entities.get_mut(&key)
                             && let Some(open) = items.get_mut(*i)

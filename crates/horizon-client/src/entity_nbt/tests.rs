@@ -228,6 +228,32 @@ fn non_arrow_projectiles_round_trip_their_can_break_predicate() {
     assert!(tag.get("can_break").is_none());
 }
 
+/// `AbstractArrow`'s constructor applies the pickup stack's implicit
+/// components: an arrow shot from a `can_break` stack carries the predicate
+/// as its own `can_break`, independent of the pickup item it retains.
+#[test]
+fn arrow_shot_from_a_can_break_stack_saves_the_predicate() {
+    let predicate = horizon_core::nbt::parse_snbt("{blocks:\"minecraft:chorus_flower\"}")
+        .unwrap()
+        .0;
+    let mut stack = ItemStack::new("minecraft:arrow", 1);
+    stack
+        .data_mut()
+        .set_other("minecraft:can_break", Some(predicate.clone()));
+    let mut p = crate::projectiles::Projectile::new(
+        crate::projectiles::ProjectileKind::Arrow {
+            base_damage: 2.0,
+            critical: false,
+            effect: None,
+        },
+        Vec3::new(1.0, 200.0, 1.0),
+        None,
+    );
+    p.set_arrow_item(&stack);
+    let saved = super::arrow_to_nbt(&p, [1; 4], None, None, None).unwrap();
+    assert_eq!(saved.get("can_break"), Some(&predicate));
+}
+
 /// `EvokerFangs` extends `Entity` and never moves: `Entity.saveWithoutId`
 /// writes the `fall_distance` it loaded, and 0 for fangs a spell made.
 #[test]
@@ -2016,6 +2042,7 @@ fn item_entities_round_trip() {
         thrower: Some([5, 6, 7, 8]),
         previous: Vec3::ZERO,
         on_ground: true,
+        support: Default::default(),
         age: 120,
         pickup_delay: 10,
         ..ItemEntity::new(
@@ -2685,6 +2712,7 @@ fn orbs_save_and_load_their_fire() {
         value: 7,
         age: 3,
         on_ground: false,
+        support: Default::default(),
         count: 1,
         ticks: 0,
         health: 5,
@@ -2692,6 +2720,7 @@ fn orbs_save_and_load_their_fire() {
         following: None,
         fall_distance: 0.0,
         fire_ticks: 0,
+        size_answer: None,
     };
     for (ticks, saved) in [(0, 0), (40, 40), (-1, -1), (300, 300), (40_000, -25_536)] {
         o.fire_ticks = ticks;
@@ -2729,6 +2758,25 @@ fn a_loaded_fire_counts_down_and_a_cloud_clears_it() {
     assert_eq!(cleared("{Fire:-5s}"), Some(-5));
     assert_eq!(cleared("{Fire:0s}"), Some(0));
     assert_eq!(cleared("{Age:5}"), None);
+}
+
+#[test]
+fn armor_stand_body_yaw_nbt_load_and_override() {
+    let tag = horizon_core::nbt::parse_snbt("{Pos:[1.0d,64.0d,2.0d],Rotation:[135.0f,10.0f]}")
+        .unwrap()
+        .0;
+    let mut stand = armor_stand_from_nbt(&tag, 7).unwrap();
+    assert_eq!(stand.yaw, 135.0);
+    assert_eq!(stand.body_yaw, 0.0);
+    assert_eq!(stand.previous_body_yaw, 0.0);
+    // ArmorStand.setYBodyRot writes yBodyRotO, yRotO, yHeadRot, yHeadRotO
+    // without overwriting yBodyRot itself.
+    stand.set_body_yaw(42.5);
+    assert_eq!(stand.body_yaw, 0.0);
+    assert_eq!(stand.previous_body_yaw, 42.5);
+    assert_eq!(stand.previous_yaw, 42.5);
+    assert_eq!(stand.head_yaw, 42.5);
+    assert_eq!(stand.previous_head_yaw, 42.5);
 }
 
 /// `Entity.saveWithoutId` writes `NoGravity` from the item's live flag, only

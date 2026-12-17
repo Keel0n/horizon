@@ -1131,12 +1131,14 @@ impl Game<'_> {
     }
     fn loaded_last_id(&mut self) -> i32 {
         *self.maps.last_id.get_or_insert_with(|| {
-            horizon_client::save::read_saved_dat(&self.world_root.join("data/minecraft/maps/last_id.dat"))
-                .and_then(|t| match t.get("data")?.get("map")? {
-                    Tag::Int(v) => Some(*v),
-                    _ => None,
-                })
-                .unwrap_or(-1)
+            horizon_client::save::read_saved_dat(
+                &self.world_root.join("data/minecraft/maps/last_id.dat"),
+            )
+            .and_then(|t| match t.get("data")?.get("map")? {
+                Tag::Int(v) => Some(*v),
+                _ => None,
+            })
+            .unwrap_or(-1)
         })
     }
     fn next_map_id(&mut self) -> i32 {
@@ -1154,6 +1156,21 @@ impl Game<'_> {
         match &self.maps.pool {
             Some(pool) => pool.load(std::sync::atomic::Ordering::SeqCst) + 1,
             None => last + 1,
+        }
+    }
+    /// The shared atomic map-id counter when regions are active, ensuring `last_id` is loaded first.
+    pub(super) fn map_id_pool(&mut self) -> Option<std::sync::Arc<std::sync::atomic::AtomicI32>> {
+        let _ = self.loaded_last_id();
+        self.maps.pool.clone()
+    }
+    /// Registers map `data` under an `id` that was already atomically reserved from `self.maps.pool`.
+    pub(super) fn register_reserved_map(&mut self, id: i32, data: MapData) {
+        self.maps.data.insert(id, data);
+        self.maps.missing.remove(&id);
+        let last = self.maps.last_id.unwrap_or(-1).max(id);
+        self.maps.last_id = Some(last);
+        if let Some(pool) = &self.maps.pool {
+            pool.fetch_max(id, std::sync::atomic::Ordering::SeqCst);
         }
     }
     /// Lends the map id counter to region game `w`: the server owns the ids, so a map a region's player makes
@@ -2043,7 +2060,7 @@ impl Game<'_> {
             if show_only_frame && !shown_on_frame(d.sprite) {
                 continue;
             }
-            let Some(s) = self.gui.atlas.sprites.get(d.sprite).copied() else {
+            let Some(s) = self.gui.atlas.gui_lookup(d.sprite) else {
                 continue;
             };
             let dm = decoration_pose(d, -0.02 - count as f32 * 0.001);
@@ -2107,7 +2124,7 @@ impl Game<'_> {
         }
         // A native mod's own icons, over the vanilla ones.
         for d in self.mod_map_decorations(id, show_only_frame) {
-            let Some(s) = self.gui.atlas.sprites.get(d.sprite.as_str()).copied() else {
+            let Some(s) = self.gui.atlas.gui_lookup(&d.sprite) else {
                 continue;
             };
             let dm = decoration_pose_at(d.x, d.y, d.rot, -0.02 - count as f32 * 0.001);

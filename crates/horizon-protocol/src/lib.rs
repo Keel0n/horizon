@@ -12,7 +12,9 @@ pub mod connection;
 pub mod crypto;
 pub mod custom_book;
 pub mod entity_data;
+pub mod fixture;
 pub mod frame;
+pub mod general_entity;
 pub mod hash_ops;
 pub mod ids;
 pub mod item;
@@ -22,6 +24,8 @@ pub mod mod_list;
 pub mod packets;
 pub mod passage_sync;
 pub mod payload_negotiation;
+pub mod places;
+pub mod player_displacement;
 pub mod quiet;
 pub mod registry;
 mod resolver;
@@ -128,6 +132,19 @@ impl Error {
     }
     pub fn is_end_of_stream(&self) -> bool {
         self.0 == Self::END_OF_STREAM
+    }
+    /// A packet body's NBT that could not be read, named by its packet as vanilla's
+    /// `IdDispatchCodec.decode` names it ("Failed to decode packet '...'"), so the disconnect
+    /// says which packet carried it. Other decode errors keep their text.
+    pub fn in_packet(self, ids: &str, variant: &str) -> Self {
+        if !self.0.starts_with(buf::NBT_ERROR) {
+            return self;
+        }
+        let packet = buf::packet_label(ids, variant);
+        Self(
+            format!("Failed to decode packet '{packet}': {}", self.0),
+            self.1,
+        )
     }
     /// A host name that resolved to no address: vanilla's empty
     /// `ServerNameResolver.resolveAddress`, which a join shows as

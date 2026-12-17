@@ -364,6 +364,14 @@ pub trait LegacyPiece: std::fmt::Debug + Send + Sync {
     fn placed_bounding_box(&self) -> BoundingBox {
         self.bounding_box()
     }
+    /// Whether placement can move this piece's box off `bounding_box()`
+    /// (a shipwreck, ocean ruin or igloo settling on the terrain): its
+    /// handler is fixed when the piece is made, so this never changes.
+    /// Readers that test placed boxes wholesale may skip the scan only
+    /// for pieces that cannot settle.
+    fn settles(&self) -> bool {
+        false
+    }
     /// Cached terrain override for a mod piece; vanilla pieces use their structure's rule.
     fn beardifier(&self) -> Option<horizon_core::density::RigidPiece> {
         None
@@ -519,7 +527,7 @@ impl PieceFrame {
         }
         let mut state = state;
         if self.mirror != Mirror::None {
-            state = c.resources.transforms.mirror(state, self.mirror);
+            state = c.resources.transforms.mirror_at(state, pos, self.mirror);
         }
         if self.rotation != Rotation::None {
             state = c.resources.transforms.rotate_at(state, pos, self.rotation);

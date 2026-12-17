@@ -78,6 +78,7 @@ pub(crate) fn write_world_gen_settings_for_preset(
     dimensions: Option<Tag>,
     preset: Option<&str>,
 ) -> Result<()> {
+    require_no_conversion_journal(dir)?;
     let mut settings = new_world_gen_settings(seed, options, flat_settings, single_biome);
     if let Some(dimensions) = dimensions {
         if !valid_world_gen_dimensions(&dimensions) {
@@ -413,7 +414,8 @@ pub fn world_gen_settings(world: &Path) -> Option<Tag> {
     {
         return Some(settings);
     }
-    read_dat(&world.join("level.dat"))
+    // A native world's `level.dat` is its guard; its real metadata is `level.horizon.dat`.
+    read_current_level_dat(world)
         .and_then(|root| root.get("Data")?.get("WorldGenSettings").cloned())
         .filter(valid_world_gen_settings)
 }

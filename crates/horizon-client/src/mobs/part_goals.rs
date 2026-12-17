@@ -26,6 +26,8 @@ use mod_api::{
 pub trait GoalHost {
     /// The handles' epoch: a handle of an earlier world refuses.
     fn epoch(&self) -> Option<WorldEpoch>;
+    /// The attacker's record before resolving the victim, who may be on loan to this tick.
+    fn last_hurt_mob_record(&self, living: mod_api::LivingRef) -> Option<(u32, i32)>;
     /// Whether a merchant lent to this tick remains available to server hooks.
     fn merchant_is_live(&self, mob: &Mob) -> bool;
     /// Read the current offers, including a guest's more recent trade session.
@@ -52,6 +54,10 @@ pub trait GoalHost {
     fn mob_is_climbing(&self, mob: &Mob) -> bool;
     /// Player credit for a mob, distinguishing absent credit from an unresolved player.
     fn mob_player_credit(&self, mob: &Mob) -> Option<Option<u32>>;
+    /// Resolve a living entity by id in the current level or any parked server level.
+    fn living_entity_in_any_dimension(&self, id: u32) -> Option<mod_api::EntityRef>;
+    /// Resolve a living entity by UUID in the current level or any parked server level.
+    fn living_entity_by_uuid_in_any_dimension(&self, uuid: [i32; 4]) -> Option<mod_api::EntityRef>;
     /// Read a lent mob's current target with the game's target validation.
     fn mob_target(
         &self,
@@ -59,6 +65,15 @@ pub trait GoalHost {
         actor: &Mob,
         world: &MobWorld<'_>,
     ) -> Option<mod_api::LivingRef>;
+    /// `Entity.pick` with the live mob, while the game list is lent to this tick.
+    fn mob_pick(
+        &self,
+        mob: &Mob,
+        level: mod_api::LevelRef,
+        from: [f64; 3],
+        to: [f64; 3],
+        fluids: mod_api::ClipFluid,
+    ) -> Option<mod_api::ClipHit>;
     /// Tags of a mob currently lent to the tick.
     fn mob_tags(&self, mob: &Mob) -> Option<Vec<String>>;
     /// The UUID a mob is already known by, from the game's own UUID table

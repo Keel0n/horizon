@@ -16,6 +16,21 @@ pub mod entry;
 #[global_allocator]
 static ALLOCATOR: horizon_threads::GameAllocator = horizon_threads::GAME_ALLOCATOR;
 pub mod game;
+/// The deterministic commands microbenchmark harness, for its example only:
+/// not part of the shipped game or the mod surface.
+#[cfg(feature = "commands-bench")]
+#[doc(hidden)]
+pub use game::commands_bench;
+/// The deterministic mob-tick microbenchmark harness, for its example only:
+/// not part of the shipped game or the mod surface.
+#[cfg(feature = "mob-tick-bench")]
+#[doc(hidden)]
+pub use game::mob_tick_bench;
+/// The deterministic structure-reach microbenchmark harness, for its
+/// example only: not part of the shipped game or the mod surface.
+#[cfg(feature = "structures-reach-bench")]
+#[doc(hidden)]
+pub use game::structures_bench;
 pub mod orb_limits;
 pub mod server_impulse;
 

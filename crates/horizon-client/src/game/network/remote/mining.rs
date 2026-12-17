@@ -326,7 +326,7 @@ impl Game<'_> {
             let clicked = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
             let old = registry.state(clicked);
             let waxes = old
-                .and_then(|old| self.res.transformers().waxed(registry, old))
+                .and_then(|old| self.transformers().waxed(registry, old))
                 .is_some();
             if waxes {
                 self.level_event_at(3003, hit.pos, 0);
@@ -417,14 +417,28 @@ impl Game<'_> {
     /// under the use's sequence until the server acknowledges it (a use the
     /// server refused goes back). Only the blocks a hand opens or flips: a
     /// wooden or copper door, trapdoor or fence gate, a lever or a button;
-    /// whatever else the use changes waits for the server.
+    /// whatever else the use changes waits for the server. The one more
+    /// vanilla client branch: `BeehiveBlock.useItemOn`'s glass-bottle harvest
+    /// (not server-gated, unlike the shears branch, which predicts nothing)
+    /// resets the honey level and plays its fill here, so a beehive or bee
+    /// nest change the dry level produced is this client's to apply. This
+    /// stays out of `hand_operated`: on the host that set also decides a
+    /// guest's sounds are actor-excluded, and a guest's shears harvest is
+    /// the server's sound to everyone, actor included.
     pub(super) fn predict_use_body(
         &mut self,
         (changes, sounds): (&DryChanges, &Vec<DrySound>),
         seq: i32,
     ) {
         let behaviours = self.res.behaviours();
-        let predicted = |state: BlockStateId| hand_operated(behaviours.data(state));
+        let facts = self.res.facts();
+        let predicted = |state: BlockStateId| {
+            hand_operated(behaviours.data(state))
+                || matches!(
+                    facts.get(state).name.trim_start_matches("minecraft:"),
+                    "beehive" | "bee_nest"
+                )
+        };
         if changes.is_empty()
             || !changes
                 .iter()

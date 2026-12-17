@@ -166,9 +166,8 @@ pub(super) struct ServerPackState {
     notifiers: Vec<PackNotifier>,
     /// `SystemToastId.PACK_LOAD_FAILURE`: the toast `Minecraft.clearResourcePacksOnError` adds.
     pub(super) load_fail: Option<SystemToast>,
-    /// `SystemToastId.LOW_DISK_SPACE`, `CHUNK_LOAD_FAILURE` and `CHUNK_SAVE_FAILURE`:
-    /// the toasts the integrated server's chunk IO reports add (`chunk_io`).
-    pub(super) chunk_io: [Option<SystemToast>; 3],
+    /// The integrated server's disk space, chunk I/O and world storage toasts (`chunk_io`).
+    pub(super) chunk_io: [Option<SystemToast>; 4],
 }
 /// `DownloadedPackSource.createDownloadNotifier`: one batch's progress in its
 /// own `SystemToast`.
@@ -656,7 +655,7 @@ impl Game<'_> {
         });
         let mut layout = prompt.layout(atlas, (w, h));
         layout.declare_no();
-        layout.draw(batch, atlas, self.cursor, [&yes, &no]);
+        layout.draw(batch, atlas, self.cursor.pixel(), [&yes, &no]);
     }
     /// `IntegratedServer.reportChunkLoadFailure` and the like: what the server
     /// thread reported since the last frame, each in `SystemToast.addOrUpdate`
@@ -673,6 +672,9 @@ impl Game<'_> {
             pending
                 .save_failure
                 .map(|(x, z)| horizon_client::chunk_io::save_failure_toast(x, z)),
+            pending
+                .storage_failure
+                .then(horizon_client::chunk_io::storage_failure_toast),
         ];
         for (index, new) in toasts.into_iter().enumerate() {
             let Some(new) = new else { continue };
@@ -733,7 +735,7 @@ impl Game<'_> {
         };
         let answer = prompt
             .layout(&self.gui.atlas, self.gui_size())
-            .answer_at(self.cursor);
+            .answer_at(self.cursor.input());
         match answer {
             Some(yes) => {
                 self.audio.play_button_click();

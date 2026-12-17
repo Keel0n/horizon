@@ -21,6 +21,7 @@ pub mod brake;
 pub mod chunk_cache;
 pub mod chunk_watch;
 pub mod chunks;
+pub mod clientbound_rewriter;
 pub mod code_of_conduct;
 mod command_order;
 pub mod command_suggestions;
@@ -550,6 +551,9 @@ pub struct Shared {
     status_asks: Mutex<std::collections::VecDeque<StatusAsk>>,
     /// The mods' say over a login connection's handshake (`player_handshake`).
     pub handshake: handshake_gate::Gate,
+    /// Terrain view definitions and per-player assignments (anti-xray), shared across the server
+    /// hub and every resident region hub.
+    pub(in crate::lan) terrain: terrain_view::SharedViews,
 }
 
 /// What a status answer says: [`Shared::status_parts`] fills it as vanilla's
@@ -955,12 +959,17 @@ pub fn base64(data: &[u8]) -> String {
 pub struct RosterEntry {
     pub conn: u32,
     pub uuid: u128,
+    /// The player's server username (`Guest::name`), kept separately from `info.name` which may
+    /// carry a mod's tab-list `profile_name` override.
+    pub name: String,
     /// The player's entity id: ids are the server's, one counter for every hub, so it names the player everywhere.
     pub entity_id: u32,
     pub sender: PlayerSender,
     pub info: play::PlayerInfo,
     pub latency: Arc<std::sync::atomic::AtomicI32>,
     pub permission: u8,
+    /// The player's client chat visibility (`0` = full chat, `1` = system only, `2` = hidden).
+    pub chat_visibility: i32,
     /// The scoreboard as this player's client has it, while the player is in another hub than the one whose tick
     /// sends the scoreboard (None: the player's own hub keeps it).
     pub scoreboard: Option<scoreboard::View>,
@@ -1002,7 +1011,7 @@ impl FarPlayer {
             sender: e.sender.clone(),
             uuid: e.uuid,
             entity_id: e.entity_id,
-            name: e.info.name.clone().unwrap_or_default(),
+            name: e.name.clone(),
             permission: e.permission,
             place: e.place.clone(),
         }
@@ -1018,6 +1027,10 @@ pub struct SharedNames {
     pub nicknames: std::collections::HashMap<u128, String>,
     pub list_names: std::collections::HashMap<u128, crate::text::Text>,
     pub hidden: crate::fast_hash::FxHashMap<u128, u8>,
+    /// Players hidden by a permission node (`player_hide_node`), by UUID, and the node that lets a
+    /// viewer see them. Shared across hubs alongside `hidden` (`Hub::NODE_HIDDEN`) so every region
+    /// evaluates viewer sight and can clear a node hide regardless of where it was set.
+    pub node_hidden: std::collections::HashMap<u128, mod_api::PermissionNode>,
     /// The latest changes, oldest first: revision, the hub that made it, the player.
     journal: std::collections::VecDeque<(u64, u64, u128)>,
 }
@@ -1112,7 +1125,9 @@ impl Shared {
                 let place = e.place.take();
                 *e = entry;
                 e.scoreboard = kept;
-                e.place = place;
+                if e.place.is_none() {
+                    e.place = place;
+                }
             }
             None => roster.push(entry),
         }
@@ -1146,6 +1161,21 @@ impl Shared {
             .filter(|e| !own(e.conn))
             .map(FarPlayer::of)
             .collect()
+    }
+    /// The far-terrain seat of `conn` if they are in the roster for `dimension` (or have no
+    /// recorded place yet), so a terrain-view change on another hub can unsettle it at once.
+    pub fn roster_far_seat(&self, conn: u32, dimension: &str) -> Option<Arc<crate::lod_net::Seat>> {
+        self.roster
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| {
+                e.conn == conn
+                    && e.place
+                        .as_ref()
+                        .is_none_or(|p| p.dimension.as_str() == dimension)
+            })
+            .and_then(|e| e.sender.far_seat())
     }
     /// A player's Tab list entry as the roster has it, with their latency now.
     pub fn roster_info(&self, uuid: u128) -> Option<play::PlayerInfo> {
@@ -1302,6 +1332,7 @@ impl Lan {
             status_hook: AtomicBool::new(false),
             status_asks: Mutex::new(std::collections::VecDeque::new()),
             handshake: handshake_gate::Gate::default(),
+            terrain: terrain_view::SharedViews::default(),
             random: Mutex::new(horizon_java_properties::now_millis() as u64 | 1),
             far,
             config,
@@ -1917,14 +1948,75 @@ fn handle(stream: TcpStream, addr: SocketAddr, counted: Counted) {
     }
 }
 
-/// HttpUtil.getAvailablePort: a free local port.
-pub fn available_port() -> u16 {
-    let bind = if cfg!(test) || test_loopback() {
+/// The address `HttpUtil`'s helpers bind: loopback in tests, every
+/// interface otherwise.
+fn bind_host() -> &'static str {
+    if cfg!(test) || test_loopback() {
         "127.0.0.1"
     } else {
         "0.0.0.0"
-    };
-    available_port_on(bind)
+    }
+}
+
+/// HttpUtil.getAvailablePort: a free local port.
+pub fn available_port() -> u16 {
+    available_port_on(bind_host())
+}
+
+/// HttpUtil.isPortAvailable: whether a listener can bind the port now.
+pub fn port_available(port: u16) -> bool {
+    TcpListener::bind((bind_host(), port)).is_ok()
+}
+
+/// `WorldOptionsScreen.tryParsePort`: a blank box takes a fresh
+/// `HttpUtil.getAvailablePort`, a number in range takes itself when
+/// `HttpUtil.isPortAvailable` (or it is the port the screen opened
+/// sharing), anything else takes nothing.
+pub fn valid_port(
+    value: &str,
+    initial_port: u16,
+    available: impl Fn(u16) -> bool,
+    fresh: impl Fn() -> u16,
+) -> Option<u16> {
+    if value.trim().is_empty() {
+        return Some(fresh());
+    }
+    let port = value.parse::<u16>().ok().filter(|p| *p >= 1024)?;
+    if port == initial_port || available(port) {
+        Some(port)
+    } else {
+        None
+    }
+}
+
+/// `WorldOptionsScreen.tryParsePort`'s error text: an invalid value (not a
+/// number in `PORT_LOWER_BOUND..=PORT_HIGHER_BOUND`, `INVALID_PORT`), or a
+/// number another process holds (`PORT_UNAVAILABLE`).
+pub fn port_error(value: &str, available: impl Fn(u16) -> bool) -> Option<&'static str> {
+    if value.trim().is_empty() {
+        return None;
+    }
+    match value.parse::<u32>() {
+        Ok(port) if (1024..=65535).contains(&port) => {
+            if available(port as u16) {
+                None
+            } else {
+                Some("lanServer.port.unavailable")
+            }
+        }
+        _ => Some("lanServer.port.invalid"),
+    }
+}
+
+/// `WorldOptionsScreen.updatePortControlsState`'s `desired`: the port the
+/// screen opened sharing when it opened sharing and LAN is now wanted,
+/// otherwise empty.
+pub fn desired_port_value(lan_wanted: bool, opened_lan: bool, opened_port: u16) -> String {
+    if lan_wanted && opened_lan {
+        opened_port.to_string()
+    } else {
+        String::new()
+    }
 }
 
 fn available_port_on(bind: &str) -> u16 {
@@ -1983,6 +2075,18 @@ mod tests {
         let expected = listener.local_addr().unwrap().port();
         assert_ne!(expected, 0);
         assert_eq!(super::available_port_from(Ok(listener)), expected);
+    }
+
+    /// `HttpUtil.isPortAvailable`: a port a listener holds is unavailable,
+    /// and free again once the listener drops.
+    #[test]
+    #[ignore = "daily"]
+    fn a_held_port_is_unavailable_and_a_freed_port_available() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(!super::port_available(port));
+        drop(listener);
+        assert!(super::port_available(port));
     }
 
     use super::conn::MEMORY_ADDRESS;

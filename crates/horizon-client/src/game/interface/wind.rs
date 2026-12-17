@@ -517,6 +517,7 @@ impl Game<'_> {
                         p.kind.id(),
                     );
                 }
+                self.settle_creaking_hurt(id);
                 if p.owner == Some(Who::Player) {
                     self.remember_mob_player_credit(id);
                 }
@@ -1062,11 +1063,15 @@ impl Game<'_> {
         };
         if data.is(Class::AbstractCandle) {
             // AbstractCandleBlock.onExplosionHit: extinguish(null, ...), the
-            // candle's own sound and a block-change game event (the smoke is a
-            // client-level particle, which a server level never draws).
-            self.with_level(|b, level, ticks| {
+            // candle's own sound and a block-change game event; on this
+            // client's own turn the wick smoke is drawn too, as the candle
+            // click path draws it.
+            let extinguished = self.with_level(|b, level, ticks| {
                 b.extinguish_candle(level, ticks, BlockPos::new(pos[0], pos[1], pos[2]))
             });
+            if extinguished && self.lan_acting.is_none() {
+                self.candle_smoke(pos, state);
+            }
             self.process_level_events()?;
             return Ok(());
         }
@@ -1313,6 +1318,7 @@ mod tests {
         assert!(!push_waits_for_tick(false, 3, Some(7)), "ticks before it");
         assert!(!push_waits_for_tick(true, 3, None), "not a charge's burst");
         let tnt = crate::game::tnt::PrimedTnt {
+            ticks: 0,
             attachment_lifetime: Default::default(),
             rotation: [0.0, 0.0],
             id: 1,
@@ -1321,6 +1327,7 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: false,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
@@ -1331,6 +1338,7 @@ mod tests {
             used_portal: false,
             block_state: None,
             join: Default::default(),
+            size_answer: None,
         };
         assert!(Entity::ticks_after_projectiles(&tnt));
         let arrow = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);

@@ -309,7 +309,7 @@ impl Game<'_> {
     }
 
     pub(super) fn draw_block_editor(&mut self, batch: &mut HudBatch) {
-        let cursor = self.cursor;
+        let cursor = self.cursor.pixel();
         let Some(items) = self.with_block_editor(|s, e| {
             let items = s.editor.items(e, batch.width, batch.height);
             for (i, edit) in s.editor.edits().iter_mut().enumerate() {
@@ -445,7 +445,7 @@ impl Game<'_> {
             .as_ref()
             .map_or([1, 1], |r| [r.config.width, r.config.height]);
         let b = HudBatch::new(size, self.settings.gui_scale_inputs());
-        let cursor = self.cursor;
+        let cursor = self.cursor.input();
         let shift = self.has_shift_down();
         let alt = self.keys.raw(&KeyCode::AltLeft);
         let atlas_click = |game: &Game<'_>, edit: &mut EditBox| {
@@ -505,7 +505,7 @@ impl Game<'_> {
 
     /// The cursor moved with a slider held (`AbstractSliderButton.onDrag`).
     pub(super) fn block_editor_drag(&mut self) {
-        let x = self.cursor.0;
+        let x = self.cursor.input().0;
         if let Some(screen) = self.block_editor.as_mut()
             && let Some((id, sx, sw)) = screen.dragging
         {
@@ -892,5 +892,49 @@ mod tests {
             game.world.modified.contains(&(0, 0)),
             "the edit left the chunk unmarked"
         );
+    }
+
+    /// `TestInstanceBlock.useWithoutItem` on the client side opens the edit
+    /// screen (`Player.openTestInstanceBlock`). In single-player the use
+    /// runs on the integrated server and its `OpenMenu` effect reaches
+    /// `open_block_effect_menu`, which must open the editor for the local
+    /// player. A player who may not use game-master blocks opens nothing,
+    /// and neither does a LAN guest turn, whose own client opens its
+    /// screen by prediction.
+    #[test]
+    #[ignore = "daily"]
+    fn an_integrated_test_instance_use_opens_its_editor() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        let pos = (8, 64, 8);
+        let state = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:test_instance_block")
+            .unwrap();
+        game.world.set(pos.0, pos.1, pos.2, state).unwrap();
+        game.world
+            .block_entities
+            .insert(pos, BlockEntity::TestInstanceBlock(Box::default()));
+        game.creative = true;
+        game.ui.registries.permission = 2;
+
+        game.open_block_effect_menu([pos.0, pos.1, pos.2]);
+        assert_eq!(game.screen, Screen::BlockEditor, "the editor did not open");
+        assert_eq!(game.block_editor.as_ref().map(|s| s.pos), Some(pos));
+
+        // `Player.canUseGameMasterBlocks` gates the screen.
+        game.close_block_editor();
+        game.ui.registries.permission = 0;
+        game.open_block_effect_menu([pos.0, pos.1, pos.2]);
+        assert_eq!(game.screen, Screen::Playing, "a refused editor opened");
+        assert!(game.block_editor.is_none());
+
+        game.ui.registries.permission = 2;
+        game.lan_acting = Some(12);
+        game.open_block_effect_menu([pos.0, pos.1, pos.2]);
+        assert_eq!(game.screen, Screen::Playing, "a guest turn opened a screen");
+        assert!(game.block_editor.is_none());
     }
 }

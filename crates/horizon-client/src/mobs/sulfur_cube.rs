@@ -15,6 +15,8 @@ use horizon_world::attributes::{Modifier, Operation};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+mod registry;
+pub use registry::Archetypes;
 
 // Sulfur cube state (on top of `cube`'s `size`, `counter` jump delay,
 // `flag` aggressive, `flag2` was on ground, `vector[0]` direction):
@@ -265,14 +267,17 @@ fn test_archetype_items() {
 }
 /// `matchingArchetypes`: the last one wins (as `collectEquipmentChanges`
 /// leaves it), buoyancy if any.
-pub fn archetype_of(item: &str) -> Option<&'static Archetype> {
+pub fn archetype_of(item: &str) -> Option<Archetype> {
+    if let Some(table) = registry::current() {
+        return table.body(item);
+    }
     let items = ITEMS.get()?;
     ARCHETYPES
         .iter()
         .zip(items)
         .rev()
         .find(|(_, set)| set.contains(item))
-        .map(|(a, _)| a)
+        .map(|(a, _)| *a)
 }
 /// `matchingArchetypes`: every archetype whose tag holds the item, in
 /// registry order.
@@ -349,6 +354,29 @@ pub fn adopt_body(m: &mut Mob) {
         return;
     };
     let old = std::mem::replace(&mut m.extra.adopted_body, new.clone());
+    if let Some(table) = registry::current() {
+        for (attr, modifier) in old
+            .as_deref()
+            .into_iter()
+            .flat_map(|id| table.modifiers(id))
+        {
+            if let Some(key) = map.catalog().id(attr) {
+                let _ = map.edit(key, |inst, observer| inst.remove(modifier.id(), observer));
+            }
+        }
+        for (attr, modifier) in new
+            .as_deref()
+            .into_iter()
+            .flat_map(|id| table.modifiers(id))
+        {
+            if let Some(key) = map.catalog().id(attr) {
+                let _ = map.edit(key, |inst, observer| {
+                    inst.add_or_update_transient(modifier.clone(), observer)
+                });
+            }
+        }
+        return;
+    }
     for a in old.as_deref().into_iter().flat_map(matching) {
         for (attribute, id, _, _) in attribute_modifiers(a) {
             if let Some(key) = map.catalog().id(attribute) {
@@ -371,6 +399,9 @@ pub fn adopt_body(m: &mut Mob) {
 }
 /// `isSwallowableItem`: the `sulfur_cube_swallowable` tag.
 pub fn swallowable(m: &Mob, item: &str) -> bool {
+    if let Some(table) = registry::current() {
+        return table.swallowable(item);
+    }
     m.kind.tempt.iter().any(|t| t == item)
 }
 pub fn has_body(m: &Mob) -> bool {
@@ -604,7 +635,7 @@ pub(crate) mod adopt_body_tests {
         assert_eq!(value(&mut other, KR), 0.0);
     }
 }
-pub fn archetype(m: &Mob) -> Option<&'static Archetype> {
+pub fn archetype(m: &Mob) -> Option<Archetype> {
     m.extra.body_id().and_then(archetype_of)
 }
 /// The explosion data `SulfurCube.explosionData` caches: the adopted body's,
@@ -618,7 +649,7 @@ pub fn adopted_explosion(m: &Mob) -> Option<(i32, f32, bool)> {
 }
 /// The archetype whose bounciness, friction and air drag attributes a
 /// sulfur cube's physics use (no other mob has those modifiers).
-pub fn physics(m: &Mob) -> Option<&'static Archetype> {
+pub fn physics(m: &Mob) -> Option<Archetype> {
     if m.species() == super::Species::SulfurCube {
         archetype(m)
     } else {
@@ -1449,8 +1480,8 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
 /// Use the same overlap, pushability and team predicate as pushEntities; the
 /// contact still happens when Entity.push produces no impulse at equal centres.
 /// The built-in hot archetype has attribute_to_source=false for nonplayers.
-pub fn mob_contacts(m: &Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
-    let Some(amount) = archetype(m).and_then(|a| a.contact_damage) else {
+pub fn mob_contacts(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+    if archetype(m).and_then(|a| a.contact_damage).is_none() {
         return;
     };
     let bounds = m.bounds();
@@ -1462,10 +1493,12 @@ pub fn mob_contacts(m: &Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             && other.bounds.intersects(bounds)
             && crate::scoreboard::pushable_by(own_team, w.teams.of(super::Who::Mob(other.id)), true)
         {
-            events.push(MobEvent::DamageMob {
-                target: other.id,
-                amount,
-                source: Damage::of(DamageKind::SulfurCubeHot),
+            registry::contacts(m, |amount, source, _| {
+                events.push(MobEvent::DamageMob {
+                    target: other.id,
+                    amount,
+                    source,
+                });
             });
         }
     }
@@ -1474,7 +1507,7 @@ pub fn mob_contacts(m: &Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
 /// `playerTouch` / `playerPush`: a cube holding a block is shoved by a
 /// player walking into it (and burns them when hot).
 fn player_push(m: &mut Mob, p: &super::PlayerView, w: &MobWorld, events: &mut Vec<MobEvent>) {
-    if !p.alive || p.spectator {
+    if !p.alive || p.spectator || p.hidden {
         return;
     }
     let touch = p.bounds.inflate(Vec3::new(1.0, 0.5, 1.0));
@@ -1512,15 +1545,17 @@ fn player_push(m: &mut Mob, p: &super::PlayerView, w: &MobWorld, events: &mut Ve
         }
     }
     m.velocity = m.velocity.add_vector(push);
-    if let Some(amount) = a.and_then(|a| a.contact_damage) {
+    let from = [m.position.x, m.position.y, m.position.z];
+    registry::contacts(m, |amount, _, kind| {
         events.push(w.route_player_event(MobEvent::DamagePlayer {
             amount,
-            from: [m.position.x, m.position.y, m.position.z],
-            kind: "minecraft:sulfur_cube_hot",
+            from,
+            kind,
             // `applyContactDamage`: `hurtServer` only.
             attack: false,
+            wielder: None,
         }));
-    }
+    });
 }
 /// `SulfurCubeRenderer.scale` (after the cube's size and squish, flat when
 /// holding a block): the fuse swell, half size for an adult and the lift.
@@ -1582,15 +1617,13 @@ pub fn inner(m: &Mob) -> Option<(&'static str, &'static str)> {
 /// holding slime balls (babies) or something to swallow (adults) and hop.
 #[derive(Clone, Debug)]
 struct SulfurTempt {
-    player: Option<[f64; 3]>,
+    /// `TemptGoal.player`.
+    player: Option<super::PlayerKey>,
 }
-impl Goal for SulfurTempt {
-    goal_clone!();
-    fn flags(&self) -> u8 {
-        LOOK
-    }
-    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let Some(p) = cx.w.selected_player() else {
+impl SulfurTempt {
+    /// The tempt conditions for the tick's player.
+    fn tempted_by(m: &Mob, w: &MobWorld) -> bool {
+        let Some(p) = w.selected_player() else {
             return false;
         };
         let wants = |i: &Option<std::sync::Arc<str>>| {
@@ -1604,15 +1637,25 @@ impl Goal for SulfurTempt {
         };
         // Attributes.TEMPT_RANGE 8, scaled by visibility (floor 2).
         let range = (8.0 * p.visibility_percent(m.species())).max(2.0);
-        let ok = p.alive
+        p.alive
             && !p.spectator
             && (wants(&p.main_hand) || wants(&p.off_hand))
-            && m.distance_sqr(p.position) <= range * range;
-        self.player = ok.then_some(p.eye);
-        ok
+            && m.distance_sqr(p.position) <= range * range
+    }
+}
+impl Goal for SulfurTempt {
+    goal_clone!();
+    fn flags(&self) -> u8 {
+        LOOK
+    }
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        // The nearest of every player of the level that tempts it.
+        let at = m.position;
+        self.player = cx.w.nearest_player(m, at, |m, w| Self::tempted_by(m, w));
+        self.player.is_some()
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let Some(p) = cx.w.selected_player() else {
+        let Some(p) = self.player.and_then(|key| cx.w.player_view(key)) else {
             return;
         };
         if m.distance_sqr(p.position) < 1.0 {

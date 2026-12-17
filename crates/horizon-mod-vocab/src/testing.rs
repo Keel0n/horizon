@@ -381,6 +381,15 @@ impl crate::prelude::TagsHost for FakeHost {
     fn tags(&self) -> &dyn crate::Tags {
         &self.registries
     }
+    fn fluid_bucket(&self, fluid: &str) -> Option<crate::ItemKey> {
+        let item = self.registries.fluid_bucket_item(fluid)?;
+        crate::content::registry_keys::item_key(item)
+    }
+    fn bucket_fluid(&self, item: crate::ItemKey) -> Option<crate::FluidKey> {
+        let id = FakeRegistries::resolved_item_id(item)?;
+        let fluid = self.registries.bucket_fluid_id(id)?;
+        crate::content::registry_keys::fluid_key(fluid)
+    }
     fn fluid_pickup_sound(&self, fluid: &str) -> Option<&'static str> {
         self.registries.fluid_sound(fluid, true)
     }
@@ -398,6 +407,19 @@ impl crate::prelude::LevelsHost for FakeHost {
         self.registries.is_loaded(id)
     }
 }
+impl crate::prelude::LivingHost for FakeHost {
+    fn living(&self, entity: EntityRef) -> Option<crate::LivingRef> {
+        if entity.epoch() != WorldEpoch::new(FAKE_EPOCH) {
+            return None;
+        }
+        let is_living = self.players.by_entity(entity.id()).is_some()
+            || self
+                .level
+                .entity_at(entity.id())
+                .is_some_and(|entity| entity.living);
+        is_living.then(|| crate::LivingRef::new(entity))
+    }
+}
 crate::impl_host_areas!(
     FakeHost,
     except(
@@ -406,6 +428,7 @@ crate::impl_host_areas!(
         entities,
         items,
         levels,
+        living,
         mod_state,
         players,
         tags
@@ -552,6 +575,14 @@ impl crate::prelude::ItemsBackend for FakeHost {
         let items = self.level.standing(at.level, at.pos)?.items.as_ref()?;
         items.slots.get(slot)?.clone()
     }
+    fn container_slot_backing(&self, at: BlockSide, slot: usize) -> Option<crate::StorageSlot> {
+        let items = self.level.standing(at.level, at.pos)?.items.as_ref()?;
+        (slot < items.slots.len()).then_some(crate::StorageSlot {
+            level: at.level,
+            pos: at.pos,
+            slot,
+        })
+    }
     fn container_capacity(&self, at: BlockSide, slot: usize, stack: &ItemStack) -> u32 {
         let items = self
             .level
@@ -571,11 +602,18 @@ impl crate::prelude::ItemsBackend for FakeHost {
         None
     }
     fn item_bundle_slots(&self, _: &ItemStack) -> Option<Vec<Option<ItemStack>>> {
-        // The fake registry models declared containers, not game bundle components.
         None
     }
     fn item_has_enchantment_effect(&self, stack: &ItemStack, effect: &str) -> bool {
         self.registries.has_enchantment_effect(stack, effect)
+    }
+    fn item_bundle_slots_configured(
+        &self,
+        _: &ItemStack,
+        _: &crate::BundleConfig,
+    ) -> Result<Option<Vec<Option<ItemStack>>>, crate::BundleReadError> {
+        // The fake registry models declared containers, not game bundle components.
+        Ok(None)
     }
     fn item_container_slots(&self, stack: &ItemStack) -> Option<Vec<Option<ItemStack>>> {
         self.registries.container_slots(stack)
@@ -990,6 +1028,7 @@ crate::impl_backend_mut_areas!(
     except(entities, fluids_energy, items, levels, players)
 );
 
+impl crate::prelude::LevelsClientBackend for FakeHost {}
 impl crate::prelude::PlayersClientBackend for FakeHost {}
 
 /// Scope the controller lookup rows prepared by the API-owned registration fixture.
@@ -1039,6 +1078,40 @@ impl crate::LoopReader for TestReader {
 #[cfg(test)]
 #[path = "testing/handle_level_tests.rs"]
 mod handle_level_tests;
+
+#[cfg(test)]
+mod body_yaw_tick_rate_tests {
+    use crate::{
+        ClientHost, DimensionKey, EntityRef, Host, LevelReadError, LevelRef, LevelWriteError,
+        ServerHost, WorldEpoch,
+    };
+
+    struct NoBackendHost;
+    impl Host for NoBackendHost {}
+    crate::impl_host_areas!(NoBackendHost);
+    impl ServerHost for NoBackendHost {}
+    crate::impl_server_host_areas!(NoBackendHost);
+    impl ClientHost for NoBackendHost {}
+    crate::impl_client_host_areas!(NoBackendHost);
+
+    #[test]
+    fn body_yaw_and_tick_rate_refuse_without_backend() {
+        let mut host = NoBackendHost;
+        let epoch = WorldEpoch::new(1);
+        let entity = EntityRef::new(epoch, 7);
+        let player = crate::__private::game::player_ref(entity, 42);
+        let level = LevelRef::new(epoch, DimensionKey(0));
+        assert_eq!(
+            entity.set_body_yaw(&mut host, 45.0),
+            Err(LevelWriteError::Unavailable)
+        );
+        assert_eq!(
+            player.set_body_yaw(&mut host, 45.0),
+            Err(LevelWriteError::Unavailable)
+        );
+        assert_eq!(level.tick_rate(&host), Err(LevelReadError::Unavailable));
+    }
+}
 
 #[cfg(test)]
 mod config_tests {

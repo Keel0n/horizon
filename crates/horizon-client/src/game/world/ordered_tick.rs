@@ -10,7 +10,7 @@
 //! ENDS-WHEN: every kind ticks from the join-order walk.
 
 use super::{Game, Result};
-use horizon_client::join_seq::{JoinSeq, Joined};
+use horizon_client::join_seq::JoinSeq;
 use horizon_client::random_source;
 use horizon_core::geometry::Vec3;
 use horizon_core::random::RandomSource as _;
@@ -31,6 +31,7 @@ pub(super) struct OrderedTicks {
     suffix_min: [JoinSeq; Batch::COUNT],
     /// The orbs' lava random, made on first use.
     lava_random: Option<horizon_core::random::LegacyRandom>,
+    unsimulated: Option<super::native_ticks::TickRound>,
     /// Scratch schedule reused by each ordered pass in a level tick. The
     /// entity lists can change between passes, so this only retains capacity;
     /// entries are rebuilt from the live lists every time: the place in the
@@ -98,11 +99,13 @@ enum Pending {
     Orb,
     Tnt,
     Falling,
+    Unsimulated,
 }
 
-/// The lowest join number in a batch, or none when it is empty.
-pub(super) fn first_join<T: Joined>(list: &[T]) -> Option<JoinSeq> {
-    list.iter().map(Joined::join_seq).min()
+/// Whether an `OtherEntity` is kept without simulation (displays, markers,
+/// interactions) rather than ticked by its own pass or quarantined.
+fn is_unsimulated_other(o: &super::commands::OtherEntity) -> bool {
+    o.knot_check.is_none() && o.eye.is_none() && !super::general::quarantined_kind(&o.kind)
 }
 
 impl Game<'_> {
@@ -124,6 +127,7 @@ impl Game<'_> {
                 .map(|i| game.tnts[i].position)
                 .or_else(|| game.falling.locate(join).map(|i| game.falling[i].position))
                 .or_else(|| game.orbs.locate(join).map(|i| game.orbs[i].position))
+                .or_else(|| game.others.locate(join).map(|i| game.others[i].position))
         };
         let idle = std::mem::take(&mut self.ordered.restarts.idle);
         let mut woken = Vec::new();
@@ -176,15 +180,15 @@ impl Game<'_> {
         let mut falling_ticked = std::mem::take(&mut self.ordered.falling_ticked);
         falling_ticked.clear();
         let firsts = [
-            first_join(&self.armor_stands),
-            first_join(&self.boats),
-            first_join(&self.carts),
-            first_join(&self.tridents),
-            first_join(&self.rockets),
-            first_join(&self.dropped),
-            first_join(&self.mobs),
-            first_join(&self.creatures.projectiles),
-            first_join(&self.resident_entities.general.rows),
+            self.armor_stands.min_join(),
+            self.boats.min_join(),
+            self.carts.min_join(),
+            self.tridents.min_join(),
+            self.rockets.min_join(),
+            self.dropped.min_join(),
+            self.mobs.min_join(),
+            self.creatures.projectiles.min_join(),
+            self.resident_entities.general.rows.min_join(),
         ];
         // A batch ticks whole, so an entity of the three kinds goes after the
         // last batch that holds anything that joined before it.
@@ -200,6 +204,7 @@ impl Game<'_> {
             done: None,
             suffix_min,
             lava_random: None,
+            unsimulated: None,
             pending_buf,
             restarts: std::mem::take(&mut self.ordered.restarts),
             falling_ticked,
@@ -210,6 +215,7 @@ impl Game<'_> {
     /// block that joined before `cut` and has not ticked this tick.
     pub(super) fn run_ordered_ticks(&mut self, cut: JoinSeq, late: bool) -> Result<()> {
         let _span = horizon_client::spans::guard("ordered_ticks");
+        self.native_ordered_entity_sizes();
         let mut first_error = None;
         let mut followed = None;
         let mut events = false;
@@ -222,15 +228,19 @@ impl Game<'_> {
         // for it, however far those went on in the join order: an orb that
         // joined after them ticked there already (#17269).
         let wanted = |j: JoinSeq| (late || done.is_none_or(|d| j > d)) && j < cut && j < born;
+        if !late && !self.others.is_empty() && self.ordered.unsimulated.is_none() {
+            self.ordered.unsimulated = Some(self.native_tick_round());
+        }
+        let mut unsimulated_round = self.ordered.unsimulated.take();
         let mut pending = std::mem::take(&mut self.ordered.pending_buf);
         pending.clear();
         let ordered = &self.ordered;
         let mut offer = |join: JoinSeq, kind: Pending| {
             let j = ordered.tick_key(join);
-            // Orbs are announced after their tick, always; TNT and falling
-            // blocks that joined since the last packets wait for them.
+            // Orbs and unsimulated entities are announced/told on the main pass;
+            // TNT and falling blocks that joined since the last packets wait for them.
             let right_pass = match kind {
-                Pending::Orb => !late,
+                Pending::Orb | Pending::Unsimulated => !late,
                 _ => late == (j >= announced),
             };
             if right_pass && wanted(j) {
@@ -242,7 +252,18 @@ impl Game<'_> {
         self.falling
             .iter()
             .for_each(|e| offer(e.join, Pending::Falling));
+        if let Some(round) = unsimulated_round.as_ref().filter(|r| r.has_each()) {
+            for o in self.others.iter() {
+                if is_unsimulated_other(o) && round.each(&o.kind) {
+                    offer(o.join, Pending::Unsimulated);
+                }
+            }
+        }
         pending.sort_unstable_by_key(|&(j, _, _)| j);
+        let has_tnt_or_falling = pending
+            .iter()
+            .any(|&(_, kind, _)| matches!(kind, Pending::Tnt | Pending::Falling));
+        let mut round = has_tnt_or_falling.then(|| self.native_tick_round());
         // EntityGetter.getEntityCollisions: the boxes that stop these moves (a
         // boat, a shulker, a happy ghast held still), gathered once for the
         // run and again after an explosion, which can move or remove them.
@@ -260,6 +281,24 @@ impl Game<'_> {
                     };
                     let at = self.tnts[i].position;
                     if entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
+                        let id = self.tnts[i].id;
+                        let ticks = match round.as_mut() {
+                            Some(r) => {
+                                let listening = r.listening();
+                                let ok = self.native_tick_pre_one(r, id, "minecraft:tnt");
+                                if listening {
+                                    obstacles = None;
+                                }
+                                ok
+                            }
+                            None => true,
+                        };
+                        if !ticks || self.target_removed(&super::commands::Target::Tnt(id)) {
+                            continue;
+                        }
+                        let Some(i) = self.tnts.locate(join) else {
+                            continue;
+                        };
                         let t = &self.tnts[i];
                         let area = t.bounds().expand_towards(t.velocity);
                         obstacles
@@ -276,6 +315,12 @@ impl Game<'_> {
                         if self.tnts.len() < count {
                             obstacles = None;
                         }
+                        if let Some(r) = round.as_ref() {
+                            self.native_tick_post_one(r, id, "minecraft:tnt");
+                            if r.listening() {
+                                obstacles = None;
+                            }
+                        }
                     } else {
                         self.went_idle(join);
                     }
@@ -286,10 +331,27 @@ impl Game<'_> {
                     };
                     let at = self.falling[i].position;
                     if entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
+                        let id = self.falling[i].id;
+                        let ticks = match round.as_mut() {
+                            Some(r) => {
+                                let listening = r.listening();
+                                let ok = self.native_tick_pre_one(r, id, "minecraft:falling_block");
+                                if listening {
+                                    obstacles = None;
+                                }
+                                ok
+                            }
+                            None => true,
+                        };
+                        if !ticks || self.target_removed(&super::commands::Target::Falling(id)) {
+                            continue;
+                        }
+                        let Some(i) = self.falling.locate(join) else {
+                            continue;
+                        };
                         events = true;
                         let f = &self.falling[i];
-                        let area = horizon_client::falling_block::bounds(f.position)
-                            .expand_towards(f.velocity);
+                        let area = f.bounds().expand_towards(f.velocity);
                         obstacles
                             .get_or_insert_with(|| {
                                 horizon_client::entities::ObstacleGrid::new(
@@ -299,6 +361,12 @@ impl Game<'_> {
                             .near(area.inflate(Vec3::new(1.0, 1.0, 1.0)), &mut nearby);
                         if let Err(e) = self.tick_one_falling(i, &nearby) {
                             first_error.get_or_insert(e);
+                        }
+                        if let Some(r) = round.as_ref() {
+                            self.native_tick_post_one(r, id, "minecraft:falling_block");
+                            if r.listening() {
+                                obstacles = None;
+                            }
                         }
                     } else {
                         self.went_idle(join);
@@ -344,6 +412,11 @@ impl Game<'_> {
                         self.saved_refuses_damage(orb_id, "minecraft:lava", false),
                         self.saved_refuses_damage(orb_id, "minecraft:on_fire", false),
                     ];
+                    let silent = self
+                        .persist
+                        .raw
+                        .get(&orb_id)
+                        .is_some_and(|tag| horizon_client::entity_nbt::flag(tag, "Silent"));
                     let registry = self.pack.assets.registry;
                     let tags = world_items!(self);
                     let block_registries = &self.pack.block_registries;
@@ -372,8 +445,9 @@ impl Game<'_> {
                             Some(self.border.geometry()),
                             &self.res.motion().fluids,
                             &self.loop_context,
-                            &mut on_sound,
+                            if silent { None } else { Some(&mut on_sound) },
                             &nearby,
+                            Some(world_movement!(self)),
                             &mut |world, damage| {
                                 let (damage_type, vanilla) = if damage == "minecraft:on_fire" {
                                     ("minecraft:on_fire", refuses[1])
@@ -407,6 +481,18 @@ impl Game<'_> {
                     // PowderSnowBlock.entityInside during the move, before an
                     // orb that is done is removed.
                     let snow = (o.previous, o.position, o.bounds(), o.velocity);
+                    if step.clear_freeze {
+                        if let Some(horizon_core::nbt::Tag::Compound(raw)) =
+                            self.persist.raw.get_mut(&orb_id)
+                        {
+                            raw.remove(&"TicksFrozen".into());
+                        }
+                        // Entity.applyEffectsFromBlocks checks rain at the new
+                        // position after all the cauldron hits, before next baseTick.
+                        if self.in_rain(snow.1, snow.2.max_position().y) {
+                            self.orbs[i].fire_ticks = 0;
+                        }
+                    }
                     self.entity_powder_snow_particles(snow.0, snow.1, snow.2, snow.3, false);
                     // Its move is filed at once, also for an orb about to go.
                     let (from, to) = (snow.0, snow.1);
@@ -417,7 +503,29 @@ impl Game<'_> {
                         self.orbs.remove(i);
                     }
                 }
+                Pending::Unsimulated => {
+                    let Some(i) = self.others.locate(join) else {
+                        continue;
+                    };
+                    let at = self.others[i].position;
+                    if !entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
+                        self.went_idle(join);
+                        continue;
+                    }
+                    let (id, kind) = (self.others[i].id, self.others[i].kind.clone());
+                    if let Some(round) = unsimulated_round.as_mut()
+                        && self.native_tick_pre_one(round, id, &kind)
+                    {
+                        self.native_tick_post_one(round, id, &kind);
+                    }
+                    // Even a canceling Pre can move a boat.
+                    obstacles = None;
+                }
             }
+        }
+        self.ordered.unsimulated = unsimulated_round;
+        if let Some(r) = round {
+            self.native_tick_post_batch(r);
         }
         self.ordered.pending_buf = pending;
         self.deliver_falling_ticks();
@@ -436,6 +544,50 @@ impl Game<'_> {
         }
         self.run_ordered_ticks(cut, false)
     }
+
+    /// Drains the remaining ordered ticks and fires batch hooks for unnamed unsimulated entities.
+    pub(super) fn finish_ordered_ticks(&mut self) -> Result<()> {
+        self.run_ordered_ticks(JoinSeq::MAX, false)?;
+        self.tick_unsimulated_others();
+        Ok(())
+    }
+
+    /// Batch `entity_tick_pre`/`entity_tick_post` for unsimulated entities
+    /// (displays, markers, interactions) whose types were not requested via
+    /// `entity_tick_each` (named types are delivered in join order inside
+    /// `run_ordered_ticks`). Nothing simulates between Pre and Post.
+    pub(super) fn tick_unsimulated_others(&mut self) {
+        let Some(mut round) = self.ordered.unsimulated.take() else {
+            return;
+        };
+        if !round.is_listening() {
+            return;
+        }
+        let born = self.ordered.born;
+        let entity_ticking = self.entity_ticking_area();
+        let due: Vec<(JoinSeq, u32, String)> = self
+            .others
+            .iter()
+            .filter(|o| {
+                o.join < born
+                    && is_unsimulated_other(o)
+                    && !round.each(&o.kind)
+                    && entity_ticking(o.position.x.floor() as i32, o.position.z.floor() as i32)
+            })
+            .map(|o| (o.join, o.id, o.kind.clone()))
+            .collect();
+        for (join, id, kind) in due {
+            if self.others.locate(join).is_none() {
+                continue;
+            }
+            self.native_tick_pre_batch(
+                &mut round,
+                id,
+                super::native_ticks::TickKind::Owned(kind.into_boxed_str()),
+            );
+        }
+        self.native_tick_post_batch(round);
+    }
 }
 
 impl Game<'_> {
@@ -450,12 +602,13 @@ impl Game<'_> {
         if !step.in_water && step.moved.y < 0.0 {
             fall -= f64::from(step.moved.y as f32);
         }
-        if o.on_ground {
+        if !step.skipped && o.on_ground {
             if fall > 0.0 {
                 // Entity.checkFallDamage: the block's fallOn, then HIT_GROUND.
                 let (id, position, bounds) = (o.id, o.position, o.bounds());
-                self.non_living_fall_on(id, position, bounds, fall);
-                self.post_landing_event(position, bounds, false);
+                let support = o.support.supporting_block;
+                self.non_living_fall_on(id, position, bounds, support, fall);
+                self.post_landing_event(position, support, false);
             }
             fall = 0.0;
         }
@@ -469,7 +622,6 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::first_join;
     use horizon_client::chunk::Chunk;
     use horizon_client::join_seq::{JoinList, JoinSeq, Joined as _};
     use horizon_core::position::ChunkPos;
@@ -513,6 +665,180 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
+    fn lava_cauldron_entity_fixture() {
+        use crate::game::commands::Target;
+        use std::fmt::Write as _;
+        let path = std::env::var_os("HORIZON_CAULDRON_OUTPUT");
+        let mut output = String::new();
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            game.block_ticks
+                .add_empty_chunk(ChunkPos::new(0, 0))
+                .unwrap();
+            game.tickets.update(None);
+            let block = |name| game.pack.assets.registry.default_state(name).unwrap();
+            let lava = block("minecraft:lava_cauldron");
+            let empty = block("minecraft:cauldron");
+            let air = block("minecraft:air");
+            game.install_live_features();
+            let plains = u32::from(game.res.biomes().id("minecraft:plains"));
+            let chunk = Arc::make_mut(game.world.chunks.get_mut(&(0, 0)).unwrap());
+            for section in &mut chunk.sections {
+                let section = Arc::make_mut(section);
+                for i in 0..64 {
+                    section.biomes.set(i, plains);
+                }
+            }
+            // The daily run checks the same cases without requiring the Java
+            // harness. Only the differential run requests a copy of the results.
+            let mut check = |kind: &str, mode: &str, x: f64, y: f64, expected, sounds| {
+                let line = format!("{kind}\t{mode}\t{x}\t{y}");
+                let x = 8.0 + x;
+                let y = 64.0 + y;
+                game.world.weather.raining = mode == "rain";
+                game.world.weather.rain_level = if mode == "rain" {
+                    (1.0, 1.0)
+                } else {
+                    (0.0, 0.0)
+                };
+                game.world
+                    .set(8, 64, 8, if mode == "empty" { empty } else { lava })
+                    .unwrap();
+                game.world
+                    .set(9, 64, 8, if mode == "pair" { lava } else { air })
+                    .unwrap();
+                let flags = match mode {
+                    "rain" if matches!(kind, "oak_boat" | "minecart") => ",Invulnerable:1b",
+                    "immune" => ",Invulnerable:1b",
+                    "long" => ",Invulnerable:1b,Fire:420s",
+                    "silent" => ",Silent:1b",
+                    _ => "",
+                };
+                assert!(game.run_command(&format!(
+                    "summon {kind} {x} {y} 8.5 {{NoGravity:1b,TicksFrozen:33,Value:1,Time:1,BlockState:{{Name:\"minecraft:sand\"}}{flags}}}"
+                )), "{line}");
+                game.audio.capture = Some(Vec::new());
+                game.ordered.announced = JoinSeq::MAX;
+                game.begin_ordered_ticks();
+                game.run_ordered_ticks(JoinSeq::MAX, false).unwrap();
+                if mode == "rain" && kind == "experience_orb" {
+                    assert_eq!(game.orbs[0].fire_ticks, 0);
+                    game.world.set(8, 64, 8, air).unwrap();
+                }
+                if mode == "afterburn" || (mode == "rain" && kind == "experience_orb") {
+                    game.begin_ordered_ticks();
+                    game.run_ordered_ticks(JoinSeq::MAX, false).unwrap();
+                }
+                game.tick_boats();
+                game.tick_carts();
+                let burns = game
+                    .audio
+                    .capture
+                    .take()
+                    .unwrap()
+                    .iter()
+                    .filter(|s| s.event == "minecraft:entity.generic.burn")
+                    .count();
+                let result = match kind {
+                    "experience_orb" => game.orbs.first().map(|o| (Target::Orb(o.id), o.health)),
+                    "falling_block" => game.falling.first().map(|f| (Target::Falling(f.id), 0)),
+                    "oak_boat" => game
+                        .boats
+                        .first()
+                        .map(|b| (Target::Boat(b.id), b.damage as i32)),
+                    "minecart" => game
+                        .carts
+                        .first()
+                        .map(|c| (Target::Cart(c.id), c.damage as i32)),
+                    _ => panic!("{line}"),
+                };
+                let state = result.map(|(target, value)| {
+                    let tag = game.command_target_nbt(target).unwrap();
+                    let fire = horizon_client::save::number(tag.get("Fire")).unwrap_or(0);
+                    let frozen = horizon_client::save::number(tag.get("TicksFrozen")).unwrap_or(0);
+                    (value, fire, frozen)
+                });
+                assert_eq!((state, burns), (expected, sounds), "{line}");
+                if path.is_some() {
+                    if let Some((value, fire, frozen)) = state {
+                        writeln!(output, "{line}\t{value},{fire},{frozen}\t{burns}").unwrap();
+                    } else {
+                        writeln!(output, "{line}\tremoved\t{burns}").unwrap();
+                    }
+                }
+                if mode == "landing" {
+                    game.falling.update(0, |f| f.no_gravity = false);
+                    game.tick_one_falling(0, &[]).unwrap();
+                    assert!(game.falling.is_empty());
+                    assert!(game.dropped.is_empty());
+                    assert_eq!(game.world.block(8, 64, 8), lava);
+                    assert_eq!(
+                        game.world.block(8, 65, 8),
+                        game.pack
+                            .assets
+                            .registry
+                            .default_state("minecraft:sand")
+                            .unwrap()
+                    );
+                }
+                game.orbs.clear();
+                game.falling.clear();
+                game.boats.clear();
+                game.carts.clear();
+                game.dropped.clear();
+            };
+
+            // (orb health or vehicle damage, fire ticks, frozen ticks), or removed.
+            let burned = Some((1, 300, 0));
+            let lit = Some((0, 300, 0));
+            for (kind, hit, sounds, initial) in [
+                ("experience_orb", burned, 1, 5),
+                ("falling_block", lit, 0, 0),
+                ("oak_boat", None, 2, 0),
+                ("minecart", None, 2, 0),
+            ] {
+                let untouched = Some((initial, 0, 33));
+                check(kind, "lava", 0.5, 0.5, hit, sounds);
+                check(kind, "empty", 0.5, 0.5, untouched, 0);
+                check(kind, "immune", 0.5, 0.5, Some((initial, 300, 0)), 0);
+                check(kind, "silent", 0.5, 0.5, hit, 0);
+                check(kind, "above", 0.5, 1.0, untouched, 0);
+                check(kind, "outside", 2.0, 0.5, untouched, 0);
+                // The top of the box is exposed, the feet are in the basin.
+                if kind == "experience_orb" {
+                    check(kind, "rain", 0.5, 0.75, Some((1, 0, 0)), 1);
+                } else {
+                    check(kind, "rain", 0.5, 0.75, Some((0, 0, 0)), 0);
+                }
+                if matches!(kind, "falling_block" | "minecart") {
+                    check(kind, "long", 0.5, 0.5, Some((0, 420, 0)), 0);
+                }
+            }
+            check(
+                "experience_orb",
+                "surface",
+                0.5,
+                0.9375,
+                Some((5, 0, 33)),
+                0,
+            );
+            check("experience_orb", "below_surface", 0.5, 0.93749, burned, 1);
+            check("experience_orb", "pair", 0.9, 0.5, None, 2);
+            check("falling_block", "rim", 0.5, 0.96, lit, 0);
+            check("falling_block", "landing", 0.5, 1.0, Some((0, 0, 33)), 0);
+            check("experience_orb", "afterburn", 0.5, 0.5, None, 1);
+        });
+        if let Some(path) = path {
+            std::fs::write(path, output).unwrap();
+        }
+    }
+
+    #[test]
     fn first_join_uses_join_sequence_when_storage_is_reordered() {
         struct E {
             join: JoinSeq,
@@ -533,6 +859,137 @@ mod tests {
         }
         let first = list[0].join_seq();
         list.swap(0, 2);
-        assert_eq!(first_join(&list), Some(first));
+        assert_eq!(list.min_join(), Some(first));
+    }
+
+    #[test]
+    fn tnt_and_falling_block_fire_entity_tick_pre_and_post_and_honor_cancel() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        use mod_api::{
+            EntityTickListenedEvent, EntityTickPostEvent, EntityTickPreEvent, Flow, Hooks,
+            ModEntry, Mods, ServerHost,
+        };
+        use std::sync::Mutex;
+
+        struct TickLog {
+            cancel_ids: Vec<u32>,
+            events: Arc<Mutex<Vec<(u32, String, &'static str)>>>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for TickLog {
+            fn entity_tick_listened(
+                &self,
+                _host: &mut dyn ServerHost,
+                event: &mut EntityTickListenedEvent,
+            ) {
+                event.listened = true;
+            }
+            fn entity_tick_pre(
+                &self,
+                _host: &mut dyn ServerHost,
+                event: &mut EntityTickPreEvent<'_>,
+            ) -> Flow {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((event.entity, event.kind.to_owned(), "pre"));
+                if self.cancel_ids.contains(&event.entity) {
+                    event.cancelled = true;
+                }
+                Flow::Continue
+            }
+            fn entity_tick_post(
+                &self,
+                _host: &mut dyn ServerHost,
+                event: &mut EntityTickPostEvent<'_>,
+            ) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((event.entity, event.kind.to_owned(), "post"));
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
+        game.options.dedicated = Some(Vec::new());
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        game.block_ticks
+            .add_empty_chunk(ChunkPos::new(0, 0))
+            .unwrap();
+        let sand = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:sand")
+            .unwrap();
+        game.add_primed_tnt(
+            horizon_core::position::BlockPos::new(4, 70, 4),
+            0.0,
+            80,
+            None,
+            None,
+        );
+        let tnt_ok = game.tnts[0].id;
+        game.add_primed_tnt(
+            horizon_core::position::BlockPos::new(8, 70, 4),
+            0.0,
+            80,
+            None,
+            None,
+        );
+        let tnt_cancel = game.tnts[1].id;
+        assert!(game.spawn_falling_block(
+            game.dim.id(),
+            sand,
+            [4.5, 70.0, 8.5],
+            [0.0; 3],
+            mod_api::Falling::default(),
+        ));
+        let fall_ok = game.falling[0].id;
+        assert!(game.spawn_falling_block(
+            game.dim.id(),
+            sand,
+            [8.5, 70.0, 8.5],
+            [0.0; 3],
+            mod_api::Falling::default(),
+        ));
+        let fall_cancel = game.falling[1].id;
+        game.ordered.announced = JoinSeq::MAX;
+        game.tickets.update(None);
+
+        let mods: Mods = vec![ModEntry::new(
+            "tnt_falling_tick_test",
+            Box::new(TickLog {
+                cancel_ids: vec![tnt_cancel, fall_cancel],
+                events: events.clone(),
+            }),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            game.begin_ordered_ticks();
+            game.run_ordered_ticks(JoinSeq::MAX, false).unwrap();
+        });
+
+        assert_eq!(game.tnts[0].fuse, 79);
+        assert_eq!(game.tnts[1].fuse, 80);
+        assert_eq!(game.falling[0].age, 1);
+        assert_eq!(game.falling[1].age, 0);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                (tnt_ok, "minecraft:tnt".to_owned(), "pre"),
+                (tnt_ok, "minecraft:tnt".to_owned(), "post"),
+                (tnt_cancel, "minecraft:tnt".to_owned(), "pre"),
+                (fall_ok, "minecraft:falling_block".to_owned(), "pre"),
+                (fall_ok, "minecraft:falling_block".to_owned(), "post"),
+                (fall_cancel, "minecraft:falling_block".to_owned(), "pre"),
+            ]
+        );
     }
 }

@@ -1204,7 +1204,7 @@ fn restart_is_only_on_a_supervised_dedicated_server_and_asks_for_stop_permission
 fn only_a_dedicated_server_has_the_dedicated_commands() {
     // Commands.CommandSelection: an integrated server (single player, a LAN
     // world) registers no /op, /ban, /ban-ip, /banlist, /pardon, /pardon-ip,
-    // /deop, /setidletimeout, /transfer, /whitelist, /save-all, /save-off, /save-on or /stop,
+    // /perf, /deop, /setidletimeout, /transfer, /whitelist, /save-all, /save-off, /save-on or /stop,
     // so /help and Tab don't offer them.
     let dedicated = [
         "ban",
@@ -1214,6 +1214,7 @@ fn only_a_dedicated_server_has_the_dedicated_commands() {
         "op",
         "pardon",
         "pardon-ip",
+        "perf",
         "save-all",
         "save-off",
         "save-on",
@@ -1301,6 +1302,34 @@ fn a_dedicated_servers_admins_send_players_to_another_server() {
         .executable()
         .unwrap_err();
     assert_eq!(e.message.plain(), "argument.integer.big");
+}
+#[test]
+fn perf_is_dedicated_only_and_needs_owners() {
+    // PerfCommand.register: LEVEL_OWNERS on the literal, `start` and
+    // `stop` argument-free, both registered only for a dedicated server.
+    let server = vanilla::game_tree(false, false, true);
+    let at = |level: u8| Registries {
+        permission: level,
+        ..reg()
+    };
+    for (line, id) in [("perf start", "perf.start"), ("perf stop", "perf.stop")] {
+        assert_eq!(
+            server.parse(line, &at(4)).executable().unwrap().1,
+            id,
+            "{line}"
+        );
+        // Below LEVEL_OWNERS the node is not there at all.
+        for level in [0, 2, 3] {
+            let e = server.parse(line, &at(level)).executable().unwrap_err();
+            assert_eq!(
+                e.message.plain(),
+                "command.unknown.command",
+                "{line} at level {level}"
+            );
+        }
+    }
+    assert!(server.parse("perf", &at(4)).executable().is_err());
+    assert!(server.parse("perf start now", &at(4)).executable().is_err());
 }
 /// The root literals a player at `level` is offered (the chat's, client tree).
 fn root_commands(d: &Dispatcher, level: u8) -> Vec<String> {
@@ -1879,6 +1908,117 @@ fn a_quotable_custom_completion_replaces_the_partly_quoted_prefix() {
             .parse("eco give ", &registries)
             .executable()
             .is_err()
+    );
+}
+
+#[test]
+fn an_id_custom_argument_reads_vanilla_identifier_preserves_spelling_and_suggests() {
+    let parse_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let argument_parse_calls = parse_calls.clone();
+    let argument = ArgType::Custom(CustomArgument::new(
+        "tconstruct:modifier",
+        CustomArgumentKind::Id,
+        move |input| {
+            argument_parse_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match input {
+                "tconstruct:haste" | "haste" | ":haste" | "a:b:c" => Ok(format!("parsed:{input}")),
+                _ => Err(Text::literal(format!("unknown modifier: {input}"))),
+            }
+        },
+        |_, prefix| {
+            ["tconstruct:haste", "tconstruct:luck"]
+                .into_iter()
+                .filter(|id| id.starts_with(prefix))
+                .map(|id| CustomSuggestion {
+                    text: id.to_owned(),
+                    tooltip: None,
+                    replace_start: None,
+                })
+                .collect()
+        },
+    ));
+    let mut dispatcher = Dispatcher::new();
+    let root = dispatcher.literal(0, "modifier");
+    let id = dispatcher.argument(root, "modifier", argument);
+    let level = dispatcher.argument(
+        id,
+        "level",
+        ArgType::Integer {
+            min: 1,
+            max: i32::MAX,
+        },
+    );
+    dispatcher.executes(level, "test");
+
+    let registries = reg();
+    // Original spelling is passed to mod code (no default `minecraft:` added before `parse`)
+    // and following arguments still parse.
+    for (line, expected) in [
+        ("modifier tconstruct:haste 2", "parsed:tconstruct:haste"),
+        ("modifier haste 2", "parsed:haste"),
+        ("modifier :haste 2", "parsed::haste"),
+    ] {
+        let parsed = dispatcher.parse(line, &registries);
+        let (context, _) = parsed
+            .executable()
+            .unwrap_or_else(|e| panic!("{line}: {e:?}"));
+        assert_eq!(
+            context.get("modifier"),
+            Some(&Arg::Custom {
+                kind: "tconstruct:modifier".into(),
+                value: expected.into(),
+            }),
+            "{line}"
+        );
+        assert_eq!(context.get("level"), Some(&Arg::Int(2)), "{line}");
+    }
+
+    // Stops at the first invalid character (`!`), so the trailing `!` fails parsing.
+    assert!(
+        dispatcher
+            .parse("modifier tconstruct:haste!2", &registries)
+            .executable()
+            .is_err()
+    );
+
+    // Invalid vanilla identifier syntax fails with `argument.id.invalid` at the argument start,
+    // before the mod's parser runs: the callback would accept `a:b:c`, so only identifier
+    // validation can refuse it here.
+    let calls_before = parse_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let invalid = dispatcher
+        .parse("modifier a:b:c 2", &registries)
+        .executable()
+        .unwrap_err();
+    assert_eq!(invalid.message.plain(), "argument.id.invalid");
+    assert_eq!(invalid.cursor, "modifier ".len());
+    assert_eq!(
+        parse_calls.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before,
+        "the mod parser must not run for an invalid identifier"
+    );
+
+    // Mod refusal resets the cursor to the start of the argument.
+    let refused = dispatcher
+        .parse("modifier tconstruct:unknown 2", &registries)
+        .executable()
+        .unwrap_err();
+    assert_eq!(refused.cursor, "modifier ".len());
+    assert_eq!(
+        refused.message.plain(),
+        "unknown modifier: tconstruct:unknown"
+    );
+
+    // Suggestions still reach the custom provider.
+    let typed = "modifier tconstruct:h";
+    let parse = dispatcher.parse(typed, &registries);
+    let (range, suggestions) = dispatcher.suggestions(&parse, typed.len(), &registries);
+    assert_eq!(range, ("modifier ".len(), typed.len()));
+    assert_eq!(
+        suggestions
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>(),
+        ["tconstruct:haste"]
     );
 }
 

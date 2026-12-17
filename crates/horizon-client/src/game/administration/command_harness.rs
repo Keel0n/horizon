@@ -92,19 +92,17 @@ impl Game<'_> {
         let Some(guest) = guest else {
             return Err("command harness: owner is not connected".into());
         };
-        let (conn, dim, back) = (guest.conn, super::Dim::from_name(guest.dimension), self.dim);
-        self.enter_level(dim)?;
-        let swap = self
-            .enter_guest_in_dimension(conn, back)
-            .ok_or("command harness: owner is already acting")?;
-        let result = self.in_entered_turn(swap, f);
-        if let Some(host) = self.lan.as_mut() {
-            host.hub.sync_all_effects();
-        }
-        self.run_level_teleports();
-        let restored = self.enter_level(back);
-        restored?;
-        result
+        let conn = guest.conn;
+        self.in_guest_level(guest.dimension, |game, back| {
+            let swap = game.enter_guest_in_dimension(conn, back)?;
+            let result = game.in_entered_turn(swap, f);
+            if let Some(host) = game.lan.as_mut() {
+                host.hub.sync_all_effects();
+            }
+            game.run_level_teleports();
+            Some(result)
+        })
+        .ok_or("command harness: cannot enter the owner's turn")?
     }
 
     /// The connected owner's authoritative block/crafting menu, without
@@ -298,14 +296,17 @@ impl Game<'_> {
                         self.adv.announced.drain(earlier.min(len)..end).collect()
                     };
                     if let Some(host) = self.lan.as_mut() {
-                        for text in &earned {
-                            host.hub
-                                .system_message(horizon_client::lan::data::component_nbt(
-                                    &text.component(),
-                                ));
+                        for (player, text) in &earned {
+                            let content =
+                                horizon_client::lan::data::component_nbt(&text.component());
+                            if let Some(uuid) = *player {
+                                host.hub.system_message_about(uuid, content, |_| true);
+                            } else {
+                                host.hub.system_message(content);
+                            }
                         }
                     }
-                    let mut messages = earned;
+                    let mut messages: Vec<_> = earned.into_iter().map(|(_, text)| text).collect();
                     messages.extend(self.chat_capture.take().unwrap_or_default());
                     let results = self.cmds.results.take().unwrap_or_default();
                     if op["record"].as_bool() != Some(false) || op["trace"].as_bool() == Some(true)
@@ -358,6 +359,31 @@ impl Game<'_> {
                     let state = self.harness_owner(|g| g.raid_fixture_state(&op))?;
                     let row = json!({"cmd":format!("#raid_state {} {}",op["label"].as_str().unwrap_or(""),op["id"]),
                         "messages":[],"results":[],"state":state});
+                    out.push_str(&row.to_string());
+                    out.push('\n');
+                }
+                "mob_repellent" => {
+                    // NEAREST_REPELLENT is not serialized by Brain.Packed.
+                    let uuid = u128::from_str_radix(
+                        &op["uuid"]
+                            .as_str()
+                            .ok_or("repellent state: missing UUID")?
+                            .replace('-', ""),
+                        16,
+                    )?;
+                    let present = self.harness_owner(|g| {
+                        let Some(super::commands::Target::Mob(id)) = g.target_by_uuid(uuid) else {
+                            return Err("repellent state: UUID is not a loaded mob".into());
+                        };
+                        let m = g
+                            .mobs
+                            .iter()
+                            .find(|m| m.id == id && m.alive() && !m.removed)
+                            .ok_or("repellent state: missing live actor")?;
+                        Ok(m.extra.repellent.is_some())
+                    })?;
+                    let row = json!({"cmd":format!("#mob_repellent {uuid:032x}"),
+                        "messages":[],"results":[],"state":{"repellent":present}});
                     out.push_str(&row.to_string());
                     out.push('\n');
                 }

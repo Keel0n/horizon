@@ -8,6 +8,27 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// A world the game has open is not read while it writes it, and the copy
+/// leaves the lock file out.
+#[test]
+fn a_world_open_in_the_game_is_not_copied() {
+    let dir = scratch("copy-open");
+    let from = dir.join("saves/Open");
+    fs::create_dir_all(&from).unwrap();
+    fs::write(from.join("level.dat"), b"level").unwrap();
+    let to = dir.join("server/world");
+    {
+        let _game = crate::worlds::lock_world(&from).unwrap();
+        let error = copy_world(&from, &to).unwrap_err();
+        assert!(error.contains("is open in the game"), "{error}");
+        assert!(!to.exists(), "nothing is written while the game holds it");
+    }
+    copy_world(&from, &to).unwrap();
+    assert_eq!(fs::read(to.join("level.dat")).unwrap(), b"level");
+    assert!(!to.join("session.lock").exists(), "the lock file stays out");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A version's staging folders keep the whole name: `with_extension` turned
 /// 26.3 into `26.copying`, so two versions shared one staging folder.
 #[test]
@@ -26,6 +47,22 @@ fn a_versions_staging_folder_keeps_its_whole_name() {
         staging(Path::new("game-files/horizon-client/26.4"), "copying"),
         "two versions do not stage into one folder"
     );
+}
+
+#[test]
+fn free_port_wraps_and_finds_65535() {
+    // Deterministic: availability is asked of the predicate, never of real sockets.
+    // 65535 itself is searched (the range is inclusive): with 65534 taken the
+    // only candidate the predicate offers is 65535.
+    assert_eq!(free_port_by(65534, &[65534], &|p| p == 65535), Some(65535));
+    // With 65535 taken the search wraps to the unprivileged range, never 0.
+    assert_eq!(free_port_by(65535, &[65535], &|p| p == 1024), Some(1024));
+    // A taken start moves up one.
+    assert_eq!(free_port_by(25565, &[25565], &|p| p == 25566), Some(25566));
+    // Exhausted: no candidate is verified free, so no port is reported (never the
+    // taken/unbindable `from` presented as free).
+    assert_eq!(free_port_by(25565, &[], &|_| false), None);
+    assert_eq!(free_port_by(65535, &[65535], &|_| false), None);
 }
 
 #[test]
