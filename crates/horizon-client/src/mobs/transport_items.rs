@@ -1470,20 +1470,19 @@ mod tests {
             }
             // Apply chest slot writes exactly as the host does (only to chest blocks).
             for event in &events {
-                if let MobEvent::ChestSlot { chest, slot, stack } = event {
-                    if self
+                if let MobEvent::ChestSlot { chest, slot, stack } = event
+                    && self
                         .res
                         .facts
                         .get(self.world.block(chest[0], chest[1], chest[2]))
                         .has_class("ChestBlock")
-                        && let Some(BlockEntity::Chest(items)) = self
-                            .world
-                            .block_entities
-                            .get_mut(&(chest[0], chest[1], chest[2]))
-                        && let Some(cell) = items.get_mut(*slot)
-                    {
-                        *cell = stack.clone();
-                    }
+                    && let Some(BlockEntity::Chest(items)) = self
+                        .world
+                        .block_entities
+                        .get_mut(&(chest[0], chest[1], chest[2]))
+                    && let Some(cell) = items.get_mut(*slot)
+                {
+                    *cell = stack.clone();
                 }
             }
             events
