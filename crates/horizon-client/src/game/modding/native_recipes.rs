@@ -1287,10 +1287,12 @@ mod tests {
 
     #[test]
     fn clear_synced_resets_changed_pending_and_incoming() {
-        let mut tables = super::RecipeTables::default();
-        tables.incoming = vec![("minecraft:test".into(), serde_json::json!({}))];
-        tables.received = Some(vec!["minecraft:crafting".into()]);
-        tables.changed_pending = true;
+        let mut tables = super::RecipeTables {
+            incoming: vec![("minecraft:test".into(), serde_json::json!({}))],
+            received: Some(vec!["minecraft:crafting".into()]),
+            changed_pending: true,
+            ..Default::default()
+        };
         tables.clear_synced();
         assert!(!tables.changed_pending);
         assert!(tables.incoming.is_empty());

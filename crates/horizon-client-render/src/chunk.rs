@@ -2271,7 +2271,7 @@ mod tests {
 
         let gen_before = shared_generation();
         clear_shared_uniform();
-        assert!(shared_generation() >= gen_before + 1);
+        assert!(shared_generation() > gen_before);
         let cleared = SHARED
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
