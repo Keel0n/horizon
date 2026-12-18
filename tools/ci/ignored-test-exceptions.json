@@ -490,6 +490,14 @@
   {
     "package": "horizon-client",
     "target": "lib",
+    "test": "game::remote::tests::sync_parity_tests::connected_player_sync",
+    "path": "crates/horizon-client/src/game/network/remote/sync_parity_tests.rs",
+    "reason": "parity harness: tools/test_remote_sync_parity.py runs it",
+    "rationale": "The driver compiles the 26.3 client oracle and runs this exact probe with HORIZON_REMOTE_SYNC_TRACE pointing to the loopback trace file. It compares the result to the shipped client, which a prepared-resource daily shard alone cannot do."
+  },
+  {
+    "package": "horizon-client",
+    "target": "lib",
     "test": "game::remote::movement_input_tests::player_world_edge_parity_tests::a_tick_from_the_world_edge_lands_like_vanilla",
     "path": "crates/horizon-client/src/game/network/remote/player_world_edge_parity_tests.rs",
     "reason": "parity harness: tools/test_player_tick_world_edge_parity.py runs it",
@@ -1282,6 +1290,14 @@
   {
     "package": "horizon-world",
     "target": "lib",
+    "test": "chunk::tests::benchmark_block_section_from_nbt",
+    "path": "crates/horizon-world/src/chunk/tests.rs",
+    "reason": "microbenchmark: cargo test --release -p horizon-world --lib chunk::tests::benchmark_block_section_from_nbt -- --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-horizon-world.txt: microbenchmark from_nbt A/B (baseline replay vs packed storage); run with --release --ignored --nocapture. Opt-in measurement, not an ordinary daily correctness check: the correctness comparison against the baseline replay runs inside the benchmark, but timing is not a daily gate. Not selected by daily shards."
+  },
+  {
+    "package": "horizon-world",
+    "target": "lib",
     "test": "chunk::tests::benchmark_paletted_container_baseline",
     "path": "crates/horizon-world/src/chunk/tests.rs",
     "reason": "headless palette baseline; run with --ignored --nocapture",
@@ -1294,6 +1310,14 @@
     "path": "crates/horizon-world/src/chunk.rs",
     "reason": "microbenchmark; run with --ignored --nocapture",
     "rationale": "Opt-in measurement, not an ordinary daily correctness check: microbenchmark; run with --ignored --nocapture. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "horizon-world",
+    "target": "lib",
+    "test": "heightmap::tests::benchmark_heightmap_prime",
+    "path": "crates/horizon-world/src/heightmap.rs",
+    "reason": "microbenchmark: cargo test --release -p horizon-world --lib heightmap::tests::benchmark_heightmap_prime -- --ignored --nocapture",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: microbenchmark. Run by hand on an idle machine with the optimized profile; all assertions remain in the test."
   },
   {
     "package": "horizon-world",
