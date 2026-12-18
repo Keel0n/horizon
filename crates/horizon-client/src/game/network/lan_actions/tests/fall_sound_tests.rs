@@ -127,6 +127,8 @@ fn a_fall_touching_an_unloaded_chunk_is_not_checked() {
                 on_ground: true,
                 horizontal_collision: false,
                 rests_on_ground: true,
+                vertical_collision: true,
+                vertical_collision_below: true,
                 boundary: None,
             });
             let mut motion = PlayerMotion::new(game.motion, Vec3::new(15.5, 64.0, 8.5)).unwrap();
