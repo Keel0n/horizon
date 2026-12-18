@@ -52,7 +52,19 @@ pub(super) struct RecipeTables {
     received: Option<Vec<String>>,
     /// A recipe book change that was requested while the player was absent;
     /// fire once player exists on retry.
-    changed_pending: bool,
+    pub(in crate::game) changed_pending: bool,
+}
+
+impl RecipeTables {
+    /// Drops server-synced recipes on world close without arming `changed_pending` (#19332).
+    pub(in crate::game) fn clear_synced(&mut self) {
+        self.synced = None;
+        self.synced_index = None;
+        self.incoming = Vec::new();
+        self.received = None;
+        self.tables = None;
+        self.changed_pending = false;
+    }
 }
 
 #[cfg(test)]
@@ -606,6 +618,13 @@ impl Game<'_> {
         self.recipe_tables.tables = None;
         self.forget_book();
         self.recipe_book_changed_now();
+    }
+    /// World close / disconnect: drop server-synced recipes without triggering
+    /// `recipe_book_changed_now()`, which would arm `changed_pending = true` once
+    /// `self.player` is `None` and fire a spurious event on the next world join (#19332).
+    pub(in crate::game) fn clear_synced_recipes(&mut self) {
+        self.recipe_tables.clear_synced();
+        self.forget_book();
     }
     /// The client's recipe book entries have changed (added, replaced, removed, or renumbered),
     /// including on join, on recipe reload, and when recipes arrive from the server.
@@ -1264,5 +1283,21 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn clear_synced_resets_changed_pending_and_incoming() {
+        let mut tables = super::RecipeTables::default();
+        tables.incoming = vec![("minecraft:test".into(), serde_json::json!({}))];
+        tables.received = Some(vec!["minecraft:crafting".into()]);
+        tables.changed_pending = true;
+        tables.clear_synced();
+        assert!(!tables.changed_pending);
+        assert!(tables.incoming.is_empty());
+        assert_eq!(tables.incoming.capacity(), 0);
+        assert!(tables.received.is_none());
+        assert!(tables.synced.is_none());
+        assert!(tables.synced_index.is_none());
+        assert!(tables.tables.is_none());
     }
 }
