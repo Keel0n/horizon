@@ -3503,7 +3503,7 @@ mod lid_push_tests {
     #[ignore = "daily"]
     fn piston_and_lid_push_update_collision_flags_for_mob_guest_and_player() {
         use crate::game::{
-            entity::EntityHandle, modding::native_guest_turn_tests::with_guests, move_gate::MoveWho,
+            entity::EntityHandle, move_gate::MoveWho, native_guest_turn_tests::with_guests,
         };
         use horizon_client::chunk::Chunk;
         use horizon_core::geometry::Direction;
@@ -3624,8 +3624,9 @@ mod lid_push_tests {
             // Downward piston push onto floor sets vertical_collision + vertical_collision_below + on_ground.
             game.world.game_time = 13;
             place_guest(game, [4.5, 200.1, 4.5], false);
+            let steps = game.push_step_heights();
             let body = game
-                .push_body(MoveWho::Guest(conn), None, &game.push_step_heights(), true)
+                .push_body(MoveWho::Guest(conn), None, &steps, true)
                 .unwrap();
             game.move_pushed(
                 MoveWho::Guest(conn),
@@ -3646,8 +3647,9 @@ mod lid_push_tests {
             // Horizontal piston push into wall sets horizontal_collision and preserves vertical_collision*.
             game.world.game_time = 14;
             place_guest(game, [5.5, 200.0, 4.5], true);
+            let steps = game.push_step_heights();
             let body = game
-                .push_body(MoveWho::Guest(conn), None, &game.push_step_heights(), true)
+                .push_body(MoveWho::Guest(conn), None, &steps, true)
                 .unwrap();
             game.move_pushed(
                 MoveWho::Guest(conn),
@@ -3680,9 +3682,8 @@ mod lid_push_tests {
             player.ground.on_ground = true;
             player.collision = Default::default();
             game.world.game_time = 15;
-            let body = game
-                .push_body(MoveWho::Player, None, &game.push_step_heights(), true)
-                .unwrap();
+            let steps = game.push_step_heights();
+            let body = game.push_body(MoveWho::Player, None, &steps, true).unwrap();
             game.move_pushed(
                 MoveWho::Player,
                 body.bounds,

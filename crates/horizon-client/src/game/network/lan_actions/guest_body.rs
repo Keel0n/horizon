@@ -690,7 +690,9 @@ impl Game<'_> {
                 // with the shared drain above; the sound reaches the others
                 // (Player.playSound excludes the player, whose client plays
                 // it), the entity event 53 everyone around.
-                MotionEvent::HoneySlide { sound, particles, .. } => {
+                MotionEvent::HoneySlide {
+                    sound, particles, ..
+                } => {
                     let Some((id, at)) = self
                         .lan
                         .as_ref()

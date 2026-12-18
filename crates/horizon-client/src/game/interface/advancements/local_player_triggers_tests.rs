@@ -224,13 +224,7 @@ fn integrated_owner_death_by_a_zombie_grants() {
         .unwrap();
         game.tick_guests();
         assert!(
-            game.lan
-                .as_ref()
-                .unwrap()
-                .hub
-                .guest(12)
-                .unwrap()
-                .dead,
+            game.lan.as_ref().unwrap().hub.guest(12).unwrap().dead,
             "the serving tick ran the owner's death"
         );
         assert!(
