@@ -6839,7 +6839,12 @@ impl Hub {
                 return;
             }
         };
-        let (wrongly, refusal, stands) = self.collide(i, to, ctx);
+        let super::hub::move_collision::MoveCheck {
+            wrongly,
+            refusal,
+            stands,
+            vertical_collision,
+        } = self.collide_move(i, to, ctx);
         // Walking and a displacement may not commute at a wall. An old-frame
         // report that cannot be rebased legally must not move the server body,
         // but a teleport for it would discard the client's newer prediction.
@@ -6936,6 +6941,7 @@ impl Hub {
             pitch,
             flags,
             stands,
+            vertical_collision,
             floating,
             hover_excused,
             glide_support,

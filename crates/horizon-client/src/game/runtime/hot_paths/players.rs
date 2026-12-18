@@ -189,6 +189,8 @@ impl Game<'_> {
                     to,
                     on_ground: true,
                     horizontal_collision: false,
+                    vertical_collision: true,
+                    vertical_collision_below: true,
                     rests_on_ground: true,
                     boundary: None,
                 });

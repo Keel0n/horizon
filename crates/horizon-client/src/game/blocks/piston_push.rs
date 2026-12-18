@@ -677,6 +677,12 @@ impl Game<'_> {
             return false;
         }
         if no_physics {
+            if let EntityHandle::Mob(i) = handle {
+                let mob = &mut self.mobs[i];
+                mob.horizontal_collision = false;
+                mob.vertical_collision = false;
+                mob.vertical_collision_below = false;
+            }
             self.write_entity_displacement(handle, id, &mut gate, movement);
             return true;
         }
@@ -776,6 +782,7 @@ impl Game<'_> {
             mob.supporting = ground.supporting_block.map(|b| [b.x, b.y, b.z]);
             mob.horizontal_collision = (movement.x - moved.x).abs() >= f64::from(1.0e-5_f32)
                 || (movement.z - moved.z).abs() >= f64::from(1.0e-5_f32);
+            mob.vertical_collision = movement.y != moved.y;
             mob.vertical_collision_below = below;
         }
         if moved != Vec3::ZERO {

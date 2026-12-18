@@ -267,6 +267,9 @@ impl Game<'_> {
                         queued.horizontal_collision,
                         movement,
                     )?;
+                    w.player.collision.horizontal = queued.horizontal_collision;
+                    w.player.collision.vertical = queued.vertical_collision;
+                    w.player.collision.below = queued.vertical_collision_below;
                     let pos = w.legacy_on_position()?;
                     let state = w.block_state(pos)?;
                     w.check_fall_damage(moved[1], on_ground, state, pos)?;
