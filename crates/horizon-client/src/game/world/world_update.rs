@@ -36,6 +36,33 @@ fn record_release_unload(
     }
 }
 
+/// Evicts expired `lod_decoded` entries on the server at most once per 30s
+/// (`LOD_DECODED_TTL`) so entries reclaim even when LOD stays enabled past
+/// `RELEASE_QUIET` (#19332).
+fn prune_server_lod_decoded_periodically(save: &SaveDir, levels: &levels::Levels, now: Instant) {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    };
+    const PERIOD_MS: u64 = 30_000;
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static LAST_PRUNE_MS: AtomicU64 = AtomicU64::new(0);
+    let epoch = *EPOCH.get_or_init(|| now);
+    let now_ms = now
+        .saturating_duration_since(epoch)
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    let last_ms = LAST_PRUNE_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last_ms) >= PERIOD_MS
+        && LAST_PRUNE_MS
+            .compare_exchange(last_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        save.prune_expired_lod_decoded();
+        levels.prune_expired_lod_decoded();
+    }
+}
+
 /// Meshes a streaming commit hands to the presentation phase.
 type Uploads = Vec<((i32, i32, i32), horizon_client::mesher::SectionMesh)>;
 
@@ -82,6 +109,7 @@ impl Game<'_> {
         }
     }
     pub(super) fn clear_lod(&mut self) {
+        let had_lod = self.lod.is_some();
         // The samplers waiting on the server stop first: dropping the far
         // terrain joins them.
         if let Some(remote) = &self.remote {
@@ -94,6 +122,12 @@ impl Game<'_> {
         self.lod_covered_at = None;
         if let Some(renderer) = &mut self.renderer {
             renderer.clear_lods();
+        }
+        if had_lod && let Some(server) = &self.integrated {
+            server.post(|g| {
+                g.save.clear_lod_caches();
+                g.levels.clear_lod_caches();
+            });
         }
     }
     /// Clears far terrain for a world or dimension change, arming the next
@@ -811,8 +845,10 @@ impl Game<'_> {
                 self.release_last_unload = None;
                 renderer.release_settled_memory();
                 self.streaming.shrink_to_fit();
+                self.world.chunks.shrink_to_fit();
                 self.world.inhabited.shrink_to_fit();
                 self.pending_uploads.shrink_to_fit();
+                horizon_client::chunk::prune_shared_uniform();
                 horizon_threads::release_everywhere();
                 log::info!("{}", horizon_threads::release_summary());
             }
@@ -870,16 +906,21 @@ impl Game<'_> {
         // A headless server has no renderer block above: its own view settled
         // after a render-distance drop (`follow_distances`), so shrink its
         // streaming maps and collect its heap, as the window does (#19332).
-        if self.renderer.is_none()
-            && self.release_settled_now(Instant::now())
-            && !self.streaming.busy()
-        {
+        if self.renderer.is_none() && self.release_settled_now(now) && !self.streaming.busy() {
             self.release_when_settled = false;
             self.release_last_unload = None;
             self.streaming.shrink_to_fit();
+            self.world.chunks.shrink_to_fit();
             self.world.inhabited.shrink_to_fit();
+            self.streaming.forget_kept_starts();
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.encoder.shrink_to_fit();
+            }
             horizon_threads::release_everywhere();
             log::info!("{}", horizon_threads::release_summary());
+        }
+        if self.renderer.is_none() && self.remote.is_none() && self.level_pass.first {
+            prune_server_lod_decoded_periodically(&self.save, &self.levels, now);
         }
     }
     /// Run `f` inside a local player block-edit scope so writes record `World::immediate_sections`.
