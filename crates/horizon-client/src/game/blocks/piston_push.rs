@@ -3532,7 +3532,12 @@ mod lid_push_tests {
             game.world.set(4, 202, 4, stone).unwrap();
 
             // 1. Mob via `move_pushed` and `move_by_lid`.
-            assert!(game.run_command("summon minecraft:husk 5.5 200 4.5 {NoAI:1b,NoGravity:1b}"));
+            let kind = game.res.mob_types().get("minecraft:husk").unwrap().clone();
+            let mut husk =
+                horizon_client::mobs::Mob::new(40, kind, Vec3::new(5.5, 200.0, 4.5), 0.0);
+            husk.no_ai = true;
+            husk.no_gravity = true;
+            game.mobs.push(husk);
             let mob_idx = 0;
             let mob_handle = MoveWho::Entity(EntityHandle::Mob(mob_idx));
             let push_mob = |game: &mut Game<'_>, pos: Vec3, delta: Vec3, dir: Direction| {
@@ -3677,6 +3682,15 @@ mod lid_push_tests {
             assert!(!g.on_ground);
 
             // 3. Local `Player` via `move_pushed`.
+            if game.player.is_none() {
+                game.player = Some(
+                    horizon_client::motion::PlayerMotion::new(
+                        game.motion,
+                        Vec3::new(5.5, 200.0, 4.5),
+                    )
+                    .unwrap(),
+                );
+            }
             let player = game.player.as_mut().unwrap();
             player.position = Vec3::new(5.5, 200.0, 4.5);
             player.ground.on_ground = true;
