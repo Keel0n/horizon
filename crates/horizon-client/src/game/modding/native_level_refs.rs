@@ -1005,17 +1005,40 @@ impl Game<'_> {
             point: hit.point,
             inside: hit.inside,
         };
-        let (state, sound, loot, durability, particle, _) = self.block_transform_in(
-            stack,
-            &hit,
-            super::TransformContext {
+        let (state, sound, loot, durability, particle, .., update_from_neighbors) =
+            self.block_transform_in(
+                stack,
+                &hit,
+                super::TransformContext {
+                    world,
+                    player: Some(player.entity().id()),
+                    hand,
+                    blocking,
+                    simulated: true,
+                },
+            )?;
+        // Execution adjusts the new state to its neighbours when the
+        // transform asks (`Block.updateFromNeighbourShapes` in
+        // `use_block_transformer`), so the preview must report that adjusted
+        // state. The adjustment runs on a read-only view of the level's
+        // world with throwaway ticks: scheduled ticks and random draws stay
+        // in the preview, as `DryLevel` keeps them for a client's guess.
+        let state = if update_from_neighbors {
+            let mut view = super::native_level_world::RainView {
                 world,
-                player: Some(player.entity().id()),
-                hand,
-                blocking,
-                simulated: true,
-            },
-        )?;
+                facts: self.res.facts(),
+                biomes: world_biomes!(self),
+                dimension: super::Dim::from_id(level.dimension_id()).level(),
+                raining: self.level_is_raining(level).unwrap_or(false),
+                random: horizon_core::random::LegacyRandom::new(0),
+            };
+            let mut ticks = horizon_world::level::Ticks::default();
+            self.res
+                .behaviours()
+                .update_from_neighbour_shapes(&mut view, &mut ticks, block_pos(pos), state)
+        } else {
+            state
+        };
         use crate::game::api_values::TryIntoApi;
         Some(BlockTransformPreview::new(
             state.try_into_api().ok()?,
@@ -1162,6 +1185,21 @@ impl Game<'_> {
     ) -> Option<bool> {
         let state = self.level_block_state(level, pos)?;
         self.native_level_signals(level, |s| s.is_redstone_conductor(state, block_pos(pos)))
+    }
+    /// `BlockState.isRedstoneConductor(level, pos)` for the block at `pos` in
+    /// this game's own level, through the redstone engine's query
+    /// ([`Self::level_is_redstone_conductor`]): an opening shulker box does
+    /// not conduct, which the state's static flag alone cannot say. The flag
+    /// answers where the level has no handle or the chunk is not held.
+    pub(in crate::game) fn own_block_conducts_redstone(&self, pos: [i32; 3]) -> bool {
+        let flag = self.res.behaviours().facts(self.world.block(pos[0], pos[1], pos[2])).flags
+            & horizon_world::level::data::state_flags::CONDUCTOR
+            != 0;
+        let Some(level) = self.level(self.dim.id()) else {
+            return flag;
+        };
+        self.level_is_redstone_conductor(level, pos)
+            .unwrap_or(flag)
     }
     /// Validate `level`, `pos` and `state` for a read-only block query on either side,
     /// guarding against nested queries.

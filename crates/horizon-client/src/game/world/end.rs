@@ -1056,7 +1056,7 @@ impl Game<'_> {
             return Ok(match self.search_spawn(world, finder) {
                 Ok(at) => Some((at, None)),
                 Err(chunk) => {
-                    self.spawn_wait.push(chunk);
+                    self.spawn_wait.push((self.dim, chunk));
                     None
                 }
             });
@@ -2254,6 +2254,9 @@ impl Game<'_> {
 
     /// `Entity.teleportToPortalDestination` for an entity that goes through an
     /// End gateway: an ordinary same-level entity stays live while the exit loads.
+    /// A gateway's destination is its own level (`EndGatewayBlock` builds the
+    /// transition in the source level), so `Entity.canTeleport`'s
+    /// End-to-Overworld credits gate never applies here, passengers included.
     fn send_through_gateway(&mut self, id: u32, gateway: BlockPos) {
         if matches!(
             self.level_entity(id as i32),

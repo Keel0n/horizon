@@ -406,6 +406,10 @@ impl Game<'_> {
             std::mem::swap(&mut self.inventory, &mut g.inventory);
             std::mem::swap(&mut self.armor, &mut g.armor);
             std::mem::swap(&mut self.location_equipment, &mut g.location_equipment);
+            std::mem::swap(
+                &mut self.force_location_effects,
+                &mut g.force_location_effects,
+            );
             std::mem::swap(&mut self.offhand, &mut g.offhand);
             std::mem::swap(&mut self.equipment, &mut g.equipment);
             std::mem::swap(&mut self.carried, &mut g.carried);
@@ -467,6 +471,8 @@ impl Game<'_> {
         let cooldowns = std::mem::replace(&mut self.cooldowns, std::mem::take(&mut play.cooldowns));
         let xp_delay = std::mem::replace(&mut self.xp_delay, play.xp_delay);
         let attack_ticks = std::mem::replace(&mut self.attack_ticks, play.attack_ticks);
+        let hand_strength =
+            std::mem::replace(&mut self.hand_strength, std::mem::take(&mut play.hand_strength));
         let attack_item = std::mem::replace(&mut self.attack_item, play.attack_item.take());
         let attack_item_broken =
             std::mem::replace(&mut self.attack_item_broken, play.attack_item_broken);
@@ -667,6 +673,7 @@ impl Game<'_> {
             cooldowns,
             xp_delay,
             attack_ticks,
+            hand_strength,
             attack_item,
             attack_item_broken,
             swing,
@@ -827,6 +834,7 @@ impl Game<'_> {
             cooldowns,
             xp_delay,
             attack_ticks,
+            hand_strength,
             attack_item,
             attack_item_broken,
             swing,
@@ -1033,6 +1041,7 @@ impl Game<'_> {
         play.cooldowns = std::mem::replace(&mut self.cooldowns, cooldowns);
         play.xp_delay = std::mem::replace(&mut self.xp_delay, xp_delay);
         play.attack_ticks = std::mem::replace(&mut self.attack_ticks, attack_ticks);
+        play.hand_strength = std::mem::replace(&mut self.hand_strength, hand_strength);
         play.attack_item = std::mem::replace(&mut self.attack_item, attack_item);
         play.attack_item_broken =
             std::mem::replace(&mut self.attack_item_broken, attack_item_broken);
@@ -1135,6 +1144,10 @@ impl Game<'_> {
             std::mem::swap(&mut self.inventory, &mut g.inventory);
             std::mem::swap(&mut self.armor, &mut g.armor);
             std::mem::swap(&mut self.location_equipment, &mut g.location_equipment);
+            std::mem::swap(
+                &mut self.force_location_effects,
+                &mut g.force_location_effects,
+            );
             std::mem::swap(&mut self.offhand, &mut g.offhand);
             std::mem::swap(&mut self.equipment, &mut g.equipment);
             std::mem::swap(&mut self.carried, &mut g.carried);

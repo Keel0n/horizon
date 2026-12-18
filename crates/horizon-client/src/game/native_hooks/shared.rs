@@ -153,6 +153,7 @@ impl Game<'_> {
         if self.screen == screen {
             return;
         }
+        let requested = screen;
         let mut screen = screen;
         let mut owner = None;
         let mut replaced = None;
@@ -196,6 +197,14 @@ impl Game<'_> {
         if self.screen == Screen::Options {
             self.ui.options.discard_draw();
         }
+        if self.screen == Screen::Mod
+            && self.native_replaced_screen == Some(Screen::Inventory)
+            && requested != Screen::Inventory
+        {
+            // Leaving an inventory replacement (Escape, `mod_screen_close`, or
+            // another screen): close the menu it covers like stock Escape.
+            self.close_container();
+        }
         self.apply_screen_with_mod_book(screen, owner);
         if owner.is_some() {
             self.native_replaced_screen = replaced;
@@ -215,6 +224,8 @@ impl Game<'_> {
     fn screen_hooks_heard(&self) -> bool {
         (mod_api::__private::listened(mod_api::HookId::ScreenOpening)
             || mod_api::__private::listened(mod_api::HookId::ScreenClosing)
+            || mod_api::__private::listened(mod_api::HookId::ScreenInitPre)
+            || mod_api::__private::listened(mod_api::HookId::ScreenInitPost)
             || mod_api::__private::listened(mod_api::HookId::ScreenInitPostV2))
             && self.options.execution_role.is_client()
             && self.lan_acting.is_none()
@@ -525,6 +536,7 @@ impl Game<'_> {
     ) -> bool {
         if !self.screen_hooks_heard() {
             open(self);
+            self.end_chat_drag();
             self.screen_state.build.reopened();
             self.build_screen();
             return true;
@@ -546,6 +558,11 @@ impl Game<'_> {
         match decision {
             ScreenDecision::Keep => return false,
             ScreenDecision::ModScreen(mod_id) => {
+                if self.screen == Screen::Mod
+                    && self.native_replaced_screen == Some(Screen::Inventory)
+                {
+                    self.close_container();
+                }
                 self.native_replaced_screen = None;
                 self.apply_screen(Screen::Mod, Some(mod_id));
                 self.screen_state.observed = self.observed_now();
@@ -559,12 +576,20 @@ impl Game<'_> {
             ScreenDecision::Open => {}
         }
         open(self);
+        self.end_chat_drag();
         self.screen_state.build.reopened();
         self.build_screen();
         // Told here, so the frame's `observe_screen` sees no change to announce.
         self.screen_state.observed = self.observed_now();
         self.run_screen_init_post_id(id);
         true
+    }
+
+    /// A drag that started in the chat input ends when an overlay takes the input.
+    fn end_chat_drag(&mut self) {
+        if let Some(screen) = self.ui.chat_screen.as_mut() {
+            screen.release();
+        }
     }
 
     /// What `observe_screen` compares with the last frame's.
@@ -808,9 +833,11 @@ impl Game<'_> {
         self.run_screen_init_post(&observed.view());
     }
 
-    /// Fires `screen_init_post` with the screen's built controls in
-    /// registration order, applying any removals until the next re-init.
+    /// Fires `screen_init_pre`, then `screen_init_post` with the screen's
+    /// built controls in registration order, applying any removals until
+    /// the next re-init.
     pub(super) fn run_screen_init_post(&mut self, screen: &ScreenView<'_>) {
+        self.native_screen_init_pre(screen);
         self.native_screen_init_post(screen);
         if !mod_api::__private::listened(mod_api::HookId::ScreenInitPostV2) {
             return;
@@ -2911,10 +2938,17 @@ impl Game<'_> {
                 self.mod_screen_detached_menu = None;
                 return;
             }
+            let creative = self.native_replaced_screen == Some(Screen::Creative);
             self.set_screen(Screen::Playing);
             if self.screen == Screen::Mod {
                 // `screen_opening` kept it open.
                 return;
+            }
+            if creative {
+                // Stock creative Escape clears carried, pad focus and the mod browser.
+                self.pad_clear_focus();
+                self.mod_browser_closed();
+                self.carried = None;
             }
             if self.title.is_none() {
                 self.capture(true);
@@ -6595,6 +6629,7 @@ pub(super) mod particle_count_tests {
             health: 5,
             air: 300,
             following: None,
+            first_tick: false,
             size_answer: None,
         }
     }

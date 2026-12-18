@@ -11,7 +11,7 @@ use super::{
 };
 use crate::health::{Attack, DamageLevel};
 use crate::sculk::{self, Context, Info};
-use horizon_core::geometry::{Vec3, trig::Mth};
+use horizon_core::geometry::{Vec3, border::BorderGeometry, trig::Mth};
 use horizon_protocol::entity_data::PositionSource;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -427,25 +427,6 @@ fn closer_than(m: &Mob, p: Vec3, horizontal: f64, vertical: f64) -> bool {
     dx * dx + dz * dz < horizontal * horizontal && dy * dy < vertical * vertical
 }
 
-// ---- entity facts ----
-
-/// `Entity.isAlliedTo`: `source` on `warden`'s team (`Team.isAlliedTo`).
-fn allied(teams: &super::Teams<'_>, warden: u32, source: Option<Who>) -> bool {
-    let Some(source) = source else {
-        return false;
-    };
-    crate::scoreboard::teams_allied(teams.of(Who::Mob(warden)), teams.of(source))
-}
-/// A `GameEvent.Context` as this warden reads it: `canReceiveVibration`
-/// refuses a living source its `canTargetEntity` rejects, allies included.
-pub fn heard_by(ctx: Context, teams: &super::Teams<'_>, warden: u32) -> Context {
-    Context {
-        targetable: ctx.targetable
-            && !allied(teams, warden, ctx.source.and_then(|source| source.actor())),
-        ..ctx
-    }
-}
-
 /// The mob part of `Warden.canTargetEntity` that a `GameEvent.Context`'s
 /// `targetable` flag carries: alive, not a warden, not invulnerable.
 pub fn can_be_targeted(m: &Mob) -> bool {
@@ -453,7 +434,8 @@ pub fn can_be_targeted(m: &Mob) -> bool {
 }
 
 /// `Warden.canTargetEntity`: living, neither creative nor spectator, not a
-/// warden, not an ally, not invulnerable, alive.
+/// warden, not an ally, not invulnerable, alive, and its box within the
+/// world border. (An armor stand never arrives as a `Who`.)
 pub fn can_target(w: &MobWorld, warden: u32, who: Who) -> bool {
     let targetable = match who {
         Who::Player => w
@@ -463,7 +445,10 @@ pub fn can_target(w: &MobWorld, warden: u32, who: Who) -> bool {
             .seen(id)
             .is_some_and(|s| s.alive && s.species != Species::Warden && !s.invulnerable),
     };
-    targetable && !allied(&w.teams, warden, Some(who))
+    targetable
+        && !warden_brain::allied(&w.teams, warden, Some(who))
+        && w.target_info(who)
+            .is_some_and(|t| warden_brain::box_within_border(w.border, t.bounds))
 }
 fn position_of(w: &MobWorld, who: Who) -> Option<Vec3> {
     w.target_info(who).map(|t| t.position)
@@ -657,8 +642,14 @@ pub fn valid_brain_target(m: &Mob, w: &MobWorld) -> Option<Who> {
 
 // ---- vibrations ----
 
-/// `Warden.VibrationUser.canReceiveVibration`.
-pub fn can_receive_vibration(m: &Mob, _now: i64, ctx: &Context) -> bool {
+/// `Warden.VibrationUser.canReceiveVibration`: the event's block within the
+/// world border, besides the cooldown, digging and targetable tests.
+pub fn can_receive_vibration(
+    m: &Mob,
+    border: Option<&BorderGeometry>,
+    pos: [i32; 3],
+    ctx: &Context,
+) -> bool {
     let Some(st) = m.extra.warden.as_ref() else {
         return false;
     };
@@ -666,6 +657,7 @@ pub fn can_receive_vibration(m: &Mob, _now: i64, ctx: &Context) -> bool {
         && m.alive()
         && !st.brain.mem.vibration_cooldown.present()
         && !digging_or_emerging(m)
+        && warden_brain::block_within_border(border, pos)
         && (!ctx.living || ctx.targetable)
 }
 /// `VibrationSystem.Listener.handleGameEvent` for the warden: a free
@@ -678,6 +670,7 @@ pub fn listen(
     event: &'static str,
     pos: [f64; 3],
     ctx: &Context,
+    border: Option<&BorderGeometry>,
     occluded: impl Fn([f64; 3], [f64; 3]) -> bool,
 ) -> bool {
     let eye = [m.position.x, m.position.y + m.kind.eye_height, m.position.z];
@@ -703,8 +696,13 @@ pub fn listen(
     {
         return true;
     }
+    let at = [
+        pos[0].floor() as i32,
+        pos[1].floor() as i32,
+        pos[2].floor() as i32,
+    ];
     if !sculk::valid_vibration(listens, event, ctx)
-        || !can_receive_vibration(m, i64::from(m.age), ctx)
+        || !can_receive_vibration(m, border, at, ctx)
         || occluded(pos, eye)
     {
         return false;
@@ -756,9 +754,11 @@ pub fn hear_mob_events(
             living: true,
             ..Context::default()
         };
+        let source_in_border =
+            who.is_some_and(|s| warden_brain::box_within_border(w.border, s.bounds()));
         for m in mobs.iter_mut().filter(|m| m.extra.warden.is_some()) {
-            let ctx = heard_by(ctx, &w.teams, m.id);
-            listen(m, w.game_time, event, at, &ctx, |a, b| {
+            let ctx = warden_brain::heard_by(ctx, &w.teams, m.id, source_in_border);
+            listen(m, w.game_time, event, at, &ctx, w.border, |a, b| {
                 sculk::is_occluded(a, b, |p| {
                     let block = w.world.block(p.x, p.y, p.z);
                     w.has_tag(
@@ -791,8 +791,19 @@ fn receive_vibration(m: &mut Mob, w: &MobWorld, info: Info, events: &mut Vec<Mob
         info.pos[2].floor() as i32,
     ];
     let mut suspicious = origin;
+    // A player named by UUID (`source_uuid`, a guest boat driver's splash):
+    // anger raised against `Who::Player` is read against the player this
+    // tick sees, so when that is a different player the anger is not the
+    // source's to take. The mob tick binds the named player as the one it
+    // sees while the vibration travels; this keeps a tick that could not
+    // (a resumed context, another lane) from angering the wrong guest.
+    let names_other_player = |who: Option<Who>, uuid: Option<[i32; 4]>| {
+        who == Some(Who::Player)
+            && uuid.is_some_and(|u| w.selected_player().is_some_and(|p| p.uuid != u))
+    };
     if let Some(owner) = info.owner {
-        if let Some(p) = position_of(w, owner)
+        if !names_other_player(Some(owner), info.owner_uuid)
+            && let Some(p) = position_of(w, owner)
             && m.distance_sqr(p) < 900.0
         {
             if warden_brain::mem(m).recent_projectile.present() {
@@ -811,7 +822,7 @@ fn receive_vibration(m: &mut Mob, w: &MobWorld, info: Info, events: &mut Vec<Mob
             }
         }
         warden_brain::mem(m).recent_projectile.set_ttl((), 100);
-    } else {
+    } else if !names_other_player(info.source.and_then(|s| s.actor()), info.source_uuid) {
         increase_anger(
             m,
             w,
@@ -1619,6 +1630,92 @@ mod digging_tests {
             !out.iter()
                 .any(|e| matches!(e, MobEvent::DigParticles { .. })),
             "the animation is over: {out:?}"
+        );
+    }
+
+    /// A vibration from guest U must not anger the warden against guest V
+    /// just because V is the player it sees this tick: the info names U by
+    /// UUID, so the anger is skipped unless U is the player seen. (The mob
+    /// tick binds U as the seen player while the vibration travels; this is
+    /// the delivery side of the same rule.)
+    #[test]
+    #[ignore = "daily"]
+    fn a_vibration_from_another_player_does_not_anger_the_guest_it_sees() {
+        assert!(
+            crate::mobs::world::with_test_world(&[], |w, types| {
+                let anger_seen_by = |seen_uuid: [i32; 4]| {
+                    let mut m = Mob::new(
+                        1,
+                        std::sync::Arc::new(types.types["minecraft:warden"].clone()),
+                        Vec3::new(0.5, 64.0, 0.5),
+                        0.0,
+                    );
+                    register(&mut m);
+                    let mut seen = crate::mobs::world::test_player(Vec3::new(2.5, 64.0, 0.5));
+                    seen.uuid = seen_uuid;
+                    let mut w = w.clone();
+                    w.player = Some(seen);
+                    let info = Info {
+                        event: "minecraft:splash",
+                        distance: 2.0,
+                        pos: [2.5, 64.0, 0.5],
+                        source: Some(Who::Player.into()),
+                        owner: None,
+                        source_uuid: Some([1, 2, 3, 4]),
+                        owner_uuid: None,
+                    };
+                    let mut events = Vec::new();
+                    receive_vibration(&mut m, &w, info, &mut events);
+                    m.extra.warden.as_ref().unwrap().anger.anger_of(Who::Player)
+                };
+                assert_eq!(
+                    anger_seen_by([5, 6, 7, 8]),
+                    0,
+                    "guest V seen, guest U heard: no anger"
+                );
+                assert!(
+                    anger_seen_by([1, 2, 3, 4]) > 0,
+                    "the heard guest seen: anger"
+                );
+                // The same rule for a landed projectile: the warden's anger
+                // is for the shooter the info names by UUID (`owner_uuid`),
+                // so a different player seen this tick takes none of it.
+                let projectile_anger_seen_by = |seen_uuid: [i32; 4]| {
+                    let mut m = Mob::new(
+                        1,
+                        std::sync::Arc::new(types.types["minecraft:warden"].clone()),
+                        Vec3::new(0.5, 64.0, 0.5),
+                        0.0,
+                    );
+                    register(&mut m);
+                    let mut seen = crate::mobs::world::test_player(Vec3::new(2.5, 64.0, 0.5));
+                    seen.uuid = seen_uuid;
+                    let mut w = w.clone();
+                    w.player = Some(seen);
+                    let info = Info {
+                        event: "minecraft:projectile_land",
+                        distance: 2.0,
+                        pos: [2.5, 64.0, 0.5],
+                        source: Some(Who::Mob(42).into()),
+                        owner: Some(Who::Player),
+                        source_uuid: None,
+                        owner_uuid: Some([1, 2, 3, 4]),
+                    };
+                    let mut events = Vec::new();
+                    receive_vibration(&mut m, &w, info, &mut events);
+                    m.extra.warden.as_ref().unwrap().anger.anger_of(Who::Player)
+                };
+                assert_eq!(
+                    projectile_anger_seen_by([5, 6, 7, 8]),
+                    0,
+                    "guest V seen, guest U's arrow landed: no anger"
+                );
+                assert!(
+                    projectile_anger_seen_by([1, 2, 3, 4]) > 0,
+                    "guest U seen, guest U's arrow landed: anger"
+                );
+            }),
+            "the prepared resources the test world needs are present"
         );
     }
 }
