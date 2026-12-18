@@ -57,7 +57,7 @@
 //! # Integration sketch
 //!
 //! ```ignore
-//! use horizon_world::level::{self, Behaviours, LevelAccess, LevelEvent, PlaceContext, Ticks, flags};
+//! use horizon_world::level::{self, Behaviours, LevelAccess, LevelEvent, PlaceContext, PlacementSource, Ticks, flags};
 //!
 //! struct GameLevel { chunks: Chunks, random: LegacyRandom, time: i64, events: Vec<LevelEvent> }
 //! impl level::BlockEntityNeighbors for GameLevel {}
@@ -95,7 +95,7 @@
 //!
 //! // Player actions:
 //! behaviours.place_block(&mut level, &mut ticks, &PlaceContext { clicked_pos, face, hit, inside: false,
-//!     yaw, pitch, sneaking, item: "minecraft:oak_stairs".into(), can_use_game_master_blocks: false });
+//!     source: PlacementSource::Player { yaw, pitch, sneaking }, item: "minecraft:oak_stairs".into(), can_use_game_master_blocks: false });
 //! let state = level.block_state(pos);
 //! let block_hit = horizon_core::geometry::BlockHit { block: pos, direction: face, location: hit, inside: false };
 //! behaviours.use_without_item(&mut level, &mut ticks, state, block_hit, player_context);
@@ -233,7 +233,7 @@ pub enum LandingWrite {
 }
 pub use interact::{InteractionResult, PlayerContext, PlayerEffect, UseBranch, hit_slot};
 pub use pistons::{BlockEventData, MovingPiston};
-pub use place::{PlaceContext, PlaceOutcome, PlacementContext, PlacementPreview};
+pub use place::{PlaceContext, PlaceOutcome, PlacementContext, PlacementPreview, PlacementSource};
 pub use portal::PortalShape;
 pub use states::{BlockId, PropKey, StateTable};
 pub use tick::{Precipitation, PrecipitationKind, RandomTickMask, RandomTickMaskUpdate};
@@ -435,7 +435,9 @@ pub enum LevelEvent {
     /// (a nether portal won its zombified piglin roll; the caller checks
     /// `anyPlayerCloseEnoughForSpawning` and spawns below the portal),
     /// `"golem"` (a carved pumpkin or `#horizon:golem_heads` block was placed;
-    /// the caller builds the golem its blocks complete).
+    /// the caller builds the golem its blocks complete), `"wither"` (a wither
+    /// skeleton skull was placed by a placement; the caller checks the
+    /// wither pattern).
     BlockEvent {
         pos: BlockPos,
         state: BlockStateId,
@@ -694,6 +696,11 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn disable_carpet_duplication(&self) -> bool {
         false
     }
+    /// Whether piston moves disable vanilla TNT entity duplication (`server.toml` `[exploits]
+    /// disable_tnt_duplication`). Defaults to `false` for 1:1 vanilla 26.3 parity.
+    fn disable_tnt_duplication(&self) -> bool {
+        false
+    }
     /// Observe the piston at `piston` having pushed the blocks `push` one step
     /// `direction` and destroyed `destroy`, at the end of
     /// `PistonBaseBlock.moveBlocks`, after the neighbour updates. The default
@@ -867,6 +874,11 @@ pub trait LevelAccess: BlockEntityNeighbors {
         _neighbour: BlockStateId,
         _new: &mut Option<BlockStateId>,
     ) {
+    }
+    /// An item's placement source override, before `BlockPlaceContext` resolves
+    /// the target. `None` retains the source of the original click.
+    fn placement_source(&self, _context: &PlacementContext) -> Option<PlacementSource> {
+        None
     }
     /// `Block.getStateForPlacement(BlockPlaceContext)` for the block whose
     /// default state is `state`, before the block computes the state it is
@@ -1575,6 +1587,25 @@ impl Behaviours {
     ) -> io::Result<Self> {
         data::load_with_gameplay(registry, resources_dir, behaviour, gameplay)
     }
+    /// [`Self::load`] with the collision shapes the game's collision registry
+    /// already resolved from `cached-collision.nbt`.
+    pub fn load_with_shapes(
+        registry: &BlockRegistry,
+        resources_dir: &Path,
+        shapes: &crate::collision::CachedCollisionRegistry<'_>,
+    ) -> io::Result<Self> {
+        data::load_with_shapes(registry, resources_dir, shapes)
+    }
+    /// [`Self::load_with_gameplay`] with the collision shapes already resolved.
+    pub fn load_with_gameplay_and_shapes<G: GameplayStateSource>(
+        registry: &BlockRegistry,
+        resources_dir: &Path,
+        behaviour: &serde_json::Value,
+        gameplay: &[G],
+        shapes: &crate::collision::CachedCollisionRegistry<'_>,
+    ) -> io::Result<Self> {
+        data::load_with_gameplay_and_shapes(registry, resources_dir, behaviour, gameplay, shapes)
+    }
 
     pub fn load_with_behaviour_json(
         registry: &BlockRegistry,
@@ -2190,6 +2221,10 @@ pub(crate) struct Sim<'a, L: LevelAccess + ?Sized> {
     /// `RedstoneWireBlock.shouldSignal` is false while a wire samples its
     /// neighbours (`getBlockSignal`).
     pub wire_signal_off: std::cell::Cell<bool>,
+    /// `ScaffoldingBlockItem.updatePlacementContext` stepped out of bounds
+    /// above the build limit during this placement, so vanilla would have
+    /// told the placing server player (`sendBuildLimitMessage`).
+    pub scaffolding_too_high: bool,
 }
 /// A read-only view of a level for the queries that change nothing: `SignalGetter`,
 /// and the block, shape and moving-piston reads its wire connections ask. `Sim`
@@ -2239,6 +2274,7 @@ impl Behaviours {
             ticks,
             signal_ticks: None,
             wire_signal_off: std::cell::Cell::new(false),
+            scaffolding_too_high: false,
         }
     }
 }

@@ -1412,6 +1412,12 @@ pub struct Extra {
     /// `NEAREST_REPELLENT`: the nearest repelling block a hoglin or piglin
     /// sensed, looked up every 20 ticks.
     pub repellent: Option<[i32; 3]>,
+    /// `SulfurCube.tickFuse` reached fuse 0 this tick: the cube was
+    /// discarded (`discard()`), not killed, so no loot or death corpse
+    /// follows, but its on-death mob effects and dropped lead still run
+    /// through the corpses pass (`triggerOnDeathMobEffects(KILLED)` and
+    /// `dropLeash()` before the discard).
+    pub fuse_discarded: bool,
     pub vector: [f64; 3],
     /// Active status effects: (effect id, ticks left, amplifier).
     pub effects: Vec<StoredEffect>,
@@ -1840,6 +1846,12 @@ pub struct Mob {
     /// `LivingEntity.onClimbable` as of the last mob tick, for `isPushable`
     /// checks made outside the mob world (minecarts, boats).
     pub on_climbable: bool,
+    /// `ServerLevel.isPositionEntityTicking(blockPosition)` as of the
+    /// creature tick's preparation: mobs never override `isAlwaysTicking`,
+    /// so `LivingEntity.isPushable` refuses a push from a mob in a loaded
+    /// but non-entity-ticking chunk. True until a preparation finds
+    /// otherwise (a fixture that never prepares keeps a pushable mob).
+    pub entity_ticking: bool,
     pub fire_ticks: i32,
     pub ticks_frozen: i32,
     /// `Entity.isInPowderSnow` as of the last mob tick, for the skeleton's
@@ -2256,9 +2268,11 @@ pub enum MobEvent {
         /// custom `minecraft:post_attack` enchantment effects when the hit lands.
         wielder: Option<u32>,
     },
-    /// `ElderGuardian`'s curse on players within 50 blocks; a silent elder's
+    /// `ElderGuardian`'s curse (`MobEffectUtil.addEffectToPlayersAround` with
+    /// the elder as source) on players within 50 blocks; a silent elder's
     /// shows the apparition without the curse sound.
     ElderCurse {
+        mob: u32,
         at: [f64; 3],
         silent: bool,
     },
@@ -2320,6 +2334,10 @@ pub enum MobEvent {
         /// Its entity type: a player the blast kills is still credited to it
         /// (`getKillCredit` finds the source during its own explosion).
         kind: String,
+        /// Its bounds while it still stands: the source may be out of the
+        /// mob list when the blast is applied, and the blast event's
+        /// `canTargetEntity` border check still reads them.
+        bounds: Aabb,
     },
     /// The centre, the radius and the kind of the mob blowing up (it may be
     /// gone from the list by the time the blast is handled), and its `Silent`.
@@ -2996,6 +3014,7 @@ impl MobEvent {
             | Self::Ignite(target, _)
             | Self::IgniteIfHit(target, _)
             | Self::IronGolemHit { target, .. }
+            | Self::HoglinAttackTarget { target, .. }
             | Self::SetTarget { target, .. } => *target == Who::Player,
             Self::Projectile(projectile) => matches!(
                 &projectile.kind,
@@ -3252,6 +3271,8 @@ impl Mob {
             removed: m.removed,
             invulnerable: m.is_invulnerable(),
             baby: m.is_baby(),
+            no_ai: m.no_ai,
+            player_controlled: equine::controlled(m),
             // A villager is "in love" when it is willing to breed (`canBreed`).
             in_love: if villager {
                 villager::can_breed(m, items)
@@ -3770,6 +3791,9 @@ pub struct PlayerView {
     pub riding: bool,
     /// The Hero of the Village effect.
     pub hero: bool,
+    /// `getAttributeValue(KNOCKBACK_RESISTANCE)`: the host player's own
+    /// value (a guest view keeps the host's until guests report theirs).
+    pub knockback_resistance: f64,
     /// The active effects, without namespace (`slowness`, `poison`...).
     pub effects: Vec<&'static str>,
     /// The player's UUID (villagers' gossip is keyed by it).
@@ -4338,6 +4362,7 @@ impl Mob {
             projectile_motion: None,
             climbing: false,
             on_climbable: false,
+            entity_ticking: true,
             fire_ticks: 0,
             ticks_frozen: 0,
             in_powder_snow: false,

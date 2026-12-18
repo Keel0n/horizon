@@ -215,6 +215,8 @@ impl Game<'_> {
     fn screen_hooks_heard(&self) -> bool {
         (mod_api::__private::listened(mod_api::HookId::ScreenOpening)
             || mod_api::__private::listened(mod_api::HookId::ScreenClosing)
+            || mod_api::__private::listened(mod_api::HookId::ScreenInitPre)
+            || mod_api::__private::listened(mod_api::HookId::ScreenInitPost)
             || mod_api::__private::listened(mod_api::HookId::ScreenInitPostV2))
             && self.options.execution_role.is_client()
             && self.lan_acting.is_none()
@@ -525,6 +527,7 @@ impl Game<'_> {
     ) -> bool {
         if !self.screen_hooks_heard() {
             open(self);
+            self.end_chat_drag();
             self.screen_state.build.reopened();
             self.build_screen();
             return true;
@@ -559,12 +562,20 @@ impl Game<'_> {
             ScreenDecision::Open => {}
         }
         open(self);
+        self.end_chat_drag();
         self.screen_state.build.reopened();
         self.build_screen();
         // Told here, so the frame's `observe_screen` sees no change to announce.
         self.screen_state.observed = self.observed_now();
         self.run_screen_init_post_id(id);
         true
+    }
+
+    /// A drag that started in the chat input ends when an overlay takes the input.
+    fn end_chat_drag(&mut self) {
+        if let Some(screen) = self.ui.chat_screen.as_mut() {
+            screen.release();
+        }
     }
 
     /// What `observe_screen` compares with the last frame's.
@@ -808,9 +819,11 @@ impl Game<'_> {
         self.run_screen_init_post(&observed.view());
     }
 
-    /// Fires `screen_init_post` with the screen's built controls in
-    /// registration order, applying any removals until the next re-init.
+    /// Fires `screen_init_pre`, then `screen_init_post` with the screen's
+    /// built controls in registration order, applying any removals until
+    /// the next re-init.
     pub(super) fn run_screen_init_post(&mut self, screen: &ScreenView<'_>) {
+        self.native_screen_init_pre(screen);
         self.native_screen_init_post(screen);
         if !mod_api::__private::listened(mod_api::HookId::ScreenInitPostV2) {
             return;
@@ -6595,6 +6608,7 @@ pub(super) mod particle_count_tests {
             health: 5,
             air: 300,
             following: None,
+            first_tick: false,
             size_answer: None,
         }
     }

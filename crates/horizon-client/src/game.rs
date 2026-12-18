@@ -210,8 +210,8 @@ use {
         fluid::FluidState,
         level::{
             Behaviours, BucketContent, EntityQuery, Landing, LevelAccess, LevelEvent, PlaceContext,
-            PlaceOutcome, PlacementContext, PlayerContext, PlayerEffect, RandomTickMaskUpdate,
-            Ticks, flags as level_flags,
+            PlaceOutcome, PlacementContext, PlacementSource, PlayerContext, PlayerEffect,
+            RandomTickMaskUpdate, Ticks, flags as level_flags,
         },
         registry::BlockStateId,
     },
@@ -1258,6 +1258,10 @@ struct Game<'a> {
     right_click_emulation: horizon_client_input::mouse::RightClickEmulation,
     left: bool,
     right: bool,
+    /// Hotbar slot whose current `key.use` hold was consumed by a block, entity, or
+    /// non-shield item interaction, suppressing the Legacy 1.8.9 sword-blocking pose
+    /// until `key.use` is released, a new press starts, the slot changes, or play ends.
+    legacy_block_suppressed: Option<usize>,
     cursor: GuiPointer,
     /// The cursor icon the window shows (`widgets::take_cursor` each frame).
     cursor_icon: horizon_client::widgets::Cursor,
@@ -1435,6 +1439,8 @@ struct Game<'a> {
     hud_batch: HudBatch,
     /// When `hud_batch` was built, and whether this frame may reuse it (game/interface/hud_throttle.rs).
     hud_throttle: hud_throttle::HudThrottle,
+    /// The hotbar's items as the last HUD build drew them (game/interface/hotbar_memo.rs).
+    hotbar_items: hotbar_memo::HotbarItems,
     /// Reusable per-frame HUD layout draw list shared across crosshair/hotbar/health/xp passes.
     hud_draws: Vec<hud_layout::GuiDraw>,
     /// Reusable per-frame glyph scratch buffer shared across HUD text draws.
@@ -1538,9 +1544,25 @@ struct Game<'a> {
     spawn_spiral: horizon_client::world_spawn::ChunkSpiral,
     /// A new player's spawn search, while its candidates' chunks load.
     player_spawn: Option<horizon_client::world_spawn::PlayerSpawnFinder>,
-    /// Chunks a respawn search waits for this tick, kept loading beside the
-    /// player's own (taken by `update_world`).
-    spawn_wait: Vec<(i32, i32)>,
+    /// Joins waiting on a new player's spawn search
+    /// (`ServerPlayer.adjustSpawnLocation`): connection, the finder held
+    /// between tries, the entity snapshot for their placement, the world
+    /// spawn feet the search started from, the renamed-join note, the feet
+    /// once the search has chosen them (while the spawn area loads), and
+    /// whether the feet are a returning player's saved place.
+    pending_spawns: Vec<(
+        u32,
+        Option<horizon_client::world_spawn::PlayerSpawnFinder>,
+        Vec<horizon_client::lan::entity::EntityState>,
+        [f64; 3],
+        Option<String>,
+        Option<[f64; 3]>,
+        bool,
+    )>,
+    /// Chunks a spawn search waits for, by the level that must load them,
+    /// kept loading beside that level's own (taken by its `update_world`;
+    /// another level's update leaves them for their own).
+    spawn_wait: Vec<(Dim, (i32, i32))>,
     mobs: horizon_client::join_seq::JoinList<Mob>,
     /// The state each armor stand's network entry was last built as, for the stands nobody has
     /// touched since (`ArmorStand::sync_dirty`).
@@ -1658,6 +1680,10 @@ struct Game<'a> {
     /// The arm swing (`LivingEntity.SwingState`) and how many swings started.
     swing: horizon_client::first_person::SwingState,
     swings_started: u32,
+    /// The host's own swings already broadcast to the LAN guests
+    /// (`LivingEntity.swing` to the tracking players): `swings_started`
+    /// minus this is what the next flush sends.
+    host_swings_sent: u32,
     /// Swings of uses whose client predicts them (`SwingSource.PREDICTED`):
     /// a server does not send these back to the player who swung.
     predicted_swings: u32,
@@ -1789,6 +1815,10 @@ struct Game<'a> {
     /// Every equipment slot as of the last equipment check (frost walker),
     /// in `EquipmentSlot` order.
     location_equipment: [Option<ItemStack>; 8],
+    /// Leaving spectator runs the worn equipment's location-changed effects
+    /// at once (`ServerPlayer.setGameMode`), even in the same block on the
+    /// ground; swapped with each guest like `location_equipment`.
+    force_location_effects: bool,
     /// `Cushion` decoration entities (game/entities/cushions.rs).
     cushions: horizon_client::join_seq::JoinList<horizon_client::entities::Cushion>,
     /// Entities of types Horizon does not simulate.
@@ -4279,6 +4309,11 @@ impl Game<'_> {
                 } => self.check_golem_spawn([pos.x, pos.y, pos.z])?,
                 LevelEvent::BlockEvent {
                     pos,
+                    kind: "wither",
+                    ..
+                } => self.check_wither_spawn([pos.x, pos.y, pos.z])?,
+                LevelEvent::BlockEvent {
+                    pos,
                     kind: "command_block",
                     ..
                 } => self.command_block_tick(pos),
@@ -6743,13 +6778,24 @@ impl Game<'_> {
 
     /// What `BlockTransformer.transformBlock` would do with a held axe, hoe
     /// or shovel on the block at `pos`, without doing it: the new state, its
-    /// sound, loot table, the durability it costs, its particle and its
-    /// transform type.
+    /// sound, loot table, the durability it costs, its particle, its
+    /// transform type, the loot's drop strategy, whether using it consumes
+    /// it, and whether the new state is adjusted to its neighbours.
     pub(super) fn block_transform(
         &self,
         stack: &ItemStack,
         hit: &Hit,
-    ) -> Option<(BlockStateId, String, Option<String>, u32, String, String)> {
+    ) -> Option<(
+        BlockStateId,
+        String,
+        Option<String>,
+        u32,
+        String,
+        String,
+        String,
+        bool,
+        bool,
+    )> {
         let blocking = self
             .offhand
             .as_ref()
@@ -6773,7 +6819,17 @@ impl Game<'_> {
         stack: &ItemStack,
         hit: &Hit,
         context: TransformContext<'_>,
-    ) -> Option<(BlockStateId, String, Option<String>, u32, String, String)> {
+    ) -> Option<(
+        BlockStateId,
+        String,
+        Option<String>,
+        u32,
+        String,
+        String,
+        String,
+        bool,
+        bool,
+    )> {
         use horizon_client::block_transform::Around;
         let TransformContext {
             world,
@@ -6846,6 +6902,9 @@ impl Game<'_> {
                 t.damage,
                 t.particle.clone(),
                 t.transform_type.clone(),
+                t.drop_strategy.clone(),
+                t.consume_on_use,
+                t.update_from_neighbors,
             )
         };
         let mapped = self.axe_mapped(id, block);
@@ -6899,16 +6958,57 @@ impl Game<'_> {
     fn use_block_transformer(&mut self, stack: &ItemStack, hit: &Hit) -> Result<bool> {
         let pos = hit.pos;
         let face = hit.face;
-        let Some((new, sound, loot, damage, particle, transform_type)) =
-            self.block_transform(stack, hit)
+        let Some((
+            new,
+            sound,
+            loot,
+            damage,
+            particle,
+            transform_type,
+            drop_strategy,
+            consume_on_use,
+            update_from_neighbors,
+        )) = self.block_transform(stack, hit)
         else {
             return Ok(false);
         };
-        // BlockTransformer.transformBlock: ITEM_USED_ON_BLOCK before the swap.
+        // BlockTransformer.transformBlock: ITEM_USED_ON_BLOCK before the swap,
+        // the provided state adjusted to its neighbours when asked, then the
+        // loot table's drops, all before the block changes.
         self.trigger_block("minecraft:item_used_on_block", pos, stack);
-        // A loot table drops on the clicked face, before the block changes.
-        if loot.as_deref() == Some("minecraft:till/rooted_dirt") {
-            self.pop_resource_from_face(pos, face, ItemStack::new("minecraft:hanging_roots", 1));
+        let new = if update_from_neighbors {
+            self.with_level(|b, level, ticks| {
+                b.update_from_neighbour_shapes(
+                    level,
+                    ticks,
+                    BlockPos::new(pos[0], pos[1], pos[2]),
+                    new,
+                )
+            })
+        } else {
+            new
+        };
+        if let Some(table) = &loot {
+            let state = self.world.block(pos[0], pos[1], pos[2]);
+            let mut drops = self.sequence_loot_block(table, table, Some(stack), state);
+            let origin = pos.map(|c| f64::from(c) + 0.5);
+            let player = Some(self.native_acting_id());
+            self.native_use_drops(
+                table,
+                origin,
+                Some((pos, state)),
+                None,
+                player,
+                Some(stack),
+                &mut drops,
+            );
+            for drop in drops {
+                if drop_strategy == "clicked_face" {
+                    self.pop_resource_from_face(pos, face, drop);
+                } else {
+                    self.pop_resource(pos, drop);
+                }
+            }
         }
         let old = self.world.block(pos[0], pos[1], pos[2]);
         self.level_set(pos, new)?;
@@ -6925,7 +7025,21 @@ impl Game<'_> {
         self.play_block_use_sound(&sound, at, 1.0);
         // ItemStack.useOn: a use that acted counts as one of the item.
         self.award_stat("used", &stack.item, 1);
-        self.damage_held(damage);
+        // BlockTransformer.transformBlock: a stackable held stack is consumed
+        // (one, or none when the transform is not consumed on use) instead of
+        // hurt; any other stack takes the transform's damage in the acting
+        // hand.
+        let items = self.items();
+        let info = items.get(&stack.item);
+        let stackable = stack.max_stack_size(items) > 1
+            && !(items.stack_max_damage(stack) > 0 && stack.effective_damage(info) > 0);
+        if stackable {
+            if consume_on_use {
+                self.consume_held();
+            }
+        } else {
+            self.damage_held_in_slot(damage, self.acting_hand_slot());
+        }
         self.post_block_game_event("minecraft:block_change", pos, self.sculk_actor(), Some(new));
         if transform_type == "copper_chest" {
             self.transform_copper_chest_neighbour(pos, old, &particle);
@@ -7958,6 +8072,11 @@ impl Game<'_> {
                     ),
                 );
                 map.insert("Air".into(), horizon_core::nbt::Tag::Short(p.air as i16));
+                // Entity.saveWithoutId: the live portal cooldown, as for Fire/Air.
+                map.insert(
+                    "PortalCooldown".into(),
+                    horizon_core::nbt::Tag::Int(self.portals.player.cooldown),
+                );
                 // Entity.saveWithoutId: the `Invulnerable` flag always, its
                 // `invulnerable_time` window only while open, like a mob's
                 // save (arismoko/horizon#916).
@@ -10211,6 +10330,9 @@ impl Game<'_> {
                         if self.screen == Screen::WorldOptions {
                             self.world_options_drag();
                         }
+                        if self.screen == Screen::Chat {
+                            self.chat_drag();
+                        }
                         if self.screen == Screen::Creative {
                             let mut batch = HudBatch::scratch(b.gui.size);
                             batch.reset_with_gui_size(b.gui);
@@ -10632,6 +10754,9 @@ impl Game<'_> {
                             self.recipe_book_release();
                         }
                         Screen::Chat if pressed && button == MouseButton::Left => self.chat_click(),
+                        Screen::Chat if !pressed && button == MouseButton::Left => {
+                            self.chat_release()
+                        }
                         Screen::Creative if pressed => {
                             self.click_creative(button == MouseButton::Right);
                         }
@@ -11545,6 +11670,7 @@ impl<'a> Game<'a> {
             right_click_emulation: Default::default(),
             left: false,
             right: false,
+            legacy_block_suppressed: None,
             cursor: GuiPointer::default(),
             cursor_icon: horizon_client::widgets::Cursor::Arrow,
             captured: false,
@@ -11600,6 +11726,7 @@ impl<'a> Game<'a> {
             health_hud: hud_layout::HealthHud::default(),
             hud_batch: HudBatch::scratch([1, 1]),
             hud_throttle: Default::default(),
+            hotbar_items: Default::default(),
             hud_draws: Vec::new(),
             hud_glyph_scratch: HudGlyphScratch::new(),
             started: now,
@@ -11690,6 +11817,7 @@ impl<'a> Game<'a> {
             world_spawn_pending: false,
             spawn_spiral: Default::default(),
             player_spawn: None,
+            pending_spawns: Vec::new(),
             spawn_wait: Vec::new(),
             mobs: Default::default(),
             stand_states: Default::default(),
@@ -11748,6 +11876,7 @@ impl<'a> Game<'a> {
             level_up_sound: Default::default(),
             swing: Default::default(),
             swings_started: 0,
+            host_swings_sent: 0,
             predicted_swings: 0,
             heights: Default::default(),
             sway: Default::default(),
@@ -11820,6 +11949,7 @@ impl<'a> Game<'a> {
             glow_map_frame_model: prepared.glow_map_frame_model,
             armor_stands: Default::default(),
             location_equipment: Default::default(),
+            force_location_effects: false,
             cushions: Default::default(),
             others: Default::default(),
             armor_stand_assets: prepared.armor_stand_assets,

@@ -1131,7 +1131,19 @@ impl Game<'_> {
     /// `ItemUtils.createFilledResult`: replace one of the held stack.
     fn fill_held(&mut self, filled: ItemStack) {
         if self.creative {
-            let _ = self.add_stack_to_inventory(filled);
+            // Creative keeps its bottle and gains the filled copy only when
+            // it carries none like it (`Inventory.contains`: same item and
+            // components).
+            let contains = self
+                .inventory
+                .iter()
+                .flatten()
+                .chain(self.offhand.iter())
+                .chain(self.armor.iter().flatten())
+                .any(|s| s.same_item_same_components(&filled));
+            if !contains {
+                let _ = self.add_stack_to_inventory(filled);
+            }
             return;
         }
         self.consume_held();
@@ -2926,6 +2938,15 @@ impl Game<'_> {
                 let harm = match e.id {
                     "instant_damage" => !inverted,
                     "instant_health" => inverted,
+                    _ if brewing::effect(e.id).is_some_and(|d| d.instant) => {
+                        // `ThrownSplashPotion.applySplash` branches on
+                        // `MobEffect.isInstantaneous`, not the effect id:
+                        // saturation (which eats for a player only) and a
+                        // custom instantaneous effect apply once instead of
+                        // landing as a timed effect, and neither does
+                        // anything to a mob here.
+                        continue;
+                    }
                     _ => {
                         // `Potion.applySplash`: timed effects last in
                         // proportion to how close the mob was.
@@ -4439,6 +4460,9 @@ mod potion_contents_tests;
 #[cfg(test)]
 #[path = "potions/spectator_potion_tests.rs"]
 mod spectator_potion_tests;
+#[cfg(test)]
+#[path = "potions/mob_instant_splash_tests.rs"]
+mod mob_instant_splash_tests;
 
 #[cfg(test)]
 #[path = "potions/cloud_dose_order_tests.rs"]

@@ -14,6 +14,7 @@ horizon_client_render::audio::ModAudioChunk  #18600
 horizon_client_render::audio::ModAudioSource  #18600
 horizon_client::game::permission_service::PermissionService::query  #17822
 horizon_client::game::dispenser::section_order  #19368
+horizon_client::game::dispenser::place_rotation  #22714
 horizon_client::game::native_replay::DEVICE_NAMES  #19310
 horizon_client::game::native_replay::MAX_RECORDING_ID  #19310
 horizon_client::game::native_replay::reparse_point  #19310
@@ -70,6 +71,7 @@ horizon_client::game::functions::Scheduled::time  kind=field  #20401
 horizon_client::game::banners::Game<'_>::banner_layers_at  #20193
 horizon_client::game::banners::layer_textures  #20193
 horizon_client::game::item_draw::Game<'_>::item_level  kind=method  #20192
+horizon_client::game::native_special_renderers::checked_layers  #22739
 horizon_client::game::native_shaders::manifest_refused  #20601
 horizon_client::game::shader_packs::block_id_table  #20601
 horizon_client::game::native_replay::FileIdentity  kind=struct  #19246
@@ -257,6 +259,7 @@ horizon_client::game::prediction::close  #21543
 horizon_client::game::prediction::entity_near  #21543
 horizon_client::game::prediction::excused  #21543
 horizon_client::game::prediction::player_near  #21543
+horizon_client::game::frames::Game<'_>::projectile_hurts_frame  kind=method  #22174
 # Piston movement now lasts the entire tick; only cactus damage is local to a run of pushes.
 horizon_client::game::piston_push::Game<'_>::end_piston_pushes  #22878
 horizon_client::game::piston_push::PistonDeltas::pricked  #22878
@@ -349,6 +352,9 @@ horizon_client_render::gfx::surface_setup::mesh_shader::PreparedChunk  kind=stru
 horizon_client_render::gfx::surface_setup::mesh_shader::PreparedChunks  kind=enum  #11045
 horizon_client_render::gfx::surface_setup::mesh_shader::PreparedPass  kind=struct  #11045
 horizon_client_render::gfx::surface_setup::mesh_shader::MeshShaderConfig  kind=struct  #11045
+horizon_client::game::enchant_effects::Game<'_>::bow_enchantments  kind=method  #22227
+horizon_client::game::trident::Game<'_>::trident_max_damage  kind=method  #22227
+horizon_client::game::use_hand::Game<'_>::bow_volley  kind=method  #22227
 horizon_client::game::remote_projectiles::Game<'_>::remote_eye  kind=method  #22138
 horizon_client::game::remote_mob_use::dye_color  kind=fn  #22244
 horizon_client::game::sulfur_cubes::Game<'_>::burning_arrow_primes  #22447
@@ -403,6 +409,7 @@ horizon_client::game::native_recipes::Game<'_>::mod_give  #22425
 horizon_client::game::native_entity_invulnerable::Game<'_>::saved_invulnerable_flag  #22673
 horizon_client::game::native_entity_invulnerable::Game<'_>::set_saved_invulnerable_flag  #22673
 horizon_client::game::native_entity_state::Body::Other::0  #22673
+horizon_client_render::particles::ParticleEngine::made  kind=field  #24174
 horizon_client::game::campfire_douse::Game<'_>::modified_campfire  #22649
 horizon_client::game::native_components::ITEM_ENVIRONMENT_DAMAGE  kind=const  #23774
 horizon_client::game::native_feature_types::BIOME_WARNED  #22396

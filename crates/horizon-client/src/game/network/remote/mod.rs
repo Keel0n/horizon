@@ -2228,10 +2228,18 @@ struct RemoteUseWorld<'g, 'a>(&'g mut Game<'a>, mod_api::InteractionAttempt);
 
 impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_> {
     fn use_entity(&mut self) -> bool {
-        self.0.remote_use_entity(Hand::Main)
+        let consumed = self.0.remote_use_entity(Hand::Main);
+        if consumed {
+            self.0.suppress_legacy_block();
+        }
+        consumed
     }
     fn use_block(&mut self) -> bool {
-        self.0.remote_use_block(Hand::Main)
+        let consumed = self.0.remote_use_block(Hand::Main);
+        if consumed {
+            self.0.suppress_legacy_block();
+        }
+        consumed
     }
     fn use_item(&mut self) {
         self.0.remote_use_hands(self.1);
@@ -2634,6 +2642,12 @@ impl Remote {
         self.tab_players
             .get(&uuid)
             .is_some_and(|t| t.game_mode == SPECTATOR)
+    }
+    /// `AbstractClientPlayer.isCreative` follows the player's tab entry.
+    pub(super) fn player_is_creative(&self, uuid: u128) -> bool {
+        self.tab_players
+            .get(&uuid)
+            .is_some_and(|t| t.game_mode == horizon_client::lan::guest::CREATIVE)
     }
     /// The entity id of a player in the level, by profile UUID.
     pub(super) fn player_entity(&self, uuid: u128) -> Option<u32> {

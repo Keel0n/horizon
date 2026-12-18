@@ -708,6 +708,10 @@ impl Game<'_> {
                     };
                     // The pass's views of every player, starting with this mob's
                     // own; a resumed tick keeps the player a goal switched it to.
+                    // The pass builds them whenever the level holds two players
+                    // or more, which also carries a mob leashed to a mob holder:
+                    // its holder's known movement is the holder's rider's, who
+                    // need not be the player this tick lent.
                     let tick_selection = match (&selection, active_identity) {
                         (Some(selection), Some((_, entity_id)))
                             if selection.reset(entity_id, pinned) =>
@@ -925,8 +929,17 @@ impl Game<'_> {
                         spare = w.player.map(|v| std::mem::replace(&mut guests[k].1, v));
                     }
                     // A killed mob's body is removed: its effects that act on
-                    // death run (`LivingEntity.remove` with KILLED).
-                    if !kept && !m.alive() && !m.removed && !m.extra.effects.is_empty() {
+                    // death run (`LivingEntity.remove` with KILLED). A sulfur
+                    // cube whose fuse ran out is discarded the same tick
+                    // (`removed`), which vanilla still runs through
+                    // `triggerOnDeathMobEffects(KILLED)` and `dropLeash`
+                    // before the discard, so it joins the corpses with its
+                    // effects or its lead.
+                    if !kept
+                        && ((!m.alive() && !m.removed && !m.extra.effects.is_empty())
+                            || (m.extra.fuse_discarded
+                                && (!m.extra.effects.is_empty() || m.extra.leash.is_some())))
+                    {
                         corpses.push(m.clone());
                     }
                     horizon_client::mobs::take_mob_pushes(&mut events, from, &mut pushes);
