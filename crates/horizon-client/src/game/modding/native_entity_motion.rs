@@ -1348,6 +1348,19 @@ mod tests {
                 assert_eq!(player.horizontal_collision(game), Some(false));
                 assert_eq!(player.vertical_collision(game), Some(false));
                 assert_eq!(player.vertical_collision_below(game), Some(false));
+
+                // Respawn clears stale collision flags (`PlayerList.respawn`).
+                game.lan.as_mut().unwrap().hub.update_guest(13, |g| {
+                    g.dead = true;
+                    g.health = 0.0;
+                    g.horizontal_collision = true;
+                    g.vertical_collision = true;
+                    g.vertical_collision_below = true;
+                });
+                game.guest_respawn(13);
+                assert_eq!(player.horizontal_collision(game), Some(false));
+                assert_eq!(player.vertical_collision(game), Some(false));
+                assert_eq!(player.vertical_collision_below(game), Some(false));
             });
         });
     }

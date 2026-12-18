@@ -7803,6 +7803,13 @@ impl Hub {
             g.client_is_floating = false;
             g.hover_excused = false;
             g.above_ground_ticks = 0;
+            // PlayerList.respawn builds a fresh ServerPlayer, whose collision flags start false.
+            g.horizontal_collision = false;
+            g.vertical_collision = false;
+            g.vertical_collision_below = false;
+            if let Some(m) = g.motion.as_deref_mut() {
+                m.collision = Default::default();
+            }
             // The client's new player uses nothing (ClientPacketListener.handleRespawn): a Riptide
             // charge, its launch and the use the hub heard were the dead one's.
             (g.riptide_charge, g.riptide_launch, g.heard_use) = (None, None, None);
@@ -7865,6 +7872,12 @@ impl Hub {
                 g.loading = true;
                 g.sent_health = None;
                 g.sent_effects.clear();
+                g.horizontal_collision = false;
+                g.vertical_collision = false;
+                g.vertical_collision_below = false;
+                if let Some(m) = g.motion.as_deref_mut() {
+                    m.collision = Default::default();
+                }
             }
             // The client's loading and chunk grace start with the Respawn,
             // not with a possibly long server-side spawn search.

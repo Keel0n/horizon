@@ -225,7 +225,9 @@ impl Hub {
                     // a block just because it was valid before the displacement.
                     pending.report.to = g.position;
                     g.last_reported.0 = g.position;
-                    pending.report.flags = (pending.report.flags & !1) | u8::from(g.on_ground);
+                    pending.report.flags = (pending.report.flags & !3)
+                        | u8::from(g.on_ground)
+                        | (u8::from(g.horizontal_collision) << 1);
                     pending.report.stands = g.rests_on_ground;
                     pending.report.vertical_collision = None;
                     pending.report.floating = false;
