@@ -1064,6 +1064,14 @@ impl Hub {
         self.last_rate = from.last_rate;
         self.mods_loaded = from.mods_loaded;
         self.encoder.mod_level = from.encoder.mod_level;
+        // The far ring (`max_view_distance`) reaches the players of every region: each region's hub sends
+        // its own players' chunks, so it needs a ring of its own.
+        match (&self.far, &from.far) {
+            (None, Some(ring)) => self.far = Some(ring.sibling()),
+            (Some(_), None) => self.far = None,
+            (Some(own), Some(ring)) if own.max != ring.max => self.far = Some(ring.sibling()),
+            _ => {}
+        }
         // A proxy's hand-overs: the server's settings and stop, and the same table of expected players, so a
         // region exports and releases the players it holds (`player-export`, `player-release`).
         match (&mut self.transfers, &from.transfers) {
@@ -7024,7 +7032,14 @@ impl Hub {
     ) {
         let Some(uuid) = self
             .update_guest(conn, |g| {
+                let was_spectator = g.spectator();
                 g.change_game_mode(mode);
+                // Leaving spectator (`ServerPlayer.setGameMode`): the worn
+                // armor's location-changed effects run on the next tick even
+                // in the same block on the ground.
+                if was_spectator && !g.spectator() {
+                    g.force_location_effects = true;
+                }
                 // GameType.updatePlayerAbilities: the mode's flags, on the abilities
                 // the fork keeps them in (spectator flies, creative keeps what it had).
                 g.abilities.update_for_mode(mode);

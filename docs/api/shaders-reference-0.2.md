@@ -147,6 +147,22 @@ the moving block entities with its own pipeline too (the entity stage doesn't ru
 block entities at rest that the block entity cache keeps store a surface. Without the key (the default) nothing
 changes: `set_surface` isn't in the entity prelude and entities read as not `present`.
 
+## `[material] surface_material`
+
+`surface_material = true` packs the surface target's 128 bits: x the normal as two `snorm16` values, y `smoothness`,
+`reflectance`, `porosity` and `emission` as four `unorm8` values, z `data` as a bfloat16 style value and a 16 bit
+material id, and w the fragment depth. The material stage gets `set_surface_material`; `set_surface` preserves the
+other packed fields. `surface_at` exposes the packed fields through `SurfaceData`; without the key the existing full
+float layout remains and those fields are zero. Entity surfaces use the same packed layout when both surface features
+apply.
+
+## `[material] surface_albedo`
+
+`surface_albedo = true` adds an `Rg32Uint` target. Its x word stores albedo RGB and ambient occlusion, and its y word
+stores block light, sky light and a presence marker. The material stage gets `set_surface_albedo`; post and compute
+stages get `AlbedoData`, `albedo_at` and `scene_albedo` at binding 12. Traced post and compute LabPBR maps use bindings
+82 and 83. Terrain is single sampled while this feature is enabled because 4 times MSAA is not guaranteed for `Rg32Uint`.
+
 ## Stages
 
 | Stage | In `horizon-shaders.toml` | Your function |
@@ -560,7 +576,7 @@ The nearest surface along a ray, from `trace` or `trace_layers`. Its `albedo`, `
 Bindings 48 to 59 of group 3 hold the scene while the game traces (60 to
 63 the entity layer, for a pack that names it, 80 the light sources, for a pass that
 names them under `lights = true`), and in a post, compute or `[[before_world]]` pass bindings
-12 and 13 the LabPBR maps (the material and entity stages have them there already).
+82 and 83 the LabPBR maps (the material and entity stages have them at bindings 12 and 13).
 Binding 81 holds terrain hit looks for a stage that reads `RayHit.tint`, `shade` or `ao` from its entry point,
 or calls `candidate_tint` from it.
 These bindings are Horizon's, as their `horizon_` names say, and change with the renderer.
@@ -937,6 +953,7 @@ The frame, as `frame` in every stage. Positions and directions are in world axes
 | `held_item` | `vec2<u32>` | 1312 | The `[[entity_materials]]` ids of the items held in the main hand (x) and off hand (y), 1..65535, from the pack's first entry whose `items` name them; 0 where a hand is empty or no entry names its item. Only a pack whose files name `held_item` has this field. |
 | `selected_block` | `vec4<f32>` | 1328 | The selected block's corner relative to the camera, in world axes. `w` is 1 when a block is selected, and the entire vector is zero otherwise. |
 | `selected_block_material` | `u32` | 1344 | The pack's material ID for the selected block's particle sprite, or 0 if unassigned or no block is selected. |
+| `biome_key` | `u32` | 1360 | The pack's key for the biome at the camera (`[[biomes]]`): the `key` of the first entry naming that biome, 0 when none matches or the camera's chunk isn't loaded. Only a pack with `[[biomes]]` has this field. |
 
 ## Anti-aliasing
 

@@ -42,6 +42,9 @@ impl LevelAccess for GameLevel<'_> {
     fn disable_carpet_duplication(&self) -> bool {
         self.exploits.disable_carpet_duplication
     }
+    fn disable_tnt_duplication(&self) -> bool {
+        self.exploits.disable_tnt_duplication
+    }
     fn place_sound_type(
         &self,
         pos: BlockPos,
@@ -680,6 +683,30 @@ impl LevelAccess for GameLevel<'_> {
                     new,
                 },
             );
+        }
+    }
+    fn placement_source(&self, context: &PlacementContext) -> Option<PlacementSource> {
+        if !self.native_authoritative
+            || !mod_api::__private::item_listens(mod_api::HookId::PlacementContext, &context.item)
+        {
+            return None;
+        }
+        let mut answer = None;
+        self.native_placement_context(self.dimension, context, &mut answer);
+        match answer? {
+            mod_api::PlacementSource::Player {
+                yaw,
+                pitch,
+                sneaking,
+            } if yaw.is_finite() && pitch.is_finite() => Some(PlacementSource::Player {
+                yaw,
+                pitch,
+                sneaking,
+            }),
+            mod_api::PlacementSource::Directional { direction } => {
+                Some(PlacementSource::Directional { direction })
+            }
+            _ => None,
         }
     }
     #[allow(clippy::option_option)]

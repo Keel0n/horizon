@@ -67,7 +67,7 @@ fn horizon_profiler_args<'a>(
         .then_some(args)
 }
 use winit::{
-    event::KeyEvent,
+    event::{KeyEvent, MouseButton},
     keyboard::{KeyCode, PhysicalKey},
 };
 
@@ -814,6 +814,20 @@ impl Game<'_> {
     pub(in crate::game) fn sync_loot_table_ids(&mut self) {
         let mut ids: Vec<String> = self.items().loot_table_ids().map(str::to_owned).collect();
         ids.sort();
+        // The tags an inline `#tag` may name, from the loaded loot data
+        // beside the tables. The entry carries the ids too: `ids()` reads
+        // an entry's ids ahead of the `loot_tables` list.
+        let tags = self.server_loot.get().map_or_else(Vec::new, |loot| {
+            horizon_world::loot::LootTags::tag_names(loot.as_ref(), "loot_table").unwrap_or_default()
+        });
+        let entry = self
+            .ui
+            .registries
+            .by_registry
+            .entry("minecraft:loot_table".into())
+            .or_default();
+        entry.ids.clone_from(&ids);
+        entry.tags = tags;
         self.ui.registries.loot_tables = ids;
     }
     /// `ResourceArgument`'s damage types are the server's: the installed
@@ -1632,6 +1646,23 @@ impl Game<'_> {
         let shift = self.has_shift_down();
         let amount = amount.clamp(-1.0, 1.0) * if shift { 1.0 } else { 7.0 };
         self.ui.chat.scroll_by(amount as i32, true);
+    }
+    /// `ChatScreen.mouseDragged`: a drag that began in the input box moves its selection end.
+    pub(super) fn chat_drag(&mut self) {
+        if self.drag_button != Some(MouseButton::Left) || self.prompt_open() {
+            return;
+        }
+        let x = self.cursor.input().0 as f64;
+        let m = Measure(&self.gui.atlas.font);
+        if let Some(screen) = self.ui.chat_screen.as_mut() {
+            screen.drag(&m, x);
+        }
+    }
+    /// A left button release ends a drag in the chat input box.
+    pub(super) fn chat_release(&mut self) {
+        if let Some(screen) = self.ui.chat_screen.as_mut() {
+            screen.release();
+        }
     }
     pub(super) fn chat_click(&mut self) {
         let cursor = self.cursor.input();

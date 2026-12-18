@@ -144,6 +144,10 @@ particles = ["firefly"]    # names, `firefly` or `minecraft:firefly`; the first 
 color = [0.8, 0.9, 0.4]    # each channel 0 to 1; the particle's alpha is its intensity
 reach = 4.0                # blocks, 0.25 to 16; the 16 nearest lights shine, read by MaterialInput.colored_light
 
+[[biomes]]                 # frame.biome_key: the first entry naming the camera's biome wins
+key = 1                    # 1 to 65535; 0 when no entry names the biome or its chunk isn't loaded
+biomes = ["swamp", "*_peaks"]   # biome names (`minecraft:` by default), any number of * each
+
 [[tags]]                   # 32 at most: bit i of MaterialInput.tags (and RayHit.tags) is the i-th tag
 id = "glass"
 sprites = ["block/glass", "block/*_stained_glass"]   # sprite names, at most one * each
@@ -260,6 +264,8 @@ file = "tonemap.wgsl"
 [material]
 file = "material.wgsl"
 coverage = "engine"        # optional: engine (default) or pack, when the material cuts its own holes
+surface_material = true    # optional, default false: `set_surface` packs smoothness, reflectance, porosity, emission, data and the id into the surface target, and the stage gets `set_surface_material`
+surface_albedo = true      # optional, default false: terrain (and, under `[entity] surface`, entities) writes the albedo/light/ao target the post's `albedo_at` reads; terrain draws single-sampled
 
 [entity]                   # optional: the colour of entities, block entities, items and particles
 file = "entity.wgsl"
@@ -337,6 +343,10 @@ An overlay showing what each pass draws (F3 already shows what each costs).
   `[[entity_materials]]` ids of the items in the main hand (x) and off hand (y), 1..65535, from
   the pack's first entry whose `items` name them; 0 where a hand is empty or no entry names its
   item. Only a pack whose files name `held_item` has the field (#21385).
+- 2026-12-14: API 0.2 (addition, experimental): `[[biomes]]` tables give a pack `frame.biome_key`: the `key`
+  (1..65535) of the first entry naming the camera's biome (names default to the `minecraft` namespace, `*`
+  matches any run of characters), 0 when none matches or the camera's chunk isn't loaded. A pack without
+  `[[biomes]]` doesn't get the field.
 - 2026-12-14: API 0.2 (addition, experimental): `option = "<option>"` on `[[post]]`, `[[before_world]]` and `[[resource]]`
   entries skips the entry at build time while the option is 0: a raster post pass is left out of the chain (its
   `output` stays zeroed), compute and before-world passes create no pipeline, and disabled resources have no GPU
@@ -372,6 +382,18 @@ An overlay showing what each pass draws (F3 already shows what each costs).
   is drawn at that share of the world's size and stretched over the world, at the frame's own format, so a float
   frame keeps its values; Minecraft's sun, moon and stars stay sharp over it (#21385). A pack without the key is
   unchanged. Older 0.2 builds refuse unknown `[sky]` keys, so a pack that sets it doesn't load there.
+- 2026-12-15: API 0.2 (addition, experimental): `[material] surface_material = true` (off by default) packs the
+  surface target's 128 bits: x the normal as before, y smoothness, reflectance, porosity and emission as 4 × unorm8,
+  z `data` as bfloat16 and the pack's 16-bit id, w the fragment's depth. `set_surface` keeps its signature, the
+  material gets `set_surface_material(reflectance, porosity, emission, id)`, and each keeps what the other wrote.
+  `surface_at`'s `SurfaceData` reads them as `reflectance`, `porosity`, `emission` and `id` (0 without the key), and
+  under `[entity] surface` entities write the same packed layout with those four 0. `[material] surface_albedo = true`
+  (off by default) adds a 64-bit `Rg32Uint` albedo target: `set_surface_albedo(albedo, light, ao)` in the material,
+  and `scene_albedo` (binding 12) with `albedo_at` in post and compute passes (texture colour times tint, block and
+  sky light, ambient occlusion; under `[entity] surface` entities write theirs too, with `ao` 1). Traced post and
+  compute LabPBR maps use bindings 82 and 83, leaving binding 12 for albedo. Terrain draws single-sampled under
+  `surface_albedo`, as under `[displacement]`. A pack without the keys allocates no world-sized target,
+  and its WGSL and names are as before (#21393).
 - 2026-12-10: API 0.2 (addition, experimental): `Frame` gets `camera_block` and `camera_fraction` (the camera's
   block as integers and its place in it, for world-anchored noise far from the origin), `has_skylight`,
   `has_ceiling`, `min_y`, `world_height` and `logical_height`, and `darkness_factor`, the Darkness effect's

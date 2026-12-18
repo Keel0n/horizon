@@ -113,6 +113,10 @@ pub struct Metadata {
     pub light_colors: Vec<horizon_shader_api::manifest::LightColor>,
     /// `[[entity_materials]]`, for `EntityInput.entity_material`.
     pub entity_materials: Vec<horizon_shader_api::manifest::EntityMaterial>,
+    /// `[[biomes]]`, for `frame.biome_key`.
+    biomes: Vec<horizon_shader_api::manifest::BiomeEntry>,
+    // A newly installed pack gets fresh metadata, even when reloading the same pack.
+    last_biome_key: Option<(String, u32)>,
 }
 
 impl Metadata {
@@ -122,7 +126,26 @@ impl Metadata {
             particle_lights: report.manifest.particle_lights.clone(),
             light_colors: report.manifest.lights.clone(),
             entity_materials: report.manifest.entity_materials.clone(),
+            biomes: report.manifest.biomes.clone(),
+            last_biome_key: None,
         }
+    }
+
+    pub(super) fn biome_key(&mut self, name: Option<&str>) -> u32 {
+        let Some(name) = name else {
+            return 0;
+        };
+        if self.biomes.is_empty() {
+            return 0;
+        }
+        if let Some((cached_name, key)) = &self.last_biome_key
+            && cached_name == name
+        {
+            return *key;
+        }
+        let key = horizon_shader_api::manifest::biome_key(&self.biomes, name);
+        self.last_biome_key = Some((name.to_owned(), key));
+        key
     }
 }
 
@@ -665,6 +688,10 @@ impl NativePack {
                 });
                 let listed = report.manifest.material.as_ref();
                 let kept = StageReads::new(device, &report.manifest, listed, &frame)?;
+                let targets = super::native_material::SurfaceTargets {
+                    material: report.manifest.surface_material,
+                    albedo: report.manifest.surface_albedo,
+                };
                 NativeMaterial::new(
                     device,
                     terrain,
@@ -676,6 +703,7 @@ impl NativePack {
                     has_vertex,
                     displaced.as_ref(),
                     kept,
+                    targets,
                 )
             })
             .transpose()?;
@@ -730,7 +758,15 @@ impl NativePack {
         let tracing = !scenes.is_empty() || post.computes_trace();
         let posted = tracing && !refused && {
             let shape = super::native_post::trace::TraceShape::of(terrain, entities, lights);
-            post.trace_scene_cancellable(device, scenes, constants, &shape, &frame.pbr, cancel)?
+            post.trace_scene_cancellable(
+                device,
+                scenes,
+                constants,
+                &shape,
+                &frame.pbr,
+                report.manifest.surface_albedo,
+                cancel,
+            )?
         };
         if refused || (tracing && !posted) {
             material.iter_mut().for_each(|m| m.scene = None);
@@ -862,6 +898,14 @@ impl NativePack {
             [1, 1]
         };
         self.frame.fit_surface(device, size);
+        let albedo = self.material.as_ref().is_some_and(|m| m.writes_albedo)
+            || self.entity.as_ref().is_some_and(|e| e.writes_albedo);
+        let size = if albedo {
+            [depth.width(), depth.height()]
+        } else {
+            [1, 1]
+        };
+        self.frame.fit_albedo(device, size);
     }
 
     /// The rain and snow through the pack's weather stage, in the world pass after translucent
@@ -898,7 +942,12 @@ impl NativePack {
         self.post.run_chain(
             device,
             encoder,
-            (color, depth, &self.frame.surface_view),
+            (
+                color,
+                depth,
+                &self.frame.surface_view,
+                &self.frame.albedo_view,
+            ),
             size,
             display,
             window,
@@ -1772,6 +1821,23 @@ reads = ["hits"]
                 "a device with room for 21 textures a stage builds the pack"
             );
         }
+    }
+
+    #[test]
+    fn biome_key_follows_biome_and_running_pack() {
+        let mut metadata =
+            super::Metadata::of(&pack("[[biomes]]\nkey = 5\nbiomes = [\"*_swamp\"]\n"));
+        let biome = Some("minecraft:mangrove_swamp");
+        assert_eq!(metadata.biome_key(biome), 5);
+        assert_eq!(metadata.biome_key(None), 0);
+        assert_eq!(metadata.biome_key(Some("minecraft:plains")), 0);
+        assert_eq!(metadata.biome_key(biome), 5);
+
+        // A different manifest can replace the running pack under the same name.
+        metadata = super::Metadata::of(&pack(
+            "[[biomes]]\nkey = 9\nbiomes = [\"mangrove_swamp\"]\n",
+        ));
+        assert_eq!(metadata.biome_key(biome), 9);
     }
 
     /// A pack with a sky stage and the manifest's `stages` after it.
