@@ -14,7 +14,7 @@
 //! vanilla's order.
 use super::Species;
 use super::spawn_rules::{self, Reason, SpawnLevel};
-use crate::biome::SpawnEntry;
+use crate::biome::{BiomeSpawns, SpawnEntry};
 use crate::fast_hash::FxHashMap;
 use horizon_core::jmath::Floor;
 use horizon_core::{
@@ -25,7 +25,6 @@ use mod_api::{SpawnCheck, SpawnFlags, SpawnLimits};
 use serde_json::Value;
 use std::{
     borrow::{Borrow, Cow},
-    collections::HashMap,
     fs,
     path::Path,
 };
@@ -120,10 +119,16 @@ impl Category {
         }
     }
     pub fn from_name(name: &str) -> Self {
-        Self::ALL
-            .into_iter()
-            .find(|c| c.name() == name)
-            .unwrap_or(Self::Misc)
+        match name {
+            "monster" => Self::Monster,
+            "creature" => Self::Creature,
+            "ambient" => Self::Ambient,
+            "axolotls" => Self::Axolotls,
+            "underground_water_creature" => Self::UndergroundWaterCreature,
+            "water_creature" => Self::WaterCreature,
+            "water_ambient" => Self::WaterAmbient,
+            _ => Self::Misc,
+        }
     }
     fn index(self) -> usize {
         self as usize
@@ -186,6 +191,7 @@ fn walk_target(s: Species) -> WalkTarget {
         S::Zombie
         | S::Husk
         | S::Drowned
+        | S::Frostbite
         | S::ZombieVillager
         | S::ZombifiedPiglin
         | S::Skeleton
@@ -394,12 +400,18 @@ pub trait NaturalLevel: SpawnLevel {
     fn has_ceiling(&self) -> bool;
     /// The entity type's species, width, height and category.
     fn mob_type(&self, entity: &str) -> Option<MobType>;
-    /// The `natural_mob_spawns` lists by category at a position.
-    fn biome_spawns(&self, x: i32, y: i32, z: i32) -> Option<&HashMap<String, Vec<SpawnEntry>>>;
+    /// The `natural_mob_spawns` table indexed by category at a position.
+    fn biome_spawns(&self, x: i32, y: i32, z: i32) -> Option<&BiomeSpawns>;
     /// The `natural_mob_spawns` spawn cost of a type at a position.
     fn spawn_cost(&self, entity: &str, x: i32, y: i32, z: i32) -> Option<SpawnCost>;
     /// The `creature_world_gen_spawn_probability` attribute at a position.
     fn creature_probability(&self, x: i32, y: i32, z: i32) -> f32;
+    /// Fast check whether the chunk at `(x >> 4, z >> 4)` has any structure
+    /// references. Returning `false` lets callers skip `structures_at` without
+    /// allocating a `Vec<StructureAt>`.
+    fn chunk_has_structures(&self, _x: i32, _z: i32) -> bool {
+        true
+    }
     /// Every structure whose references reach the position's chunk and
     /// whose id `wanted` takes, in the chunk's reference order.
     fn structures_at(
@@ -839,38 +851,57 @@ fn vanilla_mobs_at<L: NaturalLevel>(
     y: i32,
     z: i32,
 ) -> &[SpawnEntry] {
+    vanilla_mobs_with_weight(l, category, x, y, z).0
+}
+
+fn vanilla_mobs_with_weight<L: NaturalLevel>(
+    l: &L,
+    category: Category,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> (&[SpawnEntry], Option<i64>) {
     // Only a fortress or a structure overriding this category's spawns can
-    // change the list, so only theirs are looked up (the references reaching
-    // most chunks are mineshafts, which override nothing).
-    let overrides = l.structure_spawns();
-    let monster = category == Category::Monster;
-    let structures = l.structures_at(x, y, z, &|id| {
-        (monster && id == "minecraft:fortress") || overrides.get(id, category.name()).is_some()
-    });
-    if category == Category::Monster
-        && name_at(l, x, y - 1, z) == "minecraft:nether_bricks"
-        && structures
-            .iter()
-            .any(|s| s.id == "minecraft:fortress" && s.in_bounds)
-    {
-        return fortress_enemies();
-    }
-    for s in &structures {
-        if let Some(o) = overrides.get(&s.id, category.name())
-            && (if o.piece { s.in_piece } else { s.in_bounds })
+    // change the list, so skip chunks with no structure references without
+    // allocating `Vec<StructureAt>`, and only look up relevant structures
+    // (most references reaching chunks are mineshafts, which override nothing).
+    if l.chunk_has_structures(x, z) {
+        let overrides = l.structure_spawns();
+        let monster = category == Category::Monster;
+        let structures = l.structures_at(x, y, z, &|id| {
+            (monster && id == "minecraft:fortress") || overrides.get(id, category.name()).is_some()
+        });
+        // Only a fortress can make the block below affect the list.
+        if monster
+            && structures
+                .iter()
+                .any(|s| s.id == "minecraft:fortress" && s.in_bounds)
+            && name_at(l, x, y - 1, z) == "minecraft:nether_bricks"
         {
-            return &o.spawns;
+            return (fortress_enemies(), None);
+        }
+        for s in &structures {
+            if let Some(o) = overrides.get(&s.id, category.name())
+                && (if o.piece { s.in_piece } else { s.in_bounds })
+            {
+                return (&o.spawns, None);
+            }
         }
     }
-    l.biome_spawns(x, y, z)
-        .and_then(|b| b.get(category.name()))
-        .map_or(&[], Vec::as_slice)
+    match l.biome_spawns(x, y, z) {
+        Some(spawns) => {
+            let list = spawns.by_index(category.index());
+            (list.as_slice(), Some(list.total_weight()))
+        }
+        None => (&[], Some(0)),
+    }
 }
 
 fn total_weight(list: &[SpawnEntry]) -> i64 {
     list.iter().map(|e| i64::from(e.weight)).sum()
 }
 
+#[cfg(test)]
 fn has_weight(list: &[SpawnEntry]) -> bool {
     total_weight(list) > 0
 }
@@ -880,7 +911,14 @@ pub fn weighted_pick<'a>(
     list: &'a [SpawnEntry],
     random: &mut impl RandomSource,
 ) -> Option<&'a SpawnEntry> {
-    let total = total_weight(list);
+    weighted_pick_with_total(list, total_weight(list), random)
+}
+
+fn weighted_pick_with_total<'a>(
+    list: &'a [SpawnEntry],
+    total: i64,
+    random: &mut impl RandomSource,
+) -> Option<&'a SpawnEntry> {
     if total <= 0 {
         return None;
     }
@@ -968,6 +1006,9 @@ impl PlayerCells {
         out.sort_unstable();
     }
 }
+
+/// Up to this many players, a chunk's close players are found by testing each one.
+const FEW_PLAYERS: usize = 4;
 
 /// A player as the spawn caps see it.
 #[derive(Clone, Copy, Debug)]
@@ -1159,7 +1200,26 @@ impl SpawnState {
         });
         start as usize..(start + len) as usize
     }
+    /// Whether `players[i]` is one of `getPlayersCloseForSpawning`'s for the chunk: a non-spectator
+    /// within 128 blocks of its centre. (That also puts the player within 8 chunks of it, the tracker's
+    /// range that `within_8` narrows the players to.)
+    fn close_for_spawning(&self, i: usize, cx: i32, cz: i32) -> bool {
+        let p = &self.players[i];
+        let (dx, dz) = (
+            f64::from(cx * 16 + 8) - p.position[0],
+            f64::from(cz * 16 + 8) - p.position[2],
+        );
+        !p.spectator && dx * dx + dz * dz < 16384.0
+    }
     fn add_local(&mut self, cx: i32, cz: i32, category: Category) {
+        if self.players.len() <= FEW_PLAYERS {
+            for i in 0..self.players.len() {
+                if self.close_for_spawning(i, cx, cz) {
+                    self.player_counts[i][category.index()] += 1;
+                }
+            }
+            return;
+        }
         for i in self.players_near(cx, cz) {
             self.player_counts[self.near_list[i]][category.index()] += 1;
         }
@@ -1175,8 +1235,15 @@ impl SpawnState {
     pub fn can_spawn_local(&mut self, category: Category, cx: i32, cz: i32) -> bool {
         // A player with nothing counted yet can spawn while the cap is above
         // zero, as vanilla's always are.
-        let near = self.players_near(cx, cz);
         let max = category.max(&self.limits);
+        if self.players.len() <= FEW_PLAYERS {
+            // With a few players, a look at each beats the cells and the per-chunk cache.
+            return (0..self.players.len()).any(|i| {
+                self.close_for_spawning(i, cx, cz)
+                    && i64::from(self.player_counts[i][category.index()]) < max
+            });
+        }
+        let near = self.players_near(cx, cz);
         self.near_list[near]
             .iter()
             .any(|&p| i64::from(self.player_counts[p][category.index()]) < max)
@@ -1306,7 +1373,6 @@ pub struct Spawned {
 }
 
 /// `NaturalSpawner.spawnForChunk` for the categories already filtered.
-#[allow(clippy::too_many_arguments)]
 pub fn spawn_for_chunk<L: NaturalLevel, R: RandomSource>(
     l: &L,
     random: &mut R,
@@ -1347,7 +1413,6 @@ pub fn spawn_category_for_chunk<L: NaturalLevel, R: RandomSource>(
 }
 /// `NaturalSpawner.spawnCategoryForPosition` with the spawn state's
 /// `canSpawn` and `afterSpawn`.
-#[allow(clippy::too_many_arguments)]
 pub fn spawn_category_for_position<L: NaturalLevel, R: RandomSource>(
     l: &L,
     random: &mut R,
@@ -1391,8 +1456,11 @@ pub fn spawn_category_for_position<L: NaturalLevel, R: RandomSource>(
                     && random.next_float() < 0.98
                 {
                     None
+                } else if !l.spawn_hooks() {
+                    let (list, total) = vanilla_mobs_with_weight(l, category, x, y, z);
+                    let total = total.unwrap_or_else(|| total_weight(list));
+                    weighted_pick_with_total(list, total, random).map(Cow::Borrowed)
                 } else {
-                    // Borrowed from the level unless a mod's hook changed the list.
                     match mobs_at(l, category, x, y, z) {
                         Cow::Borrowed(list) => weighted_pick(list, random).map(Cow::Borrowed),
                         Cow::Owned(list) => weighted_pick(&list, random).cloned().map(Cow::Owned),
@@ -1506,6 +1574,11 @@ impl Nearest {
             return None;
         }
         let distance = |p: &[f64; 3]| (p[0] - x).powi(2) + (p[1] - y).powi(2) + (p[2] - z).powi(2);
+        // A lone player is already the nearest. Avoid copying and filtering
+        // the list for every start in a single-player region.
+        if let [player] = all {
+            return Some(distance(player));
+        }
         let (sx, sz) = self.start;
         if (x - sx).abs() > Self::MARGIN || (z - sz).abs() > Self::MARGIN {
             return all.iter().map(distance).reduce(f64::min);
@@ -1597,7 +1670,6 @@ fn right_distance<L: NaturalLevel>(l: &L, chunk: (i32, i32), pos: [i32; 3], dist
 }
 /// `isValidSpawnPostitionForType`, for the entry's type (`mob_type`).
 /// `listed`: the position is where the entry was picked from `mobsAt`.
-#[allow(clippy::too_many_arguments)]
 fn valid_position_for_type<L: NaturalLevel, R: RandomSource>(
     l: &L,
     random: &mut R,
@@ -1662,7 +1734,6 @@ pub enum GenEvent {
 /// `NaturalSpawner.spawnMobsForChunkGeneration`: creature packs placed on
 /// the chunk's surface. `rules` is the region's random, which the spawn
 /// predicates and `spawn` (finalizeSpawn) draw from.
-#[allow(clippy::too_many_arguments)]
 pub fn spawn_mobs_for_chunk_generation<L: NaturalLevel, R: RandomSource, Q: RandomSource>(
     l: &L,
     source: [i32; 3],
@@ -1676,18 +1747,18 @@ pub fn spawn_mobs_for_chunk_generation<L: NaturalLevel, R: RandomSource, Q: Rand
         return;
     }
     let [sx, sy, sz] = source;
-    let mobs = l
+    let Some(mobs) = l
         .biome_spawns(sx, sy, sz)
-        .and_then(|b| b.get("creature"))
-        .cloned()
-        .unwrap_or_default();
-    if !has_weight(&mobs) {
+        .map(|b| b.by_index(Category::Creature.index()))
+        .filter(|list| list.total_weight() > 0)
+    else {
         return;
-    }
+    };
     let probability = l.creature_probability(sx, sy, sz);
     let (xo, zo) = (chunk.0 * 16, chunk.1 * 16);
     while random.next_float() < probability {
-        let Some(entry) = weighted_pick(&mobs, random) else {
+        let Some(entry) = weighted_pick_with_total(mobs.as_slice(), mobs.total_weight(), random)
+        else {
             continue;
         };
         let count = sample_count(entry, random);
@@ -2122,6 +2193,41 @@ mod tests {
         assert_eq!((attempts.get() - before.0, spawns.get() - before.1), (7, 3));
     }
 
+    /// A few players are tested one by one, as the cells find them for more: the same chunks are
+    /// near the same players, and the caps read and count the same.
+    #[test]
+    fn few_players_cap_like_many() {
+        let at = |x: f64, z: f64, spectator: bool| SpawnPlayer {
+            position: [x, 64.0, z],
+            spectator,
+        };
+        let near = vec![
+            at(0.5, 0.5, false),
+            at(100.0, -90.0, false),
+            at(-60.0, 30.0, true),
+        ];
+        // Players far off the area tested push the count past the direct path.
+        let mut many = near.clone();
+        many.extend((0..6).map(|i| at(50_000.0 + f64::from(i) * 300.0, 40_000.0, false)));
+        let mut few = SpawnState::uncounted(289, near);
+        let mut wide = SpawnState::uncounted(289, many);
+        assert!(few.players.len() <= FEW_PLAYERS && wide.players.len() > FEW_PLAYERS);
+        for (n, cx) in (-12..=12).enumerate() {
+            for cz in (-12..=12).step_by(3) {
+                let category = Category::SPAWNING[n % Category::SPAWNING.len()];
+                assert_eq!(
+                    few.can_spawn_local(category, cx, cz),
+                    wide.can_spawn_local(category, cx, cz),
+                    "({cx}, {cz})"
+                );
+                few.add_local(cx, cz, category);
+                wide.add_local(cx, cz, category);
+            }
+        }
+        assert_eq!(few.player_counts[..3], wide.player_counts[..3]);
+        assert!(few.player_counts.iter().flatten().any(|&c| c > 0));
+    }
+
     /// The grid finds the players whose chunk is within 8 of a chunk on both
     /// axes, in their order, as a look at every player does.
     #[test]
@@ -2216,6 +2322,58 @@ mod tests {
                     "({x}, {z}) within {extent}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn biome_spawns_category_index_and_pre_summed_weights_match() {
+        for category in Category::ALL {
+            assert_eq!(
+                crate::biome::SPAWN_CATEGORY_NAMES[category.index()],
+                category.name()
+            );
+            assert_eq!(Category::from_name(category.name()), category);
+            assert_eq!(
+                crate::biome::spawn_category_index(category.name()),
+                Some(category.index())
+            );
+        }
+        assert_eq!(Category::from_name("unknown"), Category::Misc);
+
+        let mut spawns = BiomeSpawns::default();
+        let entries = vec![
+            SpawnEntry {
+                entity: "minecraft:zombie".into(),
+                weight: 95,
+                min: 4,
+                max: 4,
+                constant: true,
+            },
+            SpawnEntry {
+                entity: "minecraft:skeleton".into(),
+                weight: 100,
+                min: 4,
+                max: 4,
+                constant: true,
+            },
+        ];
+        spawns.insert("monster".into(), entries.clone());
+        let list = spawns.by_index(Category::Monster.index());
+        assert_eq!(list.total_weight(), 195);
+        assert_eq!(list.as_slice(), entries.as_slice());
+        assert!(spawns.by_index(Category::Creature.index()).is_empty());
+        assert_eq!(
+            spawns.by_index(Category::Creature.index()).total_weight(),
+            0
+        );
+
+        let mut r1 = horizon_core::random::LegacyRandom::new(12345);
+        let mut r2 = horizon_core::random::LegacyRandom::new(12345);
+        for _ in 0..64 {
+            assert_eq!(
+                weighted_pick(list.as_slice(), &mut r1),
+                weighted_pick_with_total(list.as_slice(), list.total_weight(), &mut r2)
+            );
         }
     }
 }

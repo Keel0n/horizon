@@ -72,8 +72,8 @@ fn compose_root(
     base: horizon_assets::resource_source::ResourceRoot,
     enabled: &[Pack],
 ) -> horizon_client::Result<horizon_assets::resource_source::ResourceRoot> {
-    let overrides_leaves = packs::packs_override_leaves(enabled);
-    let source = packs::resources(base.source().clone(), enabled)?;
+    let (source, overrides_leaves) =
+        packs::resources_with_leaf_overrides(base.source().clone(), enabled)?;
     Ok(horizon_assets::resource_source::ResourceRoot::new(
         base.prepared().to_path_buf(),
         cache_dir(),
@@ -402,6 +402,9 @@ impl Game<'_> {
             self.pack.context.clone(),
         );
         let (unicode, japanese) = (self.settings.force_unicode, self.settings.japanese_glyphs);
+        // Resource staging runs on a worker, whose hook TLS starts at the host seat. Carry the
+        // requesting game's seat explicitly so its per-seat LabPBR maps are read.
+        let seat = horizon_hooks::seat();
         // The reload's mod listeners register here, on the thread that owns
         // the game, before the staging worker starts: each listener keeps its
         // registering mod for crash attribution.
@@ -410,6 +413,7 @@ impl Game<'_> {
         let texture_atlases = super::client_reload::collect_texture_atlases();
         super::mods::register_fluid_models(self.options.execution_role);
         let stage = move |progress: &crate::game::Progress| {
+            horizon_hooks::engine::set_seat(seat);
             stage_pack(
                 &vanilla,
                 &selected,
@@ -822,7 +826,7 @@ pub(super) fn stage_pack(
     let frame_models = super::frames::bake_frames(&source);
     let mut creative = Creative::load(&root)?;
     creative
-        .set_pack_modifiers(horizon_client::polytone_creative_tabs::TabModifier::read_all(&root));
+        .set_pack_modifiers(horizon_client::pack_hooks::formats().creative_tab_modifiers(&root));
     progress.set(3);
     Ok(StagedPack {
         root,
@@ -1115,7 +1119,7 @@ mod tests {
     fn resource_pack_overrides_mod_and_vanilla() {
         use std::fs;
         let vanilla =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1");
         assert!(
             vanilla.join("facts.json").is_file(),
             "prepared vanilla data required"
@@ -1292,7 +1296,7 @@ mod tests {
         wait_for_worker(&reload);
         let start = Instant::now();
         assert!(reload.finished(Some(start)).is_none());
-        reload.overlay.frame(start, 1.0);
+        reload.overlay.frame(start, 1.0, 0.0);
         let before = start + Duration::from_millis(999);
         assert!(reload.finished(Some(before)).is_none());
         let ready = start + Duration::from_secs(1);

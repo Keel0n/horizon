@@ -11,7 +11,10 @@ pub use jar::{
     JarConflict, JarInputsError, JarRef, JarRequirement, MissingJar, collect_jar_requirements,
     jar_requirements_for, missing_jars,
 };
-pub use wasm::{MAX_WASM, Wasm, WasmError, sha512_of};
+pub use wasm::{
+    DENIED_CALLS as WASM_DENIED_CALLS, MAX_WASM, Wasm, WasmError, WasmImports,
+    inspect_imports as inspect_wasm_imports, sha512_of,
+};
 
 use mod_surface::uses::USES_FILE;
 use serde::{Deserialize, Serialize};
@@ -254,15 +257,27 @@ pub struct Native {
     /// Whether the mod may regenerate the vanilla levels with `RuntimeLevels::reset_vanilla`; default off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub level_reset: bool,
-    /// Whether the mod may start HTTP GETs with `http_get`; default off. It is only half of the permission: the
-    /// server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also name each host, and by default none does.
+    /// Whether the mod may save and close a vanilla or startup level with `RuntimeLevels::unload_world`; default off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub level_unload: bool,
+    /// Whether the mod may start HTTP GETs with `http_get`; default off. On a server it is only half of the
+    /// permission: the server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also name each host, and
+    /// by default none does. On a client it reaches public hosts only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub http: bool,
+    /// Whether the mod may open WebSockets with `websocket_open` on a client; default off. Only public hosts are
+    /// reached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub websocket: bool,
     /// Lets the mod use microphone capture (`microphone_permission`, `open_microphone_capture`);
     /// default off. Declaring it grants nothing by itself: the runtime permission state still
     /// decides, and capture refuses until a platform backend lands.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub microphone: bool,
+    /// Whether the mod may open UDP datagram sockets with `open_udp_socket`; default off. Only this mod's own
+    /// declaration grants it, so users and reviewers can see which mods talk beyond the game server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub udp_socket: bool,
 }
 
 /// One declared game internal, as listed in the pinned game's `internals.json`.

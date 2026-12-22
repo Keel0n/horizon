@@ -529,6 +529,7 @@ fn version_at(
     }
     Ok(Version {
         native_binaries: v.native_binaries.clone(),
+        wasm: facts.wasm,
         version: v.version.clone(),
         published: v.published.clone(),
         changelog: v.changelog.clone(),
@@ -537,6 +538,7 @@ fn version_at(
         capabilities: facts.capabilities.into(),
         game: v.game.clone(),
         requires: facts.requires,
+        dependencies: facts.dependencies,
         file: File {
             url,
             name: v.file.clone(),

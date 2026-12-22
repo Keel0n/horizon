@@ -1479,6 +1479,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -3084,6 +3085,7 @@ version = "0.1.0"
 dependencies = [
  "horizon-simd",
  "libm",
+ "lz4_flex",
  "rustix",
  "serde",
  "serde_json",
@@ -3402,8 +3404,11 @@ name = "horizon-protocol"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "curve25519-dalek",
  "flate2",
  "getrandom 0.3.4",
+ "hkdf",
+ "hmac",
  "horizon-core",
  "horizon-mod-runtime",
  "horizon-world",
@@ -3439,7 +3444,6 @@ dependencies = [
  "horizon-core",
  "horizon-java-properties",
  "horizon-protocol",
- "horizon-world",
  "iana-time-zone",
  "log",
  "serde",
@@ -3457,7 +3461,6 @@ dependencies = [
  "horizon-antidupe",
  "horizon-core",
  "horizon-platform",
- "horizon-server-files",
  "rustix",
  "serde",
  "toml 1.2.3+spec-1.1.0",
@@ -3534,6 +3537,7 @@ dependencies = [
  "horizon-assets",
  "horizon-core",
  "horizon-mod-api-macros",
+ "horizon-simd",
  "horizon-threads",
  "indexmap",
  "libm",

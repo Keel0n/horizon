@@ -922,3 +922,78 @@ fn break_reveal_does_not_insert_stale_reveals_across_view_redefinition_or_switch
         Some(1)
     );
 }
+
+#[test]
+fn a_corrected_blocks_entity_goes_out_after_the_acknowledgement() {
+    let (mut hub, rx, mut world) = setup();
+    wait_for_chunks(&mut hub, &mut world, &rx.iter().collect::<Vec<_>>());
+    // Player 3 sees every block; player 1's terrain view hides the machine as stone.
+    for conn in [1, 3] {
+        hub.ack(conn, 7);
+        hub.send_block_correction(conn, &world, MACHINE);
+        hub.send_block_correction(conn, &world, MACHINE);
+        // A block without a block entity is corrected by its state alone.
+        hub.send_block_correction(conn, &world, [16, 64, 1]);
+    }
+    // One left over from another level isn't this level's block, though both have one there.
+    let other = ("minecraft:the_nether".into(), MACHINE);
+    hub.guests[2].corrected_blocks.borrow_mut().push(other);
+    let corrections = drain(&rx[2]);
+    assert_eq!(corrections.len(), 3);
+    assert!(corrections.iter().all(|p| matches!(p, C::BlockUpdate(_))));
+    drain(&rx[0]);
+
+    hub.send_acknowledgements(&world);
+    // The client ignores the data until the acknowledgement has put the block back.
+    assert!(
+        matches!(&drain(&rx[2])[..], [C::BlockChangedAck(ack), C::BlockEntityData(data)]
+            if ack.sequence == 7 && data.pos == MACHINE)
+    );
+    assert!(matches!(&drain(&rx[0])[..], [C::BlockChangedAck(_)]));
+    assert!(drain(&rx[1]).is_empty());
+    // Its synced attachments follow, to the player who may see it.
+    let [snapshot] = &hub.attachment_snapshots[..] else {
+        panic!("one snapshot");
+    };
+    assert_eq!(snapshot.player, hub.guests[2].uuid);
+    assert!(snapshot.holder == Holder::BlockEntity(MACHINE));
+
+    // Sent once.
+    hub.send_acknowledgements(&world);
+    assert_eq!(hub.attachment_snapshots.len(), 1);
+    assert!(rx.iter().all(|rx| drain(rx).is_empty()));
+}
+
+/// Each region has a hub: encoder threads of a hub's own made a server's threads grow with its
+/// regions until the host refused more.
+#[cfg(target_os = "linux")]
+#[test]
+fn hubs_share_the_terrain_encoder_threads() {
+    let hubs: Vec<_> = (0..8)
+        .map(|_| {
+            let (mut hub, rx, mut world) = setup();
+            wait_for_chunks(&mut hub, &mut world, &rx.iter().collect::<Vec<_>>());
+            (hub, rx)
+        })
+        .collect();
+    let encoders = std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+        // Linux keeps 15 bytes of a thread's name.
+        .filter(|name| name.starts_with("Terrain view en"))
+        .count();
+    assert!((1..=4).contains(&encoders), "{encoders} encoders");
+    drop(hubs);
+}
+
+/// The encoder is every region's: a column that panics must neither stay out for good nor use up
+/// the hub's room, and what it conceals must not leave unprotected meanwhile.
+#[test]
+fn a_column_whose_encoding_panicked_is_sent_once_it_works() {
+    let (mut hub, rx, mut world) = setup();
+    let resident = hub.terrain_resident.get_or_insert_default();
+    resident.panics = 40;
+    let sent = wait_for_chunks(&mut hub, &mut world, &rx.iter().collect::<Vec<_>>());
+    assert_eq!(section_state(initial(&sent[0]).unwrap(), CHEST), 1);
+    assert!(hub.terrain_resident.as_ref().unwrap().submitted > 40);
+}

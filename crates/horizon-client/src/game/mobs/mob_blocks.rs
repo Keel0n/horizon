@@ -209,7 +209,7 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
     ) {
         use horizon_client::mobs::anim::Poses;
-        if !horizon_client::mobs::raider::is_captain(mob) {
+        if !horizon_client::mobs::raider::is_captain_display(mob) {
             return;
         }
         // The entity drawn now, as a mod's `render_worn_equipment` and hidden stock layers let its
@@ -298,10 +298,19 @@ impl Game<'_> {
         skin: Option<HeldSkin<'_>>,
         out: &mut Vec<Vertex>,
     ) {
-        self.captain_banner_geometry(mob, camera, alpha, light, out);
-        self.held_item_geometry(mob, camera, alpha, light, true, skin, out);
+        // The local player wears the inventory's helmet. Other head items
+        // come from the head slot or a sulfur cube's swallowed skull.
+        let head = mob.extra.head_id().is_some();
+        if head {
+            self.captain_banner_geometry(mob, camera, alpha, light, out);
+        }
+        if mob.extra.main_hand_id().is_some() || mob.extra.off_hand_id().is_some() {
+            self.held_item_geometry(mob, camera, alpha, light, true, skin, out);
+        }
         self.worn_block_geometry(mob, camera, alpha, light, out);
-        self.head_item_geometry(mob, camera, alpha, light, true, out);
+        if head || mob.species() == Species::SulfurCube || &*mob.kind.id == "minecraft:player" {
+            self.head_item_geometry(mob, camera, alpha, light, true, out);
+        }
         self.golem_flower_geometry(mob, camera, alpha, light, out);
         self.antenna_block_geometry(mob, camera, alpha, light, out);
         if mob.species() == Species::Enderman
@@ -699,7 +708,7 @@ impl Game<'_> {
     ) {
         // The layer also draws on an invisible mob. A captain's banner is drawn by
         // `captain_banner_geometry`.
-        if horizon_client::mobs::raider::is_captain(mob) {
+        if horizon_client::mobs::raider::is_captain_display(mob) {
             return;
         }
         // The entity drawn now, as a mod's `render_worn_equipment` and hidden stock layers let its

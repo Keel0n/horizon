@@ -980,6 +980,7 @@ mod tests {
                 .iter()
                 .map(|&(name, _, full)| state_facts(name, full))
                 .collect(),
+            contacts: Default::default(),
             air: BlockStateId(0),
             woods: Default::default(),
             sign_texts: Default::default(),
@@ -1226,6 +1227,7 @@ mod tests {
             waterlogged: false,
             random_offset: false,
             outline_offset: false,
+            spawn_terrain_particles: true,
             legacy_solid: full,
             // isFaceSturdy(FULL) on all six faces.
             sturdy_full: if full { 0b11_1111 } else { 0 },

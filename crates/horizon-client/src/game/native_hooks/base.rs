@@ -407,6 +407,17 @@ impl GameLevel<'_> {
         self.fire_tick_block(ticks, dimension, pos, state, handled);
     }
 
+    /// An item may choose the source before resolving the clicked block.
+    #[inline(always)]
+    pub(in crate::game) fn native_placement_context(
+        &self,
+        dimension: LevelDimension,
+        context: &PlacementContext,
+        answer: &mut Option<mod_api::PlacementSource>,
+    ) {
+        self.fire_placement_context(dimension, context, answer);
+    }
+
     /// A block nothing in Horizon knows a `BonemealableBlock` for is about to
     /// take bone meal: vanilla's `BonemealableBlock.isValidBonemealTarget`,
     /// `state` the block's own state at `pos`. Answer `valid` for your own
@@ -2849,7 +2860,7 @@ impl Game<'_> {
     ) {
         self.fire_anvil_craft_post(player, name, pos, craft);
     }
-    /// A smithing result was prepared for a server player at `pos`. Change it before it is sent.
+    /// Supply a result when no smithing recipe matched. To change or clear an existing result, use `prepare_smithing_result`.
     pub(in crate::game) fn native_prepare_smithing(
         &mut self,
         player: u128,
@@ -2859,7 +2870,7 @@ impl Game<'_> {
     ) {
         self.fire_prepare_smithing(player, name, pos, result);
     }
-    /// A crafting-grid result was prepared for a server player; `pos` is the crafting table, or None for the inventory grid. Change `result` before it is sent.
+    /// Supply a result when no crafting recipe matched. To change or clear an existing result, use `prepare_item_craft_result`.
     pub(in crate::game) fn native_prepare_item_craft(
         &mut self,
         player: u128,
@@ -4448,7 +4459,7 @@ impl LevelView<'_> {
     /// ignored) — or refuse the placement with `Some(None)`: the block goes
     /// nowhere and the stack is kept, as vanilla's `null`. Left empty, the
     /// block's own placement runs. `context` is
-    /// vanilla's `BlockPlaceContext` (the clicked face, the placer's rotation,
+    /// vanilla's `BlockPlaceContext` (the clicked face, player view or directional source,
     /// the clicked position, whether the clicked block is being replaced, the
     /// item in hand) and `fluid` the fluid in the position the block would go
     /// in, which a waterlogged block reads. Build the state from `state` with
@@ -4924,6 +4935,7 @@ impl Game<'_> {
     /// loads, and anywhere but the window's own client (the server thread, a dedicated server). A
     /// gamepad's clicks, wheel and drags reach the mouse hooks as the mouse's do, B and Start ask
     /// the Escape hook first, and the on-screen keyboard types into a focused `widget_text_field`.
+    /// Controller activation also reaches `screen_action_pre`.
     pub(in crate::game) fn mod_screen_open(&mut self, mod_id: &str) -> bool {
         if Self::another_mods(mod_id) {
             return false;
@@ -5025,7 +5037,7 @@ impl Game<'_> {
         }
         self.apply_screen_with_mod_book(Screen::Mod, Some(owner));
         if !replacing_sub && self.mod_screen().is_some() {
-            self.native_replaced_screen = Some(Screen::Inventory);
+            self.native_replaced_screen = Some(ReplacedScreen::Stock(Screen::Inventory));
         }
         self.mod_screen() == Some(mod_id)
     }
@@ -5122,8 +5134,18 @@ impl Game<'_> {
     pub(in crate::game) fn screen_title(&self) -> Option<String> {
         self.remote_menu_title().map(|t| t.plain())
     }
-    /// Where the mouse is, in GUI pixels.
+    /// Where the mouse is, in GUI pixels: where a mod moves it (`set_pointer`) from the call on.
     pub(in crate::game) fn cursor(&self) -> [f32; 2] {
+        let (x, y) = self
+            .pointer_request
+            .get()
+            .unwrap_or_else(|| self.cursor.input());
+        [x, y]
+    }
+    /// Where the screens hear the mouse, in GUI pixels (`MouseHandler.xpos`, `ypos`): a mod's
+    /// `set_pointer` moves it when the move is made, as the cursor callback moves vanilla's, so a
+    /// press and the slot it lands on agree.
+    pub(in crate::game) fn screen_mouse(&self) -> [f32; 2] {
         self.cursor.input().into()
     }
     /// A line of text at `(x, y)` in GUI pixels, in `argb` as vanilla's `GuiGraphics` takes it

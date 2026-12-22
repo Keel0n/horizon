@@ -204,14 +204,14 @@ pub(super) fn live(log: &std::path::Path) -> horizon_anticheat::Config {
         log: log.to_str().unwrap().to_owned(),
         ..Default::default()
     };
-    c.strikes.clear();
     c.alerts = false;
     // The timer measures the wall clock: a test ticks as fast as it can.
     c.timer.enabled = false;
-    c.prediction.enabled = true;
-    (c.prediction.setback, c.prediction.alert, c.prediction.kick) = (1.0e9, 1.0e9, 1.0e9);
-    c.blatant.enabled = true;
-    (c.blatant.setback, c.blatant.alert, c.blatant.kick) = (12.0, 12.0, 28.0);
+    c.prediction.mode = horizon_anticheat::CheckMode::LogOnly;
+    (c.prediction.restrict, c.prediction.alert) = (1.0e9, 1.0e9);
+    c.blatant.mode = horizon_anticheat::CheckMode::FlagAndTemporaryRestriction;
+    (c.blatant.restrict, c.blatant.alert) = (12.0, 12.0);
+    c.blatant.min_samples = 1;
     c.blatant.decay = 0.3;
     c.blatant.speed = 0.25;
     c
@@ -536,6 +536,9 @@ impl Bench {
 
     /// One server tick, and what it sent the client put on its way.
     pub(super) fn server_tick(&mut self, game: &mut Game<'_>) {
+        let anticheat = game.lan.as_mut().unwrap().hub.anticheat.as_mut().unwrap();
+        let now = self.server_ticks as f64 * 50.0;
+        anticheat.set_test_clock_ms(now);
         game.tick_lan(false);
         self.server_ticks += 1;
         let bodies: Vec<Vec<u8>> = self
@@ -568,12 +571,11 @@ impl Bench {
                 .as_deref()
                 .is_some_and(|m| m.auto_spin_attack_ticks > 0),
         );
-        let tick = host.hub.ticks;
         let vl = (
             g.anticheat
-                .vl(&self.config, horizon_anticheat::Check::Prediction, tick),
+                .vl_at(&self.config, horizon_anticheat::Check::Prediction, now),
             g.anticheat
-                .vl(&self.config, horizon_anticheat::Check::Blatant, tick),
+                .vl_at(&self.config, horizon_anticheat::Check::Blatant, now),
         );
         if vl.0 > self.vl.0 + 1.0e-4 {
             self.prediction_ticks.push(self.server_ticks);
@@ -741,7 +743,7 @@ impl Bench {
                 Self::send(
                     game,
                     S::PlayerAction(play::PlayerAction {
-                        action: 7,
+                        action: 8,
                         pos: [0; 3],
                         direction: 0,
                         sequence: 0,

@@ -155,6 +155,7 @@ impl Source {
                 owner: None,
                 guest: None,
                 exploding: false,
+                source_bounds: None,
             },
         }
     }
@@ -177,6 +178,7 @@ impl Source {
                 owner: None,
                 guest: None,
                 exploding: false,
+                source_bounds: None,
             },
         }
     }
@@ -197,6 +199,7 @@ impl Source {
             owner: None,
             guest: None,
             exploding: false,
+            source_bounds: None,
         },
     };
 }
@@ -325,8 +328,15 @@ impl Game<'_> {
         proj.shoot_from_rotation(self.pitch, self.yaw, 0.0, 1.5, 1.0, velocity, on_ground);
         self.spawn_projectile(proj, stack);
         let pitch = 0.4 / (self.world.random.next_float() * 0.4 + 0.8);
-        self.audio
-            .play("minecraft:entity.wind_charge.throw", Some(eye), 0.5, pitch);
+        // `level.playSound(null, player.getX/Y/Z, WIND_CHARGE_THROW, NEUTRAL,
+        // ...)`: at the feet, not the eye the charge spawns at.
+        self.audio.play_on(
+            mod_api::SoundSource::Neutral.index(),
+            "minecraft:entity.wind_charge.throw",
+            Some([pos.x, pos.y, pos.z]),
+            0.5,
+            pitch,
+        );
         self.award_stat("used", "minecraft:wind_charge", 1);
         self.swing_arm();
         if !self.creative
@@ -1008,7 +1018,7 @@ impl Game<'_> {
         };
         self.particles
             .add(&ParticleOptions::simple(ty), center, [1.0, 0.0, 0.0]);
-        self.lan_wind_burst(center, radius, src.sound, block_count, &pushed);
+        self.lan_wind_burst(center, radius, block_count, &pushed);
         Ok(())
     }
     /// The bursts guests' turns put off.
@@ -1333,6 +1343,7 @@ mod tests {
             in_water: false,
             owner: None,
             guest: None,
+            primer: None,
             no_gravity: false,
             power: 4.0,
             used_portal: false,

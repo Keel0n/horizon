@@ -310,6 +310,9 @@ impl Hub {
         {
             return;
         }
+        let Some(pace_cap) = super::super::hub::chunk_pacing_cap(g) else {
+            return;
+        };
         let Some(view) = g.viewed.views.get(&self.config.dimension) else {
             return;
         };
@@ -320,7 +323,7 @@ impl Hub {
         let room = (cap.loaded_per_player as usize).saturating_sub(view.sent.len());
         let level = view.level;
         let rules = self.terrain_rules(g.conn);
-        let budget = (g.batch_quota.floor() as usize).min(room);
+        let budget = (g.batch_quota.floor() as usize).min(room).min(pace_cap);
         let taken: Vec<(usize, &Chunk)> = view
             .queue
             .iter()
@@ -443,18 +446,18 @@ impl Hub {
     /// Sends `packet` to the players whose client views the level in place and holds chunk
     /// `key` of it, wrapped (block events and level events near a viewed chunk).
     pub(in crate::lan) fn send_viewers_of(&self, key: (i32, i32), packet: &C) {
-        self.send_to_views(|view| view.sent.contains(&key), packet);
+        self.send_to_views(|_, view| view.sent.contains(&key), packet);
     }
 
     /// Sends `packet`, wrapped, to the players whose client views the level in place in a view
     /// `holds` picks.
-    pub(super) fn send_to_views(&self, holds: impl Fn(&View) -> bool, packet: &C) {
+    pub(super) fn send_to_views(&self, holds: impl Fn(u32, &View) -> bool, packet: &C) {
         if !self.viewed.active() {
             return;
         }
         let mut body = None;
         for g in self.guests.iter() {
-            if let Some(view) = self.view_here(g).filter(|v| holds(v)) {
+            if let Some(view) = self.view_here(g).filter(|v| holds(g.conn, v)) {
                 let body = body.get_or_insert_with(|| packet.encode());
                 let mut runs = Runs::new(view.level);
                 runs.push(body);

@@ -206,7 +206,7 @@ pub(super) fn write_random_sequences(world_root: &std::path::Path, data: &mut Ra
         ("data", data),
         (
             "DataVersion",
-            horizon_core::nbt::Tag::Int(horizon_world::DATA_VERSION),
+            horizon_core::nbt::Tag::Int(horizon_world::WORLD_DATA_VERSION),
         ),
     ]);
     if let Err(e) = horizon_client::save::write_dat(&random_sequences_file(world_root), tag) {
@@ -714,22 +714,18 @@ impl Game<'_> {
             }
         }
     }
-    /// `MerchantMenu.tryMoveItems` for the selected offer (the select trade packet).
+    /// `MerchantScreen.postButtonClick`: move the payment in the client
+    /// menu before sending the selection to the server.
     fn try_move_items(&mut self, index: usize) {
-        if self.remote.is_some() {
-            // ServerboundSelectTradePacket; the server moves the items.
-            if let Some(m) = self.station.as_mut().and_then(|s| s.merchant.as_mut()) {
-                m.session.selection_hint = index;
-            }
-            self.send(horizon_protocol::packets::play::Serverbound::SelectTrade(
-                horizon_protocol::packets::play::SelectTrade { item: index as i32 },
-            ));
-            return;
-        }
         self.menu_session(|menu, env, _| {
             menu.merchant_select(env, index);
             Some(true)
         });
+        if self.remote.is_some() {
+            self.send(horizon_protocol::packets::play::Serverbound::SelectTrade(
+                horizon_protocol::packets::play::SelectTrade { item: index as i32 },
+            ));
+        }
     }
     /// Clicks on the offer list; true when one was hit. A press on the
     /// scroller holds it (`MerchantScreen.mouseClicked`).
@@ -761,13 +757,13 @@ impl Game<'_> {
         }
         false
     }
-    /// `AbstractButton.keyPressed` on the focused offer button: Enter or
-    /// Space presses it again, key repeats included, so holding Space
-    /// refills the payment slots after every trade. Focus stays on the
-    /// button through slot clicks (`ContainerEventHandler.mouseClicked`).
+    /// The Repeat Recipe/Trade key (26.4) presses the focused offer button again,
+    /// key repeats included, so holding it refills the payment slots after every
+    /// trade. Focus stays on the button through slot clicks
+    /// (`ContainerEventHandler.mouseClicked`).
     pub(super) fn merchant_key(&mut self, key: winit::keyboard::KeyCode) -> bool {
-        use winit::keyboard::KeyCode;
-        if !matches!(key, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space) {
+        // 26.4 moved the repeat off Space and Enter onto its own key (R by default).
+        if !self.repeat_recipe_trade(key) {
             return false;
         }
         let Some(m) = self.station.as_ref().and_then(|s| s.merchant.as_ref()) else {

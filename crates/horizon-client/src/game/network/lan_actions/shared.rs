@@ -38,6 +38,9 @@ pub(in crate::game) struct GuestPlay {
     /// The guest's `Player.getCooldowns()` (`Game::cooldowns` for its turn).
     pub(super) cooldowns: horizon_client::cooldowns::Cooldowns,
     attack_ticks: i32,
+    /// The guest's own attack-strength charge (`Game::hand_strength` for its
+    /// turn), so a guest's reset never clears the host's indicator.
+    hand_strength: horizon_client::attack_strength::AttackStrength,
     /// The main hand's item at the guest's last tick (`Game::attack_item`).
     attack_item: Option<std::sync::Arc<str>>,
     /// Whether that last-tick stack was broken at the tick: between turns the
@@ -200,6 +203,7 @@ pub(super) struct GuestSwap {
     /// The guest's `takeXpDelay` (`Game::xp_delay` for its turn).
     xp_delay: u32,
     attack_ticks: i32,
+    hand_strength: horizon_client::attack_strength::AttackStrength,
     attack_item: Option<std::sync::Arc<str>>,
     attack_item_broken: bool,
     swing: horizon_client::first_person::SwingState,
@@ -234,6 +238,8 @@ pub(super) struct GuestSwap {
     ),
     /// Whether the outer turn is a fake player.
     acting_fake: bool,
+    /// Whether the outer turn is the hidden virtual operator.
+    acting_virtual_operator: bool,
     /// That turn's other-player building boxes.
     building_boxes: BuildingPlayers,
     /// That turn's `known_movement`.
@@ -486,14 +492,6 @@ pub(super) fn swing_packet(id: i32, hand: Hand, animation: SwingAnimation) -> C 
     })
 }
 
-/// The block columns `Entity.isInWall` looks at: `AABB.ofSize` around the
-/// eyes, 0.8 of the body's width across (`BlockPos.betweenClosedStream`).
-fn eye_columns(at: [f64; 3], body: Dimensions) -> [std::ops::RangeInclusive<i32>; 2] {
-    let half = f64::from(body.width * 0.8) / 2.0;
-    let range = |v: f64| (v - half).floor() as i32..=(v + half).floor() as i32;
-    [range(at[0]), range(at[2])]
-}
-
 /// What `ServerPlayerGameMode.handleBlockBreakAction`'s STOP_DESTROY_BLOCK branch does with a
 /// guest's STOP.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -537,7 +535,7 @@ fn reset_use_attack_strength(ticker: &mut i32, before: u32, after: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{copied_respawn_point, eye_columns, reset_use_attack_strength};
+    use super::{copied_respawn_point, reset_use_attack_strength};
     use crate::game::api_values::TryIntoApi;
     use horizon_client::pose::Pose;
     #[test]
@@ -1911,6 +1909,7 @@ mod tests {
                             playing: false,
                             song_clock_present: false,
                             loaded_clock: false,
+                            playlist_slot: None,
                         },
                     ),
                 );
@@ -2575,19 +2574,22 @@ mod tests {
     /// suffocate there, as a full-sized player 0.3 from the wall doesn't.
     #[test]
     fn a_small_player_checks_only_the_blocks_at_their_small_eyes() {
-        let at = [205.95, 100.0, 530.5];
-        assert_eq!(
-            eye_columns(at, Pose::Standing.dimensions(0.1)),
-            [205..=205, 530..=530]
-        );
-        assert_eq!(
-            eye_columns(at, Pose::Standing.dimensions(1.0)),
-            [205..=206, 530..=530]
-        );
-        assert_eq!(
-            eye_columns([205.7, 100.0, 530.5], Pose::Standing.dimensions(1.0)),
-            [205..=205, 530..=530]
-        );
+        use horizon_client::mobs::suffocation::in_wall;
+        // A wall of full cubes from x 206 on.
+        let wall = |x: i32, _: i32, _: i32, eye: &horizon_core::geometry::Aabb| {
+            x >= 206 && eye.max(horizon_core::geometry::Axis::X) > 206.0
+        };
+        let eyes = |at: [f64; 3], scale: f32| {
+            let body = Pose::Standing.dimensions(scale);
+            in_wall(
+                body.width,
+                [at[0], at[1] + f64::from(body.eye_height), at[2]],
+                wall,
+            )
+        };
+        assert!(!eyes([205.95, 100.0, 530.5], 0.1));
+        assert!(eyes([205.95, 100.0, 530.5], 1.0));
+        assert!(!eyes([205.7, 100.0, 530.5], 1.0));
     }
 }
 
@@ -2950,6 +2952,7 @@ mod pickup_xp_tests {
                 health: 5,
                 no_gravity: true,
                 following: None,
+                first_tick: false,
                 fall_distance: 0.0,
                 size_answer: None,
             });

@@ -150,7 +150,7 @@ impl Game<'_> {
             // observed once its file is there: the same view, in the same tick.
             let mut sealed = Vec::new();
             guests.update_all(|g| {
-                if g.placed {
+                if g.placed && g.participates_in_player_simulation() {
                     // Read-only fixture input, correlated with the real save receipt.
                     // Keep this identical on the untouched/fixed selector builds.
                     if std::env::var_os("HORIZON_DEV_ADVANCEMENT_SELECTOR_AUDIT").is_some() {
@@ -159,7 +159,7 @@ impl Game<'_> {
                             serde_json::json!({"conn":g.conn,"name":g.name,
                                 "uuid":horizon_protocol::crypto::uuid_string(g.uuid),
                                 "game_time":self.world.game_time,
-                                "progress":g.advancements.to_json(&self.adv.tree, horizon_world::DATA_VERSION)})
+                                "progress":g.advancements.to_json(&self.adv.tree, horizon_world::WORLD_DATA_VERSION)})
                         );
                     }
                     if let Some(provenance) = provenance.as_deref_mut() {

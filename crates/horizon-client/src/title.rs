@@ -131,33 +131,26 @@ fn edition_rect(w: f32) -> [f32; 4] {
     [(w / 2.0).floor() - 64.0, 30.0 + 44.0 - 7.0, 128.0, 14.0]
 }
 
-fn draw_minecraft_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32, tint: u32) {
-    batch.texture_blit_tinted(
+fn draw_minecraft_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
+    batch.texture_blit(
         atlas,
         "gui/title/minecraft",
         [(w / 2.0).floor() - 128.0, 30.0, 256.0, 44.0],
         [0.0; 2],
         [256.0, 64.0],
-        tint,
     );
 }
 
-fn draw_static_edition(atlas: &HudAtlas, batch: &mut HudBatch, rect: [f32; 4], tint: u32) {
+fn draw_static_edition(atlas: &HudAtlas, batch: &mut HudBatch, rect: [f32; 4]) {
     // The edition banner is generated in the atlas for Horizon's branding.
-    batch.sprite_region_tinted(atlas, crate::title_edition::SPRITE, rect, 128.0, 16.0, tint);
+    batch.sprite_region(atlas, crate::title_edition::SPRITE, rect, 128.0, 16.0);
 }
 
 /// `LogoRenderer.extractRenderState`: the logo's top 44 of 64 rows, then the
-/// edition banner's top 14 of 16 rows overlapping its bottom by 7, both
-/// tinted `ARGB.white(alpha)`.
-fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32, tint: u32) {
-    draw_minecraft_logo(atlas, batch, w, tint);
-    draw_static_edition(atlas, batch, edition_rect(w), tint);
-}
-
-/// `ARGB.white(float)`: the alpha byte is `floor(alpha * 255)`, white RGB.
-fn argb_white(alpha: f32) -> u32 {
-    (((alpha * 255.0).floor() as u32) << 24) | 0x00FF_FFFF
+/// edition banner's top 14 of 16 rows overlapping its bottom by 7.
+fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
+    draw_minecraft_logo(atlas, batch, w);
+    draw_static_edition(atlas, batch, edition_rect(w));
 }
 
 /// Multiplies the alpha of every vertex drawn since `from` by `alpha`
@@ -172,15 +165,32 @@ fn fade_vertices_since(batch: &mut HudBatch, from: usize, alpha: f32) {
     }
 }
 
-#[derive(Default)]
 struct Edition3d {
     main_secs: f32,
     yaw_deg: f32,
     pitch_deg: f32,
     last_frame: Option<std::time::Instant>,
     last_upload: Option<std::time::Instant>,
-    uploaded: Option<(u64, u64, f32, f32)>,
+    uploaded: Option<(u64, u64, f32, f32, f32)>,
+    rust_seed: u64,
+    rust_texture: Option<(u64, crate::title_edition::RustTexture)>,
     scratch: crate::title_edition::Scratch,
+}
+
+impl Default for Edition3d {
+    fn default() -> Self {
+        Self {
+            main_secs: 0.0,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            last_frame: None,
+            last_upload: None,
+            uploaded: None,
+            rust_seed: crate::title_edition::runtime_seed(),
+            rust_texture: None,
+            scratch: crate::title_edition::Scratch::default(),
+        }
+    }
 }
 
 /// `OptimizeWorldScreen.DIMENSION_COLORS`.
@@ -226,6 +236,21 @@ pub enum StemIssue {
     Customized,
     /// A `worldGenSettingsLifecycle` that is not stable.
     Experimental,
+}
+
+static SKIP_EXPERIMENTAL_WARNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `--no-experimental-warning`: opening a world with experimental settings skips both the
+/// "not supported" question and its backup prompt. Off by default (vanilla behaviour); a
+/// title built after this call follows it. Customized worlds, file fixes and downgrades
+/// still ask.
+pub fn set_skip_experimental_warning(skip: bool) {
+    SKIP_EXPERIMENTAL_WARNING.store(skip, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn skip_experimental_warning() -> bool {
+    SKIP_EXPERIMENTAL_WARNING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -548,24 +573,6 @@ pub struct Title {
     /// Game supplies this when screen hooks are available, even with no mod data.
     preset_data: Option<std::sync::Arc<crate::datapack::DataPack>>,
     pub started: std::time::Instant,
-    /// `TitleScreen.fading`: the cold-start fade-in is still running. Only
-    /// the initial screens set it (`Gui.lambda$buildInitialScreens$0` builds
-    /// `TitleScreen(true, …)`); every later `new TitleScreen()` is unfaded.
-    fading: Cell<bool>,
-    /// `TitleScreen.fadeInStart`, set on the main title's first draw.
-    fade_in_start: Cell<Option<std::time::Instant>>,
-    /// `LogoRenderer.keepLogoThroughFade`: the logo stays opaque through the
-    /// fade (true when `Gui.addInitialScreens` queued the onboarding screen).
-    keep_logo_through_fade: bool,
-    /// This `Title` is vanilla's initial `TitleScreen(true, …)`: set by
-    /// `start_title_fade`, cleared only when a fresh `TitleScreen()` takes
-    /// its place (`discard_title_fade`). The ban chain ends by constructing
-    /// that initial screen, so its completion re-arms the fade from
-    /// `initial_title` even if a pre-ban main draw already ran it out.
-    initial_title: bool,
-    /// Tests pin the fade's clock so exact alpha assertions stay deterministic.
-    #[cfg(test)]
-    fade_now_override: Cell<Option<std::time::Instant>>,
     search: String,
     search_focused: bool,
     /// The focused text field's cursor, selection and scroll.
@@ -584,8 +591,8 @@ pub struct Title {
     warning_check: Cell<[f32; 4]>,
     /// The bottom notice's `PlainTextButton` as last drawn: x, y, width, height.
     credits_button: Cell<[f32; 4]>,
-    /// Gates idle 3D cursor parallax via the off-by-default `titleBannerParallax` Extra.
-    title_banner_parallax: Cell<bool>,
+    /// Gates idle 3D title banner tilt/oxidation via the off-by-default `titleBannerMode` Extra.
+    title_banner_mode: Cell<crate::extras::TitleBannerMode>,
     edition_3d: RefCell<Edition3d>,
     /// `Minecraft.allowsMultiplayer()` once the account's attributes are known.
     pub allows_multiplayer: bool,
@@ -596,6 +603,10 @@ pub struct Title {
     ban_queue: std::collections::VecDeque<crate::ban_notice::Notice>,
     /// A ban notice's three buttons as last drawn (`ConfirmLinkScreen`'s row).
     ban_buttons: Cell<[(f32, f32); 3]>,
+    /// `--no-experimental-warning`: a world with experimental settings opens without the
+    /// "Worlds using Experimental Settings are not supported" question and its backup prompt.
+    /// Read from the process-wide switch when the title is built.
+    skip_experimental_warning: bool,
     backup: Option<mpsc::Receiver<Result<(PathBuf, u64), String>>>,
     backup_shown: Cell<bool>,
     /// The backup a `BackupBeforeUpgrade` asked for opens its world when done; whether it
@@ -1015,8 +1026,9 @@ pub fn clear_account_status_for_test() {
 }
 
 /// Apply the fetched account's social properties (`Minecraft`'s constructor:
-/// the friends service and the `CHAT_FRIENDS_ONLY` user flag) whenever the
-/// fetch has landed, from owner code that runs during play too. Idempotent:
+/// the friends service and the `CHAT_FRIENDS_ONLY`/`CHAT_ALLOWED` user flags)
+/// whenever the fetch has landed, from owner code that runs during play too.
+/// Idempotent:
 /// `social::init` starts once and the flag is a plain store.
 pub fn apply_fetched_account_properties() {
     let Some(status) = account_status() else {
@@ -1027,6 +1039,7 @@ pub fn apply_fetched_account_properties() {
         status.properties.accept_friend_invites,
     );
     crate::social::set_chat_friends_only(status.properties.chat_friends_only);
+    crate::social::set_chat_allowed(status.properties.chat_allowed);
 }
 
 impl Title {
@@ -1051,17 +1064,6 @@ impl Title {
     /// Opens `mode` (`Minecraft.setScreen`). While `gated`, a screen with a
     /// different id waits in `requested` for the game; the same screen again
     /// (its id unchanged) is applied at once.
-    ///
-    /// Every transition here is internal to this one `Title`: vanilla opens
-    /// these as sub-screens over the same `TitleScreen` instance (a
-    /// `SelectWorldScreen(this)`, an `OptionsScreen(this)`, …) and returns
-    /// to that instance (`setScreen(lastScreen)`), so the cold-start fade
-    /// is neither discarded nor restarted — it resumes on its original
-    /// `fadeInStart` clock. The onboarding and ban prefixes precede the
-    /// initial title's construction, and the fade clock only starts on the
-    /// main title's first draw. A fresh vanilla `TitleScreen()` is a new
-    /// `Title` here (unfaded by construction); the rare fresh entry on a
-    /// reused `Title` calls `discard_title_fade` first.
     pub fn set_mode(&mut self, mode: Mode) {
         self.set_mode_with_pending(mode, None);
     }
@@ -1127,9 +1129,7 @@ impl Title {
     }
     /// Applies `mode` now, with no gating and no preparation: the tail of
     /// `set_mode`, for the game settling a gated request it approved, and
-    /// for a fresh `Title`'s opening mode. The fade decision is `set_mode`'s
-    /// (resume on the original clock); a fresh-title entry on a reused
-    /// `Title` discards the fade first (`discard_title_fade`).
+    /// for a fresh `Title`'s opening mode.
     pub fn apply_mode(&mut self, mode: Mode) {
         self.requested = None;
         self.pending_realms_create = None;
@@ -1137,16 +1137,6 @@ impl Title {
             self.clear_removed_children();
         }
         self.mode = mode;
-    }
-    /// `new TitleScreen()` taking this `Title`'s place (`Gui.setScreen(null)`
-    /// with no level, a disconnect screen's "Back to Title Screen"): the
-    /// cold-start fade is gone and never re-arms. Most fresh titles are new
-    /// `Title` objects, unfaded by construction; this covers the reused ones.
-    pub fn discard_title_fade(&mut self) {
-        self.fading.set(false);
-        self.fade_in_start.set(None);
-        self.keep_logo_through_fade = false;
-        self.initial_title = false;
     }
     /// The child id of the main title screen's bottom notice (`PlainTextButton`).
     pub const NOTICE_CHILD_ID: &'static str = "not-affiliated-with-mojang-or-microsoft";
@@ -1246,61 +1236,6 @@ impl Title {
         }
         self.rule_registry = registry;
     }
-    /// `new TitleScreen(true, new LogoRenderer(keep))` in
-    /// `Gui.lambda$buildInitialScreens$0`: the cold-start title fades in.
-    /// `keep_logo_through_fade` is `Gui.addInitialScreens`' return — true
-    /// when it queued the onboarding screen (which precedes this title).
-    /// Every later title is a plain `new TitleScreen()` and never calls this.
-    pub fn start_title_fade(&mut self, keep_logo_through_fade: bool) {
-        self.fading.set(true);
-        self.fade_in_start.set(None);
-        self.keep_logo_through_fade = keep_logo_through_fade;
-        self.initial_title = true;
-    }
-
-    #[cfg(test)]
-    fn fade_now(&self) -> std::time::Instant {
-        self.fade_now_override
-            .get()
-            .unwrap_or_else(std::time::Instant::now)
-    }
-
-    #[cfg(not(test))]
-    fn fade_now(&self) -> std::time::Instant {
-        std::time::Instant::now()
-    }
-
-    /// `TitleScreen.extractRenderState`'s fade at `now`: 1 once unfaded or
-    /// done, else `Mth.clampedMap(progress, 0.5, 1, 0, 1)` over 2000 ms from
-    /// the first main-title draw. Past 100% the fade switches itself off.
-    fn title_fade(&self, now: std::time::Instant) -> f32 {
-        if self.fade_in_start.get().is_none() && self.fading.get() {
-            self.fade_in_start.set(Some(now));
-        }
-        let mut fade = 1.0;
-        if self.fading.get()
-            && let Some(start) = self.fade_in_start.get()
-        {
-            let progress = now.saturating_duration_since(start).as_secs_f32() / 2.0;
-            if progress > 1.0 {
-                self.fading.set(false);
-            } else {
-                fade = onboarding::Onboarding::widget_alpha(progress.clamp(0.0, 1.0));
-            }
-        }
-        fade
-    }
-
-    /// The logo's tint for `fade`: opaque when the logo is kept through the
-    /// fade, else `ARGB.white(fade)` (`LogoRenderer.extractRenderState`).
-    fn logo_tint(&self, fade: f32) -> u32 {
-        argb_white(if self.keep_logo_through_fade {
-            1.0
-        } else {
-            fade
-        })
-    }
-
     /// Names the player for the `<NAME> IS YOU` splash; `name` is only asked for when that splash was rolled.
     pub fn with_user(mut self, name: impl FnOnce() -> String) -> Self {
         if self.splash_you {
@@ -1356,12 +1291,6 @@ impl Title {
             additional_data_packs: std::sync::Arc::from([]),
             preset_data: None,
             started: now,
-            fading: Cell::new(false),
-            fade_in_start: Cell::new(None),
-            keep_logo_through_fade: false,
-            initial_title: false,
-            #[cfg(test)]
-            fade_now_override: Cell::new(None),
             search: String::new(),
             search_focused: false,
             caret: RefCell::default(),
@@ -1372,12 +1301,13 @@ impl Title {
             message_lines: Cell::new(1),
             warning_check: Cell::new([0.0; 4]),
             credits_button: Cell::new([0.0; 4]),
-            title_banner_parallax: Cell::new(false),
+            title_banner_mode: Cell::new(crate::extras::TitleBannerMode::Off),
             edition_3d: RefCell::new(Edition3d::default()),
             allows_multiplayer: true,
             multiplayer_disabled: "title.multiplayer.disabled",
             ban_queue: Default::default(),
             ban_buttons: Cell::new([(0.0, 0.0); 3]),
+            skip_experimental_warning: skip_experimental_warning(),
             backup: None,
             backup_shown: Cell::new(false),
             backup_then_open: None,
@@ -1409,9 +1339,13 @@ impl Title {
             removed_children: std::collections::HashSet::new(),
         }
     }
-    /// Gate idle 3D cursor parallax on the off-by-default `titleBannerParallax` Extra.
-    pub fn set_title_banner_parallax(&self, enabled: bool) {
-        self.title_banner_parallax.set(enabled);
+    /// Gate idle 3D title banner tilt/oxidation on the off-by-default `titleBannerMode` Extra.
+    pub fn set_title_banner_mode(&self, mode: crate::extras::TitleBannerMode) {
+        self.title_banner_mode.set(mode);
+    }
+
+    pub(super) fn pause_edition_timer(&self) {
+        self.edition_3d.borrow_mut().last_frame = None;
     }
 
     pub(super) fn draw_main_logo(
@@ -1421,9 +1355,8 @@ impl Title {
         w: f32,
         h: f32,
         cursor: (f32, f32),
-        tint: u32,
     ) {
-        draw_minecraft_logo(atlas, batch, w, tint);
+        draw_minecraft_logo(atlas, batch, w);
         let rect = edition_rect(w);
         let Some((palette, live_rect)) = atlas.edition_palette.zip(
             atlas
@@ -1431,7 +1364,7 @@ impl Title {
                 .get(crate::title_edition::LIVE_SPRITE)
                 .copied(),
         ) else {
-            draw_static_edition(atlas, batch, rect, tint);
+            draw_static_edition(atlas, batch, rect);
             return;
         };
         let mut state = self.edition_3d.borrow_mut();
@@ -1448,7 +1381,17 @@ impl Title {
             state.main_secs += raw_dt;
         }
         let dt = raw_dt.min(0.1);
-        let strength = crate::title_edition::reactivity(state.main_secs);
+        let mode = self.title_banner_mode.get();
+        let strength = if mode.tilt() {
+            crate::title_edition::reactivity(state.main_secs)
+        } else {
+            0.0
+        };
+        let rust = if mode.oxidation() {
+            crate::title_edition::oxidation(state.main_secs)
+        } else {
+            0.0
+        };
         let cx = rect[0] + rect[2] * 0.5;
         let cy = rect[1] + rect[3] * 0.5;
         let nx = ((cursor.0 - cx) / (w * 0.5).max(1.0)).clamp(-1.0, 1.0);
@@ -1464,18 +1407,33 @@ impl Title {
             state.yaw_deg = 0.0;
             state.pitch_deg = 0.0;
         }
-        if state.yaw_deg.abs() < 0.002 && state.pitch_deg.abs() < 0.002 {
-            draw_static_edition(atlas, batch, rect, tint);
+        if state.yaw_deg.abs() < 0.002 && state.pitch_deg.abs() < 0.002 && rust <= 0.0 {
+            draw_static_edition(atlas, batch, rect);
             return;
         }
         let epoch = crate::title_edition::live_upload_epoch();
+        let tex_stale = state
+            .rust_texture
+            .as_ref()
+            .is_none_or(|(rev, _)| *rev != atlas.revision);
+        if rust > 0.0 && tex_stale {
+            let seed = state.rust_seed;
+            state.rust_texture = Some((
+                atlas.revision,
+                crate::title_edition::RustTexture::generate(palette, seed),
+            ));
+        }
         let needs_upload = match state.uploaded {
             None => true,
-            Some((rev, prev_epoch, _, _)) if rev != atlas.revision || prev_epoch != epoch => true,
-            Some((_, _, prev_yaw, prev_pitch)) => {
-                let moved = (prev_yaw - state.yaw_deg).abs() > 0.008
-                    || (prev_pitch - state.pitch_deg).abs() > 0.008;
-                moved
+            Some((rev, prev_epoch, _, _, _)) if rev != atlas.revision || prev_epoch != epoch => {
+                true
+            }
+            Some((_, _, _, _, prev_rust)) if rust >= 1.0 && prev_rust < 1.0 => true,
+            Some((_, _, prev_yaw, prev_pitch, prev_rust)) => {
+                let changed = (prev_yaw - state.yaw_deg).abs() > 0.008
+                    || (prev_pitch - state.pitch_deg).abs() > 0.008
+                    || (prev_rust - rust).abs() > 0.005;
+                changed
                     && state
                         .last_upload
                         .is_none_or(|t| now.saturating_duration_since(t) >= LIVE_UPLOAD_INTERVAL)
@@ -1483,8 +1441,18 @@ impl Title {
         };
         if needs_upload {
             let (yaw, pitch) = (state.yaw_deg, state.pitch_deg);
-            let rgba =
-                crate::title_edition::render_live_pose(palette, yaw, pitch, &mut state.scratch);
+            let state_ref = &mut *state;
+            let tex = (rust > 0.0)
+                .then(|| state_ref.rust_texture.as_ref().map(|(_, t)| t))
+                .flatten();
+            let rgba = crate::title_edition::render_live_pose_oxidized(
+                palette,
+                yaw,
+                pitch,
+                rust,
+                tex,
+                &mut state_ref.scratch,
+            );
             batch.patches.push(crate::font::Patch {
                 x: (live_rect.u0 * atlas.width as f32).round() as u32,
                 y: (live_rect.v0 * atlas.height as f32).round() as u32,
@@ -1492,7 +1460,7 @@ impl Title {
                 height: crate::title_edition::LIVE_HEIGHT as u32,
                 rgba,
             });
-            state.uploaded = Some((atlas.revision, epoch, yaw, pitch));
+            state.uploaded = Some((atlas.revision, epoch, yaw, pitch, rust));
             state.last_upload = Some(now);
         }
         // Atlas texels are 4x GUI px; shifting by -LIVE_PAD/4 keeps neutral aligned with SPRITE.
@@ -1504,7 +1472,7 @@ impl Title {
             rect[1] - pad_gui,
             crate::title_edition::LIVE_WIDTH as f32 / 4.0,
             crate::title_edition::LIVE_HEIGHT as f32 / 4.0,
-            tint,
+            u32::MAX,
         );
     }
 
@@ -1924,8 +1892,6 @@ impl Title {
             .iter()
             .enumerate()
             .filter(|(_, w)| self.matches_search(w))
-            .collect::<Vec<_>>()
-            .into_iter()
     }
     /// The world list's top, bottom, rows' left edge and content height.
     fn world_list(&self, worlds: &[WorldEntry], (w, h): (f32, f32)) -> (f32, f32, f32, f32) {
@@ -2375,7 +2341,7 @@ impl Title {
         if !stem_asked {
             let issue = if crate::save::is_old_customized_world(&dir) {
                 Some(StemIssue::Customized)
-            } else if crate::save::world_gen_unstable(&dir) {
+            } else if !self.skip_experimental_warning && crate::save::world_gen_unstable(&dir) {
                 Some(StemIssue::Experimental)
             } else {
                 None
@@ -3195,7 +3161,13 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         }
         // The Realms configuration screen's `TabNavigationBar` takes the same keys.
         if let Mode::Realms(screen) = &mut self.mode {
-            return screen.tab_key(key, ctrl, shift);
+            let was_players = screen.players_tab_ready();
+            let changed = screen.tab_key(key, ctrl, shift);
+            if changed == Some(true) && (was_players || screen.players_tab_ready()) {
+                screen.clear_players_focus();
+                self.focused_button = None;
+            }
+            return changed;
         }
         let Mode::Create { options, .. } = &self.mode else {
             return None;
@@ -3287,7 +3259,8 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             return (Action::None, hit.is_some());
         }
         let sound = hit.is_some()
-            || matches!(&self.mode, Mode::Realms(screen) if screen.reset_tile_at(x, y, (w, h)).is_some());
+            || matches!(&self.mode, Mode::Realms(screen) if screen.reset_tile_at(x, y, (w, h)).is_some()
+                || screen.player_control_at((x, y), (w, h)).is_some());
         let action = self.click_action(x, y, (w, h), hit);
         self.drop_button_focus_for_field(hit);
         // World list selection is silent; launching its selected entry sounds.
@@ -3364,38 +3337,15 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 Action::None
             }
             (Mode::Realms(screen), hit) => {
+                let was_players = screen.players_tab_ready();
                 let outcome = screen.click(hit, x, y, (w, h));
-                // `AbstractSelectionList.mouseClicked`: a row takes the keyboard focus
-                // from the buttons.
-                if screen.take_list_click() {
+                // `AbstractSelectionList.mouseClicked`: a row takes keyboard focus.
+                // On a subpage transition the old screen's ordinary button cannot mask
+                // the UUID that will regain focus when Players is restored.
+                if screen.take_list_click() || was_players != screen.players_tab_ready() {
                     self.focused_button = None;
                 }
-                match outcome {
-                    crate::realms::Outcome::Back => {
-                        self.set_mode(Mode::Main);
-                        Action::None
-                    }
-                    crate::realms::Outcome::Connect(address) => Action::Connect {
-                        address,
-                        lan: false,
-                        realm: true,
-                        server_name: None,
-                    },
-                    crate::realms::Outcome::OpenUri(uri) => Action::OpenUri(uri),
-                    crate::realms::Outcome::Copy(text) => Action::CopyText(text),
-                    crate::realms::Outcome::CreateWorld(request) => {
-                        // `RealmsCreateWorldFlow.createWorld`: Create New World's settings
-                        // upload into the Realm's slot instead of a local world. The
-                        // request is installed only once Create opens, so a vetoed
-                        // transition cannot retarget a later local creation.
-                        self.set_mode_with_pending(
-                            self.new_world(),
-                            Some(PendingRealmsCreate::Install(request)),
-                        );
-                        Action::None
-                    }
-                    crate::realms::Outcome::None => Action::None,
-                }
+                self.realms_outcome(outcome)
             }
             (Mode::MultiplayerWarning { .. }, Some(71)) => {
                 self.set_mode(Mode::Main);
@@ -3403,15 +3353,6 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             }
             (Mode::Multiplayer(_), hit) => match self.multiplayer_click(hit, x, y, (w, h)) {
                 crate::multiplayer::Outcome::Back => {
-                    if matches!(
-                        self.mode,
-                        Mode::Multiplayer(crate::multiplayer::Screen::Disconnected { .. })
-                    ) {
-                        // `DisconnectedScreen`'s button opens a fresh
-                        // `TitleScreen()`; the server list's Back resumes the
-                        // title it was opened from.
-                        self.discard_title_fade();
-                    }
                     self.set_mode(Mode::Main);
                     Action::None
                 }
@@ -3995,6 +3936,88 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
     pub fn confirm_key(&mut self) -> Action {
         self.confirm_key_size((854.0, 480.0)).0
     }
+    fn realms_outcome(&mut self, outcome: crate::realms::Outcome) -> Action {
+        match outcome {
+            crate::realms::Outcome::Back => {
+                self.set_mode(Mode::Main);
+                Action::None
+            }
+            crate::realms::Outcome::Connect(address) => Action::Connect {
+                address,
+                lan: false,
+                realm: true,
+                server_name: None,
+            },
+            crate::realms::Outcome::OpenUri(uri) => Action::OpenUri(uri),
+            crate::realms::Outcome::Copy(text) => Action::CopyText(text),
+            crate::realms::Outcome::CreateWorld(request) => {
+                // `RealmsCreateWorldFlow.createWorld`: Create New World's settings
+                // upload into the Realm's slot instead of a local world. The
+                // request is installed only once Create opens, so a vetoed
+                // transition cannot retarget a later local creation.
+                self.set_mode_with_pending(
+                    self.new_world(),
+                    Some(PendingRealmsCreate::Install(request)),
+                );
+                Action::None
+            }
+            crate::realms::Outcome::None => Action::None,
+        }
+    }
+
+    /// The Players list owns its keyboard focus; its next control need not
+    /// have a rectangle in the last rendered frame.
+    pub fn players_owns_keyboard(&self) -> bool {
+        matches!(&self.mode, Mode::Realms(screen) if screen.players_tab_ready())
+    }
+
+    pub fn player_action_focused(&self) -> bool {
+        self.focused_button.is_none()
+            && matches!(&self.mode, Mode::Realms(screen) if screen.focused_player_column().is_some())
+    }
+
+    pub fn clear_player_action_focus(&mut self) {
+        if let Mode::Realms(screen) = &mut self.mode {
+            screen.clear_players_focus();
+        }
+    }
+
+    /// The controller's registry target landed on a Players control. Remember
+    /// its UUID/column and give the host its fully revealed rectangle.
+    pub fn reveal_player_target(
+        &mut self,
+        point: (f32, f32),
+        size: (f32, f32),
+    ) -> Option<[f32; 4]> {
+        let Mode::Realms(screen) = &mut self.mode else {
+            return None;
+        };
+        let rect = screen.focus_player_at(point, size)?;
+        self.focused_button = None;
+        Some(rect)
+    }
+
+    pub fn visible_player_target(&self, size: (f32, f32)) -> Option<[f32; 4]> {
+        let Mode::Realms(screen) = &self.mode else {
+            return None;
+        };
+        screen.focused_player_rect(size)
+    }
+
+    pub fn step_player_target(
+        &mut self,
+        key: winit::keyboard::KeyCode,
+        size: (f32, f32),
+    ) -> Option<[f32; 4]> {
+        let Mode::Realms(screen) = &mut self.mode else {
+            return None;
+        };
+        screen
+            .move_player_focus(key, size)
+            .then(|| screen.focused_player_rect(size))
+            .flatten()
+    }
+
     /// `confirm_key` with actual viewport size for button geometry lookup.
     /// Returns the triggered action and whether a UI button click sound should play.
     pub fn confirm_key_size(&mut self, size: (f32, f32)) -> (Action, bool) {
@@ -4013,6 +4036,14 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             let action = self.join_selected();
             let sound = matches!(action, Action::Play { .. });
             return (action, sound);
+        }
+        if self.player_action_focused()
+            && let Mode::Realms(screen) = &mut self.mode
+        {
+            return match screen.activate_player_focus() {
+                Some(outcome) => (self.realms_outcome(outcome), true),
+                None => (Action::None, false),
+            };
         }
         // A Realms list has Enter too: `ServerEntry.keyPressed` creates an uninitialized
         // Realm or plays an open one; the product page's rows do nothing.
@@ -4096,8 +4127,68 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
     pub fn tab(&mut self) {
         self.tab_dir(false, (854.0, 480.0));
     }
+    fn tab_players(&mut self, reverse: bool, (w, h): (f32, f32)) -> bool {
+        use crate::realms::PlayerColumn;
+        let Mode::Realms(screen) = &mut self.mode else {
+            return false;
+        };
+        if !screen.players_tab_ready() {
+            return false;
+        }
+        let buttons = screen.buttons(w.ceil(), h.ceil());
+        // The tab's list precedes its Invite row and the configure-screen footer.
+        let enabled: Vec<_> = [67, 68, 64, 32]
+            .into_iter()
+            .filter(|id| buttons.iter().any(|b| b.5 == *id && b.4))
+            .collect();
+        if let Some(id) = self.focused_button {
+            if let Some(i) = enabled.iter().position(|&b| b == id) {
+                let next = if reverse {
+                    i.checked_sub(1)
+                } else {
+                    Some(i + 1)
+                };
+                if let Some(id) = next.and_then(|i| enabled.get(i)) {
+                    self.focused_button = Some(*id);
+                    return true;
+                }
+            }
+            screen.clear_players_focus();
+            self.focused_button = if screen.enter_player_focus(
+                reverse,
+                if reverse {
+                    PlayerColumn::Remove
+                } else {
+                    PlayerColumn::Operator
+                },
+                (w, h),
+            ) {
+                None
+            } else if reverse {
+                enabled.last().copied()
+            } else {
+                enabled.first().copied()
+            };
+        } else if !reverse || screen.players_list_focused() {
+            if !screen.tab_player_focus(reverse, (w, h)) {
+                screen.clear_players_focus();
+                self.focused_button = if reverse {
+                    enabled.last().copied()
+                } else {
+                    enabled.first().copied()
+                };
+            }
+        } else {
+            self.focused_button = enabled.last().copied();
+        }
+        true
+    }
+
     /// Tab navigation through widgets and fields in either forward or reverse order.
     pub fn tab_dir(&mut self, reverse: bool, size: (f32, f32)) {
+        if self.tab_players(reverse, size) {
+            return;
+        }
         if matches!(self.mode, Mode::Realms(_)) {
             // `RealmsScreen`'s buttons take the keyboard like every other screen's: Tab
             // steps through the enabled ones (`MenuTabBar`'s tabs included). A product
@@ -4301,6 +4392,37 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             && screen.arrow(key == KeyCode::ArrowUp, shift, size, &self.saves)
         {
             return;
+        }
+        if let Mode::Realms(screen) = &mut self.mode
+            && screen.players_tab_ready()
+        {
+            use crate::realms::PlayerColumn;
+            if self.focused_button.is_none() && screen.players_list_focused() {
+                let column = screen
+                    .focused_player_column()
+                    .unwrap_or(PlayerColumn::Operator);
+                if !screen.move_player_focus(key, size) && key == KeyCode::ArrowDown {
+                    self.focused_button = Some(match column {
+                        PlayerColumn::Operator => 67,
+                        PlayerColumn::Remove => 68,
+                    });
+                    screen.clear_players_focus();
+                }
+                return;
+            }
+            if self.focused_button.is_none()
+                || (key == KeyCode::ArrowUp && matches!(self.focused_button, Some(67 | 68)))
+            {
+                let column = if self.focused_button == Some(68) || key == KeyCode::ArrowLeft {
+                    PlayerColumn::Remove
+                } else {
+                    PlayerColumn::Operator
+                };
+                if screen.enter_player_focus(key == KeyCode::ArrowUp, column, size) {
+                    self.focused_button = None;
+                    return;
+                }
+            }
         }
         // `RealmsPdpScreen.PdpList` and `RealmsMainScreen`'s server list: the arrows move
         // through the rows while the list has the focus (`ObjectSelectionList.nextFocusPath`);
@@ -4614,19 +4736,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
     }
     /// `Gui.buildInitialScreens`' chain: the next queued ban notice, else the title.
     fn next_ban_notice(&mut self) {
-        let was_ban_notice = matches!(self.mode, Mode::BanNotice(_));
         let mode = match self.ban_queue.pop_front() {
             Some(notice) => Mode::BanNotice(notice),
             None => Mode::Main,
         };
-        if was_ban_notice && matches!(mode, Mode::Main) && self.initial_title {
-            // The chain's last `next` constructs the initial
-            // `TitleScreen(true, …)`: its fade runs from the first main draw
-            // after the chain, whatever a main draw before the (async) chain
-            // opened did to the clock.
-            self.fading.set(true);
-            self.fade_in_start.set(None);
-        }
         self.set_mode(mode);
     }
     /// `DisconnectedScreen.init`: while the account may not play multiplayer, the disconnect
@@ -4719,10 +4832,14 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 _ => {}
             }
         }
-        if let Mode::Realms(screen) = &mut self.mode
-            && !screen.escape()
-        {
-            return;
+        if let Mode::Realms(screen) = &mut self.mode {
+            let was_players = screen.players_tab_ready();
+            if !screen.escape() {
+                if was_players != screen.players_tab_ready() {
+                    self.focused_button = None;
+                }
+                return;
+            }
         }
         match &self.mode {
             // OptimizeWorldScreen: `shouldCloseOnEsc` is false; the Backup wait takes no input.
@@ -4762,12 +4879,6 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             Mode::Onboarding(_) => self.onboarding_close(),
             // ConfirmScreen.keyPressed: Escape answers no, which runs `next`.
             Mode::BanNotice(_) => self.next_ban_notice(),
-            // A disconnect screen's Escape runs its button, which opens a
-            // fresh `TitleScreen()`.
-            Mode::Multiplayer(crate::multiplayer::Screen::Disconnected { .. }) => {
-                self.discard_title_fade();
-                self.set_mode(Mode::Main);
-            }
             _ => self.set_mode(Mode::Main),
         }
     }
@@ -5476,218 +5587,6 @@ mod classic_tests {
     }
 
     #[test]
-    fn title_fade_runs_two_seconds_from_the_first_main_draw() {
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
-        let t0 = std::time::Instant::now();
-        let at = |s: f32| t0 + std::time::Duration::from_secs_f32(s);
-        // A plain `new TitleScreen()` never fades.
-        assert_eq!(title.title_fade(t0), 1.0);
-        assert_eq!(title.logo_tint(1.0), u32::MAX);
-
-        title.start_title_fade(false);
-        assert_eq!(title.title_fade(t0), 0.0);
-        assert_eq!(title.logo_tint(title.title_fade(at(0.5))), 0x00FF_FFFF);
-        assert_eq!(title.title_fade(at(1.0)), 0.0);
-        assert!((title.title_fade(at(1.5)) - 0.5).abs() < 1e-3);
-        assert_eq!(title.logo_tint(title.title_fade(at(1.5))), 0x7FFF_FFFF);
-        assert_eq!(title.title_fade(at(2.0)), 1.0);
-        assert_eq!(title.title_fade(at(3.0)), 1.0);
-        assert!(!title.fading.get());
-
-        // Kept through the fade (onboarding queued): the logo is opaque
-        // while the widgets still fade.
-        title.start_title_fade(true);
-        assert_eq!(title.title_fade(at(3.0)), 0.0);
-        assert_eq!(title.logo_tint(title.title_fade(at(3.5))), u32::MAX);
-        assert!((title.title_fade(at(4.5)) - 0.5).abs() < 1e-3);
-
-        // A sub-screen excursion resumes the same TitleScreen instance on
-        // its original clock (vanilla `SelectWorldScreen(this)` returning to
-        // `lastScreen`): neither discarded nor restarted. The fade above
-        // started at 3 s, so 1 s in is still at the curve's foot and 1.5 s
-        // in is halfway.
-        title.set_mode(Mode::Select {
-            worlds: Vec::new(),
-            selected: None,
-        });
-        assert!(title.fading.get());
-        title.set_mode(Mode::Main);
-        assert_eq!(title.title_fade(at(4.0)), 0.0);
-        assert!((title.title_fade(at(4.5)) - 0.5).abs() < 1e-3);
-
-        // A fresh `TitleScreen()` discards it for good.
-        title.discard_title_fade();
-        assert!(!title.fading.get());
-        assert!(!title.initial_title);
-        assert_eq!(title.title_fade(at(4.5)), 1.0);
-    }
-
-    #[test]
-    fn the_ban_chain_constructs_the_initial_title_with_a_fresh_fade() {
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
-        let t0 = std::time::Instant::now();
-        let at = |s: f32| t0 + std::time::Duration::from_secs_f32(s);
-        title.start_title_fade(false);
-        // A main draw before the async account fetch landed starts the clock.
-        assert_eq!(title.title_fade(t0), 0.0);
-        title.ban_queue = [crate::ban_notice::Notice::Name("Steve".into())].into();
-        title.next_ban_notice();
-        assert!(matches!(title.mode, Mode::BanNotice(_)));
-        // The ban prefix does not discard the fade...
-        assert!(title.fading.get());
-        title.next_ban_notice();
-        assert!(matches!(title.mode, Mode::Main));
-        // ...but `Gui.buildInitialScreens` constructs the initial title
-        // only after the chain, so its fade runs from the first main draw
-        // after it, not from the pre-ban draw.
-        assert_eq!(title.fade_in_start.get(), None);
-        assert_eq!(title.title_fade(at(30.0)), 0.0);
-        assert!((title.title_fade(at(31.5)) - 0.5).abs() < 1e-3);
-
-        // A title that never opted into the initial fade stays unfaded
-        // through the chain.
-        let mut plain = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
-        plain.ban_queue = [crate::ban_notice::Notice::Skin].into();
-        plain.next_ban_notice();
-        plain.next_ban_notice();
-        assert!(matches!(plain.mode, Mode::Main));
-        assert_eq!(plain.title_fade(at(31.5)), 1.0);
-    }
-
-    #[test]
-    fn a_disconnect_screens_escape_opens_a_fresh_unfaded_title() {
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
-        let t0 = std::time::Instant::now();
-        title.start_title_fade(false);
-        assert_eq!(title.title_fade(t0), 0.0);
-        title.mode = Mode::Multiplayer(crate::multiplayer::Screen::Disconnected {
-            title: crate::multiplayer::DisconnectTitle::Lost,
-            reason: Text::empty(),
-            retry: None,
-            lines: std::cell::Cell::new(1),
-            back: crate::multiplayer::DisconnectBack::SinglePlayer,
-            report: None,
-            bug_report: None,
-        });
-        // `DisconnectedScreen`'s button constructs a fresh `TitleScreen()`.
-        title.escape();
-        assert!(matches!(title.mode, Mode::Main));
-        assert!(!title.fading.get());
-        assert_eq!(
-            title.title_fade(t0 + std::time::Duration::from_millis(500)),
-            1.0
-        );
-    }
-
-    #[test]
-    fn initial_title_logo_and_widgets_fade_in_from_transparent() {
-        let root = Path::new("/nonexistent/horizon-test-resources");
-        let mut atlas = HudAtlas::build(
-            &horizon_assets::resource_source::ResourceSource::directory(root.to_path_buf()),
-        )
-        .unwrap();
-        let r = crate::hud::Rect {
-            u0: 0.0,
-            v0: 0.0,
-            u1: 1.0,
-            v1: 1.0,
-            w: 1024,
-            h: 256,
-        };
-        atlas.sprites.insert("gui/title/minecraft".into(), r);
-        atlas.sprites.insert(
-            "gui/title/edition".into(),
-            crate::hud::Rect { w: 128, h: 16, ..r },
-        );
-        let mut title = Title::new(PathBuf::new(), root, "");
-        title.splash = Some("Fade splash!".into());
-        // Pin the draw clock: separate real-clock reads would make the exact
-        // halfway alpha below drift with the host's scheduling.
-        let t0 = std::time::Instant::now();
-        title.fade_now_override.set(Some(t0));
-        title.start_title_fade(false);
-        // First draw: logo and edition transparent, splash faded out.
-        let mut fresh = HudBatch::scratch([854, 480]);
-        title.draw(&atlas, &mut fresh, (0.0, 0.0), false, &mut |_, _| {});
-        assert_eq!(fresh.vertices[0].color, 0x00FF_FFFF);
-        assert!(fresh.vertices[6..12].iter().all(|v| v.color == 0x00FF_FFFF));
-        assert!(
-            fresh
-                .vertices
-                .iter()
-                .any(|v| v.color == rgba(255, 255, 0, 0))
-        );
-
-        // Halfway (1.5 s of 2 s): the logo is half-transparent white and the
-        // splash (a widget) is at half alpha.
-        title
-            .fade_now_override
-            .set(Some(t0 + std::time::Duration::from_millis(1500)));
-        let mut halfway = HudBatch::scratch([854, 480]);
-        title.draw(&atlas, &mut halfway, (0.0, 0.0), false, &mut |_, _| {});
-        assert_eq!(halfway.vertices[0].color, 0x7FFF_FFFF);
-        let splash_rgb = rgba(255, 255, 0, 255) & 0x00FF_FFFF;
-        let splash_alpha = halfway
-            .vertices
-            .iter()
-            .filter(|v| v.color & 0x00FF_FFFF == splash_rgb)
-            .map(|v| v.color >> 24)
-            .next()
-            .unwrap();
-        assert!((120..=135).contains(&splash_alpha), "{splash_alpha}");
-
-        // Done (past 2 s): logo opaque again, splash at full alpha.
-        title
-            .fade_now_override
-            .set(Some(t0 + std::time::Duration::from_secs(3)));
-        let mut done = HudBatch::scratch([854, 480]);
-        title.draw(&atlas, &mut done, (0.0, 0.0), false, &mut |_, _| {});
-        assert_eq!(done.vertices[0].color, u32::MAX);
-        assert!(
-            done.vertices
-                .iter()
-                .any(|v| v.color == rgba(255, 255, 0, 255))
-        );
-
-        // Kept through the fade (onboarding queued): the logo is opaque on
-        // the first draw while the splash still fades in.
-        let mut kept = Title::new(PathBuf::new(), root, "");
-        kept.splash = Some("Fade splash!".into());
-        kept.start_title_fade(true);
-        let mut kept_batch = HudBatch::scratch([854, 480]);
-        kept.draw(&atlas, &mut kept_batch, (0.0, 0.0), false, &mut |_, _| {});
-        assert_eq!(kept_batch.vertices[0].color, u32::MAX);
-        assert!(
-            kept_batch
-                .vertices
-                .iter()
-                .any(|v| v.color == rgba(255, 255, 0, 0))
-        );
-
-        // A later title (no initial fade) draws the logo opaque at once.
-        let plain = Title::new(PathBuf::new(), root, "");
-        let mut plain_batch = HudBatch::scratch([854, 480]);
-        plain.draw(&atlas, &mut plain_batch, (0.0, 0.0), false, &mut |_, _| {});
-        assert_eq!(plain_batch.vertices[0].color, u32::MAX);
-    }
-
-    #[test]
     fn edition_banner_idle_parallax_respects_extras_toggle() {
         let root = Path::new("/nonexistent/horizon-test-resources");
         let mut atlas = HudAtlas::build(
@@ -5721,7 +5620,7 @@ mod classic_tests {
         atlas.edition_palette = Some(crate::title_edition::Palette::sample(&[]));
 
         // Off by default: stays static even past the idle threshold.
-        let title = Title::new(PathBuf::new(), root, "");
+        let mut title = Title::new(PathBuf::new(), root, "");
         title.edition_3d.borrow_mut().main_secs = 240.0;
         let mut default_off = HudBatch::scratch([1920, 1080]);
         title.draw(
@@ -5734,22 +5633,49 @@ mod classic_tests {
         assert!(default_off.patches.is_empty());
         assert_eq!(default_off.vertices[6].uv, [0.0, 0.0]);
 
-        // Enabled via Extra, but idle < 60s and long away-gaps stay static.
+        // Enabled via Extra, but idle < 60s and away-gaps stay static.
         title.edition_3d.borrow_mut().main_secs = 0.0;
-        title.set_title_banner_parallax(true);
+        title.set_title_banner_mode(crate::extras::TitleBannerMode::Tilt);
         let mut resting = HudBatch::scratch([1920, 1080]);
         let size = (resting.width, resting.height);
         title.draw(&atlas, &mut resting, (1920.0, 200.0), true, &mut |_, _| {});
         assert!(resting.patches.is_empty());
         assert_eq!(resting.vertices[6].uv, [0.0, 0.0]);
 
-        // Time spent away on another screen (e.g., Options) must not advance the idle ramp.
+        // Time spent away on another screen (e.g., Options) must not advance the idle ramp,
+        // including short sub-screen visits under 500 ms.
         title.edition_3d.borrow_mut().last_frame =
             Some(std::time::Instant::now() - std::time::Duration::from_secs(300));
         let mut returned = HudBatch::scratch([1920, 1080]);
         title.draw(&atlas, &mut returned, (1920.0, 200.0), true, &mut |_, _| {});
         assert!(returned.patches.is_empty());
         assert!(title.edition_3d.borrow().main_secs < 1.0);
+
+        {
+            let mut st = title.edition_3d.borrow_mut();
+            st.main_secs = 59.9;
+            st.last_frame = Some(std::time::Instant::now() - std::time::Duration::from_millis(50));
+        }
+        title.preparing = true;
+        let mut away_short = HudBatch::scratch([1920, 1080]);
+        title.draw(
+            &atlas,
+            &mut away_short,
+            (1920.0, 200.0),
+            true,
+            &mut |_, _| {},
+        );
+        title.preparing = false;
+        let mut back_short = HudBatch::scratch([1920, 1080]);
+        title.draw(
+            &atlas,
+            &mut back_short,
+            (1920.0, 200.0),
+            true,
+            &mut |_, _| {},
+        );
+        assert!(back_short.patches.is_empty());
+        assert!((title.edition_3d.borrow().main_secs - 59.9).abs() < 1e-4);
 
         // Reaching full idle on the main screen wakes 3D cursor parallax without a click.
         let cx = (size.0 / 2.0).floor();
@@ -5780,6 +5706,19 @@ mod classic_tests {
         assert_eq!(tilted.vertices[8].pos, [cx + 68.0, 87.0]);
         assert_eq!(tilted.vertices[6].uv, [0.25, 0.5]);
 
+        // Parallax-only stays clean stone even at full idle (oxidation Extra is still off).
+        let pad = crate::title_edition::LIVE_PAD;
+        let rust_warm_count = |buf: &[u8]| -> usize {
+            (0..crate::title_edition::LIVE_HEIGHT)
+                .flat_map(|y| (pad..pad + 195).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let i = (y * crate::title_edition::LIVE_WIDTH + x) * 4;
+                    buf[i + 3] == 255 && buf[i] > buf[i + 2] + 35
+                })
+                .count()
+        };
+        assert_eq!(rust_warm_count(&patch.rgba), 0);
+
         // Forgetting atlas slots (device rebuild) forces a re-upload even while stationary.
         {
             let mut st = title.edition_3d.borrow_mut();
@@ -5791,10 +5730,54 @@ mod classic_tests {
         title.draw(&atlas, &mut rebuilt, (1920.0, 200.0), true, &mut |_, _| {});
         assert_eq!(rebuilt.patches.len(), 1);
 
+        // Rust-only stays level (`Tilt` off) while creeping deterministic oxidation over 1..4m.
+        title.set_title_banner_mode(crate::extras::TitleBannerMode::Rust);
+        {
+            let mut st = title.edition_3d.borrow_mut();
+            st.rust_seed = 101;
+            st.yaw_deg = 0.0;
+            st.pitch_deg = 0.0;
+            st.main_secs = 150.0;
+            st.last_frame = Some(std::time::Instant::now() - std::time::Duration::from_millis(50));
+            st.last_upload = None;
+        }
+        let mut mid_ox = HudBatch::scratch([1920, 1080]);
+        title.draw(&atlas, &mut mid_ox, (1920.0, 200.0), true, &mut |_, _| {});
+        assert_eq!(mid_ox.patches.len(), 1);
+        assert_eq!(title.edition_3d.borrow().yaw_deg, 0.0);
+        assert_eq!(title.edition_3d.borrow().pitch_deg, 0.0);
+        let mid_warm = rust_warm_count(&mid_ox.patches[0].rgba);
+
+        {
+            let mut st = title.edition_3d.borrow_mut();
+            st.main_secs = 250.0;
+            st.last_frame = Some(std::time::Instant::now() - std::time::Duration::from_millis(50));
+            st.last_upload = None;
+        }
+        let mut full_ox = HudBatch::scratch([1920, 1080]);
+        title.draw(&atlas, &mut full_ox, (cx, 74.0), true, &mut |_, _| {});
+        assert_eq!(full_ox.patches.len(), 1);
+        let full_warm = rust_warm_count(&full_ox.patches[0].rgba);
+        assert!(mid_warm > 0 && full_warm > mid_warm);
+
+        // `Both` tilts and oxidizes together.
+        title.set_title_banner_mode(crate::extras::TitleBannerMode::Both);
+        {
+            let mut st = title.edition_3d.borrow_mut();
+            st.main_secs = 240.0;
+            st.last_frame = Some(std::time::Instant::now() - std::time::Duration::from_millis(50));
+            st.last_upload = None;
+        }
+        let mut both = HudBatch::scratch([1920, 1080]);
+        title.draw(&atlas, &mut both, (1920.0, 200.0), true, &mut |_, _| {});
+        assert_eq!(both.patches.len(), 1);
+        assert!(title.edition_3d.borrow().yaw_deg.abs() > 0.01);
+        assert!(rust_warm_count(&both.patches[0].rgba) > mid_warm);
+
         // Custom packs (`edition_palette == None`) stay static even when Extra is enabled.
         atlas.edition_palette = None;
         let custom = Title::new(PathBuf::new(), root, "");
-        custom.set_title_banner_parallax(true);
+        custom.set_title_banner_mode(crate::extras::TitleBannerMode::Both);
         {
             let mut st = custom.edition_3d.borrow_mut();
             st.main_secs = 240.0;

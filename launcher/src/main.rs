@@ -98,6 +98,8 @@ mod shortcut_page;
 mod specimen;
 mod sticky;
 mod switch_page;
+#[cfg(test)]
+mod test_lock;
 mod theme;
 mod themes_page;
 mod titlebar;
@@ -114,7 +116,7 @@ use gpui::{
     SharedString, Stateful, Subscription, Window, WindowBounds, WindowOptions,
 };
 use horizon_launcher::account::{self, Accounts, SignIn, SignInState};
-use horizon_launcher::backend::{self, Job, Msg, Release, Running, Settings, Updates};
+use horizon_launcher::backend::{self, Job, Msg, PlayFound, Release, Running, Settings, Updates};
 use horizon_launcher::build_import;
 use horizon_launcher::i18n::{self, tr, trf};
 use horizon_launcher::instances;
@@ -543,6 +545,9 @@ struct Launcher {
     sign_in_target: Option<account::Account>,
     auth_busy: HashMap<String, u64>,
     auth_next: u64,
+    /// An ownership recheck Play asked for while another account job for its account was
+    /// running: run when that job ends, so the check is not lost ([`Launcher::recheck_ownership`]).
+    pending_recheck: Option<String>,
     sign_in: Option<SignIn>,
     sign_in_state: Option<SignInState>,
     /// What to say when the keychain doesn't keep sign-ins ([`account::no_keychain`]).
@@ -634,6 +639,14 @@ struct Launcher {
     /// Modrinth projects' icon URLs (`instance_mods.rs`).
     project_icons: instance_mods::ProjectIcons,
     play_pressed: Option<Instant>,
+    /// When the game's process was spawned, until its first frame (`launcher.play.spawn_to_frame_ms`).
+    play_spawned: Option<Instant>,
+    /// A Play stopped the registry update: it runs again once the game exits.
+    registry_after_exit: bool,
+    /// The wall clock at the last message drain: a jump says the computer slept.
+    drained_at: std::time::SystemTime,
+    /// The last check whether a token is due for its renewal ahead of time.
+    renew_checked: Option<Instant>,
     /// The step the start in progress said last (`play_step`).
     play_step: play_step::PlayStep,
     /// `horizon-launcher benchmark` started this window to measure it.
@@ -676,6 +689,8 @@ struct Launcher {
     game_packs: packs_page::Packs,
     /// The games' answers about their shader API seen so far (`game_shader_api::answers`).
     shader_answers: u64,
+    /// `native_status::answers` when last drawn: native mod files a worker found changed.
+    native_answers: u64,
     world_packs: datapacks_page::WorldPacks,
     export: Option<export_page::ExportPanel>,
     launch: Option<launch_page::LaunchPanel>,
@@ -706,9 +721,11 @@ struct Launcher {
 
 actions!(horizon_launcher, [Quit, CloseWindow]);
 
-/// What closing the last window does: stop the servers this launcher started, send the telemetry,
-/// exit. A game that is running keeps running. Cmd+Q goes through here too.
+/// What closing the last window does: stop a start whose game isn't running yet and the servers
+/// this launcher started, send the telemetry, exit. A game that is running keeps running. Cmd+Q
+/// goes through here too.
 fn shut_down(cx: &mut App) {
+    play_step::stop_on_quit();
     backend::prepare_job::stop_on_quit();
     servers_page::stop_on_quit();
     telemetry::send_before_exit();

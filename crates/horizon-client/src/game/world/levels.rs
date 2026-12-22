@@ -58,31 +58,30 @@ impl EntityCountView<'_> {
             + self.others.len()
     }
     pub(super) fn registry_counts(&self) -> Vec<(String, u32)> {
-        let mut counts = std::collections::BTreeMap::<String, u32>::new();
+        let mut counts = std::collections::BTreeMap::<&str, u32>::new();
         for &(id, n) in &self.fixed {
             if n > 0 {
-                *counts.entry(id.to_owned()).or_default() += n as u32;
+                *counts.entry(id).or_default() += n as u32;
             }
         }
         for projectile in self.projectiles {
-            *counts.entry(projectile.kind.id().to_owned()).or_default() += 1;
+            *counts.entry(projectile.kind.id()).or_default() += 1;
         }
         for mob in self.mobs.iter().filter(|mob| !mob.removed) {
-            *counts.entry(mob.kind.id.clone()).or_default() += 1;
+            *counts.entry(&mob.kind.id).or_default() += 1;
         }
         for row in self.general.iter() {
             *counts
-                .entry(
-                    super::general::general_type_catalog()
-                        .key(row.type_slot)
-                        .to_owned(),
-                )
+                .entry(super::general::general_type_catalog().key(row.type_slot))
                 .or_default() += 1;
         }
         for row in self.others {
-            *counts.entry(row.kind.clone()).or_default() += 1;
+            *counts.entry(&row.kind).or_default() += 1;
         }
-        counts.into_iter().collect()
+        counts
+            .into_iter()
+            .map(|(id, n)| (id.to_owned(), n))
+            .collect()
     }
 }
 
@@ -142,6 +141,9 @@ pub(super) struct Parked {
     pub(super) block_ticks: Ticks,
     tick_chunks: TickChunkMembership,
     tickets: ChunkTickets,
+    /// The warm tier's sweep over this level's columns (`Game::tier_terrain`): its queue, cold
+    /// ages and packed set are this level's coordinates, so they park with it.
+    terrain_tiers: horizon_client::terrain_tiers::TerrainTiers,
     random_tick_sections: RandomTickSections,
     postprocess_ready: horizon_client::postprocess_ready::PostprocessReady,
     level_events: Vec<LevelEvent>,
@@ -189,12 +191,13 @@ pub(super) struct Parked {
     projectiles: horizon_client::join_seq::JoinList<horizon_client::projectiles::Projectile, false>,
     dropped: horizon_client::join_seq::JoinList<ItemEntity>,
     orbs: horizon_client::join_seq::JoinList<ExperienceOrb>,
+    orb_grid: crate::game::item_entities::OrbGrid,
     persist: persist::EntityMemory,
     lectern_pulses: Vec<((i32, i32, i32), i32)>,
     lid_openers: HashMap<(i32, i32, i32), i32>,
     lan_events: Vec<super::QueuedLevelEvent>,
     lan_block_events: Vec<([i32; 3], i32, i32, u32)>,
-    lan_entity_events: Vec<(i32, i8)>,
+    lan_entity_events: Vec<super::QueuedEntityEvent>,
     lan_critical_hits: Vec<(Option<u32>, i32, bool)>,
     /// The hub's tracked entities of this level (`LanHost::states`), as its last tick described
     /// them: what its players' moves are checked against before this tick describes them again.
@@ -580,6 +583,11 @@ pub(super) struct Levels {
     /// for the integrated server, whose borders keep the default. Kept by `clear`: it is the
     /// server's setting, not the world's.
     absolute_max_size: Option<i32>,
+    /// Optional dedicated-server salt mixed into placed-feature decoration seeding (`0` = vanilla).
+    /// Kept by `clear`: it is the server's setting, not the world's.
+    feature_seed_salt: i64,
+    /// Optional server salt for frontier-safe structure placement (`horizon-structure-seed-salt`).
+    structure_seed_salt: i64,
     /// The levels a mod asked to have saved (`level_request_save`), each once, saved at the start
     /// of the next server tick.
     requested_saves: Vec<Dim>,
@@ -593,9 +601,28 @@ impl Levels {
         self.max_chained_neighbor_updates = Some(max);
     }
 
+    /// Set `horizon-structure-seed-salt` for levels opened by this server.
+    pub(super) fn set_structure_seed_salt(&mut self, salt: i64) {
+        self.structure_seed_salt = salt;
+    }
+
+    pub(super) fn structure_seed_salt(&self) -> i64 {
+        self.structure_seed_salt
+    }
+
     /// Set `max-world-size`, before the levels' borders are loaded.
     pub(super) fn set_absolute_max_size(&mut self, limit: i32) {
         self.absolute_max_size = Some(limit);
+    }
+
+    /// Set `horizon-feature-seed-salt`, before the levels' generators are created.
+    pub(super) fn set_feature_seed_salt(&mut self, salt: i64) {
+        self.feature_seed_salt = salt;
+    }
+
+    /// Active placed-feature decoration seed salt (`0` = vanilla).
+    pub(super) fn feature_seed_salt(&self) -> i64 {
+        self.feature_seed_salt
     }
 
     /// `MinecraftServer.createLevels`: each level's border, once its saved settings are read,
@@ -644,6 +671,20 @@ impl Levels {
     pub(in crate::game) fn forget_stand_rests(&mut self) {
         for level in self.parked.values_mut() {
             level.armor_stands.for_each_quiet(|s| s.rest = None);
+        }
+    }
+
+    /// Clears far-LOD decoded chunk and region-header caches in every parked level.
+    pub(super) fn clear_lod_caches(&self) {
+        for level in self.parked.values() {
+            level.save.clear_lod_caches();
+        }
+    }
+
+    /// Evicts expired far-LOD decoded chunks in every parked level.
+    pub(super) fn prune_expired_lod_decoded(&self) {
+        for level in self.parked.values() {
+            level.save.prune_expired_lod_decoded();
         }
     }
 
@@ -803,7 +844,10 @@ impl Levels {
 
     /// A parked level's world border, mutable. Cancels a queued close like
     /// `parked_mut` does.
-    pub(super) fn parked_border_mut(&mut self, dim: Dim) -> Option<&mut horizon_client::worldborder::WorldBorder> {
+    pub(super) fn parked_border_mut(
+        &mut self,
+        dim: Dim,
+    ) -> Option<&mut horizon_client::worldborder::WorldBorder> {
         let level = self.parked.get_mut(&dim)?;
         level.not_closing();
         Some(&mut level.border)
@@ -961,7 +1005,11 @@ impl Game<'_> {
             &self.world_root,
             dim,
             self.level_shapes.get(dim.id()),
-            seed,
+            horizon_world::worldgen::decoration::DecorationSeeds::salted(
+                seed,
+                self.levels.feature_seed_salt(),
+            ),
+            self.levels.structure_seed_salt(),
             &self.level.enabled_features,
             biomes,
             generate.as_ref(),
@@ -986,7 +1034,8 @@ impl Game<'_> {
         world.fast_lava = self.dimension_type_of(dim).fast_lava;
         world.infiniburn = Some(self.resolve_level_infiniburn(self.dimension_type_of(dim)));
         world.golem_heads = Some(self.resolve_golem_heads());
-        let tickets = ChunkTickets::with_saved_portal(save.load_portal_tickets());
+        let tickets = ChunkTickets::with_saved_portal(save.load_portal_tickets())
+            .with_travel_only_tickets(self.exploits.disable_vanilla_chunk_loaders);
         // The level's alias reaches its ticks at once, before a level-load handler schedules any.
         let mut block_ticks = self.levels.new_ticks(seed as i32);
         block_ticks.set_alias(world.chunks.alias().clone());
@@ -998,6 +1047,7 @@ impl Game<'_> {
             block_ticks,
             tick_chunks: Default::default(),
             tickets,
+            terrain_tiers: Default::default(),
             random_tick_sections: Default::default(),
             postprocess_ready: Default::default(),
             level_events: Vec::new(),
@@ -1035,6 +1085,7 @@ impl Game<'_> {
             projectiles: Default::default(),
             dropped: Default::default(),
             orbs: Default::default(),
+            orb_grid: Default::default(),
             persist: Default::default(),
             lectern_pulses: Vec::new(),
             lid_openers: HashMap::new(),
@@ -1227,6 +1278,16 @@ impl Game<'_> {
     /// Whether every chunk the level's saved tickets make block ticking is a
     /// ticking chunk (lit, with its neighbours loaded).
     fn ticket_chunks_ready(&self, portal: &[((i32, i32), i32)]) -> bool {
+        // A capped portal no longer contributes any ticking chunks below.
+        // Wait for its own FULL destination before announcing server readiness.
+        if self.exploits.disable_vanilla_chunk_loaders
+            && self.tickets.timed_tickets().any(|ticket| {
+                ticket.level < i32::from(horizon_client::ticket_levels::FULL)
+                    && !self.world.chunks.get(&ticket.chunk).is_some_and(|c| c.lit)
+            })
+        {
+            return false;
+        }
         // Forced chunks are checked two chunks out (their ticket block ticks one).
         let levels = self.tickets.levels();
         self.streaming
@@ -1259,6 +1320,7 @@ impl Game<'_> {
         swap(&mut self.block_ticks, &mut p.block_ticks);
         swap(&mut self.tick_chunks, &mut p.tick_chunks);
         swap(&mut self.tickets, &mut p.tickets);
+        swap(&mut self.terrain_tiers, &mut p.terrain_tiers);
         swap(&mut self.random_tick_sections, &mut p.random_tick_sections);
         swap(&mut self.postprocess_ready, &mut p.postprocess_ready);
         swap(&mut self.level_events, &mut p.level_events);
@@ -1296,6 +1358,7 @@ impl Game<'_> {
         swap(&mut self.creatures.projectiles, &mut p.projectiles);
         swap(&mut self.dropped, &mut p.dropped);
         swap(&mut self.orbs, &mut p.orbs);
+        swap(&mut self.orb_grid, &mut p.orb_grid);
         swap(&mut self.persist, &mut p.persist);
         swap(&mut self.lectern_pulses, &mut p.lectern_pulses);
         swap(&mut self.lid_openers, &mut p.lid_openers);
@@ -1577,6 +1640,10 @@ impl Game<'_> {
     }
 
     fn tick_server_body(&mut self, paused: bool) -> Result<()> {
+        // The server's legacy combat rule is latched once per tick: a window toggling the
+        // option mid-tick applies from the next one, so one hit keeps one rule.
+        self.legacy_combat
+            .set(horizon_hooks::server_rules::legacy_combat());
         // `tickRateManager.tick()` once per server tick, before any level
         // (each `ServerLevel.tick` only reads `runsNormally`), and the native
         // `ServerTickStart` before that level work (NeoForge's
@@ -2014,6 +2081,8 @@ impl Game<'_> {
             || self.viewed_level(dim) == Some(true)
             // A reset's spawn search runs in the Overworld's turn, whoever else is playing.
             || (self.world_spawn_pending && dim == Dim::Overworld)
+            // A new player's waiting spawn search runs there too, until it places them.
+            || (!self.pending_spawns.is_empty() && dim == Dim::Overworld)
     }
 
     /// `ServerLevel.tick`'s `getWorldBorder().tick()` for the parked levels this server tick

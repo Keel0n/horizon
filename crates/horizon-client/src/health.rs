@@ -700,6 +700,9 @@ pub struct Attack {
     /// What it holds, or none when it is not known (no native mod listens: the game only
     /// records it then).
     pub held: Held,
+    /// The projectile's saved compound (`Entity.saveWithoutId`), only while an advancement
+    /// criterion may test `nbt`: a kill credited later reads its `killing_blow` from it.
+    pub direct_nbt: Option<std::sync::Arc<horizon_core::nbt::Tag>>,
 }
 /// The attack of a hit nobody started: environment damage, falls, a level built outside a hit.
 pub static NO_ATTACK: Attack = Attack {
@@ -714,6 +717,7 @@ pub static NO_ATTACK: Attack = Attack {
     projectile_weapon: None,
     player_uuid: None,
     held: [None, None],
+    direct_nbt: None,
 };
 /// Whether vanilla's factory for `damage_type` passes the projectile as
 /// `DamageSource.getDirectEntity` (`arrow`, `trident`, `thrown`, `spit`,
@@ -838,6 +842,13 @@ pub fn hurt_sound(effects: &str) -> &'static str {
         // HURT and THORNS (both SoundEvents.PLAYER_HURT).
         _ => "minecraft:entity.player.hurt",
     }
+}
+/// `LivingEntity.handleDamageEvent` and `handleEntityEvent` 3: the pitch a hurt
+/// or death sound plays at, `(nextFloat() - nextFloat()) * 0.2F + 1.0F` from the
+/// entity's own random, so the same hit does not always sound the same.
+pub fn sound_pitch(random: &mut horizon_core::random::EntityRandom) -> f32 {
+    use horizon_core::random::RandomSource;
+    (random.next_float() - random.next_float()) * 0.2 + 1.0
 }
 #[derive(Clone, Copy, Debug)]
 pub enum HealthEvent {
@@ -1658,17 +1669,33 @@ pub struct Blocking {
     pub pierce: bool,
     /// Angle between the head's view and the source position (pi without one).
     pub angle: f64,
+    /// `DamageSource.getWeaponItem` is present and in
+    /// `#minecraft:knocks_back_players_even_with_zero_damage`.
+    pub weapon_knocks_back_even_with_zero_damage: bool,
 }
 impl Blocking {
-    /// `BlocksAttacks.resolveBlockedDamage`: what the item stops of `damage`,
-    /// nothing for a source it bypasses or an arrow that pierces it.
-    pub fn blocked(&self, damage: f32) -> f32 {
-        if damage <= 0.0 || self.bypassed || self.pierce {
-            return 0.0;
+    /// `LivingEntity.applyItemBlocking`'s blocking inputs, without the item
+    /// wear it also does: `Some(blocked)` when the item stops something of
+    /// `damage`, `None` for a source it bypasses, an arrow that pierces it,
+    /// or (at 0 damage, unless the weapon is in
+    /// `#knocks_back_players_even_with_zero_damage`) a hit it never reaches.
+    pub fn blocked(&self, damage: f32) -> Option<f32> {
+        if self.bypassed || self.pierce {
+            return None;
+        }
+        if damage <= 0.0 {
+            if !self.weapon_knocks_back_even_with_zero_damage {
+                return None;
+            }
+            return self
+                .rules
+                .resolve(&mut MatchedSets, 1.0, self.angle)
+                .unwrap_or(None)
+                .map(|_| 0.0);
         }
         self.rules
             .resolve(&mut MatchedSets, damage, self.angle)
-            .unwrap_or(0.0)
+            .unwrap_or(None)
     }
 }
 /// How many hurts `PlayerMotion::hurt_log` keeps.
@@ -1747,6 +1774,9 @@ impl horizon_world::blocking_rules::TypeMatchWorld for MatchedSets {
     fn source_in_set(&mut self, set: bool) -> io::Result<bool> {
         Ok(set)
     }
+    fn invalid_damage_clamp(&mut self) -> io::Error {
+        io::Error::other("invalid damage clamp range")
+    }
 }
 impl Environment<'_> {
     fn event(&mut self, event: HealthEvent) {
@@ -1809,6 +1839,9 @@ impl<'a> ArmorWorld for Environment<'a> {
             &mut *self.random,
             value,
         ))
+    }
+    fn invalid_armor_clamp(&mut self) -> Self::Error {
+        io::Error::other("invalid armor clamp range")
     }
 }
 impl ServerDamageEnvironment<Attributes> for Environment<'_> {
@@ -2048,7 +2081,7 @@ impl HurtWorld for Environment<'_> {
     type Source = DamageTypeId;
     type UseItem = ();
     type Blocking = ();
-    type Sound = ();
+    type Sound = &'static str;
     fn source(&self) -> DamageTypeId {
         self.source.type_id()
     }
@@ -2089,22 +2122,34 @@ impl HurtWorld for Environment<'_> {
     fn use_item(&mut self, _: &mut State) -> io::Result<()> {
         Ok(())
     }
-    fn apply_blocking(&mut self, _: &mut State, damage: f32) -> io::Result<f32> {
+    fn apply_blocking(&mut self, state: &mut State, damage: f32) -> io::Result<f32> {
+        Ok(self.apply_blocking_optional(state, damage)?.unwrap_or(0.0))
+    }
+    fn apply_blocking_optional(&mut self, _: &mut State, damage: f32) -> io::Result<Option<f32>> {
         if damage <= 0.0 {
-            return Ok(0.0);
+            // 26.4 reaches the angle and the weapon check before stopping:
+            // only a weapon in `#knocks_back_players_even_with_zero_damage`
+            // resolves (against 1), and it reports a present 0 with no item
+            // wear (`hurtBlockingItem` is not reached on this branch).
+            let vanilla = self.blocking.as_ref().and_then(|b| b.blocked(damage));
+            self.blocking_item_used = false;
+            self.blocked = vanilla.unwrap_or(0.0);
+            self.fully_blocked = vanilla.is_some();
+            return Ok(vanilla);
         }
         // Nothing is stopped without a raised item, or when its `bypassed_by` or a
         // piercing arrow skips it; a native mod may still force a block.
         let reached = matches!(&self.blocking, Some(b) if !b.bypassed && !b.pierce);
-        let vanilla = match &self.blocking {
+        let vanilla_present = match &self.blocking {
             Some(b) if reached => b.rules.resolve(&mut MatchedSets, damage, b.angle)?,
-            _ => 0.0,
+            _ => None,
         };
+        let vanilla = vanilla_present.unwrap_or(0.0);
         let shield_damage = self
             .blocking
             .as_ref()
             .map_or(0, |b| b.rules.item_damage.apply(vanilla));
-        let block = if vanilla > 0.0 {
+        let block = if vanilla_present.is_some() {
             ShieldBlock {
                 blocked: true,
                 blocked_damage: vanilla,
@@ -2120,7 +2165,7 @@ impl HurtWorld for Environment<'_> {
             .level
             .attack()
             .player_source(&self.source.definition().name, self.causing);
-        let vanilla_blocked = vanilla > 0.0;
+        let vanilla_blocked = vanilla_present.is_some();
         let Some(block) =
             self.level
                 .shield_block(Hurting::Player(self.entity, source), damage, block)
@@ -2134,7 +2179,7 @@ impl HurtWorld for Environment<'_> {
             if self.blocking_item_used {
                 self.shield_damage = shield_damage;
             }
-            return Ok(0.0);
+            return Ok(None);
         };
         self.blocking_item_used = true;
         self.blocked = block.blocked_damage;
@@ -2150,7 +2195,7 @@ impl HurtWorld for Environment<'_> {
             block.shield_damage
         };
         self.fully_blocked = self.blocked >= damage;
-        Ok(self.blocked)
+        Ok(Some(self.blocked))
     }
     fn freeze_hurts_extra(&mut self, _: &mut State) -> io::Result<bool> {
         Ok(false)
@@ -2225,10 +2270,15 @@ impl HurtWorld for Environment<'_> {
         }
         Ok(false)
     }
-    fn death_sound(&mut self, _: &mut State) -> io::Result<()> {
-        Ok(())
+    /// `Player.getDeathSound`: `LivingEntity.hurtServer` plays it through
+    /// `makeSound` on the killing blow, at the voice pitch.
+    fn death_sound(&mut self, _: &mut State) -> io::Result<&'static str> {
+        Ok("minecraft:entity.player.death")
     }
-    fn make_sound(&mut self, _: &mut State, _: ()) -> io::Result<()> {
+    /// `Player.playSound` leaves the player itself out: the players around the
+    /// dying one hear this.
+    fn make_sound(&mut self, _: &mut State, sound: &'static str) -> io::Result<()> {
+        self.events.push(MotionEvent::HurtSound(sound));
         self.phase("death-sound")
     }
     fn secondary_sound(&mut self, _: &mut State) -> io::Result<()> {
@@ -2242,11 +2292,10 @@ impl HurtWorld for Environment<'_> {
         self.phase("death-request")
     }
     /// `Player.playSound` leaves the player itself out: others hear this one.
+    /// `hurtServer` plays it whether or not the item blocking stopped the hit.
     fn hurt_sound(&mut self, _: &mut State) -> io::Result<()> {
-        if !self.block_sound {
-            let sound = hurt_sound(&self.source.definition().effects);
-            self.events.push(MotionEvent::HurtSound(sound));
-        }
+        let sound = hurt_sound(&self.source.definition().effects);
+        self.events.push(MotionEvent::HurtSound(sound));
         self.phase("hurt-sound")
     }
     fn game_time(&mut self, _: &mut State) -> io::Result<i64> {
@@ -2319,6 +2368,12 @@ impl PlayerHurtWorld for Environment<'_> {
     }
     fn difficulty(&mut self, _: &mut State) -> io::Result<Difficulty> {
         Ok(self.rules.difficulty)
+    }
+    fn weapon_knocks_back_on_zero_hit(&mut self, _: &mut State) -> io::Result<bool> {
+        // The direct entity's weapon (`DamageSource.getWeaponItem`) is not
+        // carried to this boundary with its item tags; only the snowball's
+        // zero-damage hits take that branch in vanilla (see `Blocking`).
+        Ok(false)
     }
 }
 impl ServerPlayerHurtWorld for Environment<'_> {
@@ -2591,6 +2646,7 @@ mod tests {
             bypassed: false,
             pierce: false,
             angle: 0.0,
+            weapon_knocks_back_even_with_zero_damage: false,
         };
         let id = health.damage.id("minecraft:mob_attack").unwrap();
         let o = player
@@ -2637,6 +2693,7 @@ mod tests {
                 bypassed: false,
                 pierce,
                 angle,
+                weapon_knocks_back_even_with_zero_damage: false,
             };
             let mut player =
                 crate::motion::PlayerMotion::new(&resources, horizon_core::geometry::Vec3::ZERO)
@@ -3161,6 +3218,10 @@ mod tests {
         assert_eq!((record.armor, record.toughness), (7.0, 7.0));
     }
 }
+
+#[cfg(test)]
+#[path = "health/sound_tests.rs"]
+mod sound_tests;
 
 #[cfg(test)]
 mod damage_post_tests;

@@ -2,7 +2,7 @@
 
 The repository is a flake (`flake.nix`, and the game's packages in `nix/`). It builds Horizon from source with nixpkgs'
 `rustPlatform` and holds none of Mojang's files: the game files still come from `horizon-prepare` and your own
-copy of Minecraft 26.3, as everywhere else ([hosting.md](hosting.md), step 2).
+copy of Minecraft 26.4.1, as everywhere else ([hosting.md](hosting.md), step 2).
 
 | Package | What | Systems |
 |---|---|---|
@@ -19,6 +19,15 @@ nix profile install github:horizon-rust/horizon#horizon-server
 
 `overlays.default` adds them to `pkgs`; on Linux, `nix develop` gives the build environment of the workspace.
 
+The flake's `horizon-launcher` is a build from source, so Microsoft sign-in in it is not configured: Horizon's
+Azure app registration and Mojang's approval of it cover Horizon's own release builds only, and a source build
+must not ship or fetch that client ID ([forking.md](forking.md#microsoft-sign-in-in-a-fork)). The sign-in button
+saying so is the expected state, not a broken install. To sign in and play on x86-64 Linux, use the official
+launcher from [playhorizon.dev/download](https://playhorizon.dev/download); that Linux release is x86-64 only, so
+ARM Linux (`aarch64-linux`, which the flake builds for) cannot run it natively. The flake packages cover the
+server, prepare and client builds, and signing in from a source-built launcher needs an Azure app registration of
+your own, approved by Mojang, set through `HORIZON_MSA_CLIENT_ID` ([microsoft-account.md](microsoft-account.md)).
+
 ## Preparing the game files
 
 `horizon-prepare` works in a writable folder (its pinned hashes, the exporters' sources, scratch files). The
@@ -26,7 +35,7 @@ Nix wrapper copies one to `$HORIZON_PREPARE_ROOT`, by default `~/.local/share/ho
 pass `--root`. Write the files where you want them with `--output`:
 
 ```sh
-horizon-prepare --prepare --server-jar ~/Downloads/server.jar --output ~/horizon/26.3
+horizon-prepare --prepare --server-jar ~/Downloads/server.jar --output ~/horizon/26.4.1
 ```
 
 ## A server on NixOS: `services.horizon-server`
@@ -45,7 +54,7 @@ horizon-prepare --prepare --server-jar ~/Downloads/server.jar --output ~/horizon
             enable = true;
             eula = true;                      # you agree to https://aka.ms/MinecraftEULA
             openFirewall = true;              # port 25565 by default
-            resources = "/srv/horizon/26.3";  # the folder horizon-prepare wrote, copied here
+            resources = "/srv/horizon/26.4.1";  # the folder horizon-prepare wrote, copied here
             init = { world = "survival"; players = [ "Alex" ]; op = "Alex"; };
             settings = { "world.difficulty" = "hard"; "server.max_players" = 10; };
           };
@@ -72,8 +81,8 @@ horizon-prepare --prepare --server-jar ~/Downloads/server.jar --output ~/horizon
 ### Preparing on the server
 
 Instead of `resources`, `prepare` runs `horizon-prepare` before the server starts, from files you put on the
-machine yourself: the 26.3 `server.jar` and a copy of the official launcher's game folder with 26.3 played
-once (`versions/26.3`, `libraries`, `assets`), readable by the `horizon-server` user.
+machine yourself: the 26.4.1 `server.jar` and a copy of the official launcher's game folder with 26.4.1 played
+once (`versions/26.4.1`, `libraries`, `assets`), readable by the `horizon-server` user.
 
 ```nix
 services.horizon-server.prepare = {

@@ -52,7 +52,19 @@ pub(super) struct RecipeTables {
     received: Option<Vec<String>>,
     /// A recipe book change that was requested while the player was absent;
     /// fire once player exists on retry.
-    changed_pending: bool,
+    pub(in crate::game) changed_pending: bool,
+}
+
+impl RecipeTables {
+    /// Drops server-synced recipes on world close without arming `changed_pending` (#19332).
+    pub(in crate::game) fn clear_synced(&mut self) {
+        self.synced = None;
+        self.synced_index = None;
+        self.incoming = Vec::new();
+        self.received = None;
+        self.tables = None;
+        self.changed_pending = false;
+    }
 }
 
 #[cfg(test)]
@@ -269,6 +281,19 @@ impl Game<'_> {
                     return Ok(None);
                 };
                 make(id, &output, vec![None; 3], 0.0, 0)
+            }
+            "brewing" => {
+                let RecipeInput::Brewing { input, reagent } = inputs else {
+                    return Err(InvalidInput);
+                };
+                let input = read_stack(input)?;
+                let reagent = read_stack(reagent)?;
+                // `BrewingRecipe.matches(BrewingInput)`: both potion
+                // ingredients test their stack; `assemble` is the output.
+                let Some(recipe) = self.stations().brewing.find(&input, &reagent) else {
+                    return Ok(None);
+                };
+                make(&recipe.id, &recipe.output, vec![None; 2], 0.0, 0)
             }
             _ => Err(NotMatchable),
         }
@@ -606,6 +631,13 @@ impl Game<'_> {
         self.recipe_tables.tables = None;
         self.forget_book();
         self.recipe_book_changed_now();
+    }
+    /// World close / disconnect: drop server-synced recipes without triggering
+    /// `recipe_book_changed_now()`, which would arm `changed_pending = true` once
+    /// `self.player` is `None` and fire a spurious event on the next world join (#19332).
+    pub(in crate::game) fn clear_synced_recipes(&mut self) {
+        self.recipe_tables.clear_synced();
+        self.forget_book();
     }
     /// The client's recipe book entries have changed (added, replaced, removed, or renumbered),
     /// including on join, on recipe reload, and when recipes arrive from the server.
@@ -1115,6 +1147,61 @@ mod tests {
                     mod_api::__private::item_key("minecraft:mossy_stone_brick_slab").unwrap()
                 );
                 assert_eq!(cut.output.count(), 2);
+                // Brewing: a water bottle and nether wart make an awkward potion.
+                let mut water = stack("potion").unwrap();
+                let mut contents = mod_api::Compound::default();
+                contents.insert(
+                    "potion".into(),
+                    mod_api::Tag::String("minecraft:water".into()),
+                );
+                let mut patch = mod_api::Compound::default();
+                patch.insert(
+                    "minecraft:potion_contents".into(),
+                    mod_api::Tag::Compound(contents),
+                );
+                water.set_components(patch).unwrap();
+                let brewed = level
+                    .recipe_for(
+                        game,
+                        &kind("minecraft:brewing"),
+                        &RecipeInput::Brewing {
+                            input: water,
+                            reagent: stack("nether_wart").unwrap(),
+                        },
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    brewed.recipe,
+                    kind("minecraft:brewing/potion_water_nether_wart")
+                );
+                assert_eq!(
+                    brewed.output.item(),
+                    mod_api::__private::item_key("minecraft:potion").unwrap()
+                );
+                assert_eq!(brewed.output.count(), 1);
+                assert_eq!(brewed.remainders, vec![None, None]);
+                // A bottle with no contents matches no brewing recipe, and
+                // the brewing kind refuses a single-slot input.
+                assert_eq!(
+                    level.recipe_for(
+                        game,
+                        &kind("minecraft:brewing"),
+                        &RecipeInput::Brewing {
+                            input: stack("potion").unwrap(),
+                            reagent: stack("nether_wart").unwrap(),
+                        },
+                    ),
+                    Ok(None)
+                );
+                assert_eq!(
+                    level.recipe_for(
+                        game,
+                        &kind("minecraft:brewing"),
+                        &RecipeInput::Single(stack("potion").unwrap()),
+                    ),
+                    Err(RecipeLookupError::InvalidInput)
+                );
                 // Same resolved source path as a world's merged data packs, with a vanilla type.
                 let recipes = horizon_client::crafting::Recipes::from_sources(
                     &game.options.resources,
@@ -1264,5 +1351,23 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn clear_synced_resets_changed_pending_and_incoming() {
+        let mut tables = super::RecipeTables {
+            incoming: vec![("minecraft:test".into(), serde_json::json!({}))],
+            received: Some(vec!["minecraft:crafting".into()]),
+            changed_pending: true,
+            ..Default::default()
+        };
+        tables.clear_synced();
+        assert!(!tables.changed_pending);
+        assert!(tables.incoming.is_empty());
+        assert_eq!(tables.incoming.capacity(), 0);
+        assert!(tables.received.is_none());
+        assert!(tables.synced.is_none());
+        assert!(tables.synced_index.is_none());
+        assert!(tables.tables.is_none());
     }
 }

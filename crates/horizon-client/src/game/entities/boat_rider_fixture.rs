@@ -44,14 +44,15 @@ impl Game<'_> {
                 passengers,
             }))?;
         }
+        // No Login ran, so the level the client last heard is unset: name it, or the
+        // same-level respawn below reads as a dimension change and clears every mob.
+        self.remote.as_mut().unwrap().heard_level = Some("minecraft:overworld".into());
         self.handle_packet(C::Respawn(play::Respawn {
             spawn: play::SpawnInfo {
                 dimension_type: 0,
                 dimension: "minecraft:overworld".into(),
-                seed: 1,
                 game_type: 0,
                 previous_game_type: None,
-                debug: false,
                 flat: false,
                 last_death: None,
                 portal_cooldown: 0,
@@ -84,7 +85,11 @@ impl Game<'_> {
             serde_json::from_str(&std::fs::read_to_string(directory.join("inputs.json"))?)?;
         let (client, peer) = Pipe::pair();
         self.connect_local(client, "BoatSeatFixture")?;
-        self.remote.as_mut().unwrap().entity_id = 1;
+        let remote = self.remote.as_mut().unwrap();
+        remote.entity_id = 1;
+        // The level the fixture's Respawn re-enters, so it keeps the level and its mobs as a
+        // same-dimension Respawn does (`handleRespawn`); no Login was heard to say so.
+        remote.heard_level = Some("minecraft:overworld".into());
         self.player = Some(PlayerMotion::new(self.motion, Vec3::new(0.0, 100.0, 0.0))?);
         self.spawn_entity(2, 2, "minecraft:armor_stand", [0.0, 100.0, 0.0], [0.0; 3]);
         self.spawn_entity(3, 3, "minecraft:oak_boat", [0.0, 100.0, 0.0], [0.0; 3]);

@@ -190,6 +190,19 @@ pub enum Input {
 }
 
 impl Input {
+    /// The `ClickType` name (`ClickType.name()` in a crash report).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Pickup => "PICKUP",
+            Self::QuickMove => "QUICK_MOVE",
+            Self::Swap => "SWAP",
+            Self::Clone => "CLONE",
+            Self::Throw => "THROW",
+            Self::QuickCraft => "QUICK_CRAFT",
+            Self::PickupAll => "PICKUP_ALL",
+        }
+    }
+
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "PICKUP" => Self::Pickup,
@@ -969,6 +982,7 @@ impl Menu {
                 grid_size,
                 recipe_hint: None,
                 recipe_used: None,
+                prepared_craft: None,
                 container_limits: Vec::new(),
                 carried: None,
                 data: vec![0; data],
@@ -986,13 +1000,14 @@ impl Menu {
                 crafted: Vec::new(),
                 item_crafted: Vec::new(),
                 crafted_counts: Vec::new(),
-                merchant_remove_count: 0,
+                remove_count: 0,
                 brewed: Vec::new(),
                 brewed_potion_hook: false,
                 brewed_potion_takes: Vec::new(),
                 item_smelted_hook: false,
                 item_smelted: Vec::new(),
                 item_smithed_hook: false,
+                prepare_result_hook: false,
                 item_smithed: Vec::new(),
                 output_removed: 0,
                 equipped: Vec::new(),
@@ -1113,11 +1128,12 @@ impl Menu {
     pub fn set_data(&mut self, id: usize, value: i32) {
         self.touch();
         if self.state.kind == Kind::Lectern && id == 0 {
-            // Mth.clamp(page, 0, pageCount - 1).
+            // LecternBlockEntity.getPageInRange: Math.clamp(page, 0,
+            // Math.max(pageCount - 1, 0)), so a book with no pages is page 0.
             let count = self.state.containers[MAIN][0]
                 .as_ref()
                 .map_or(0, book_pages) as i32;
-            self.state.data[0] = value.max(0).min(count - 1);
+            self.state.data[0] = value.max(0).min((count - 1).max(0));
             return;
         }
         self.state.data[id] = value;
@@ -1249,9 +1265,11 @@ impl Menu {
     /// `StonecutterMenu.setupResultSlot`.
     fn stone_setup_result(&mut self, env: &Env, index: i32) {
         self.touch();
-        let used = usize::try_from(index)
-            .ok()
-            .filter(|&i| i < self.state.stone.recipes.len());
+        // SelectableRecipe.noRecipeCodec sends the client a display and
+        // input test, not a recipe to assemble or award.
+        let used = usize::try_from(index).ok().filter(|&i| {
+            env.loop_context.side() == LoopSide::Server && i < self.state.stone.recipes.len()
+        });
         self.state.stone.used = used;
         // The input's own test decides whether the recipe makes anything: a
         // list numbered by the packet's items may hold one it fails.
@@ -1286,7 +1304,7 @@ impl Menu {
         }
         // SmithingMenu.slotsChanged runs for its result container too.
         if self.state.kind == Kind::Smithing && self.state.slots[s].container == RESULT {
-            self.smith_error();
+            self.smith_error(env);
             return;
         }
         // CartographyTableMenu: its result container calls slotsChanged too.
@@ -1315,7 +1333,7 @@ impl Menu {
             Kind::Enchanting => self.enchant_changed(env),
             Kind::Smithing => {
                 self.smith_result(env);
-                self.smith_error();
+                self.smith_error(env);
             }
             _ => {}
         }
@@ -1334,7 +1352,7 @@ impl Menu {
             Kind::Merchant => self.merchant_update(env),
             // ItemCombinerMenu.slotsChanged only for its inputs; the
             // smithing table's hasRecipeError always.
-            Kind::Smithing => self.smith_error(),
+            Kind::Smithing => self.smith_error(env),
             _ => {}
         }
     }
@@ -1561,6 +1579,10 @@ impl Menu {
     /// `SmithingMenu.createResult`.
     fn smith_result(&mut self, env: &Env) {
         self.touch();
+        if env.loop_context.side() == LoopSide::Client {
+            self.state.containers[RESULT][0] = None;
+            return;
+        }
         let [a, b, c] = [0, 1, 2].map(|i| self.state.containers[MAIN][i].as_ref());
         self.state.containers[RESULT][0] =
             env.station_recipes
@@ -1568,7 +1590,10 @@ impl Menu {
     }
 
     /// `SmithingMenu.slotsChanged`'s `hasRecipeError`: every input filled and no result.
-    fn smith_error(&mut self) {
+    fn smith_error(&mut self, env: &Env) {
+        if env.loop_context.side() == LoopSide::Client {
+            return;
+        }
         self.touch();
         let error = self.state.containers[MAIN].iter().all(Option::is_some)
             && self.state.containers[RESULT][0].is_none();
@@ -2099,10 +2124,9 @@ impl Menu {
     fn remove(&mut self, env: &Env, s: usize, amount: u32) -> Option<ItemStack> {
         self.touch();
         let slot = self.state.slots[s];
-        if slot.role == Role::MerchantResult {
+        if matches!(slot.role, Role::MerchantResult | Role::CraftResult) {
             let count = amount.min(self.slot(s).map_or(0, |stack| stack.count));
-            self.state.merchant_remove_count =
-                self.state.merchant_remove_count.wrapping_add(count as i32);
+            self.state.remove_count = self.state.remove_count.wrapping_add(count as i32);
         }
         // ResultContainer.removeItem takes the whole stack; the loom's result
         // is a SimpleContainer slot and splits.
@@ -2237,6 +2261,7 @@ impl Menu {
             Some((id.to_owned(), stack))
         });
         let (used, result) = result.unzip();
+        self.state.prepared_craft = None;
         self.state.recipe_used = used;
         self.state.containers[RESULT][0] = result;
     }
@@ -2926,9 +2951,7 @@ impl Menu {
                         return None;
                     }
                     // Slot.onQuickCraft uses the original copy and the moved count.
-                    self.state.merchant_remove_count = self
-                        .merchant_remove_count
-                        .wrapping_add((clicked.count - stack.count) as i32);
+                    self.add_remove_count(clicked.count - stack.count);
                     self.merchant_check_take_achievements(&clicked);
                     // MerchantMenu.playTradeSound: not for a client's merchant.
                     if let Some(m) = self.state.merchant.as_mut().filter(|m| !m.client_side) {
@@ -3080,6 +3103,8 @@ impl Menu {
         // What the result slot's move left over is dropped.
         if (index == 0 && matches!(self.state.kind, Kind::Inventory | Kind::Crafting))
             || (index == 1 && self.state.kind == Kind::Stonecutter)
+            || (self.state.kind == Kind::Smithing
+                && self.state.slots[index].role == Role::CombineResult)
             || (matches!(self.state.kind, Kind::Mod(_))
                 && self.state.slots[index].role == Role::CraftResult)
         {
@@ -3125,7 +3150,7 @@ impl Menu {
     /// `MerchantResultSlot.checkTakeAchievements`: award the tallied count, then reset it.
     fn merchant_check_take_achievements(&mut self, stack: &ItemStack) {
         self.touch();
-        let n = std::mem::take(&mut self.state.merchant_remove_count);
+        let n = std::mem::take(&mut self.state.remove_count);
         self.crafted_by(stack, n);
     }
 
@@ -3324,6 +3349,74 @@ pub(crate) mod tests {
         root
     }
 
+    struct MenuData {
+        items: Items,
+        recipes: Recipes,
+        brewing: Brewing,
+        banners: Banners,
+        station_recipes: crate::stations::StationRecipes,
+        enchantments: crate::enchant::Enchantments,
+        names: crate::creative::Names,
+    }
+
+    impl MenuData {
+        fn new(items: Items, recipes: Recipes, brewing: Brewing) -> Self {
+            Self {
+                items,
+                recipes,
+                brewing,
+                banners: Banners::default(),
+                station_recipes: Default::default(),
+                enchantments: Default::default(),
+                names: Default::default(),
+            }
+        }
+
+        fn with_recipes(items: Items, recipes: Recipes) -> Self {
+            let brewing = Brewing::load(std::path::Path::new(""), &items, &PackOverlay::NONE);
+            Self::new(items, recipes, brewing)
+        }
+
+        fn temporary(root: &std::path::Path) -> Self {
+            std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
+            let items = Items::for_tests(Default::default());
+            let recipes = Recipes::load(
+                root,
+                &items,
+                &PackOverlay::NONE,
+                &crate::test_resources::server_load(),
+            )
+            .unwrap();
+            let brewing = Brewing::load(root, &items, &PackOverlay::NONE);
+            let _ = std::fs::remove_dir_all(root);
+            Self::new(items, recipes, brewing)
+        }
+
+        fn env<'a>(&'a self, loop_context: &'a LoopContext) -> Env<'a> {
+            Env {
+                crafting_remainder: None,
+                player: None,
+                player_entity_id: None,
+                loop_context,
+                items: &self.items,
+                recipes: &self.recipes,
+                brewing: &self.brewing,
+                banners: &self.banners,
+                station_recipes: &self.station_recipes,
+                stonecutting: None,
+                enchantments: &self.enchantments,
+                names: &self.names,
+                trade: None,
+                maps: None,
+                limited_crafting: false,
+                can_equip: None,
+                known_recipes: None,
+                slot_rules: None,
+                item_names: None,
+            }
+        }
+    }
+
     /// A menu over a bare test environment with no vanilla data.
     pub(crate) fn with_bare_menu(kind: Kind, test: impl FnOnce(&Env, &mut Menu)) {
         bare_env(|env| {
@@ -3358,29 +3451,17 @@ pub(crate) mod tests {
             &PackOverlay::NONE,
             &crate::test_resources::server_load(),
         );
-        let enchantments = crate::enchant::Enchantments::default();
-        let names = crate::creative::Names::default();
-        let env = Env {
-            crafting_remainder: None,
-            player: None,
-            player_entity_id: None,
-            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            limited_crafting: false,
-            can_equip: None,
-            known_recipes: None,
-            slot_rules: None,
-            item_names: None,
+        let data = MenuData {
+            items,
+            recipes,
+            brewing,
+            banners,
+            station_recipes,
+            enchantments: Default::default(),
+            names: Default::default(),
         };
+        let loop_context = crate::test_resources::loop_context(LoopSide::Server);
+        let env = data.env(&loop_context);
         let mut menu = Menu::new(kind);
         menu.creative = true;
         test(&env, &mut menu);
@@ -3598,34 +3679,9 @@ pub(crate) mod tests {
     #[test]
     fn brewing_fuel_slot_and_quick_move_use_stack_components() {
         let items = Items::for_tests(Default::default());
-        let root = std::path::Path::new("");
-        let recipes = Recipes::empty();
-        let brewing = Brewing::load(root, &items, &PackOverlay::NONE);
-        let banners = Banners::default();
-        let station_recipes = crate::stations::StationRecipes::default();
-        let enchantments = crate::enchant::Enchantments::default();
-        let names = crate::creative::Names::default();
-        let env = Env {
-            crafting_remainder: None,
-            player: None,
-            player_entity_id: None,
-            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            limited_crafting: false,
-            can_equip: None,
-            known_recipes: None,
-            slot_rules: None,
-            item_names: None,
-        };
+        let data = MenuData::with_recipes(items, Recipes::empty());
+        let loop_context = crate::test_resources::loop_context(LoopSide::Server);
+        let env = data.env(&loop_context);
         let mut fuel = ItemStack::new("minecraft:stone", 2);
         fuel.data_mut().set_loot_component(
             "minecraft:brewing_fuel",
@@ -3666,33 +3722,9 @@ pub(crate) mod tests {
             )
         });
         let items = Items::catalog(&root, &PackOverlay::NONE, &defaults).unwrap();
-        let recipes = Recipes::empty();
-        let brewing = Brewing::load(std::path::Path::new(""), &items, &PackOverlay::NONE);
-        let banners = Banners::default();
-        let station_recipes = crate::stations::StationRecipes::default();
-        let enchantments = crate::enchant::Enchantments::default();
-        let names = crate::creative::Names::default();
-        let env = Env {
-            crafting_remainder: None,
-            player: None,
-            player_entity_id: None,
-            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            limited_crafting: false,
-            can_equip: None,
-            known_recipes: None,
-            slot_rules: None,
-            item_names: None,
-        };
+        let data = MenuData::with_recipes(items, Recipes::empty());
+        let loop_context = crate::test_resources::loop_context(LoopSide::Server);
+        let env = data.env(&loop_context);
         let mut menu = Menu::new(Kind::Furnace("smelting"));
         menu.creative = false;
         let mut added = ItemStack::new("minecraft:stone", 2);
@@ -3729,33 +3761,9 @@ pub(crate) mod tests {
     #[test]
     fn merchant_takes_record_crafted_counts_once() {
         let items = Items::for_tests(Default::default());
-        let recipes = Recipes::empty();
-        let brewing = Brewing::load(std::path::Path::new(""), &items, &PackOverlay::NONE);
-        let banners = Banners::default();
-        let station_recipes = crate::stations::StationRecipes::default();
-        let enchantments = crate::enchant::Enchantments::default();
-        let names = crate::creative::Names::default();
-        let env = Env {
-            crafting_remainder: None,
-            player: None,
-            player_entity_id: None,
-            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            limited_crafting: false,
-            can_equip: None,
-            known_recipes: None,
-            slot_rules: None,
-            item_names: None,
-        };
+        let data = MenuData::with_recipes(items, Recipes::empty());
+        let loop_context = crate::test_resources::loop_context(LoopSide::Server);
+        let env = data.env(&loop_context);
         for (input, payment) in [
             (Input::Pickup, 8),
             (Input::QuickMove, 8),
@@ -3802,7 +3810,7 @@ pub(crate) mod tests {
                 }
             }
             assert_eq!(menu.crafted_counts, expected);
-            assert_eq!(menu.merchant_remove_count, 0);
+            assert_eq!(menu.remove_count, 0);
             assert_eq!(menu.merchant.as_ref().unwrap().offers[0].uses, 2);
             assert!(menu.slot(0).is_none());
             assert!(menu.slot(2).is_none());
@@ -3816,33 +3824,9 @@ pub(crate) mod tests {
     #[test]
     fn a_client_merchant_uses_up_a_taken_trade() {
         let items = Items::for_tests(Default::default());
-        let recipes = Recipes::empty();
-        let brewing = Brewing::load(std::path::Path::new(""), &items, &PackOverlay::NONE);
-        let banners = Banners::default();
-        let station_recipes = crate::stations::StationRecipes::default();
-        let enchantments = crate::enchant::Enchantments::default();
-        let names = crate::creative::Names::default();
-        let env = Env {
-            crafting_remainder: None,
-            player: None,
-            player_entity_id: None,
-            loop_context: &crate::test_resources::loop_context(LoopSide::Client),
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            limited_crafting: false,
-            can_equip: None,
-            known_recipes: None,
-            slot_rules: None,
-            item_names: None,
-        };
+        let data = MenuData::with_recipes(items, Recipes::empty());
+        let loop_context = crate::test_resources::loop_context(LoopSide::Client);
+        let env = data.env(&loop_context);
         for input in [Input::Pickup, Input::QuickMove] {
             let offer = crate::merchant::MerchantOffer {
                 base_cost_a: crate::merchant::ItemCost {
@@ -4050,40 +4034,13 @@ pub(crate) mod tests {
         static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("horizon-bare-{}-{run}", std::process::id()));
-        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
-        let items = Items::for_tests(Default::default());
-        let recipes = Recipes::load(
-            &root,
-            &items,
-            &PackOverlay::NONE,
-            &crate::test_resources::server_load(),
-        )
-        .unwrap();
-        let brewing = Brewing::load(&root, &items, &PackOverlay::NONE);
-        let _ = std::fs::remove_dir_all(&root);
-        let (banners, station_recipes) = (Default::default(), Default::default());
-        let (enchantments, names) = (Default::default(), Default::default());
+        let data = MenuData::temporary(&root);
         let rules = ContextRules(loop_context);
         test(&Env {
-            crafting_remainder: None,
             player: Some(7),
             player_entity_id: Some(41),
-            loop_context,
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            limited_crafting: false,
-            can_equip: None,
-            known_recipes: None,
             slot_rules: Some(&rules),
-            item_names: None,
+            ..data.env(loop_context)
         });
     }
 
@@ -5169,40 +5126,9 @@ pub(crate) mod tests {
     fn a_cancelled_anvil_craft_leaves_the_menu_as_it_was() {
         let root =
             std::env::temp_dir().join(format!("horizon-anvil-cancel-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
-        let items = Items::for_tests(Default::default());
-        let recipes = Recipes::load(
-            &root,
-            &items,
-            &PackOverlay::NONE,
-            &crate::test_resources::server_load(),
-        )
-        .unwrap();
-        let brewing = Brewing::load(&root, &items, &PackOverlay::NONE);
-        let _ = std::fs::remove_dir_all(&root);
-        let (banners, station_recipes) = (Banners::default(), Default::default());
-        let (enchantments, names) = (Default::default(), Default::default());
-        let env = &Env {
-            crafting_remainder: None,
-            player: None,
-            player_entity_id: None,
-            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            limited_crafting: false,
-            can_equip: None,
-            known_recipes: None,
-            slot_rules: None,
-            item_names: None,
-        };
+        let data = MenuData::temporary(&root);
+        let loop_context = crate::test_resources::loop_context(LoopSide::Server);
+        let env = &data.env(&loop_context);
         // Both a pick-up onto the cursor and a shift-click into the inventory.
         for input in [Input::Pickup, Input::QuickMove] {
             let mut menu = Menu::new(Kind::Anvil);
@@ -5250,40 +5176,9 @@ pub(crate) mod tests {
     #[test]
     fn an_anvil_craft_captures_xp_cost_before_take_clears_it() {
         let root = std::env::temp_dir().join(format!("horizon-anvil-cost-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
-        let items = Items::for_tests(Default::default());
-        let recipes = Recipes::load(
-            &root,
-            &items,
-            &PackOverlay::NONE,
-            &crate::test_resources::server_load(),
-        )
-        .unwrap();
-        let brewing = Brewing::load(&root, &items, &PackOverlay::NONE);
-        let _ = std::fs::remove_dir_all(&root);
-        let (banners, station_recipes) = (Banners::default(), Default::default());
-        let (enchantments, names) = (Default::default(), Default::default());
-        let env = &Env {
-            crafting_remainder: None,
-            player: None,
-            player_entity_id: None,
-            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            limited_crafting: false,
-            can_equip: None,
-            known_recipes: None,
-            slot_rules: None,
-            item_names: None,
-        };
+        let data = MenuData::temporary(&root);
+        let loop_context = crate::test_resources::loop_context(LoopSide::Server);
+        let env = &data.env(&loop_context);
         let mut menu = Menu::new(Kind::Anvil);
         menu.creative = false;
         menu.levels = 20;
@@ -5325,40 +5220,9 @@ pub(crate) mod tests {
     fn a_mod_menu_result_is_take_only() {
         // No game data: an item table of no items, each stacking to 64.
         let root = std::env::temp_dir().join(format!("horizon-mod-menu-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
-        let items = Items::for_tests(Default::default());
-        let recipes = Recipes::load(
-            &root,
-            &items,
-            &PackOverlay::NONE,
-            &crate::test_resources::server_load(),
-        )
-        .unwrap();
-        let brewing = Brewing::load(&root, &items, &PackOverlay::NONE);
-        let _ = std::fs::remove_dir_all(&root);
-        let (banners, station_recipes) = (Banners::default(), Default::default());
-        let (enchantments, names) = (Default::default(), Default::default());
-        let env = &Env {
-            crafting_remainder: None,
-            player: None,
-            player_entity_id: None,
-            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            limited_crafting: false,
-            can_equip: None,
-            known_recipes: None,
-            slot_rules: None,
-            item_names: None,
-        };
+        let data = MenuData::temporary(&root);
+        let loop_context = crate::test_resources::loop_context(LoopSide::Server);
+        let env = &data.env(&loop_context);
         let menu = &mut Menu::new(mod_menu());
         {
             menu.creative = false;
@@ -5441,40 +5305,9 @@ pub(crate) mod tests {
     #[test]
     fn a_mod_menus_equipment_slots_are_the_players_armour_and_off_hand() {
         let root = std::env::temp_dir().join(format!("horizon-mod-equip-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
-        let items = Items::for_tests(Default::default());
-        let recipes = Recipes::load(
-            &root,
-            &items,
-            &PackOverlay::NONE,
-            &crate::test_resources::server_load(),
-        )
-        .unwrap();
-        let brewing = Brewing::load(&root, &items, &PackOverlay::NONE);
-        let _ = std::fs::remove_dir_all(&root);
-        let (banners, station_recipes) = (Banners::default(), Default::default());
-        let (enchantments, names) = (Default::default(), Default::default());
-        let env = &Env {
-            crafting_remainder: None,
-            player: None,
-            player_entity_id: None,
-            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            limited_crafting: false,
-            can_equip: None,
-            known_recipes: None,
-            slot_rules: None,
-            item_names: None,
-        };
+        let data = MenuData::temporary(&root);
+        let loop_context = crate::test_resources::loop_context(LoopSide::Server);
+        let env = &data.env(&loop_context);
         let plain = Menu::new(mod_equipment_kind(false));
         assert_eq!(plain.slot_count(), 38);
 
@@ -5542,40 +5375,9 @@ pub(crate) mod tests {
     fn a_shift_click_in_a_mod_menu_fills_the_container_then_the_equipment() {
         let root =
             std::env::temp_dir().join(format!("horizon-mod-equip-quick-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
-        let items = Items::for_tests(Default::default());
-        let recipes = Recipes::load(
-            &root,
-            &items,
-            &PackOverlay::NONE,
-            &crate::test_resources::server_load(),
-        )
-        .unwrap();
-        let brewing = Brewing::load(&root, &items, &PackOverlay::NONE);
-        let _ = std::fs::remove_dir_all(&root);
-        let (banners, station_recipes) = (Banners::default(), Default::default());
-        let (enchantments, names) = (Default::default(), Default::default());
-        let env = &Env {
-            crafting_remainder: None,
-            player: None,
-            player_entity_id: None,
-            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            limited_crafting: false,
-            can_equip: None,
-            known_recipes: None,
-            slot_rules: None,
-            item_names: None,
-        };
+        let data = MenuData::temporary(&root);
+        let loop_context = crate::test_resources::loop_context(LoopSide::Server);
+        let env = &data.env(&loop_context);
         let mut menu = Menu::new(mod_equipment_kind(true));
         menu.creative = false;
         // Fill container slots 0 and 1 so container refuses new items.
@@ -5642,45 +5444,15 @@ pub(crate) mod tests {
     fn a_mod_menus_armour_slot_keeps_cursed_armour_on_outside_creative() {
         let root =
             std::env::temp_dir().join(format!("horizon-mod-equip-curse-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
-        let items = Items::for_tests(Default::default());
-        let recipes = Recipes::load(
-            &root,
-            &items,
-            &PackOverlay::NONE,
-            &crate::test_resources::server_load(),
-        )
-        .unwrap();
-        let brewing = Brewing::load(&root, &items, &PackOverlay::NONE);
-        let _ = std::fs::remove_dir_all(&root);
-        let (banners, station_recipes) = (Banners::default(), Default::default());
+        let mut data = MenuData::temporary(&root);
         let definition = serde_json::json!({"effects":{"minecraft:prevent_armor_change":{}}});
-        let enchantments = horizon_items::enchant::Enchantments::default()
+        data.enchantments = data
+            .enchantments
             .with_entries([("minecraft:binding_curse", &definition)])
             .unwrap()
             .unwrap();
-        let names = Default::default();
-        let env = &Env {
-            crafting_remainder: None,
-            player: None,
-            player_entity_id: None,
-            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            limited_crafting: false,
-            can_equip: None,
-            known_recipes: None,
-            slot_rules: None,
-            item_names: None,
-        };
+        let loop_context = crate::test_resources::loop_context(LoopSide::Server);
+        let env = &data.env(&loop_context);
         let mut chest = equippable_stack("minecraft:iron_chestplate", 1, "chest");
         chest.set_crafting_enchantments(vec![("minecraft:binding_curse".into(), 1)]);
 
@@ -5807,8 +5579,8 @@ pub(crate) mod tests {
             }
         });
     }
-
     mod crafted_stat_tests;
+    mod crafting_take_tests;
     mod hook_result_tests;
     mod mod_grid_tests;
     mod recipe_hint_tests;
@@ -6037,33 +5809,9 @@ pub(crate) mod tests {
             },
         ));
         let items = Items::for_tests(Default::default());
-        let brewing = Brewing::load(&std::path::PathBuf::new(), &items, &PackOverlay::NONE);
-        let banners = Banners::default();
-        let station_recipes = crate::stations::StationRecipes::default();
-        let enchantments = crate::enchant::Enchantments::default();
-        let names = crate::creative::Names::default();
-
-        let env = Env {
-            crafting_remainder: None,
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            player: None,
-            player_entity_id: None,
-            loop_context: &crate::test_resources::loop_context(LoopSide::Client),
-            limited_crafting: false,
-            can_equip: None,
-            known_recipes: None,
-            slot_rules: None,
-            item_names: None,
-        };
+        let data = MenuData::with_recipes(items, recipes);
+        let loop_context = crate::test_resources::loop_context(LoopSide::Client);
+        let env = data.env(&loop_context);
 
         let mut menu = Menu::new(Kind::Inventory);
         menu.set_slot(&env, 1, stack("oak_log", 1));
@@ -6094,33 +5842,13 @@ pub(crate) mod tests {
             },
         ));
         let items = Items::for_tests(Default::default());
-        let brewing = Brewing::load(&std::path::PathBuf::new(), &items, &PackOverlay::NONE);
-        let banners = Banners::default();
-        let station_recipes = crate::stations::StationRecipes::default();
-        let enchantments = crate::enchant::Enchantments::default();
-        let names = crate::creative::Names::default();
-
+        let data = MenuData::with_recipes(items, recipes);
         let known = ["minecraft:stick"];
+        let loop_context = crate::test_resources::loop_context(LoopSide::Client);
         let env = Env {
-            crafting_remainder: None,
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            player: None,
-            player_entity_id: None,
-            loop_context: &crate::test_resources::loop_context(LoopSide::Client),
             limited_crafting: true,
-            can_equip: None,
             known_recipes: Some(&known),
-            slot_rules: None,
-            item_names: None,
+            ..data.env(&loop_context)
         };
 
         let mut menu = Menu::new(Kind::Inventory);
@@ -6152,33 +5880,13 @@ pub(crate) mod tests {
             },
         ));
         let items = Items::for_tests(Default::default());
-        let brewing = Brewing::load(&std::path::PathBuf::new(), &items, &PackOverlay::NONE);
-        let banners = Banners::default();
-        let station_recipes = crate::stations::StationRecipes::default();
-        let enchantments = crate::enchant::Enchantments::default();
-        let names = crate::creative::Names::default();
-
+        let data = MenuData::with_recipes(items, recipes);
         let known = ["minecraft:oak_planks"];
+        let loop_context = crate::test_resources::loop_context(LoopSide::Client);
         let env = Env {
-            crafting_remainder: None,
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            player: None,
-            player_entity_id: None,
-            loop_context: &crate::test_resources::loop_context(LoopSide::Client),
             limited_crafting: true,
-            can_equip: None,
             known_recipes: Some(&known),
-            slot_rules: None,
-            item_names: None,
+            ..data.env(&loop_context)
         };
 
         let mut menu = Menu::new(Kind::Inventory);
@@ -6232,33 +5940,13 @@ pub(crate) mod tests {
             }),
         ));
         let items = Items::for_tests(Default::default());
-        let brewing = Brewing::load(&std::path::PathBuf::new(), &items, &PackOverlay::NONE);
-        let banners = Banners::default();
-        let station_recipes = crate::stations::StationRecipes::default();
-        let enchantments = crate::enchant::Enchantments::default();
-        let names = crate::creative::Names::default();
-
+        let data = MenuData::with_recipes(items, recipes);
         let known: [&str; 0] = [];
+        let loop_context = crate::test_resources::loop_context(LoopSide::Client);
         let env = Env {
-            crafting_remainder: None,
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            player: None,
-            player_entity_id: None,
-            loop_context: &crate::test_resources::loop_context(LoopSide::Client),
             limited_crafting: true,
-            can_equip: None,
             known_recipes: Some(&known),
-            slot_rules: None,
-            item_names: None,
+            ..data.env(&loop_context)
         };
 
         let mut menu = Menu::new(Kind::Inventory);
@@ -6287,40 +5975,12 @@ pub(crate) mod tests {
     #[test]
     fn a_bottle_slot_take_records_once_when_a_hook_listens() {
         let root = std::env::temp_dir().join(format!("horizon-brewed-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
-        let items = horizon_items::items::Items::for_tests(Default::default());
-        let overlay = &horizon_world::loot::PackOverlay::NONE;
-        let recipes = Recipes::load(
-            &root,
-            &items,
-            overlay,
-            &crate::test_resources::server_load(),
-        )
-        .unwrap();
-        let brewing = Brewing::load(&root, &items, overlay);
-        let _ = std::fs::remove_dir_all(&root);
-        let (banners, station_recipes) = (Default::default(), Default::default());
-        let (enchantments, names) = (Default::default(), Default::default());
+        let data = MenuData::temporary(&root);
+        let loop_context = crate::test_resources::loop_context(LoopSide::Server);
         let env = &Env {
-            crafting_remainder: None,
             player: Some(7),
             player_entity_id: Some(41),
-            loop_context: &crate::test_resources::loop_context(LoopSide::Server),
-            items: &items,
-            recipes: &recipes,
-            brewing: &brewing,
-            banners: &banners,
-            station_recipes: &station_recipes,
-            stonecutting: None,
-            enchantments: &enchantments,
-            names: &names,
-            trade: None,
-            maps: None,
-            limited_crafting: false,
-            can_equip: None,
-            known_recipes: None,
-            slot_rules: None,
-            item_names: None,
+            ..data.env(&loop_context)
         };
         let potion = ItemStack::new("minecraft:potion", 1);
         let mut seen = Vec::new();

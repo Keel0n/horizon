@@ -161,7 +161,8 @@ impl Game<'_> {
     /// `pos`, if any, onto `stack` (`BlockItem.setBlockEntityData`, then
     /// `ItemStack.applyComponents(collectComponents())`).
     pub(super) fn add_block_data(&self, pos: [i32; 3], stack: &mut ItemStack) {
-        if let Some(saved) = self.saved_block_entity((pos[0], pos[1], pos[2])) {
+        if let Some(mut saved) = self.saved_block_entity((pos[0], pos[1], pos[2])) {
+            crate::game::api_values::merge_components(&mut saved, self.mod_entity_components(pos));
             apply_patch(stack, block_entity_item::pick(&saved));
         }
     }
@@ -1240,6 +1241,23 @@ mod styled_name_model_tests {
                 game.world.modified.contains(&(0, 0)),
                 "the unload census must queue the removed chunk for saving"
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_rejected_unload_keeps_the_chunk_dirty() {
+        with_provenance_box(|game, _, _, _| {
+            let mut extra = horizon_client::save::ChunkExtras::default();
+            extra
+                .root
+                .insert("example:bad".into(), horizon_core::nbt::Tag::End);
+            Arc::make_mut(game.world.chunks.get_mut(&(0, 0)).unwrap()).saved =
+                Some(Arc::new(extra));
+            game.world.modified.insert((0, 0));
+            assert!(!game.save_departing_chunk_keys(&[(0, 0)]));
+            assert!(game.save.failed_chunk_writes().contains(&(0, 0)));
+            assert!(game.world.modified.contains(&(0, 0)));
         });
     }
 

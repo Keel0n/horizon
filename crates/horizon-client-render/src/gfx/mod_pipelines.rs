@@ -37,6 +37,10 @@ pub struct PipelineRun {
     /// The stage it draws at (`RenderLevelStage::ALL`'s index).
     pub stage: u32,
     pub quads: u32,
+    /// Each quad covers the whole view ([`mod_api::WorldDrawContext::pipeline_screen`]): the
+    /// renderer places its corners on the near plane of the frame's own view, and keeps the
+    /// texture coordinates and colour queued.
+    pub screen: bool,
 }
 
 /// A write of a frame into a pipeline's buffer ([`mod_api::WorldDrawContext::write_pipeline_buffer`]),
@@ -85,6 +89,22 @@ struct Run {
     quads: std::ops::Range<u32>,
 }
 
+/// The depth a screen draw lies at, reversed: just past the near plane (1), so nothing the world
+/// draws is in front of it, and far enough inside it that its corners, taken back through the
+/// view and projected again, never leave the depth range.
+const SCREEN_DEPTH: f32 = 0.999;
+
+/// The corners of a quad over the whole view, in the order quads give them (top left, bottom
+/// left, bottom right, top right), in blocks relative to the camera: where `inverse`, the
+/// inverse of the jittered view, puts the view's corners at [`SCREEN_DEPTH`].
+fn screen_corners(inverse: Mat4) -> [[f32; 3]; 4] {
+    [[-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0], [1.0, 1.0]].map(|[x, y]| {
+        inverse
+            .project_point3(glam::Vec3::new(x, y, SCREEN_DEPTH))
+            .to_array()
+    })
+}
+
 /// Where textured pipelines' textures come from when the renderer builds them
 /// ([`mod_api::RenderPipeline::textured`]).
 #[derive(Clone, Copy)]
@@ -93,6 +113,19 @@ pub struct TextureSources<'a> {
     pub atlas: &'a wgpu::TextureView,
     /// A sprite's `[u0, v0, u1, v1]` in `atlas`, by its name there; `None` for no such sprite.
     pub sprite: &'a dyn Fn(&str) -> Option<[f32; 4]>,
+}
+
+/// Adapts Horizon's world clip space (screen rows, reversed-Z `[1..0]`) to a shader pack's
+/// `colortex0` + `depthtex0` (GL rows, GL `[0..1]` depth): `(x, y, z, w) -> (x, -y, w - z, w)`.
+/// This is the exact inverse of `pack_post.wgsl:fs_blit` and preserves TAA jitter and planes.
+pub fn pack_clip_matrix(view_proj: Mat4) -> Mat4 {
+    const ADAPT: Mat4 = Mat4::from_cols_array(&[
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, -1.0, 0.0, 0.0, //
+        0.0, 0.0, -1.0, 0.0, //
+        0.0, 0.0, 1.0, 1.0, //
+    ]);
+    ADAPT * view_proj
 }
 
 /// What mods wrote into their pipelines' buffers, kept by the game as each write is accepted
@@ -213,6 +246,9 @@ pub struct ModPipelines {
     group: wgpu::BindGroup,
     core_group: wgpu::BindGroup,
     view: wgpu::Buffer,
+    /// Pack-space view uniform (`pack_clip_matrix(view_proj)`) and bind group.
+    pack_group: wgpu::BindGroup,
+    pack_view: wgpu::Buffer,
     frame: wgpu::Buffer,
     core_uniform: wgpu::Buffer,
     core_uniform_data: Option<[u8; 1024]>,
@@ -221,6 +257,12 @@ pub struct ModPipelines {
     generation: u64,
     /// By slot; `None` for a pipeline the load refused.
     pipelines: Vec<Option<Compiled>>,
+    /// The `Built` specs for `generation`, kept so pack-target pipelines can be built lazily.
+    built: Vec<Option<Built>>,
+    /// The shader-pack `colortex0` format `pack_pipelines` were built for.
+    pack_format: Option<wgpu::TextureFormat>,
+    /// Pack-target pipelines by slot (sharing texture bind groups from `pipelines`).
+    pack_pipelines: Vec<Option<wgpu::RenderPipeline>>,
     runs: Vec<Run>,
 }
 
@@ -334,6 +376,7 @@ impl ModPipelines {
             })
         };
         let view = buffer("Mod pipeline view", 64, wgpu::BufferUsages::UNIFORM);
+        let pack_view = buffer("Mod pipeline pack view", 64, wgpu::BufferUsages::UNIFORM);
         let frame = buffer(
             "Mod pipeline frame",
             std::mem::size_of::<FrameUniform>() as u64,
@@ -355,6 +398,20 @@ impl ModPipelines {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: view.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: frame.as_entire_binding(),
+                },
+            ],
+        });
+        let pack_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Mod pipelines pack"),
+            layout: &group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: pack_view.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -395,12 +452,17 @@ impl ModPipelines {
             group,
             core_group,
             view,
+            pack_group,
+            pack_view,
             frame,
             core_uniform,
             core_uniform_data: None,
             vertices: buffer("Mod pipeline quads", 0, wgpu::BufferUsages::VERTEX),
             generation: 0,
             pipelines: Vec::new(),
+            built: Vec::new(),
+            pack_format: None,
+            pack_pipelines: Vec::new(),
             runs: Vec::new(),
         }
     }
@@ -828,7 +890,171 @@ impl ModPipelines {
         }
         self.generation = set.generation();
         self.pipelines = pipelines;
+        self.built = set.built().to_vec();
+        self.pack_format = None;
+        self.pack_pipelines.clear();
         Ok(())
+    }
+
+    /// Lazily compiles pack-target render pipelines matching `color_format` (GL depth `LessEqual`
+    /// for tested draws, `Always` for through-walls).
+    pub fn ensure_pack_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+    ) {
+        if self.pack_format == Some(color_format) && self.pack_pipelines.len() == self.built.len() {
+            return;
+        }
+        self.pack_format = Some(color_format);
+        self.pack_pipelines = self
+            .built
+            .iter()
+            .enumerate()
+            .map(|(slot, built)| {
+                let built = built.as_ref()?;
+                self.pipelines.get(slot).and_then(Option::as_ref)?;
+                self.compile_pack_pipeline(device, built, color_format).ok()
+            })
+            .collect();
+    }
+
+    fn compile_pack_pipeline(
+        &self,
+        device: &wgpu::Device,
+        built: &Built,
+        color_format: wgpu::TextureFormat,
+    ) -> Result<wgpu::RenderPipeline, String> {
+        let BuiltShader::Wgsl(wgsl) = &built.shader else {
+            return Err("GLSL core pipelines do not use the WGSL pack fallback path".into());
+        };
+        let resources = resources_layout(device, built);
+        let mut groups = vec![
+            Some(&self.group_layout),
+            built.scene_depth.then_some(&self.depth_layout),
+            resources.as_ref(),
+        ];
+        while groups.last().is_some_and(Option::is_none) {
+            groups.pop();
+        }
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Mod pipeline (pack)"),
+            bind_group_layouts: &groups,
+            ..Default::default()
+        });
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Mod pipeline (pack)"),
+            source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
+        });
+        let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Unorm8x4];
+        let blend = match built.blend {
+            PipelineBlend::Additive => wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            },
+            _ => wgpu::BlendState::ALPHA_BLENDING,
+        };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Mod pipeline (pack)"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some(VERTEX_ENTRY),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<PipelineVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &attributes,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            // Pack depth uses GL [0..1] convention: nearer is less.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(built.depth_write),
+                depth_compare: Some(match built.depth {
+                    WorldDepth::ThroughWalls => wgpu::CompareFunction::Always,
+                    _ => wgpu::CompareFunction::LessEqual,
+                }),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(FRAGMENT_ENTRY),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let internal = pollster::block_on(internal.pop());
+        let validation = pollster::block_on(validation.pop());
+        match internal.or(validation) {
+            None => Ok(pipeline),
+            Some(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Uploads the adapted pack-space clip matrix for this frame.
+    pub fn prepare_pack(&self, upload: Upload<'_>, view_proj: Mat4) {
+        if self.runs.is_empty() {
+            return;
+        }
+        let adapted = pack_clip_matrix(view_proj);
+        upload(
+            &self.pack_view,
+            0,
+            bytemuck::cast_slice(&adapted.to_cols_array()),
+        );
+    }
+
+    /// Whether any prepared pipeline runs belong to stages `first..=last`.
+    pub fn has_runs(&self, first: usize, last: usize) -> bool {
+        self.runs
+            .iter()
+            .any(|run| run.stage >= first && run.stage <= last)
+    }
+
+    /// The uploaded vertex buffer containing this frame's pipeline quads.
+    pub fn vertex_buffer(&self) -> &wgpu::Buffer {
+        &self.vertices
+    }
+
+    /// Collects quad ranges for `slot` into `out` without allocating when `out` has capacity.
+    pub fn fill_runs_for_slot(&self, slot: usize, out: &mut Vec<std::ops::Range<u32>>) {
+        out.clear();
+        for run in &self.runs {
+            if run.slot == slot && run.stage < 4 {
+                out.push(run.quads.clone());
+            }
+        }
+    }
+
+    /// Whether any prepared run uses `slot`.
+    pub fn has_runs_for_slot(&self, slot: usize) -> bool {
+        self.runs
+            .iter()
+            .any(|run| run.slot == slot && run.stage < 4)
     }
 
     /// Uploads the frame's quads, drawn with `view_proj` into a frame `viewport` pixels big. The
@@ -919,13 +1145,37 @@ impl ModPipelines {
             });
         }
         upload(&self.vertices, 0, bytes);
+        // A screen draw's corners, which only this frame's view knows, over those queued.
+        let inverse = view_proj.inverse();
+        let corners = screen_corners(inverse);
+        let stride = std::mem::size_of::<PipelineVertex>();
+        let mut next = 0;
+        for run in batch.runs {
+            let queued = next..next + run.quads;
+            next = queued.end;
+            if !run.screen || queued.end > quads {
+                continue;
+            }
+            for quad in queued {
+                let at = quad as usize * 4;
+                let placed: [PipelineVertex; 4] = std::array::from_fn(|corner| PipelineVertex {
+                    pos: corners[corner],
+                    ..batch.vertices[at + corner]
+                });
+                upload(
+                    &self.vertices,
+                    (at * stride) as u64,
+                    bytemuck::cast_slice(&placed),
+                );
+            }
+        }
         upload(
             &self.view,
             0,
             bytemuck::cast_slice(&view_proj.to_cols_array()),
         );
         if self.runs.iter().any(|run| self.reads_depth(run.slot)) {
-            let inverse = view_proj.inverse().to_cols_array();
+            let inverse = inverse.to_cols_array();
             upload(&self.inverse, 0, bytemuck::cast_slice(&inverse));
         }
         upload(
@@ -1036,9 +1286,21 @@ impl ModPipelines {
         first: usize,
         last: usize,
     ) {
+        self.draw_excluding(pass, indices, first, last, &[]);
+    }
+
+    /// Like [`Self::draw`], skipping any pipeline slot listed in `excluded_slots`.
+    pub fn draw_excluding(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        indices: &wgpu::Buffer,
+        first: usize,
+        last: usize,
+        excluded_slots: &[usize],
+    ) {
         let mut bound = false;
         for run in &self.runs {
-            if run.stage < first || run.stage > last {
+            if run.stage < first || run.stage > last || excluded_slots.contains(&run.slot) {
                 continue;
             }
             let Some(Some(compiled)) = self.pipelines.get(run.slot) else {
@@ -1071,6 +1333,53 @@ impl ModPipelines {
                 BindingKind::Glsl(None) => {
                     pass.set_bind_group(0, &self.core_group, &[]);
                 }
+            }
+            pass.draw_indexed(run.quads.start * 6..run.quads.end * 6, 0, 0..1);
+        }
+    }
+
+    /// Draws the prepared runs of stages `first..=last` into a shader pack's `colortex0` +
+    /// `depthtex0` pass, skipping any slot listed in `excluded_slots`.
+    pub fn draw_pack(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        indices: &wgpu::Buffer,
+        first: usize,
+        last: usize,
+        excluded_slots: &[usize],
+    ) {
+        let mut bound = false;
+        for run in &self.runs {
+            if run.stage < first || run.stage > last || excluded_slots.contains(&run.slot) {
+                continue;
+            }
+            let Some(Some(pipeline)) = self.pack_pipelines.get(run.slot) else {
+                continue;
+            };
+            let Some(Some(Compiled {
+                binding:
+                    BindingKind::Wgsl {
+                        resources,
+                        scene_depth,
+                    },
+                ..
+            })) = self.pipelines.get(run.slot)
+            else {
+                continue;
+            };
+            if !bound {
+                bound = true;
+                pass.set_bind_group(0, &self.pack_group, &[]);
+                pass.set_vertex_buffer(0, self.vertices.slice(..));
+                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+            }
+            pass.set_pipeline(pipeline);
+            if let Some(resources) = resources {
+                pass.set_bind_group(2, resources, &[]);
+            }
+            if *scene_depth {
+                let scene = self.scene.as_ref().filter(|_| self.copied && run.stage > 0);
+                pass.set_bind_group(1, scene.map_or(&self.sky, |s| &s.group), &[]);
             }
             pass.draw_indexed(run.quads.start * 6..run.quads.end * 6, 0, 0..1);
         }
@@ -1616,7 +1925,12 @@ mod tests {
             quad([32.0, 32.0, 64.0, 64.0], 2.0, white),
         ]
         .concat();
-        let run = |slot, stage, quads| PipelineRun { slot, stage, quads };
+        let run = |slot, stage, quads| PipelineRun {
+            slot,
+            stage,
+            quads,
+            screen: false,
+        };
         let runs = [run(0, 0, 2), run(1, 2, 1), run(3, 0, 1), run(4, 0, 1)];
         let batch = Batch {
             set: Some(&set),
@@ -1700,6 +2014,7 @@ mod tests {
             slot: 0,
             stage: 4,
             quads: 1,
+            screen: false,
         }];
         let format = wgpu::TextureFormat::Rgba16Float;
         let mut primitives = WorldPrimitives::new(&gpu.0, (format, false));
@@ -1876,6 +2191,7 @@ mod tests {
             slot,
             stage: 4,
             quads: 1,
+            screen: false,
         });
         let pixel = render(
             &gpu,
@@ -1908,6 +2224,21 @@ mod tests {
             1.0,
             "GLSL core uniforms (Globals/Fog/ProjMat/ModelViewMat) and vertex tint",
         );
+    }
+
+    #[test]
+    fn pack_clip_matrix_inverts_y_and_reverses_depth_for_shader_packs() {
+        let proj = crate::gfx::world_projection(70.0, 16.0 / 9.0, 256.0);
+        let adapted = pack_clip_matrix(proj);
+        let p = glam::Vec4::new(1.5, 2.25, -5.0, 1.0);
+        let world_clip = proj * p;
+        let pack_clip = adapted * p;
+        assert!((pack_clip.x - world_clip.x).abs() < 1e-5);
+        assert!((pack_clip.y + world_clip.y).abs() < 1e-5);
+        assert!((pack_clip.w - world_clip.w).abs() < 1e-5);
+        let world_z = world_clip.z / world_clip.w;
+        let pack_z = pack_clip.z / pack_clip.w;
+        assert!(((1.0 - world_z) - pack_z).abs() < 1e-5);
     }
 
     /// The frame's light as a float frame stores it: vanilla's 2.2 encoding.
@@ -1951,6 +2282,7 @@ mod tests {
             slot: 0,
             stage,
             quads: 1,
+            screen: false,
         };
         // The top half at AfterSky, the bottom half at AfterOpaqueBlocks.
         let runs = [run(0), run(1)];
@@ -2127,6 +2459,7 @@ mod tests {
             slot,
             stage: 1,
             quads: 1,
+            screen: false,
         });
         let batch = Batch {
             set: Some(&set),
@@ -2167,6 +2500,7 @@ mod tests {
             slot: 0,
             stage: 1,
             quads: 1,
+            screen: false,
         }];
         let batch = Batch {
             set: Some(&set),
@@ -2235,6 +2569,7 @@ mod tests {
             slot: 0,
             stage: 4,
             quads: 2,
+            screen: false,
         }];
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut primitives = WorldPrimitives::new(&gpu.0, (format, false));
@@ -2281,6 +2616,7 @@ mod tests {
             slot: 0,
             stage: 4,
             quads: 1,
+            screen: false,
         }];
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut primitives = WorldPrimitives::new(&gpu.0, (format, false));
@@ -2436,11 +2772,13 @@ mod tests {
                 slot: 0,
                 stage: 4,
                 quads: 1,
+                screen: false,
             },
             PipelineRun {
                 slot: 1,
                 stage: 4,
                 quads: 3,
+                screen: false,
             },
         ];
         let batch = Batch {
@@ -2519,11 +2857,13 @@ mod tests {
                 slot: 0,
                 stage: 4,
                 quads: 1,
+                screen: false,
             },
             PipelineRun {
                 slot: 1,
                 stage: 4,
                 quads: 1,
+                screen: false,
             },
         ];
         let batch = Batch {
@@ -2645,5 +2985,179 @@ mod tests {
         );
         assert!(set.resolve(&id("test:one")).is_ok());
         assert!(set.resolve(&id("test:plain")).is_ok());
+    }
+
+    /// A screen draw as the game queues it (`WorldGeometry::pipeline_screen`): corners for the
+    /// renderer to place, texture coordinates 0 to 1 from the top left, white.
+    fn screen() -> [PipelineVertex; 4] {
+        [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]].map(|uv| PipelineVertex {
+            pos: [0.0; 3],
+            uv,
+            color: !0,
+        })
+    }
+
+    /// A screen draw covers every pixel of the view, in front of the wall 5 blocks ahead though
+    /// it tests depth, and hands each pixel the ray through its centre: `position - frame.eye`
+    /// is the ray's direction, in a bobbed view too, the scene distance is the wall's along it,
+    /// and `uv` runs 0 to 1 from the top left.
+    #[test]
+    fn a_screen_draw_covers_the_view_and_hands_each_pixel_its_ray() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(gpu) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        // Red and green: the ray's x and y from -1 to 1 as 0 to 1; blue: the scene distance in
+        // tens of blocks.
+        let ray = "fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
+    let ray = normalize(input.position - frame.eye);
+    return vec4<f32>(ray.xy * 0.5 + 0.5, pipeline_scene_distance(input) / 10.0, 1.0);
+}";
+        let uv = "fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
+    return vec4<f32>(input.uv, 0.0, 1.0);
+}";
+        let id = |name: &str| Identifier::parse(name).unwrap();
+        let registered = [
+            RenderPipeline::new(
+                id("test:ray"),
+                id("test:ray"),
+                PipelineBlend::Translucent,
+                WorldDepth::Tested,
+            )
+            .reads_scene_depth(),
+            RenderPipeline::new(
+                id("test:uv"),
+                id("test:uv"),
+                PipelineBlend::Translucent,
+                WorldDepth::Tested,
+            ),
+        ];
+        let set = Pipelines::build(&registered, 9, |file| {
+            Ok(if file.ends_with("ray.wgsl") { ray } else { uv }.to_owned())
+        })
+        .unwrap();
+        let format = wgpu::TextureFormat::Rgba16Float;
+        let mut primitives = WorldPrimitives::new(&gpu.0, (format, false));
+        let vertices = screen();
+        let mut drawn = |slot| {
+            let runs = [PipelineRun {
+                slot,
+                stage: 1,
+                quads: 1,
+                screen: true,
+            }];
+            let batch = Batch {
+                set: Some(&set),
+                vertices: &vertices,
+                runs: &runs,
+                ..Default::default()
+            };
+            render(&gpu, &mut primitives, format, batch, STAGES - 1)
+        };
+
+        // The view bob's translation rides in the projection: its rays start off the camera.
+        for bob in [Vec3::ZERO, Vec3::new(1.5, 1.0, 0.0)] {
+            BOB.set(bob);
+            let at = drawn(0);
+            let inverse = view_proj().inverse();
+            let eye = -bob;
+            for y in 0..SIZE {
+                for x in 0..SIZE {
+                    let wall = inverse.project_point3(Vec3::new(
+                        (x as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0,
+                        1.0 - (y as f32 + 0.5) / SIZE as f32 * 2.0,
+                        wall(),
+                    ));
+                    let ray = (wall - eye).normalize();
+                    assert_near(
+                        at(x, y),
+                        [
+                            stored(ray.x * 0.5 + 0.5),
+                            stored(ray.y * 0.5 + 0.5),
+                            stored(wall.distance(eye) / 10.0),
+                            1.0,
+                        ],
+                        0.004,
+                        &format!("pixel ({x}, {y}) with the bob {bob}, its ray {ray}"),
+                    );
+                }
+            }
+            // The centre looks straight ahead.
+            let centre = (inverse.project_point3(Vec3::new(0.0, 0.0, wall())) - eye).normalize();
+            assert!(centre.abs_diff_eq(Vec3::NEG_Z, 1e-5), "{centre}");
+        }
+        BOB.set(Vec3::ZERO);
+
+        let at = drawn(1);
+        let half = 0.5 / SIZE as f32;
+        assert_near(
+            at(0, 0),
+            [stored(half), stored(half), 0.0, 1.0],
+            0.004,
+            "top left",
+        );
+        assert_near(
+            at(SIZE - 1, SIZE - 1),
+            [stored(1.0 - half), stored(1.0 - half), 0.0, 1.0],
+            0.004,
+            "bottom right",
+        );
+    }
+
+    /// Where a quad 6000 blocks away is cut by the far plane (512 blocks here), a screen draw
+    /// that reaches as far along its rays still draws: it lies on the near plane.
+    #[test]
+    fn a_screen_draw_is_not_cut_by_the_far_plane() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(gpu) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        // Green where the opaque world is farther than 6000 blocks along the ray: over the sky.
+        let far = "fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
+    let reached = pipeline_scene_distance(input) > 6000.0;
+    return vec4<f32>(0.0, select(0.0, 1.0, reached), 0.0, input.color.a);
+}";
+        let id = Identifier::parse("test:p0").unwrap();
+        let registered = [RenderPipeline::new(
+            id.clone(),
+            id,
+            PipelineBlend::Translucent,
+            WorldDepth::Tested,
+        )
+        .reads_scene_depth()];
+        let set = Pipelines::build(&registered, 4, |_| Ok(far.to_owned())).unwrap();
+        let format = wgpu::TextureFormat::Rgba16Float;
+        let mut primitives = WorldPrimitives::new(&gpu.0, (format, false));
+        let clear = CLEAR as f32;
+        let mut drawn = |vertices: &[PipelineVertex], screen: bool| {
+            let runs = [PipelineRun {
+                slot: 0,
+                stage: 1,
+                quads: 1,
+                screen,
+            }];
+            let batch = Batch {
+                set: Some(&set),
+                vertices,
+                runs: &runs,
+                ..Default::default()
+            };
+            render_over(&gpu, &mut primitives, format, batch, STAGES - 1, 0.0)(32, 32)
+        };
+        let quad = quad([0.0, 0.0, 64.0, 64.0], 6000.0, [255; 4]);
+        assert_near(
+            drawn(&quad, false),
+            [clear, clear, clear, 1.0],
+            0.004,
+            "a quad 6000 blocks away is cut",
+        );
+        assert_near(
+            drawn(&screen(), true),
+            [0.0, 1.0, 0.0, 1.0],
+            0.004,
+            "a screen draw reaching 6000 blocks",
+        );
     }
 }

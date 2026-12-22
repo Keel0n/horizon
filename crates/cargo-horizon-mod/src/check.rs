@@ -70,6 +70,15 @@ impl Report {
             "signed": self.signed,
             "wasm": self.wasm,
         });
+        if !self.facts.dependencies.is_empty() {
+            let dependencies: Vec<Value> = self
+                .facts
+                .dependencies
+                .iter()
+                .map(|r| json!({"id": r.id, "version": r.version}))
+                .collect();
+            report["dependencies"] = json!(dependencies);
+        }
         // Only a report with warnings grows the key: the shape above is the contract
         // `check <file> --json` has always printed.
         if !self.warnings.is_empty() {
@@ -140,6 +149,13 @@ impl Report {
         }
         for r in &f.requires {
             out += &format!("  needs {} {} ({})\n", r.id, r.version, &r.sha256[..12]);
+        }
+        for r in &f.dependencies {
+            if r.version.is_empty() {
+                out += &format!("  depends on {}\n", r.id);
+            } else {
+                out += &format!("  depends on {} {}\n", r.id, r.version);
+            }
         }
         for w in &self.warnings {
             out += &format!("  {w}\n");
@@ -510,7 +526,7 @@ mod tests {
         assert!(
             report
                 .text()
-                .contains("cozy 1.0.0 (modpack, format 1, for 26.3)")
+                .contains("cozy 1.0.0 (modpack, format 1, for 26.4.1)")
         );
         // A signed content mod passes; a bad signature is still refused.
         let hmod = fixture("coords_hud-0.1.0.hmod");

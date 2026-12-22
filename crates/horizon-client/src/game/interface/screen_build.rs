@@ -131,8 +131,8 @@ pub(super) struct PauseLayout {
     pub(super) inputs: PauseInputs,
     /// `(x, y, width, label key, action id, active)`, in `PauseScreen`'s order.
     pub(super) buttons: Vec<(f32, f32, f32, &'static str, u8, bool)>,
-    /// `(x, y, sprite)`: the report bugs, feedback, friends and player reporting
-    /// icons, in that order.
+    /// `(x, y, sprite)`: the friends, other players, report bugs and feedback
+    /// icons, in that order (26.4 `PauseScreen.createPauseMenu`).
     pub(super) icons: [(f32, f32, &'static str); 4],
 }
 
@@ -332,10 +332,21 @@ struct RoomMemo {
     room: f32,
 }
 
+/// The clickable buttons painted over one screen, in draw order.
+pub(super) struct DrawnScreenWidgets {
+    pub(super) id: &'static str,
+    pub(super) menu: Option<String>,
+    pub(super) menu_generation: Option<u64>,
+    pub(super) rect: [f32; 4],
+    pub(super) widgets: Vec<mod_api::Answered<mod_api::ScreenWidget>>,
+}
+
 /// The open screen's build and what it was made from.
 #[derive(Default)]
 pub(super) struct ScreenBuildState {
     current: Option<ScreenBuild>,
+    pub(super) drawn_widgets: std::cell::RefCell<Option<DrawnScreenWidgets>>,
+    pub(super) widget_render_canceled: std::cell::Cell<bool>,
     /// The frame's effects answer, while this frame asked for one.
     effects: std::cell::Cell<Option<EffectsMemo>>,
     /// The frame's `screen_room` answer, while this frame asked for one.
@@ -348,6 +359,11 @@ impl ScreenBuildState {
     /// A fresh overlay instance must build even when its kind is unchanged.
     pub(super) fn reopened(&mut self) {
         self.current = None;
+        self.clear_drawn_widgets();
+    }
+
+    pub(super) fn clear_drawn_widgets(&self) {
+        self.drawn_widgets.borrow_mut().take();
     }
 
     /// The current build's GUI-scaled size, or `(0.0, 0.0)` when unbuilt.
@@ -438,10 +454,11 @@ impl ScreenBuildState {
         layout: Option<ScreenLayout>,
     ) {
         if !shown {
-            self.current = None;
+            self.reopened();
             return;
         }
         if self.needs_build(screen, shown, identity, gui) {
+            self.clear_drawn_widgets();
             self.current = Some(ScreenBuild::new(screen, identity, gui, layout));
             #[cfg(test)]
             {
@@ -1020,10 +1037,10 @@ mod tests {
                 (113.0, 98.0, 98.0, "gui.advancements", 4, true),
             ],
             icons: [
-                (173.0, 122.0, "gui/sprites/pause_menu/bug"),
-                (197.0, 122.0, "gui/sprites/pause_menu/social_interactions"),
-                (221.0, 122.0, "gui/sprites/friends/friends"),
-                (245.0, 122.0, "gui/sprites/pause_menu/player_reporting"),
+                (173.0, 122.0, "gui/sprites/friends/friends"),
+                (197.0, 122.0, "gui/sprites/pause_menu/other_players"),
+                (221.0, 122.0, "gui/sprites/pause_menu/bug"),
+                (245.0, 122.0, "gui/sprites/pause_menu/feedback"),
             ],
         };
         state.sync(

@@ -133,6 +133,17 @@ impl mod_api::LevelHost for FireOddsView<'_, '_> {
             .name;
         super::native_block_entity_refs::save_without_metadata(self.world, key, block_entity, block)
     }
+    fn block_entity_data_at(&self, pos: [i32; 3]) -> Option<mod_api::Compound> {
+        let [x, y, z] = pos;
+        let block = &self
+            .game
+            .pack
+            .assets
+            .registry
+            .state(self.world.block(x, y, z))?
+            .name;
+        super::native_block_entity_refs::block_entity_data_at(self.world, block, pos)
+    }
     fn block_state(&self, [x, y, z]: [i32; 3]) -> Option<mod_api::BlockState> {
         use super::api_values::TryIntoApi;
         self.world.block(x, y, z).try_into_api().ok()
@@ -432,12 +443,33 @@ impl Game<'_> {
         zoomed: bool,
     ) -> Option<u16> {
         let world = self.native_level_read_world(level)?;
+        // A 26.4 server's columns hold a biome per block, zoomed already: the block's, or for the noise
+        // biome its quart cell's centre block (`chunk::noise_biomes_of`).
+        let chunk_here = world.chunks.get(&(pos[0] >> 4, pos[2] >> 4));
+        if let Some(chunk) = chunk_here
+            && chunk.block_biomes()
+        {
+            let y = pos[1].clamp(world.shape.min_y, world.shape.max_y() - 1);
+            let at = [pos[0], y, pos[2]];
+            let at = if zoomed { at } else { at.map(|v| v & !3 | 2) };
+            return Some(chunk.biome(at[0], at[1], at[2]));
+        }
         let [qx, qy, qz] = if zoomed {
             let streaming = if level.dimension() == self.native_level_key() {
                 &self.streaming
             } else {
                 self.levels.parked_streaming_of(level.dimension_id())?
             };
+            if let Some(chunk) = chunk_here
+                && horizon_core::biome::BiomeZoom::stays_in_column(block_pos(pos))
+                && let Some(biome) = chunk.uniform_zoomed_biome_y(
+                    pos[1],
+                    world.shape.min_y,
+                    world.shape.max_y() - 1,
+                )
+            {
+                return Some(biome);
+            }
             streaming.biome_zoom.quart_at_block(block_pos(pos))
         } else {
             pos.map(|v| v >> 2)
@@ -510,6 +542,43 @@ impl Game<'_> {
     ) -> Option<mod_api::BiomeProperties> {
         self.native_level_read_world(level)?;
         world_biomes!(self).properties(biome)
+    }
+
+    /// `Biome.getHeightAdjustedTemperature` for the zoomed biome at `pos` using the level's sea level.
+    pub(super) fn level_temperature_at(&self, level: LevelRef, pos: [i32; 3]) -> Option<f32> {
+        let biome = self.native_biome_index(level, pos, true)?;
+        let sea_level = crate::game::Dim::sea_level_of_id(level.dimension_id());
+        Some(
+            world_biomes!(self)
+                .get(biome)
+                .temperature_at(block_pos(pos), sea_level),
+        )
+    }
+
+    /// `Biome.getPrecipitationAt` for the zoomed biome at `pos` using the level's sea level.
+    pub(super) fn level_precipitation_at(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Option<mod_api::BiomePrecipitation> {
+        let biome = self.native_biome_index(level, pos, true)?;
+        let sea_level = crate::game::Dim::sea_level_of_id(level.dimension_id());
+        Some(
+            match world_biomes!(self)
+                .get(biome)
+                .precipitation_at(block_pos(pos), sea_level)
+            {
+                horizon_world::worldgen::biome_temperature::Precipitation::None => {
+                    mod_api::BiomePrecipitation::None
+                }
+                horizon_world::worldgen::biome_temperature::Precipitation::Rain => {
+                    mod_api::BiomePrecipitation::Rain
+                }
+                horizon_world::worldgen::biome_temperature::Precipitation::Snow => {
+                    mod_api::BiomePrecipitation::Snow
+                }
+            },
+        )
     }
 
     /// `ServerLevel.getLogicalHeight`: the dimension's logical height, not its build height.
@@ -837,7 +906,9 @@ impl Game<'_> {
             }
         }
         for ticket in loaded {
-            self.streaming.set_mod_forced(ticket, true);
+            let footprint = TicketController::from_slot(ticket.controller)
+                .map_or(mod_api::TicketFootprint::Vanilla, TicketController::footprint);
+            self.streaming.set_mod_forced(ticket, footprint, true);
         }
     }
     /// The chunk ticket of `controller` for `owner` on `chunk`
@@ -872,8 +943,9 @@ impl Game<'_> {
             chunk: (x, z),
             natural_spawning,
         };
+        let footprint = controller.footprint();
         self.mod_ticket_streaming(chunk, controller)
-            .is_some_and(|streaming| streaming.set_mod_forced(ticket, forced))
+            .is_some_and(|streaming| streaming.set_mod_forced(ticket, footprint, forced))
     }
     /// A runtime-only ticket of `controller` for `operation` on `chunk`, as
     /// `chunk_set_mod_forced` holds a saved one, with the same refusals. Kept
@@ -894,8 +966,9 @@ impl Game<'_> {
             chunk: (x, z),
             natural_spawning,
         };
+        let footprint = controller.footprint();
         self.mod_ticket_streaming(chunk, controller)
-            .is_some_and(|streaming| streaming.set_transient_forced(ticket, forced))
+            .is_some_and(|streaming| streaming.set_transient_forced(ticket, footprint, forced))
     }
     /// The streaming of `chunk`'s level for a ticket of `controller`: None
     /// outside the calling mod's own controller, for a chunk outside the
@@ -1005,17 +1078,40 @@ impl Game<'_> {
             point: hit.point,
             inside: hit.inside,
         };
-        let (state, sound, loot, durability, particle, _) = self.block_transform_in(
-            stack,
-            &hit,
-            super::TransformContext {
+        let (state, sound, loot, durability, particle, .., update_from_neighbors) =
+            self.block_transform_in(
+                stack,
+                &hit,
+                super::TransformContext {
+                    world,
+                    player: Some(player.entity().id()),
+                    hand,
+                    blocking,
+                    simulated: true,
+                },
+            )?;
+        // Execution adjusts the new state to its neighbours when the
+        // transform asks (`Block.updateFromNeighbourShapes` in
+        // `use_block_transformer`), so the preview must report that adjusted
+        // state. The adjustment runs on a read-only view of the level's
+        // world with throwaway ticks: scheduled ticks and random draws stay
+        // in the preview, as `DryLevel` keeps them for a client's guess.
+        let state = if update_from_neighbors {
+            let mut view = super::native_level_world::RainView {
                 world,
-                player: Some(player.entity().id()),
-                hand,
-                blocking,
-                simulated: true,
-            },
-        )?;
+                facts: self.res.facts(),
+                biomes: world_biomes!(self),
+                dimension: super::Dim::from_id(level.dimension_id()).level(),
+                raining: self.level_is_raining(level).unwrap_or(false),
+                random: horizon_core::random::LegacyRandom::new(0),
+            };
+            let mut ticks = horizon_world::level::Ticks::default();
+            self.res
+                .behaviours()
+                .update_from_neighbour_shapes(&mut view, &mut ticks, block_pos(pos), state)
+        } else {
+            state
+        };
         use crate::game::api_values::TryIntoApi;
         Some(BlockTransformPreview::new(
             state.try_into_api().ok()?,
@@ -1162,6 +1258,21 @@ impl Game<'_> {
     ) -> Option<bool> {
         let state = self.level_block_state(level, pos)?;
         self.native_level_signals(level, |s| s.is_redstone_conductor(state, block_pos(pos)))
+    }
+    /// `BlockState.isRedstoneConductor(level, pos)` for the block at `pos` in
+    /// this game's own level, through the redstone engine's query
+    /// ([`Self::level_is_redstone_conductor`]): an opening shulker box does
+    /// not conduct, which the state's static flag alone cannot say. The flag
+    /// answers where the level has no handle or the chunk is not held.
+    pub(in crate::game) fn own_block_conducts_redstone(&self, pos: [i32; 3]) -> bool {
+        let flag = self.res.behaviours().facts(self.world.block(pos[0], pos[1], pos[2])).flags
+            & horizon_world::level::data::state_flags::CONDUCTOR
+            != 0;
+        let Some(level) = self.level(self.dim.id()) else {
+            return flag;
+        };
+        self.level_is_redstone_conductor(level, pos)
+            .unwrap_or(flag)
     }
     /// Validate `level`, `pos` and `state` for a read-only block query on either side,
     /// guarding against nested queries.
@@ -1458,6 +1569,28 @@ impl Game<'_> {
         self.set_world_spawn(pos, [yaw, pitch]);
         true
     }
+    /// For a client mod: filled map `id`'s saved data as this client holds it. None outside
+    /// a client world, for an id no map has and for a map this client has not received.
+    pub(super) fn map_data(&self, id: i32) -> Option<MapState> {
+        self.maps.data.get(id).map(|map| MapState {
+            center: map.center,
+            scale: map.scale,
+            dimension: map.dimension.clone(),
+            locked: map.locked,
+            tracking: map.tracking,
+            unlimited: map.unlimited,
+            colors: map.colors.clone(),
+        })
+    }
+    /// For a client mod: the 62 vanilla map base colours (`MAP_COLORS`) as ARGB, indexed
+    /// by the upper six bits of a packed pixel. Transparent entry 0 stays 0; the rest are opaque.
+    pub(super) fn map_palette(&self) -> Vec<u32> {
+        let mut palette = horizon_client::blocks::MAP_COLORS.to_vec();
+        for colour in &mut palette[1..] {
+            *colour |= 0xFF00_0000;
+        }
+        palette
+    }
     /// Map `id`'s saved data as it stands (`with_map`). None on a client, for a stale handle
     /// and for a map nothing made.
     pub(super) fn level_map_data(&self, level: LevelRef, id: i32) -> Option<MapState> {
@@ -1699,6 +1832,40 @@ mod tests {
     use super::super::{Dim, native_entity_refs::tests::with_game};
     use horizon_core::position::BlockPos;
     use mod_api::{ChunkRef, LevelRef, LightLayer, WorldEpoch};
+
+    #[test]
+    #[ignore = "daily"]
+    fn client_host_map_reads_client_maps_and_palette() {
+        use mod_api::prelude::ClientViewClientHost;
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::Setup);
+            let id = 12;
+            assert_eq!(ClientViewClientHost::map_data(game, id), None);
+
+            let mut map = crate::game::maps::MapData::fresh(0.0, 0.0, 0, "minecraft:overworld");
+            map.locked = true;
+            map.colors[3 + 4 * 128] = 34;
+            game.maps.data.insert(id, map);
+
+            let read = ClientViewClientHost::map_data(game, id).unwrap();
+            assert_eq!((read.center, read.scale), ([0, 0], 0));
+            assert_eq!(read.dimension, "minecraft:overworld");
+            assert_eq!(
+                (read.locked, read.tracking, read.unlimited),
+                (true, true, false)
+            );
+            assert_eq!(read.colors.len(), 128 * 128);
+            assert_eq!(read.colors[3 + 4 * 128], 34);
+            assert_eq!(ClientViewClientHost::map_data(game, id + 1), None);
+
+            let palette = ClientViewClientHost::map_palette(game);
+            assert_eq!(palette.len(), 62);
+            assert_eq!(
+                (palette[0], palette[1], palette[34], palette[61]),
+                (0, 0xFF7F_B238, 0xFF81_5631, 0xFF7F_A796)
+            );
+        });
+    }
 
     #[test]
     #[ignore = "daily"]
@@ -3664,6 +3831,98 @@ mod tests {
             game.validate_mod_chunk_tickets(game.dim);
             assert!(!game.streaming.forced.contains(&(7, 7)), "saved one pruned");
             assert!(game.streaming.forced.contains(&(6, 6)), "fresh one kept");
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn compact_ticket_footprints_control_exact_ticking_area() {
+        struct Loaders;
+        #[mod_api::__subscriptions]
+        impl Hooks for Loaders {
+            fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+                r.register_ticket_controller_with_footprint(
+                    "single",
+                    false,
+                    mod_api::TicketFootprint::Compact1x1,
+                );
+                r.register_ticket_controller_with_footprint(
+                    "grid3",
+                    false,
+                    mod_api::TicketFootprint::Compact3x3,
+                );
+            }
+        }
+        let mods: mod_api::Mods = vec![ModEntry::new("loaders", Box::new(Loaders))].into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                let single = controller("loaders:single");
+                let grid3 = controller("loaders:grid3");
+                let level = game.level(game.dim.id()).unwrap();
+                let c1 = game.level_chunk_ref(level, [50, 0]).unwrap();
+                let c3 = game.level_chunk_ref(level, [80, 0]).unwrap();
+
+                {
+                    let _guard = in_mod("loaders");
+                    assert!(c1.set_transient_forced(game, single, 1, true, false));
+                    assert!(c3.set_mod_forced(
+                        game,
+                        grid3,
+                        TicketOwner::Block([1280, 64, 0]),
+                        true,
+                        false
+                    ));
+                }
+                game.update_chunk_tickets();
+
+                // Compact1x1 at (50, 0): center entity-ticks, ±1 is FULL (not block-ticking), ±2 is unloaded.
+                let levels = game.tickets.levels();
+                assert!(levels.entity_ticking(50, 0));
+                assert!(!levels.block_ticking(51, 0) && !levels.entity_ticking(51, 0));
+                assert_eq!(
+                    game.tickets.loading_level(51, 0),
+                    horizon_client::ticket_levels::FULL
+                );
+                assert_eq!(
+                    game.tickets.loading_level(52, 0),
+                    horizon_client::ticket_levels::UNLOADED
+                );
+
+                // Compact3x3 at (80, 0): ±1 entity-ticks, ±2 is FULL (not block-ticking), ±3 is unloaded.
+                assert!(levels.entity_ticking(80, 0));
+                assert!(levels.entity_ticking(81, -1));
+                assert!(!levels.block_ticking(82, 0) && !levels.entity_ticking(82, 0));
+                assert_eq!(
+                    game.tickets.loading_level(82, 0),
+                    horizon_client::ticket_levels::FULL
+                );
+                assert_eq!(
+                    game.tickets.loading_level(83, 0),
+                    horizon_client::ticket_levels::UNLOADED
+                );
+
+                // Overlapping /forceload on (50, 0) adds vanilla BLOCK_TICKING at ±1 without losing compact state.
+                game.streaming.set_forced(50, 0, true);
+                game.update_chunk_tickets();
+                assert!(game.tickets.levels().block_ticking(51, 0));
+                game.streaming.set_forced(50, 0, false);
+                game.update_chunk_tickets();
+                assert!(game.tickets.levels().entity_ticking(50, 0));
+                assert!(!game.tickets.levels().block_ticking(51, 0));
+
+                // Reloading a saved compact ticket restores its compact footprint.
+                let saved_c3 = vec![saved("loaders:grid3", [1280, 64, 0], (100, 0))];
+                game.streaming.load_forced(Default::default(), saved_c3);
+                game.validate_mod_chunk_tickets(game.dim);
+                game.update_chunk_tickets();
+                let reloaded = game.tickets.levels();
+                assert!(reloaded.entity_ticking(101, 1));
+                assert!(!reloaded.block_ticking(102, 0));
+                assert_eq!(
+                    game.tickets.loading_level(102, 0),
+                    horizon_client::ticket_levels::FULL
+                );
+            });
         });
     }
 

@@ -821,9 +821,13 @@ pub struct ItemView {
     /// Typed snapshot for supported mob equipment views. `None` leaves this
     /// family unprojected and unsupported; an empty compound is actual absence.
     pub custom_data: Option<horizon_core::nbt::Tag>,
-    /// The stack's component patch as saved (`components_tag`); prototype
-    /// defaults are not in it.
+    /// The stack's component patch as saved (`components_tag`), removals
+    /// included as `!id` entries; prototype defaults are not in it.
     pub components: Option<horizon_core::nbt::Tag>,
+    /// The item type's component defaults (its prototype), when a builder
+    /// projected them: exact tests fall back to it for a component the
+    /// patch neither sets nor removes (#25607).
+    pub prototype: Option<horizon_core::nbt::Tag>,
 }
 /// Query snapshot of supported known movement, in blocks/tick, and actual fall distance.
 #[derive(Clone, Copy, Debug)]
@@ -994,7 +998,9 @@ pub fn range_i(v: &Value, x: i64) -> bool {
 }
 /// `Identifier.parse`: an id written without a namespace is a `minecraft:` one.
 pub fn full(id: &str) -> std::borrow::Cow<'_, str> {
-    if id.contains(':') {
+    if id.starts_with(':') {
+        format!("minecraft{id}").into()
+    } else if id.contains(':') {
         id.into()
     } else {
         format!("minecraft:{id}").into()
@@ -1067,6 +1073,40 @@ pub fn potions(v: &Value, potion: Option<&str>, w: &dyn World) -> bool {
         })
         && range_i(&c["size"], effects.len() as i64)
 }
+/// Exact component equality as vanilla's decoded-component `equals` sees it: the
+/// prototype side carries the loaded NBT numeric width (a `Short` max_damage, a
+/// `Byte` repair_cost) where the predicate side decoded an `Int`, and the values
+/// are the same component either way (#25607). Non-numeric tags compare exactly.
+fn component_tag_eq(
+    wanted: Option<&horizon_core::nbt::Tag>,
+    actual: Option<&horizon_core::nbt::Tag>,
+) -> bool {
+    use horizon_core::nbt::Tag;
+    fn number(tag: &Tag) -> Option<Result<i64, f64>> {
+        match tag {
+            Tag::Byte(v) => Some(Ok(i64::from(*v))),
+            Tag::Short(v) => Some(Ok(i64::from(*v))),
+            Tag::Int(v) => Some(Ok(i64::from(*v))),
+            Tag::Long(v) => Some(Ok(*v)),
+            Tag::Float(v) => Some(Err(f64::from(f32::from_bits(*v)))),
+            Tag::Double(v) => Some(Err(f64::from_bits(*v))),
+            _ => None,
+        }
+    }
+    match (wanted, actual) {
+        (None, None) => true,
+        (Some(w), Some(a)) => {
+            w == a
+                || match (number(w), number(a)) {
+                    (Some(Ok(w)), Some(Ok(a))) => w == a,
+                    (Some(Err(w)), Some(Err(a))) => w == a,
+                    (Some(Ok(w)), Some(Err(a))) | (Some(Err(a)), Some(Ok(w))) => w as f64 == a,
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
 /// `ItemPredicate`.
 pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
     if v.is_null() {
@@ -1104,10 +1144,27 @@ pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
         );
         let (damage, data) = crate::item_data::decode_components(Some(&patch));
         let expected = crate::item_data::components_tag(damage, data.as_deref());
-        // shortcut: the patch lacks prototype defaults, so an exact match on a
-        // default-only component fails; project the defaults if a pack needs it.
-        let actual = it.components.as_ref().and_then(|c| c.get(&id));
-        if expected.as_ref().and_then(|c| c.get(&id)) != actual {
+        // `DataComponentGetter.get` falls back to the item prototype: a component the
+        // patch sets reads from the patch (explicit values keep their live form, unlike
+        // the saved encoder), a removed one (`!id`) reads as absent, and only a component
+        // the patch never mentions falls back to the prototype (#25607).
+        // The expected side re-encodes through the live patch, which drops entries at their
+        // zero value (`repair_cost: 0`), so a dropped entry compares as the JSON value itself,
+        // the decoded component vanilla holds.
+        let patch = it.components.as_ref();
+        let actual = patch.and_then(|c| c.get(&id)).or_else(|| {
+            if patch.is_some_and(|c| c.get(&format!("!{id}")).is_some()) {
+                None
+            } else {
+                it.prototype.as_ref().and_then(|c| c.get(&id))
+            }
+        });
+        let wanted = expected
+            .as_ref()
+            .and_then(|c| c.get(&id))
+            .cloned()
+            .or_else(|| Some(crate::scoreboard::json_to_tag(want)));
+        if !component_tag_eq(wanted.as_ref(), actual) {
             return false;
         }
     }
@@ -1568,14 +1625,24 @@ fn entity_tags(p: &Value, e: &EntityView) -> bool {
         && all_of.is_none_or(|list| list.iter().all(|tag| tags.contains(tag)))
 }
 /// `EntityPartialComponentsPredicate.matches`: the component predicates an
-/// entity can carry. Of the registered predicate types, only `custom_data` and
-/// `villager/variant` name components an entity has; the others name item
-/// components, which `Entity.get` answers null for, so they fail. A component
-/// type key (`DataComponentPredicate.AnyValue`) is not projected and fails
-/// rather than passing unconstrained.
+/// entity can carry. `Entity.get` supplies `CUSTOM_NAME` and `CUSTOM_DATA`
+/// (plus `VILLAGER_VARIANT` on villagers), so those are read; the remaining
+/// registered predicate types name item components, which `Entity.get`
+/// answers null for, so they fail, as does any other key.
 fn entity_components(v: &Value, e: &EntityView, w: &dyn World) -> bool {
     v.as_object().is_some_and(|map| {
         map.iter().all(|(key, want)| match &*full(key) {
+            // `custom_name` has no registered predicate type, so
+            // `DataComponentPredicate.Type.CODEC` resolves it through the
+            // data-component-type arm to an `AnyValueType` on `CUSTOM_NAME`.
+            // That type's codec is `MapCodec.unitCodec`: decoding calls
+            // `getMap` on the written value, so any map parses (its contents
+            // are dropped) and a non-map is a parse error. `AnyValue.matches`
+            // is then presence only (`get(CUSTOM_NAME) != null`), so a map
+            // value of any contents matches a named entity and a non-map
+            // never does. (The exact predicate in `components` above is a
+            // different codec and keeps value equality.)
+            "minecraft:custom_name" => want.as_object().is_some() && e.custom_name.is_some(),
             "minecraft:custom_data" => want.as_str().is_some_and(|s| {
                 e.custom_data.as_ref().is_some_and(|actual| {
                     horizon_core::nbt::parse_snbt(s).is_ok_and(|(pattern, _)| {

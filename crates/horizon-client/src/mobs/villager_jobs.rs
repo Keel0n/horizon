@@ -117,11 +117,16 @@ pub(super) fn scan_job_competitors(m: &mut Mob, cx: &mut Bx) -> bool {
         return false;
     };
     if poi_at(cx.w, site[0], site[1], site[2]).is_some() {
-        let list = mem(m).mobs.value().unwrap_or_default();
+        // By index over the living list instead of cloning it (the scan
+        // below may clear this villager's job site); same order, same winner.
+        let n = mem(m).mobs.get().map_or(0, |l| l.len());
         let my_xp = crate::mobs::villager::xp(m);
         let mut winner_xp = my_xp;
         let mut me_winner = true;
-        for who in list {
+        for i in 0..n {
+            let Some(who) = mem_ref(m).and_then(|mm| mm.mobs.get()).map(|l| l[i]) else {
+                break;
+            };
             let Who::Mob(id) = who else { continue };
             let Some(s) = cx.w.seen(id) else { continue };
             if s.species != Species::Villager || !s.alive || s.job != Some(site) {
@@ -138,6 +143,7 @@ pub(super) fn scan_job_competitors(m: &mut Mob, cx: &mut Bx) -> bool {
             } else {
                 if me_winner {
                     mem(m).job_site.clear();
+                    crate::mobs::villager::clear_memory_dimension(m, "minecraft:job_site");
                 }
                 me_winner = false;
                 winner_xp = s.xp;
@@ -165,9 +171,13 @@ pub(super) fn yield_job_site(m: &mut Mob, cx: &mut Bx) -> bool {
     let Some(poi) = poi_at(cx.w, site[0], site[1], site[2]) else {
         return true;
     };
-    let list = mem(m).mobs.value().unwrap_or_default();
+    // By index over the living list instead of cloning it; same order.
+    let n = mem(m).mobs.get().map_or(0, |l| l.len());
     let mut candidates = Vec::new();
-    for who in list {
+    for i in 0..n {
+        let Some(who) = mem_ref(m).and_then(|mm| mm.mobs.get()).map(|l| l[i]) else {
+            break;
+        };
         let Who::Mob(id) = who else { continue };
         if id == m.id {
             continue;
@@ -193,6 +203,7 @@ pub(super) fn yield_job_site(m: &mut Mob, cx: &mut Bx) -> bool {
                 mm.walk_target.clear();
                 mm.look_target.clear();
                 mm.potential_job_site.clear();
+                crate::mobs::villager::clear_memory_dimension(m, "minecraft:potential_job_site");
                 return true;
             }
             candidates.push(id);
@@ -298,6 +309,10 @@ pub fn apply_yield_job_site(
         mm.look_target.clear();
         mm.potential_job_site.clear();
     }
+    crate::mobs::villager::clear_memory_dimension(
+        &mut mobs[from_idx],
+        "minecraft:potential_job_site",
+    );
     if hand_over {
         let to = &mut mobs[to_idx];
         if brain(to).is_none() {
@@ -308,6 +323,7 @@ pub fn apply_yield_job_site(
         mm.walk_target.set(WalkTarget::block(pos, speed, 1));
         mm.look_target.set(Tracker::Block(pos));
         mm.potential_job_site.set(pos);
+        crate::mobs::villager::clear_memory_dimension(to, "minecraft:potential_job_site");
     }
     true
 }
@@ -339,9 +355,12 @@ pub(super) fn assign_profession(m: &mut Mob, cx: &mut Bx, r: &mut bool) -> bool 
     if !closer_to_center(p, m.position, 2.0) {
         return false;
     }
+    let dimension = crate::mobs::villager::memory_dimension(m, "minecraft:potential_job_site");
     let mm = mem(m);
     mm.potential_job_site.clear();
     mm.job_site.set(p);
+    crate::mobs::villager::set_memory_dimension(m, "minecraft:job_site", dimension);
+    crate::mobs::villager::clear_memory_dimension(m, "minecraft:potential_job_site");
     happy_particles(m, cx);
     *r = true;
     if m.extra.profession.index() != Some(crate::mobs::villager::NONE) {
@@ -439,6 +458,7 @@ mod yield_job_site_tests {
                 level: &mut lr,
                 events: &mut events,
                 now: 1,
+                delta: 1,
                 refresh: false,
             };
             assert!(yield_job_site(&mut mobs[0], &mut cx));
@@ -526,6 +546,7 @@ mod yield_job_site_tests {
                 level: &mut lr,
                 events: &mut events,
                 now: 1,
+                delta: 1,
                 refresh: false,
             };
             assert!(yield_job_site(&mut mobs[0], &mut cx));

@@ -9,7 +9,7 @@ use crate::items::{ItemStack, Items};
 pub use holder_sets::HolderSetBinding;
 use horizon_client_core::{lang, text::Text};
 use horizon_core::nbt::Tag;
-use horizon_core::random::{LegacyRandom, RandomSource};
+use horizon_core::random::{InvalidBound, LegacyRandom, RandomSource};
 use horizon_world::tag_layers::TagLayers;
 use serde_json::Value;
 use std::{
@@ -967,32 +967,34 @@ impl Enchantments {
         }
         out
     }
+    /// `WeightedRandom.getRandomItem`: the long total is checked before any
+    /// draw -- over `i32::MAX` `getTotalWeight` throws, and a negative total
+    /// throws in `getRandomItem`. Horizon has no exception to propagate on
+    /// this surface, so those cases return `Err(InvalidBound)` with zero
+    /// draws consumed and the caller aborts the selection.
     fn weighted<R: RandomSource>(
         &self,
         random: &mut R,
         list: &[(Arc<str>, u32)],
-    ) -> Option<(Arc<str>, u32)> {
+    ) -> Result<Option<(Arc<str>, u32)>, InvalidBound> {
         let total: i64 = list
             .iter()
             .map(|(id, _)| self.get(id).map_or(0, |e| i64::from(e.weight)))
             .sum();
-        if total <= 0 {
-            return None;
+        if total < 0 || total > i64::from(i32::MAX) {
+            return Err(InvalidBound);
         }
-        // Preserve vanilla's int draw. Oversized pack totals use one unsigned
-        // long modulo the total, a bounded, slightly biased fallback.
-        let mut index = if total <= i64::from(i32::MAX) {
-            i64::from(next_int(random, total as i32))
-        } else {
-            ((random.next_long() as u64) % total as u64) as i64
-        };
+        if total == 0 {
+            return Ok(None);
+        }
+        let mut index = i64::from(random.next_int_bound(total as i32)?);
         for (id, l) in list {
             index -= self.get(id).map_or(0, |e| i64::from(e.weight));
             if index < 0 {
-                return Some((id.clone(), *l));
+                return Ok(Some((id.clone(), *l)));
             }
         }
-        None
+        Ok(None)
     }
     /// `EnchantmentHelper.enchantItemFromProvider`: the provider named `id`
     /// enchants `stack`, as the picks its `upgrade`s leave. A missing
@@ -1065,6 +1067,26 @@ impl Enchantments {
             self.enchantable_of(stack),
         )
     }
+    /// [`Self::select`] keeping the vanilla `WeightedRandom` throw: `Err`
+    /// with zero draws consumed by the throwing pick, for loot modifier
+    /// chains that abort the roll on it (see items `modifiers`).
+    pub fn select_aborting<R: RandomSource>(
+        &self,
+        items: &Items,
+        random: &mut R,
+        stack: &ItemStack,
+        cost: i32,
+        pool: &[Arc<str>],
+    ) -> Result<Levels, InvalidBound> {
+        self.select_with_value_aborting(
+            items,
+            random,
+            &stack.item,
+            cost,
+            pool,
+            self.enchantable_of(stack),
+        )
+    }
     /// Select with the enchantability of the stack after its component patch.
     pub fn select_with_value<R: RandomSource>(
         &self,
@@ -1075,12 +1097,25 @@ impl Enchantments {
         pool: &[Arc<str>],
         value: u32,
     ) -> Levels {
+        self.select_with_value_aborting(items, random, item, cost, pool, value)
+            .unwrap_or_default()
+    }
+    /// [`Self::select_with_value`] keeping the `WeightedRandom` throw.
+    pub fn select_with_value_aborting<R: RandomSource>(
+        &self,
+        items: &Items,
+        random: &mut R,
+        item: &str,
+        cost: i32,
+        pool: &[Arc<str>],
+        value: u32,
+    ) -> Result<Levels, InvalidBound> {
         let mut results = Vec::new();
         let Ok(value) = i32::try_from(value) else {
-            return results;
+            return Ok(results);
         };
         if value == 0 {
-            return results;
+            return Ok(results);
         }
         let bound = value / 4 + 1;
         let mut cost = cost
@@ -1091,7 +1126,9 @@ impl Enchantments {
         cost = ((cost as f32 + cost as f32 * span).round() as i32).max(1);
         let mut available = self.available_results(items, cost, item, pool);
         if !available.is_empty() {
-            if let Some(first) = self.weighted(random, &available) {
+            // A `WeightedRandom` throw propagates: the picks made so far
+            // are discarded and no further draws happen.
+            if let Some(first) = self.weighted(random, &available)? {
                 results.push(first);
             }
             while next_int(random, 50) <= cost {
@@ -1102,13 +1139,13 @@ impl Enchantments {
                 if available.is_empty() {
                     break;
                 }
-                if let Some(next) = self.weighted(random, &available) {
+                if let Some(next) = self.weighted(random, &available)? {
                     results.push(next);
                 }
                 cost /= 2;
             }
         }
-        results
+        Ok(results)
     }
 
     // ---- Effect components ----
@@ -1228,6 +1265,38 @@ impl Enchantments {
         }
         let (list, level) = highest?;
         list.get((level as usize).min(list.len()).checked_sub(1)?)
+    }
+
+    /// `EnchantmentHelper.processAmmoUse`: run the weapon's `ammo_use`
+    /// effects over `amount` (the ammo item handed to their requirements as
+    /// the tool, as `Enchantment.modifyAmmoCount` does) and read the result
+    /// back as an `int` — `MutableFloat.intValue()`, truncating toward zero.
+    /// Infinity's `set 0.0` with its plain-arrow requirement is the vanilla
+    /// case; a data pack's fraction below 1 uses no arrow, one above the
+    /// stack's count draws none.
+    pub fn process_ammo_use(
+        &self,
+        weapon: &ItemStack,
+        ammo: &str,
+        items: Option<&Items>,
+        random: &mut LegacyRandom,
+        amount: i32,
+    ) -> i32 {
+        if !self.has_component(weapon, "minecraft:ammo_use") {
+            return amount;
+        }
+        let ctx = EffectContext {
+            tool: Some(ammo),
+            items,
+            ..Default::default()
+        };
+        self.modify_value(
+            Some(weapon),
+            "minecraft:ammo_use",
+            &ctx,
+            random,
+            amount as f32,
+        ) as i32
     }
 
     /// Evaluate damage with a gameplay-owned callback for resolved custom nodes.
@@ -1480,6 +1549,10 @@ impl Enchantments {
                     location_holder_set(items, registry, value)
                 })
             }
+            // `EnchantmentActiveCheck.test`: absent (every context but
+            // `Enchantment.locationContext`, whose per-effect flag this
+            // evaluator does not carry) is false whatever `active` asks.
+            "minecraft:enchantment_active_check" => false,
             _ => false,
         }
     }
@@ -1745,6 +1818,95 @@ pub mod tests {
         }
         assert_eq!(level.state(), expected_level.state());
         assert_eq!(entity.state(), expected_entity.state());
+    }
+
+    /// `EnchantmentHelper.processAmmoUse`: the weapon's `ammo_use` effects
+    /// run over the amount with the ammo as the tool, read back as an int:
+    /// Infinity's set-0 for plain arrows only, a fraction under 1 truncates
+    /// to using none, a set 2 uses two, and a negative set stays negative
+    /// (a negative half truncates toward zero to using none).
+    #[test]
+    fn ammo_use_is_evaluated_as_an_int_amount() {
+        let infinity_like = json!({"effects":{"minecraft:ammo_use":[{
+            "effect": {"type": "minecraft:set", "value": 0.0},
+            "requirements": {
+                "type": "minecraft:match_tool",
+                "predicate": {"items": "minecraft:arrow"}
+            }
+        }]}});
+        let half = json!({"effects":{"minecraft:ammo_use":[{
+            "effect": {"type": "minecraft:set", "value": 0.5}
+        }]}});
+        let two = json!({"effects":{"minecraft:ammo_use":[{
+            "effect": {"type": "minecraft:set", "value": 2.0}
+        }]}});
+        let negative = json!({"effects":{"minecraft:ammo_use":[{
+            "effect": {"type": "minecraft:set", "value": -2.0}
+        }]}});
+        let negative_half = json!({"effects":{"minecraft:ammo_use":[{
+            "effect": {"type": "minecraft:set", "value": -0.5}
+        }]}});
+        let enchantments = Enchantments::default()
+            .with_entries([
+                ("test:free_plain", &infinity_like),
+                ("test:half", &half),
+                ("test:two", &two),
+                ("test:negative", &negative),
+                ("test:negative_half", &negative_half),
+            ])
+            .unwrap()
+            .unwrap();
+        let mut random = LegacyRandom::new(42);
+        let mut bow = ItemStack::new("minecraft:bow", 1);
+        assert_eq!(
+            enchantments.process_ammo_use(&bow, "minecraft:arrow", None, &mut random, 1),
+            1,
+            "no ammo_use enchantment uses the amount"
+        );
+        bow.data_mut()
+            .enchantments
+            .push(("test:free_plain".into(), 1));
+        assert_eq!(
+            enchantments.process_ammo_use(&bow, "minecraft:arrow", None, &mut random, 1),
+            0,
+            "Infinity frees the plain arrow it names"
+        );
+        assert_eq!(
+            enchantments.process_ammo_use(&bow, "minecraft:spectral_arrow", None, &mut random, 1),
+            1,
+            "another arrow kind still uses one"
+        );
+        bow.data_mut().enchantments.clear();
+        bow.data_mut().enchantments.push(("test:half".into(), 1));
+        assert_eq!(
+            enchantments.process_ammo_use(&bow, "minecraft:arrow", None, &mut random, 1),
+            0,
+            "0.5 truncates to using none"
+        );
+        bow.data_mut().enchantments.clear();
+        bow.data_mut().enchantments.push(("test:two".into(), 1));
+        assert_eq!(
+            enchantments.process_ammo_use(&bow, "minecraft:arrow", None, &mut random, 1),
+            2
+        );
+        bow.data_mut().enchantments.clear();
+        bow.data_mut()
+            .enchantments
+            .push(("test:negative".into(), 1));
+        assert_eq!(
+            enchantments.process_ammo_use(&bow, "minecraft:arrow", None, &mut random, 1),
+            -2,
+            "a negative amount stays negative, for split to grow the stack"
+        );
+        bow.data_mut().enchantments.clear();
+        bow.data_mut()
+            .enchantments
+            .push(("test:negative_half".into(), 1));
+        assert_eq!(
+            enchantments.process_ammo_use(&bow, "minecraft:arrow", None, &mut random, 1),
+            0,
+            "-0.5 truncates toward zero, like intValue"
+        );
     }
 
     #[test]
@@ -3034,28 +3196,36 @@ mod ignite_tests {
             }
             let total: i64 = weights.iter().map(|&w| i64::from(w)).sum();
             for seed in 0..64 {
+                // `WeightedRandom`: a long total over i32::MAX (or a
+                // negative one) throws before drawing -- zero draws.
                 let mut expected = LegacyRandom::new(seed);
-                let pick = if total == 0 {
-                    None
+                let pick = if total < 0 || total > i64::from(i32::MAX) {
+                    Err(InvalidBound)
+                } else if total == 0 {
+                    Ok(None)
                 } else {
-                    let mut at = if total <= i64::from(i32::MAX) {
-                        i64::from(expected.next_int_bound(total as i32).unwrap())
-                    } else {
-                        ((expected.next_long() as u64) % total as u64) as i64
-                    };
-                    weights
+                    let mut at = i64::from(expected.next_int_bound(total as i32).unwrap());
+                    Ok(weights
                         .iter()
                         .position(|&w| {
                             at -= i64::from(w);
                             at < 0
                         })
-                        .map(|i| list[i].clone())
+                        .map(|i| list[i].clone()))
                 };
                 let mut random = LegacyRandom::new(seed);
-                assert_eq!(reg.weighted(&mut random, &list), pick);
-                assert_eq!(random.next_long(), expected.next_long());
+                assert_eq!(
+                    reg.weighted(&mut random, &list),
+                    pick,
+                    "{weights:?} seed {seed}"
+                );
+                assert_eq!(
+                    random.next_long(),
+                    expected.next_long(),
+                    "{weights:?} seed {seed}"
+                );
             }
-            assert!(reg.weighted(&mut LegacyRandom::new(0), &[]).is_none());
+            assert_eq!(reg.weighted(&mut LegacyRandom::new(0), &[]), Ok(None));
         }
     }
 

@@ -43,9 +43,55 @@ pub enum CallClass {
 
 /// A group's linear memory when none of its mods declares one (`wasm_memory_mib`): 1 GiB.
 pub(crate) const DEFAULT_GROUP_MEMORY_MIB: u32 = 1024;
-/// What the host copies of a guest's log line, length prefix included: the rest is dropped, so a
-/// guest cannot make the host copy and log its whole memory.
-const MAX_LOG_INPUT: usize = 4 + 4096;
+/// What the host copies of a guest's log line, its level byte and length prefix included: the
+/// rest is dropped, so a guest cannot make the host copy and log its whole memory.
+const MAX_LOG_INPUT: usize = 5 + 4096;
+
+/// Decodes a `HOST_LOG` payload into its level and text: a leading level byte (1..=5) marks
+/// this game's guests'; a bare string is what they sent before it, logged at error. A length
+/// field matching the payload confirms the level byte, so a legacy string whose length low
+/// byte happens to be 1..=5 is not mistaken for one. A truncated line keeps its head as
+/// best-effort text at error level.
+pub(crate) fn host_log_line(
+    input: &[u8],
+    truncated: bool,
+) -> Result<(log::Level, String), wasmtime::Error> {
+    let levelled = input.first().is_some_and(|b| (1..=5).contains(b))
+        && (truncated
+            || input.len() >= 5
+                && u32::from_le_bytes(input[1..5].try_into().expect("a fixed-size slice"))
+                    as usize
+                    == input.len() - 5);
+    let (level, head) = if levelled {
+        (input[0], &input[1..])
+    } else {
+        (1, input)
+    };
+    if truncated {
+        // Only the head was copied: keep what of it is text, as the line is best-effort.
+        let text = head.get(4..).unwrap_or_default();
+        let text = String::from_utf8_lossy(text);
+        return Ok((
+            log::Level::Error,
+            format!("{} ... (truncated)", text.trim_end_matches('\u{FFFD}')),
+        ));
+    }
+    let mut reader = Reader::new(head);
+    let message: String = reader.take()?;
+    if !reader.rest().is_empty() {
+        return Err(WireError::Trailing.into());
+    }
+    Ok((
+        match level {
+            1 => log::Level::Error,
+            2 => log::Level::Warn,
+            3 => log::Level::Info,
+            4 => log::Level::Debug,
+            _ => log::Level::Trace,
+        },
+        message,
+    ))
+}
 /// The function table's ceiling: references, a pointer each.
 const TABLE_ELEMENTS: usize = 1 << 20;
 
@@ -127,6 +173,8 @@ pub(crate) struct State {
     path: Vec<(Arc<str>, u32)>,
     refusals: std::collections::HashSet<String>,
     epoch_budget: u64,
+    call_cpu_start: Option<std::time::Duration>,
+    call_wall_start: Option<std::time::Instant>,
     group: usize,
     lending: Arc<AtomicUsize>,
 }
@@ -149,6 +197,8 @@ impl State {
             path: Vec::with_capacity(64),
             refusals: Default::default(),
             epoch_budget: 0,
+            call_cpu_start: None,
+            call_wall_start: None,
             group: 0,
             lending: Arc::default(),
         }
@@ -449,6 +499,44 @@ thread_local! {
 /// A test's budget for non-load calls in this process, in epoch ticks (about 1 ms each); 0 keeps
 /// a hook's 100. Process-wide: the calls it covers run on the game's own threads.
 pub(crate) static CALL_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const WALL_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(5);
+fn thread_cpu() -> Option<std::time::Duration> {
+    #[cfg(unix)]
+    {
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        Some(std::time::Duration::new(
+            ts.tv_sec.max(0) as u64,
+            ts.tv_nsec.max(0) as u32,
+        ))
+    }
+    #[cfg(windows)]
+    {
+        horizon_threads::thread_cpu()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+/// Whether a call past its epoch deadline may continue: hook budgets count
+/// thread CPU time, so a descheduled thread does not spend its budget, with a
+/// wall-clock backstop that interrupts at the next guest epoch check after a
+/// host call returns; it cannot end a synchronous host call while it is blocked.
+/// Load budgets and platforms without a thread CPU clock keep wall-time semantics.
+fn deadline_continue(
+    budget: u64,
+    cpu: Option<std::time::Duration>,
+    wall: std::time::Duration,
+) -> bool {
+    let budget_ms = std::time::Duration::from_millis(budget);
+    if budget == horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS {
+        return wall < budget_ms;
+    }
+    match cpu {
+        Some(cpu) => cpu < budget_ms && wall < budget_ms.max(WALL_BACKSTOP),
+        None => wall < budget_ms,
+    }
+}
 fn note(reason: String) {
     LAST_REFUSAL.with(|last| *last.borrow_mut() = Some(reason));
 }
@@ -462,9 +550,15 @@ pub(crate) fn take_refusal() -> String {
 fn fault_reason(error: &wasmtime::Error, budget: u64, limits: &mut Limits) -> String {
     let reason = match error.downcast_ref::<wasmtime::Trap>() {
         Some(wasmtime::Trap::Interrupt) => {
-            format!(
-                "epoch deadline: the call ran past its budget of {budget} ticks (about {budget} ms)"
-            )
+            if budget == horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS {
+                format!(
+                    "epoch deadline: the call ran past its load budget of {budget} ms of wall time"
+                )
+            } else {
+                format!(
+                    "epoch deadline: the call ran past its budget of {budget} ms of thread CPU time or the wall-clock backstop"
+                )
+            }
         }
         Some(trap) => format!("{trap}"),
         None => format!("fault: {error:#}"),
@@ -983,23 +1077,11 @@ fn host(
             .map(|_| ())
             .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))
     } else if id == mod_api::wire::HOST_LOG {
-        let message = if truncated {
-            // Only the head was copied: keep what of it is text, as the line is best-effort.
-            let text = input.get(4..).unwrap_or_default();
-            let text = String::from_utf8_lossy(text);
-            format!("{} ... (truncated)", text.trim_end_matches('\u{FFFD}'))
-        } else {
-            let mut reader = Reader::new(&input);
-            let message: String = reader.take()?;
-            if !reader.rest().is_empty() {
-                return Err(WireError::Trailing.into());
-            }
-            message
-        };
+        let (level, message) = host_log_line(&input, truncated)?;
         // Release the Cx borrow before entering a possibly reentrant logger.
         let module = unsafe { (&*cx).module.as_ref().map(|module| module.id.clone()) }
             .ok_or_else(|| wasmtime::Error::msg("no calling module"))?;
-        log::error!("wasm mod {module}: {message}");
+        log::log!(level, "wasm mod {module}: {message}");
         Ok(())
     } else {
         // SAFETY: Cx is boxed and stable; serve must release its frame borrows before
@@ -1115,6 +1197,25 @@ impl WasmMod {
         let mut store = Store::new(engine, State::new(limits));
         store.limiter(|state| &mut state.limits);
         store.set_epoch_deadline(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
+        store.data_mut().epoch_budget = horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS;
+        store.data_mut().call_cpu_start = thread_cpu();
+        store.data_mut().call_wall_start = Some(std::time::Instant::now());
+        store.epoch_deadline_callback(|state| {
+            let budget = state.data().epoch_budget;
+            let Some(wall_start) = state.data().call_wall_start else {
+                return Ok(wasmtime::UpdateDeadline::Interrupt);
+            };
+            let cpu = match (state.data().call_cpu_start, thread_cpu()) {
+                (Some(start), Some(now)) => Some(now.saturating_sub(start)),
+                _ => None,
+            };
+            let in_budget = deadline_continue(budget, cpu, wall_start.elapsed());
+            Ok(if in_budget {
+                wasmtime::UpdateDeadline::Continue(1)
+            } else {
+                wasmtime::UpdateDeadline::Interrupt
+            })
+        });
         let mut epoch_guard = None;
         // Each API call is its own import, linked by name: what the group imports, and the
         // first import this game changed or doesn't have.
@@ -1124,6 +1225,9 @@ impl WasmMod {
             // Compilation is not guest execution. Arm before instantiation so even
             // an import-less group's constructors run under the load deadline.
             store.set_epoch_deadline(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
+            store.data_mut().epoch_budget = horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS;
+            store.data_mut().call_cpu_start = thread_cpu();
+            store.data_mut().call_wall_start = Some(std::time::Instant::now());
             epoch_guard = Some(EPOCH_TICKER.enter());
         };
         let resolve = |store: &mut Store<State>, module: &str, name: &str| {
@@ -1135,13 +1239,11 @@ impl WasmMod {
                 "host_reply" => Some(Extern::Func(Func::wrap(store, host_reply))),
                 name => {
                     let key = crate::calls::key(name);
-                    if matches!(
-                        key,
-                        "ClientHost::clipboard_text" | "ClientHost::set_clipboard_text"
-                    ) {
-                        // Refuse Wasm binaries that import the clipboard calls (older SDK widgets'
-                        // Cut ignores `set_clipboard_text`'s result and deletes the selection).
-                        // The current SDK has neither call on wasm, so a rebuild drops them.
+                    if horizon_mod_package::manifest::WASM_DENIED_CALLS.contains(&key) {
+                        // Refuse Wasm binaries that import denied host calls (e.g. clipboard calls
+                        // whose older SDK widgets' Cut ignores `set_clipboard_text`'s result and
+                        // deletes the selection). The current SDK omits them on wasm, so a rebuild
+                        // drops them.
                         unlinked.get_or_insert(Refusal::Denied {
                             call: key.to_owned(),
                         });
@@ -1417,6 +1519,10 @@ impl WasmMod {
                 };
                 store.set_epoch_deadline(budget);
                 store.data_mut().epoch_budget = budget;
+                if top {
+                    store.data_mut().call_cpu_start = thread_cpu();
+                    store.data_mut().call_wall_start = Some(Instant::now());
+                }
                 store.as_context_mut()
             }
         };

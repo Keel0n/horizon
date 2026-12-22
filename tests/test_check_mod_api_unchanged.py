@@ -560,6 +560,79 @@ class CompareTests(unittest.TestCase):
             "held-Existing::stop#cd", "held-Existing::stop#ef")
         self.assertEqual(self.run_compare(base, head, allow_added=True)[0], 1)
 
+    def test_missing_handler_for_an_existing_parameter_needs_its_export_and_an_unchanged_call(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        role = root / "crates/horizon-mod-vocab/src/wire/traits/SkinProcessor.export"
+        role.parent.mkdir(parents=True)
+        call = ('fn register(&mut self, p0: std::sync::Arc<dyn crate :: SkinProcessor>) { let r = '
+                'host_import!("SkinProcessors::register#ab", 5u32, w); }\n')
+        base = {"wire_guest_generated.rs": call + self.guest_dispatch((857, 858, 862, 861))}
+        wire = (call + self.handler_view("SkinProcessor") + self.held_handler_impl("SkinProcessor")
+                + self.guest_dispatch((857, 859, 863, 862), self.handler_arm("SkinProcessor")))
+
+        def compare(text):
+            return self.run_compare(base, {"wire_guest_generated.rs": text}, allow_added=True, head_root=root)
+
+        self.assertEqual(compare(wire)[0], 1)
+        role.write_text("Callback for a registered skin processor.\n", encoding="utf-8")
+        status, message = compare(wire)
+        self.assertEqual(status, 0, message)
+        self.assertEqual(compare(wire.replace("register#ab", "register#cd"))[0], 1)
+        self.assertEqual(compare(wire.replace("p0:", "p1:"))[0], 1)
+
+    def test_a_newly_registered_handler_trait_without_a_call_passes(self):
+        # A new capability's handler (a Create-style kinetic one): no host call takes it, but the
+        # vocabulary registers it with handler!, which explains its view line, held impl and arm.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        vocab = root / "crates/horizon-mod-vocab/src/wire/wire_handlers.rs"
+        vocab.parent.mkdir(parents=True)
+        vocab.write_text('handler!(dyn SkinProcessor, "SkinProcessor");\n', encoding="utf-8")
+        base = {"wire_guest_generated.rs": (
+            self.handler_view("Existing") + self.handler_load("Existing", "Box")
+            + self.handler_load("Existing", "std::sync::Arc")
+            + self.held_handler_impl("Existing") + self.guest_dispatch((857, 858, 862, 861)))}
+        head = {"wire_guest_generated.rs": (
+            self.handler_view("Existing") + self.handler_load("Existing", "Box")
+            + self.handler_load("Existing", "std::sync::Arc")
+            + self.held_handler_impl("Existing")
+            + self.handler_view("SkinProcessor") + self.handler_load("SkinProcessor", "Box")
+            + self.handler_load("SkinProcessor", "std::sync::Arc")
+            + self.held_handler_impl("SkinProcessor")
+            + self.guest_dispatch((857, 859, 863, 862), self.handler_arm("SkinProcessor")))}
+        status, text = self.run_compare(base, head, allow_added=True, head_root=root)
+        self.assertEqual(status, 0, text)
+        self.assertIn("Handler traits added with them (accepted): SkinProcessor", text)
+        # A stored snapshot's marker names the root it was made from, which on another run is the
+        # head's own checkout; reading the base's registration there must not hide the new one.
+        status, text = self.run_compare(base, head, allow_added=True, base_root=root, head_root=root)
+        self.assertEqual(status, 0, text)
+
+    def test_a_newly_registered_handler_traits_block_item_and_entity_providers_go_with_it(self):
+        # A new energy-style handler is answered for blocks, items and entities: no host call takes
+        # the provider of each, generic over it, so its lines are explained by the trait's handler!.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        vocab = root / "crates/horizon-mod-vocab/src/wire/wire_handlers.rs"
+        vocab.parent.mkdir(parents=True)
+        vocab.write_text('handler!(dyn SkinProcessor, "SkinProcessor");\n', encoding="utf-8")
+        existing = (self.handler_view("Existing") + self.handler_load("Existing", "Box")
+                    + self.handler_load("Existing", "std::sync::Arc") + self.held_handler_impl("Existing"))
+        providers = ("BlockCapabilityProvider < dyn crate :: SkinProcessor >",
+                     "ItemCapabilityProvider < dyn crate :: SkinProcessor >",
+                     "EntityCapabilityProvider < dyn crate :: SkinProcessor , Option < crate :: Direction > >")
+        added = "".join(self.handler_view(name) + self.handler_load(name, "Box") + self.held_handler_impl(name)
+                        for name in ("SkinProcessor", *providers))
+        arms = self.handler_arm("SkinProcessor") + "".join(
+            self.handler_arm(name).replace("877632237", str(877632238 + index))
+            for index, name in enumerate(providers))
+        base = {"wire_guest_generated.rs": existing + self.guest_dispatch((857, 858, 862, 861))}
+        head = {"wire_guest_generated.rs": existing + added + self.guest_dispatch((857, 859, 863, 862), arms)}
+        status, text = self.run_compare(base, head, allow_added=True, head_root=root)
+        self.assertEqual(status, 0, text)
+        self.assertIn("Handler traits added with them (accepted): SkinProcessor", text)
+
     def test_an_added_handler_trait_with_the_call_that_takes_it_passes(self):
         # register_skin_processors: SkinProcessors::register takes an `Arc<dyn SkinProcessor>`, which brings the
         # trait's view line and its method's dispatch arm.
@@ -716,6 +789,37 @@ class CompareTests(unittest.TestCase):
         with self.subTest("two retained records swapped"):
             calls = [("Players::online#aa", 1091), added, ("Players::kick#bb", 1093), ("Chunk::forced#cc", 1101)]
             self.assertEqual(self.compare_call_addition(calls, records=(43, 42))[0], 1)
+
+    def test_one_arm_stack_isolation_does_not_count_as_generated_api_change(self):
+        head = ("impl mod_api::prelude::PlayersServerHost for Guest {\n"
+                "fn existing(&self) -> u32 { let r = host_import!(\"Players::existing#aa\", 1u32, w); }\n}\n"
+                "pub fn hook(id: u32, input: &mut crate::wire::Reader<'_>, out: &mut crate::wire::Writer) "
+                "-> Result<(), crate::wire::WireError> {\n")
+        base = (head + "let mut host = Guest;\nmatch id {\n"
+                "7 => { let receiver = super::hooks(); let answer = receiver.existing(&mut host); out.put_owned(answer); }\n"
+                "_ => return Err(crate::wire::WireError::Tag(id))\n}\n}\n")
+        wrapped = (head + "match id {\n"
+                   "7 => { #[inline(never)] #[allow(unused_mut, unused_variables)] fn invoke("
+                   "input: &mut crate::wire::Reader<'_>, out: &mut crate::wire::Writer) "
+                   "-> Result<(), crate::wire::WireError> { let mut host = Guest; "
+                   "let receiver = super::hooks(); let answer = receiver.existing(&mut host); "
+                   "out.put_owned(answer); Ok(()) } invoke(input, out)? }\n"
+                   "_ => return Err(crate::wire::WireError::Tag(id))\n}\n}\n")
+        self.assertEqual(self.run_compare({"wire_guest_generated.rs": base},
+                                          {"wire_guest_generated.rs": wrapped}, allow_added=True)[0], 0)
+        # Add a new host call alongside the wrapper; only the call needs --allow-added.
+        added_wrapped = wrapped.replace(
+            "impl mod_api::prelude::PlayersServerHost for Guest {\n",
+            "impl mod_api::prelude::MoreHost for Guest {\n"
+            "fn more(&self) -> u32 { let r = host_import!(\"Players::more#bb\", 2u32, w); }\n}\n"
+            "impl mod_api::prelude::PlayersServerHost for Guest {\n", 1)
+        status, text = self.run_compare({"wire_guest_generated.rs": base},
+                                        {"wire_guest_generated.rs": added_wrapped}, allow_added=True)
+        self.assertEqual(status, 0, text)
+        self.assertIn("Host calls added (accepted): Players::more#bb", text)
+        edited = added_wrapped.replace("receiver.existing(&mut host)", "receiver.existing(&mut host); other()")
+        self.assertEqual(self.run_compare({"wire_guest_generated.rs": base},
+                                          {"wire_guest_generated.rs": edited}, allow_added=True)[0], 1)
 
     def test_an_added_host_call_does_not_explain_other_edits(self):
         base_calls = self.BASE_CALLS
@@ -908,6 +1012,21 @@ class CompareTests(unittest.TestCase):
     def test_a_loops_json_difference_fails_with_the_flag(self):
         status, _ = self.run_compare({"loops.json": NO_LOOPS}, {"loops.json": json.dumps({"loops": [], "x": 1})}, allow_added=True)
         self.assertEqual(status, 1)
+
+    def test_loops_json_allows_only_purely_additive_entries_with_the_flag(self):
+        a = {"name": "block_entities.tick", "entry": "a", "generic": "a_with", "slot": "A", "side": "server"}
+        b = {"name": "fluids.tick", "entry": "b", "generic": "b_with", "slot": "B", "side": "server"}
+        base = {"loops": [a]}
+        added = {"loops": [a, b]}
+        status, text = self.run_compare({"loops.json": json.dumps(base)}, {"loops.json": json.dumps(added)}, allow_added=True)
+        self.assertEqual(status, 0, text)
+        self.assertIn("Published loops added (accepted): fluids.tick", text)
+        self.assertEqual(self.run_compare({"loops.json": json.dumps(base)}, {"loops.json": json.dumps(added)}, allow_added=False)[0], 1)
+        changed = {"loops": [{**a, "side": "client"}, b]}
+        self.assertEqual(self.run_compare({"loops.json": json.dumps(base)}, {"loops.json": json.dumps(changed)}, allow_added=True)[0], 1)
+        self.assertEqual(self.run_compare({"loops.json": json.dumps(added)}, {"loops.json": json.dumps(base)}, allow_added=True)[0], 1)
+        reordered = {"loops": [b, a]}
+        self.assertEqual(self.run_compare({"loops.json": json.dumps(added)}, {"loops.json": json.dumps(reordered)}, allow_added=True)[0], 1)
 
     def test_a_strict_file_only_the_head_wrote_is_not_compared(self):
         status, text = self.run_compare(None, {"loops.json": "{}"})

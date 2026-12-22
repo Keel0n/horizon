@@ -60,7 +60,7 @@ pub const SCHEMA: i64 = 7;
 /// the preparer and fails when the output is not the one output-versions.txt gives this number
 /// (`python3 tools/prepare_output.py check`). The launcher reads this line from the version
 /// folder's sources: keep it on one line, as it is.
-pub const OUTPUT_VERSION: u32 = 5;
+pub const OUTPUT_VERSION: u32 = 6;
 
 /// Digest of this crate's sources (build.rs): the launcher prepares a version in-process when
 /// that version ships these same sources, and runs the version's own binary otherwise.
@@ -520,7 +520,6 @@ impl Run<'_> {
 
     /// `java -Xmx<heap> -cp <classes>:<classpath> dev.horizonlab.parity.<main> <args>`, or the
     /// same task on exporter JVM `worker`.
-    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         side: usize,
@@ -564,7 +563,6 @@ impl Run<'_> {
 
     /// Runs each exporter from the verified shared bundle, with output in
     /// the log at `log`: the shape of every exporter step.
-    #[allow(clippy::too_many_arguments)]
     fn export(
         &self,
         side: usize,
@@ -580,7 +578,6 @@ impl Run<'_> {
     }
 
     /// `export`, on exporter JVM `worker`.
-    #[allow(clippy::too_many_arguments)]
     fn export_on(
         &self,
         side: usize,

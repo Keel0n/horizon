@@ -1,7 +1,7 @@
 //! Anticheat lag suppression (`MSPT > 40 ms` or post-stall grace) and cross-region operator alerts.
 use super::*;
 use crate::lan::Out;
-use horizon_anticheat::{Check, Config};
+use horizon_anticheat::{Check, CheckMode, Config};
 use std::time::Duration;
 
 fn decode_system_chats(rx: &std::sync::mpsc::Receiver<Out>) -> Vec<String> {
@@ -26,27 +26,52 @@ fn decode_system_chats(rx: &std::sync::mpsc::Receiver<Out>) -> Vec<String> {
     out
 }
 
+/// The hover text of each alert in `rx`: where an alert keeps its detail.
+fn decode_alert_hovers(rx: &std::sync::mpsc::Receiver<Out>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in rx.try_iter() {
+        let bodies = match item {
+            Out::Packet(b) => vec![b],
+            Out::Packets(bs) => bs,
+            Out::Disconnect(_) => continue,
+        };
+        for body in bodies {
+            let mut reader = horizon_protocol::buf::Reader::new(&body);
+            let id = reader.varint().unwrap();
+            if let C::SystemChat(p) = C::decode(id, reader.rest()).unwrap()
+                && let Some(horizon_core::nbt::Tag::List(extra)) = p.content.get("extra")
+                && let Some(horizon_core::nbt::Tag::String(v)) = extra
+                    .first()
+                    .and_then(|e| e.get("hover_event"))
+                    .and_then(|h| h.get("value"))
+            {
+                out.push(v.to_string_lossy().to_string());
+            }
+        }
+    }
+    out
+}
+
 fn lag_test_config() -> Config {
     let mut config = Config {
         log: String::new(),
-        strikes: String::new(),
         alerts: true,
         alert_level: 2,
         ..Config::default()
     };
-    config.prediction.setback = 1.0;
+    config.prediction.mode = CheckMode::FlagAndTemporaryRestriction;
+    config.prediction.restrict = 1.0;
     config.prediction.alert = 1.0;
-    config.prediction.kick = 2.0;
-    config.prediction.ban_after = 1;
-    config.combat.setback = 1.0;
+    config.prediction.min_samples = 1;
+    config.combat.mode = CheckMode::FlagAndTemporaryRestriction;
+    config.combat.restrict = 1.0;
     config.combat.alert = 1.0;
-    config.combat.kick = 2.0;
-    config.combat.ban_after = 2;
+    config.combat.min_samples = 1;
     config
 }
 
 #[test]
-fn kick_and_ban_suppressed_during_high_mspt_while_setback_and_alerts_continue() {
+fn restrictions_suppressed_during_high_mspt_while_alerts_continue() {
     let (mut hub, _cheater_rx) = hub_with_a_guest();
     let op_rx = add_broadcast_test_guest(&mut hub, 2);
     hub.guests.update(1, |g| g.permission = 2);
@@ -59,41 +84,29 @@ fn kick_and_ban_suppressed_during_high_mspt_while_setback_and_alerts_continue() 
     }
 
     let mut events = Vec::new();
-    let cancelled = hub.flag(0, Check::Prediction, 5.0, "high mspt test", &mut events);
+    let restricted = hub.flag(0, Check::Prediction, 5.0, "high mspt test", &mut events);
 
-    // Setback still applies, but kick and ban are suppressed.
-    assert!(cancelled, "setback should still cancel the move");
+    // Restriction is suppressed during high MSPT, and player is never kicked.
     assert!(
-        hub.guests[0].left_reason.is_empty(),
-        "player must not be kicked during high MSPT"
+        !restricted,
+        "restriction must be suppressed during high MSPT"
     );
-    assert!(
-        hub.guests[0].awaiting_teleport.is_some(),
-        "setback teleport must still be sent during high MSPT"
-    );
-    assert!(
-        !events.iter().any(|e| matches!(e, HostEvent::Ban { .. })),
-        "player must not be banned during high MSPT"
-    );
-    assert!(
-        !hub.anticheat_reject_cooldown(999, hub.guests[0].uuid),
-        "suppressed kick must not record a kick cooldown"
-    );
+    assert!(hub.guests[0].left_reason.is_empty());
+    assert!(hub.guests[0].awaiting_teleport.is_none());
 
     // Console warning and operator chat alert are still emitted and annotated.
     assert!(events.iter().any(|e| matches!(
         e,
         HostEvent::Warn(msg)
-            if msg.contains("[Anticheat]") && msg.contains("kick suppressed (server lag)")
+            if msg.contains("[Anticheat]") && msg.contains("restriction suppressed (server lag)")
     )));
-    let op_alerts = decode_system_chats(&op_rx);
+    let op_alerts = decode_alert_hovers(&op_rx);
     assert_eq!(op_alerts.len(), 1);
-    assert!(op_alerts[0].contains("[Anticheat]"));
-    assert!(op_alerts[0].contains("kick suppressed (server lag)"));
+    assert!(op_alerts[0].contains("restriction suppressed (server lag)"));
 }
 
 #[test]
-fn kick_and_ban_suppressed_during_post_stall_grace_and_resumes_after_recovery() {
+fn restrictions_suppressed_during_post_stall_grace_and_resume_after_recovery() {
     let (mut hub, _rx) = hub_with_a_guest();
     hub.set_anticheat(lag_test_config());
 
@@ -101,27 +114,22 @@ fn kick_and_ban_suppressed_during_post_stall_grace_and_resumes_after_recovery() 
     hub.anticheat_tick(20.0);
     hub.anticheat_record_tick_duration(Duration::from_millis(300));
 
-    // Advance 10 fast ticks so rolling MSPT drops below 40 ms ((300 + 50) / 11 = 31.8 ms),
-    // leaving only the post-stall grace window active.
+    // Advance 10 fast ticks so rolling MSPT drops below 40 ms, leaving only post-stall grace.
     for _ in 0..10 {
         hub.anticheat_tick(20.0);
         hub.anticheat_record_tick_duration(Duration::from_millis(5));
     }
 
     let mut events = Vec::new();
-    let cancelled = hub.flag(0, Check::Combat, 5.0, "post-stall test", &mut events);
-    assert!(cancelled, "combat setback still drops attacks");
+    let restricted = hub.flag(0, Check::Combat, 5.0, "post-stall test", &mut events);
     assert!(
-        hub.guests[0].left_reason.is_empty(),
-        "kick must be suppressed during post-stall grace"
+        !restricted,
+        "restriction must be suppressed during post-stall grace"
     );
-    assert!(
-        !events.iter().any(|e| matches!(e, HostEvent::Ban { .. })),
-        "ban must be suppressed during post-stall grace"
-    );
+    assert!(hub.guests[0].left_reason.is_empty());
     assert!(events.iter().any(|e| matches!(
         e,
-        HostEvent::Warn(msg) if msg.contains("kick suppressed (server lag)")
+        HostEvent::Warn(msg) if msg.contains("restriction suppressed (server lag)")
     )));
 
     // Advance past the 40-tick post-stall grace window with healthy ticks.
@@ -131,54 +139,12 @@ fn kick_and_ban_suppressed_during_post_stall_grace_and_resumes_after_recovery() 
     }
 
     events.clear();
-    hub.flag(0, Check::Combat, 5.0, "after stall recovery", &mut events);
+    let restricted = hub.flag(0, Check::Combat, 5.0, "after stall recovery", &mut events);
     assert!(
-        !hub.guests[0].left_reason.is_empty(),
-        "normal kick must resume once post-stall grace expires"
+        restricted,
+        "temporary restriction must resume after stall recovery"
     );
-    // Strike count must be 1 of 2, proving the suppressed flag recorded zero strikes.
-    assert!(events.iter().any(|e| matches!(
-        e,
-        HostEvent::Warn(msg) if msg.contains("kicked (1 of 2 before a ban)")
-    )));
-}
-
-#[test]
-fn normal_kick_and_ban_resume_after_mspt_recovers() {
-    let (mut hub, _rx) = hub_with_a_guest();
-    hub.set_anticheat(lag_test_config());
-
-    // Lag above 40 ms -> ban_after=1 is suppressed.
-    for _ in 0..20 {
-        hub.anticheat_tick(20.0);
-        hub.anticheat_record_tick_duration(Duration::from_millis(45));
-    }
-    let mut events = Vec::new();
-    hub.flag(0, Check::Prediction, 5.0, "while lagging", &mut events);
-    assert!(hub.guests[0].left_reason.is_empty());
-    assert!(!events.iter().any(|e| matches!(e, HostEvent::Ban { .. })));
-
-    // Recover rolling MSPT below 40 ms (20 ticks at 10 ms).
-    for _ in 0..20 {
-        hub.anticheat_tick(20.0);
-        hub.anticheat_record_tick_duration(Duration::from_millis(10));
-    }
-    events.clear();
-    hub.flag(
-        0,
-        Check::Prediction,
-        5.0,
-        "after mspt recovery",
-        &mut events,
-    );
-    assert!(
-        events.iter().any(|e| matches!(e, HostEvent::Ban { .. })),
-        "normal ban must resume once MSPT recovers"
-    );
-    assert!(events.iter().any(|e| matches!(
-        e,
-        HostEvent::Warn(msg) if msg.contains(", banned")
-    )));
+    assert!(hub.guests[0].left_reason.is_empty(), "never auto-kicks");
 }
 
 #[test]
@@ -195,13 +161,12 @@ fn anticheat_alerts_route_across_regions_without_double_sending() {
 
     let mut config = Config {
         log: String::new(),
-        strikes: String::new(),
         alerts: true,
         alert_level: 2,
         ..Config::default()
     };
     config.combat.alert = 1.0;
-    config.combat.kick = 100.0;
+    config.combat.min_samples = 1;
     server.set_anticheat(config);
     server.publish_roster();
 
@@ -224,13 +189,13 @@ fn anticheat_alerts_route_across_regions_without_double_sending() {
     // Operator in another region (server hub) receives the alert once.
     let server_op_alerts = decode_system_chats(&server_op_rx);
     assert_eq!(server_op_alerts.len(), 1);
-    assert!(server_op_alerts[0].contains("[Anticheat]"));
-    assert!(server_op_alerts[0].contains("cross-region alert test"));
+    assert!(server_op_alerts[0].contains("[AC]"));
+    assert!(server_op_alerts[0].contains("failed combat"));
 
     // Operator in the flagging region receives the alert exactly once (no double-send via roster).
     let region_op_alerts = decode_system_chats(&region_op_rx);
     assert_eq!(region_op_alerts.len(), 1);
-    assert!(region_op_alerts[0].contains("[Anticheat]"));
+    assert!(region_op_alerts[0].contains("[AC]"));
 
     // Non-operator and hidden-chat operator in the other region receive nothing.
     assert!(decode_system_chats(&server_non_op_rx).is_empty());

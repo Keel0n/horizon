@@ -446,6 +446,10 @@ impl Game<'_> {
             menu_state_id: 0,
             use_target: None,
             menu_extra: None,
+            inventory_extra_slots: Vec::new(),
+            inventory_extra_generation: 0,
+            inventory_extra_press: None,
+            inventory_extra_geometry_rev: 0,
             entities: HashMap::new(),
             tick_fluids: Vec::new(),
             tick_rain: Vec::new(),
@@ -529,6 +533,7 @@ impl Game<'_> {
             overworld_clock: None,
             clock_game_time: 0,
             chunk_center: (0, 0),
+            chunk_slots: Default::default(),
             backlog: VecDeque::new(),
             backlog_since: None,
             server_links: Vec::new(),
@@ -725,6 +730,10 @@ impl Game<'_> {
             menu_state_id: 0,
             use_target: None,
             menu_extra: None,
+            inventory_extra_slots: Vec::new(),
+            inventory_extra_generation: 0,
+            inventory_extra_press: None,
+            inventory_extra_geometry_rev: 0,
             entities: HashMap::new(),
             tick_fluids: Vec::new(),
             tick_rain: Vec::new(),
@@ -808,6 +817,7 @@ impl Game<'_> {
             overworld_clock: None,
             clock_game_time: 0,
             chunk_center: (0, 0),
+            chunk_slots: Default::default(),
             backlog: VecDeque::new(),
             backlog_since: None,
             server_links: Vec::new(),
@@ -922,6 +932,7 @@ impl Game<'_> {
         if self.remote.is_some() {
             self.native_client_disconnecting();
         }
+        self.close_udp_sockets();
         if let Some(mut r) = self.remote.take() {
             self.sky_darken_memo.set(None);
             r.session.disconnect();
@@ -981,6 +992,18 @@ impl Game<'_> {
         self.clear_lod();
         self.lod_first_load = false;
         self.pending_uploads.clear();
+        if !transferring {
+            self.pending_uploads.shrink_to_fit();
+            self.clear_synced_recipes();
+            self.ui.registries = Default::default();
+            self.creative_screen.invalidate_catalog();
+            if !self.options.split_guest {
+                horizon_client::lan::conn::forget_shared_frames();
+                super::super::lan::sync::forget_server_sources();
+                self.server_loot.set(None);
+                self.clear_world_parts();
+            }
+        }
         if let Some(r) = self.renderer.as_mut() {
             // Another server draws with this renderer in a moment: its sections go, the
             // room a world grew stays. Back at the menu the world's memory goes too.
@@ -1038,5 +1061,92 @@ impl Game<'_> {
         self.show_title(title);
         self.capture(false);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::native_entity_refs::tests::with_client_game;
+    use horizon_client::chunk::{BIOME_STRATEGY, Light, Section, block_strategy, share_uniform};
+    use horizon_core::paletted::PalettedContainer;
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "daily"]
+    fn leaving_server_clears_changed_pending_and_respects_split_guest_guard() {
+        with_client_game(|game| {
+            let conditions = horizon_world::conditions::LoadConditions::new(Vec::new());
+            let overlay = horizon_world::loot::PackOverlay {
+                conditions: &conditions,
+                files: &[],
+                hidden: &[],
+            };
+            let install_shared = |game: &mut super::Game<'_>| {
+                game.install_live_features();
+                let sources = Arc::new(horizon_client::crafting::ResolvedSources::default());
+                let sources_weak = Arc::downgrade(&sources);
+                super::super::super::lan::sync::install_server_sources(
+                    &game.options.resources,
+                    &game.res.core.item_data,
+                    &overlay,
+                    sources,
+                );
+                horizon_client::chunk::clear_shared_uniform();
+                let section = Arc::new(Section {
+                    blocks: PalettedContainer::new(block_strategy(), 0x7FFF_5001),
+                    biomes: PalettedContainer::new(BIOME_STRATEGY, 1),
+                    light: Light::Uniform(0xF0),
+                });
+                let section_weak = Arc::downgrade(&section);
+                share_uniform(&mut [section]);
+                (sources_weak, section_weak)
+            };
+
+            // Splitscreen guest leaving must run per-client cleanup (changed_pending = false,
+            // ui.registries reset) while preserving process-wide/shared caches for P1.
+            let (client, _server) = horizon_protocol::connection::Pipe::pair();
+            game.connect_local(client, "SplitGuestLeave").unwrap();
+            let (sources_weak, section_weak) = install_shared(game);
+            game.recipe_tables.changed_pending = true;
+            game.ui.registries.permission = 4;
+            game.options.split_guest = true;
+            game.leave_server(None).unwrap();
+            game.options.split_guest = false;
+
+            assert!(
+                !game.recipe_tables.changed_pending,
+                "changed_pending must be cleared on leave"
+            );
+            assert_eq!(game.ui.registries.permission, 0);
+            assert!(
+                game.res.behaviours().live_features().is_some(),
+                "split_guest leave must preserve res.behaviours() live features"
+            );
+            assert!(
+                sources_weak.upgrade().is_some(),
+                "split_guest leave must preserve SOURCES"
+            );
+            assert!(
+                section_weak.upgrade().is_some(),
+                "split_guest leave must preserve chunk::SHARED"
+            );
+
+            // Non-guest leaving clears both per-client state and shared caches.
+            let (client, _server) = horizon_protocol::connection::Pipe::pair();
+            game.connect_local(client, "HostLeave").unwrap();
+            let (sources_weak, section_weak) = install_shared(game);
+            game.recipe_tables.changed_pending = true;
+            game.ui.registries.permission = 4;
+            game.leave_server(None).unwrap();
+
+            assert!(
+                !game.recipe_tables.changed_pending,
+                "changed_pending must stay false after leave_server"
+            );
+            assert_eq!(game.ui.registries.permission, 0);
+            assert!(game.res.behaviours().live_features().is_none());
+            assert!(sources_weak.upgrade().is_none());
+            assert!(section_weak.upgrade().is_none());
+        });
     }
 }

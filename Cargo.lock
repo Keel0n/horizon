@@ -764,6 +764,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "ureq",
+ "url",
  "wasm-encoder 0.261.0",
  "wasmparser 0.261.0",
  "wat",
@@ -1382,6 +1383,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -2500,6 +2502,7 @@ dependencies = [
  "socket2 0.5.10",
  "tempfile",
  "toml",
+ "tungstenite",
  "ureq",
  "wat",
  "wgpu",
@@ -2536,7 +2539,6 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "horizon-client-core",
- "horizon-engine-slots",
  "horizon-hooks",
  "horizon-mod-api-macros",
  "horizon-theme",
@@ -2560,7 +2562,6 @@ dependencies = [
  "flate2",
  "fs4",
  "getrandom 0.3.4",
- "gilrs",
  "glam",
  "horizon-anticheat",
  "horizon-antidupe",
@@ -2574,7 +2575,6 @@ dependencies = [
  "horizon-engine-slots",
  "horizon-game-discovery",
  "horizon-guest-stack",
- "horizon-hdr",
  "horizon-hooks",
  "horizon-items",
  "horizon-java-properties",
@@ -2597,7 +2597,6 @@ dependencies = [
  "horizon-threads",
  "horizon-world",
  "log",
- "miniz_oxide 0.8.9",
  "mio",
  "naga",
  "objc2 0.6.5",
@@ -2615,9 +2614,8 @@ dependencies = [
  "sha2 0.10.9",
  "shlex",
  "smallvec",
- "socket2 0.5.10",
+ "socket2 0.6.7",
  "tempfile",
- "unicode-bidi",
  "ureq",
  "wgpu",
  "windows-sys 0.61.2",
@@ -2642,6 +2640,7 @@ dependencies = [
  "horizon-client-core",
  "horizon-client-input",
  "horizon-command",
+ "horizon-controllers",
  "horizon-core",
  "horizon-engine-slots",
  "horizon-guest-stack",
@@ -2659,8 +2658,11 @@ dependencies = [
  "horizon-perf-format",
  "horizon-polytone",
  "horizon-protocol",
+ "horizon-pvp-hud",
  "horizon-shader-api",
  "horizon-shaders",
+ "horizon-simd",
+ "horizon-splitscreen",
  "horizon-system",
  "horizon-theme",
  "horizon-threads",
@@ -2697,7 +2699,12 @@ dependencies = [
  "horizon-items",
  "horizon-protocol",
  "horizon-world",
+ "serde_json",
 ]
+
+[[package]]
+name = "horizon-controllers"
+version = "0.1.0"
 
 [[package]]
 name = "horizon-core"
@@ -2705,6 +2712,7 @@ version = "0.1.0"
 dependencies = [
  "horizon-simd",
  "libm",
+ "lz4_flex",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -2788,6 +2796,7 @@ version = "0.1.0"
 dependencies = [
  "horizon-client",
  "horizon-core",
+ "horizon-gamecontroller",
  "horizon-guest-stack",
  "horizon-mod-host",
  "horizon-mod-package",
@@ -2808,6 +2817,17 @@ dependencies = [
  "quote",
  "serde_json",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "horizon-gamecontroller"
+version = "0.1.0"
+dependencies = [
+ "horizon-client-input",
+ "log",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-game-controller",
 ]
 
 [[package]]
@@ -2951,7 +2971,6 @@ dependencies = [
 name = "horizon-mod-api-gen-tests"
 version = "0.1.0"
 dependencies = [
- "horizon-client-core",
  "horizon-core",
  "horizon-mod-api-gen",
  "horizon-mod-api-macros",
@@ -2995,7 +3014,6 @@ dependencies = [
  "horizon-client",
  "horizon-mod-api",
  "horizon-mod-host",
- "horizon-mod-package",
  "horizon-mod-wasm",
  "log",
  "tempfile",
@@ -3283,7 +3301,6 @@ dependencies = [
  "getrandom 0.3.4",
  "horizon-addresses",
  "horizon-platform",
- "log",
  "open",
  "serde",
  "serde_json",
@@ -3369,8 +3386,11 @@ name = "horizon-protocol"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "curve25519-dalek",
  "flate2",
  "getrandom 0.3.4",
+ "hkdf",
+ "hmac 0.12.1",
  "horizon-core",
  "horizon-mod-runtime",
  "horizon-threads",
@@ -3384,6 +3404,13 @@ dependencies = [
  "sha1 0.10.7",
  "sha2 0.10.9",
  "socket2 0.5.10",
+]
+
+[[package]]
+name = "horizon-pvp-hud"
+version = "0.1.0"
+dependencies = [
+ "horizon-client-core",
 ]
 
 [[package]]
@@ -3415,7 +3442,8 @@ dependencies = [
  "chrono",
  "getrandom 0.3.4",
  "horizon-addresses",
- "horizon-anticheat",
+ "horizon-chunk-codec",
+ "horizon-chunk-store",
  "horizon-mcp",
  "horizon-platform",
  "horizon-release-sign",
@@ -3432,6 +3460,7 @@ dependencies = [
  "toml",
  "ureq",
  "windows-sys 0.61.2",
+ "xxhash-rust",
  "zip",
 ]
 
@@ -3445,7 +3474,6 @@ dependencies = [
  "horizon-core",
  "horizon-java-properties",
  "horizon-protocol",
- "horizon-world",
  "iana-time-zone",
  "log",
  "serde",
@@ -3464,7 +3492,6 @@ dependencies = [
  "horizon-antidupe",
  "horizon-core",
  "horizon-platform",
- "horizon-server-files",
  "rustix 1.1.6",
  "serde",
  "toml",
@@ -3494,12 +3521,20 @@ dependencies = [
  "horizon-core",
  "naga",
  "png",
+ "spirv",
  "zip",
 ]
 
 [[package]]
 name = "horizon-simd"
 version = "0.1.0"
+
+[[package]]
+name = "horizon-splitscreen"
+version = "0.1.0"
+dependencies = [
+ "winit",
+]
 
 [[package]]
 name = "horizon-stage"
@@ -3564,6 +3599,7 @@ dependencies = [
  "horizon-assets",
  "horizon-core",
  "horizon-mod-api-macros",
+ "horizon-simd",
  "horizon-threads",
  "indexmap",
  "libm",
@@ -3577,6 +3613,22 @@ dependencies = [
  "sha2 0.10.9",
  "xxhash-rust",
 ]
+
+[[package]]
+name = "http"
+version = "1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
+dependencies = [
+ "bytes",
+ "itoa",
+]
+
+[[package]]
+name = "httparse"
+version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hybrid-array"
@@ -4955,6 +5007,17 @@ dependencies = [
  "bitflags 2.13.2",
  "objc2 0.6.5",
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-game-controller"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1962c1882c5abcedb18e5f01acffeaad7b3cbd0a9d4cd8f5ca259ba8a64cb9a3"
+dependencies = [
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -7242,9 +7305,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
 dependencies = [
  "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
  "log",
  "rand 0.10.5",
+ "rustls",
+ "rustls-pki-types",
+ "sha1 0.11.0",
  "thiserror 2.0.21",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

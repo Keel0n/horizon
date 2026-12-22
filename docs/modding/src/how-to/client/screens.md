@@ -40,6 +40,41 @@ the sign's block position and whether its front side is being edited. It returns
 editor open, or outside a world. A close of the sign editor always sends the sign update, however it
 closes; there is no close that skips it, because the vanilla client never omits that packet.
 
+## Adding buttons to vanilla and title screens
+
+A client mod can add clickable buttons to vanilla and title screens covered by `screen_render_post`.
+`screen_widgets` receives the open `screen` and collects `ScreenWidget` buttons; the game draws
+them with its own button art over the screen, highlights the one under the mouse, and routes a
+left click on one to the owning mod's `screen_widget_click`:
+
+```rust,ignore
+#[mod_api::__subscriptions]
+impl Hooks for AuthButton {
+    fn screen_widgets(&self, _: &dyn ClientHost, event: &mut ScreenWidgetsEvent<'_>) {
+        if matches!(event.screen.id, "multiplayer" | "title") {
+            event.widgets.push(ScreenWidget::button(
+                "auth",
+                Text::translate("authme.button", Vec::new()),
+                [8.0, 8.0, 100.0, 20.0],
+            ));
+        }
+    }
+
+    fn screen_widget_click(
+        &self,
+        _: &dyn ClientHost,
+        event: &mut ScreenWidgetClickEvent<'_>,
+    ) -> Option<bool> {
+        (event.id == "auth").then_some(true)
+    }
+}
+```
+
+`rect` is `[x, y, width, height]` in GUI pixels; widgets with non-finite coordinates or
+non-positive size are ignored. Inactive widgets are greyed out and take no click. `owner` on the
+click event is always the mod whose `screen_widgets` added the widget, and only that mod is called.
+Clicks use the last drawn positions. Return `Some(true)` to consume the press so the screen below does not act on it.
+
 ## Replacing a built-in screen
 
 Answering `ScreenOpening::ModScreen` in `screen_opening` opens the answering mod's own screen instead
@@ -63,6 +98,107 @@ slot boxes and hovered-slot layout do not follow the replacement; a replacing mo
 slots. Pause follows the replaced screen: replacing the pause menu, options, or statistics pauses a
 single-player game, replacing the inventory, chat, or creative screen does not, and a mod screen over
 the world does not pause.
+
+A mod screen may cover a title mode, under the same option. The replacement draws as a mod screen,
+the not-affiliated notice is drawn over it after its own drawing, `replaced_screen()` reports the
+covered mode's id, and Escape returns to the stock title mode, unless a `screen_opening` listener
+returns `Cancel`, which keeps the replacement open; the close answer cannot cover it again.
+`request_title` navigation works from the replacement. Protected title modes, onboarding and the
+account ban notice, are never covered and preempt a replacement when they open.
+Under a mod screen replacing the inventory, slot kinds, slot backing, slot holds and gives, the
+carried stack and clicks work through the normal prediction and `ContainerClick` path; server
+corrections win, and closing returns the carried stack exactly as stock. Under a mod screen replacing
+the creative screen, the creative catalog and `destroy_carried` answer, while creative click
+submission is refused because creative rules cannot be honoured through the `ContainerClick` path.
+The recipe book panel and recipe placement and the stock exclusion areas do not follow a replacement:
+`screen_exclusion()` answers only the `screen_exclusion_areas` hook areas, and the replacement
+declares its own panels through that hook. A replacing mod that wants recipe placement must offer
+its own handling, because recipe book placement still requires the stock inventory screen.
+## Controller and keyboard navigation
+
+Use `Hooks::screen_action_pre` on a mod-owned screen or a replaced game screen. `event.screen`
+identifies the current screen. `event.input.action` reports a direction, tab-order step, activation,
+back, stick scroll, or page change. `event.input.source` distinguishes controller from keyboard
+without exposing hardware button numbers. Return `Flow::Cancel` when your mod handles the action;
+the built-in screen does not act on it. An unhandled action keeps its normal behavior and timing.
+
+Register the buttons with `DrawContext::widget_button` during rendering and let direction and Tab
+actions continue. Controller and keyboard focus use those same registered targets. When `Activate`
+arrives, compare `event.input.focused` with the rectangle you passed to `widget_button`, run your
+button's action, and cancel. A replacement with its own focus model can instead consume the
+navigation actions and maintain its selection. A gamepad's clicks, wheel and drags reach the
+mouse hooks as the mouse's do.
+
+The action hook follows the ready title and in-world screens; the startup loader, protected prompts,
+and the on-screen keyboard keep their own input. Controller repeats and scroll speed use the
+player's settings.
+
+### Sliders, list rows, tabs and scrolling lists
+
+A control you draw yourself joins the controller's focus as the game's own do with
+`DrawContext::focus_target(rect, kind)`, and a list that scrolls with
+`DrawContext::scroll_area(rect, amount, max)`. Neither draws anything. Call them every frame you
+draw the control, from `screen_render_post`:
+
+```rust,ignore
+fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+    if host.mod_screen() != Some(ID) {
+        return;
+    }
+    let draw = &mut *event.draw;
+    // A slider drawn on a button: the button first, then the target that makes it a slider.
+    if draw.widget_button(self.volume_rect, &self.volume_label, true, false).is_err() {
+        return;
+    }
+    let [x, _, w, _] = self.volume_rect;
+    draw.focus_target(
+        self.volume_rect,
+        FocusKind::Slider { value: self.volume, track: [x + 4.0, w - 8.0] },
+    );
+    // Tabs.
+    for (i, rect) in self.tab_rects.iter().enumerate() {
+        draw.focus_target(*rect, FocusKind::Tab { selected: i == self.tab });
+    }
+    // A list in a clip: rows scrolled out of the clip aren't registered.
+    if draw.push_clip(self.list_rect).is_err() {
+        return;
+    }
+    for (i, rect) in self.row_rects(self.scroll).enumerate() {
+        self.draw_row(draw, i, rect);
+        draw.focus_target(rect, FocusKind::Row);
+    }
+    let _ = draw.pop_clip();
+    draw.scroll_area(self.list_rect, self.scroll, self.max_scroll);
+}
+```
+
+With these registered, the controller needs nothing else from the mod: its clicks, wheel and
+drags still arrive through the screen's mouse hooks.
+
+- **`FocusKind::Slider { value, track }`**: `value` is where the handle is drawn, 0 to 1, and
+  `track` is `[x, width]`, where a click sets 0 and the width a click spans to 1. A takes hold of
+  the slider instead of clicking its middle. While held, left and right click the track a pixel
+  further each step (vanilla's arrow-key step), so your press handler moves the handle. A second A
+  lets go.
+- **`FocusKind::Row`**: A clicks the row. Tab takes a run of rows as one stop, as in the game's
+  lists.
+- **`FocusKind::Tab { selected }`**: the bumpers click the next or previous tab from the
+  `selected` one.
+- **`scroll_area`**: `amount` of `max` GUI pixels scrolled. A D-pad step past the last row the
+  list shows scrolls it on, through `screen_mouse_scrolled_pre` as the mouse wheel does, and the
+  focus moves on to the row that comes into view. Your wheel handler still decides which list
+  receives a right-stick scroll.
+
+Draw a button with `widget_button`, then register a target with the same rectangle to give it
+the explicit kind. A target whose middle is
+outside the open clip (`push_clip`) isn't registered. Rectangles and a slider's `track` follow the
+translation (`translate`). Both calls return `true` when they registered. They return `false`, and
+register nothing, for a rectangle that isn't finite or has no area, a slider whose numbers aren't
+finite or whose track has no width, a list with nothing to scroll (`max` 0 or less), or a target
+or list clipped away. Each frame accepts up to 1,024 targets and 1,024 lists. A slider's `value` is clamped to 0..=1 and `amount` to 0..=`max`. `FocusKind` is
+`#[non_exhaustive]`. A `DrawContext` written before these calls (a test double) keeps building:
+the defaults register nothing and return `false`. A wasm mod that calls them needs an engine that
+has them.
 
 ## The mouse cursor over a mod's controls
 
@@ -120,6 +256,33 @@ when a mod reads `cursor()` instead. The call returns `true` when the pointer is
 focused): the grab is then asked for again when the window gets the focus back. Any change of screen ends the
 grab; Escape or `mod_screen_close` back to the world grabs the pointer for the world as before, and a screen
 that replaces the mod's gets a free pointer.
+
+## Moving the pointer
+
+A screen that puts the pointer on what it edits, as Create's value settings board does
+(`ValueSettingsScreen.setCursor`, which calls `GLFW.glfwSetCursorPos`), moves it with
+`ClientHost::set_pointer(at)`, in GUI pixels, from any hook while a screen is open:
+
+```rust,ignore
+// screen_init_post or screen_mouse_scrolled_pre: the pointer onto the row being edited.
+host.set_pointer([row_x + 8.0, row_y + 4.0]);
+```
+
+- `cursor()` reads the new position at once. The move itself follows the hook, before the next
+  input event or frame, as GLFW's cursor callback follows the call: until then `screen.mouse` is
+  where the pointer was, then the next screen mouse events, a drag if a button is held, and
+  `screen_render_post`'s `screen.mouse` are at `at`. A controller driving the menu keeps it: the
+  move is not the mouse taking over.
+- The window's pointer goes to `at` times the GUI scale (`Window.getGuiScale`), in window pixels,
+  where Create's `setCursor` puts it. As with GLFW, it moves only while the window has the focus. An
+  agent's run (`--offscreen`, or a window no one has clicked) moves the game's pointer and leaves the
+  person's where it is. `horizon-ctl input-log --origin game` lists each move with the window pixel it
+  went to.
+- It returns `false` and moves nothing when no screen is open, when the world or a mod's screen
+  holds the pointer (`mod_screen_grab_pointer`), for a splitscreen player without the mouse, and for
+  a coordinate that is not finite. Going back to the world before the move is made cancels it (the
+  world grabs the pointer); a screen that replaced the screen gets it, as vanilla's free pointer
+  stays where it is from screen to screen.
 
 ## Grabbing and releasing the pointer in the world
 

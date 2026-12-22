@@ -30,10 +30,10 @@ pub const SYNCHRONIZED: &[&str] = &[
     "minecraft:frog_variant",
     "minecraft:cat_variant",
     "minecraft:cat_sound_variant",
-    "minecraft:cow_sound_variant",
     "minecraft:cow_variant",
-    "minecraft:chicken_sound_variant",
+    "minecraft:cow_sound_variant",
     "minecraft:chicken_variant",
+    "minecraft:chicken_sound_variant",
     "minecraft:zombie_nautilus_variant",
     "minecraft:painting_variant",
     "minecraft:sulfur_cube_archetype",
@@ -51,6 +51,8 @@ pub const SYNCHRONIZED: &[&str] = &[
     "minecraft:decorated_pot_pattern",
     "minecraft:block_transformer",
     "minecraft:worldgen/block_state_provider",
+    "minecraft:block_sound_set",
+    "minecraft:dispense_behavior",
 ];
 
 /// Append validated load declarations after vanilla, preserving its numeric IDs.
@@ -1383,7 +1385,10 @@ impl SyncData {
                     .zip(&e.from_pack)
                     .map(|((name, data), &from_pack)| {
                         let changed = (key == "minecraft:dimension_type")
-                            .then(|| changed_dimension_type(name, data, levels))
+                            .then(|| {
+                                let own = written_out_type(name, levels);
+                                changed_dimension_type(name, data, levels, own)
+                            })
                             .flatten();
                         RegistryEntry {
                             id: name.clone(),
@@ -1456,6 +1461,48 @@ impl SyncData {
         }
     }
 
+    /// Whether the built-in convention tags (`c:` names no vanilla data file
+    /// defines) go to clients. Vanilla sends exactly the tags its data files and
+    /// packs define, so a root with no content mods sends none, and neither does
+    /// a pack stack that never names a convention tag; the layer still binds on
+    /// the server for its own queries. Content mods expect it. A pack that names
+    /// one (a `#c:` ingredient or enchantment set, or a tag file of its own in
+    /// `c:`) is resolved by the server through the layer, so the client needs the
+    /// same layer to read that recipe or provider as the server does.
+    fn sync_convention_tags(resources: &Path, overlay: &horizon_world::loot::PackOverlay) -> bool {
+        const NEEDLES: [&[u8]; 3] = [b"\"c:", b"\"#c:", b"neoforge:enchanting_fuels"];
+        // A `\u` escape can spell a name the raw bytes don't show; the tag reader
+        // decodes it, so look at the decoded strings then.
+        fn decoded(value: &serde_json::Value) -> bool {
+            match value {
+                serde_json::Value::String(s) => {
+                    s.starts_with("c:")
+                        || s.starts_with("#c:")
+                        || s.contains("neoforge:enchanting_fuels")
+                }
+                serde_json::Value::Array(a) => a.iter().any(decoded),
+                serde_json::Value::Object(o) => o.values().any(decoded),
+                _ => false,
+            }
+        }
+        let names = |bytes: &[u8]| {
+            NEEDLES
+                .iter()
+                .any(|needle| bytes.windows(needle.len()).any(|w| w == *needle))
+                || (bytes.windows(2).any(|w| w == b"\\u")
+                    && serde_json::from_slice::<serde_json::Value>(bytes)
+                        .is_ok_and(|v| decoded(&v)))
+        };
+        // The built-in `neoforge:enchanting_fuels` holds a `c:` reference too, so a
+        // pack file extending it needs the layer below it.
+        !horizon_items::content_namespaces::namespaces(resources).is_empty()
+            || overlay.files.iter().any(|(key, files)| {
+                key.contains("/c:")
+                    || key == "tags/neoforge:item/enchanting_fuels"
+                    || files.iter().any(|bytes| names(bytes))
+            })
+    }
+
     /// `TagNetworkSerialization.serializeTagsToNetwork`: bind each registry
     /// once, against the complete stack, both on world entry and on reload.
     fn load_tags(
@@ -1467,6 +1514,7 @@ impl SyncData {
         let mut registries = Vec::new();
         let content = horizon_items::content_namespaces::tag_namespaces(resources);
         let enchantments = horizon_world::json_folder::namespaces(&resources.join("data"));
+        let conventions = Self::sync_convention_tags(resources, overlay);
         let mut keys: Vec<&String> = builtin
             .registries
             .keys()
@@ -1489,24 +1537,27 @@ impl SyncData {
                 "enchantment" => &enchantments,
                 _ => &content,
             };
-            let definitions =
-                crate::items::load_tag_definitions(resources, namespaces, &kind, overlay);
-            if definitions.definitions().is_empty() {
-                continue;
-            }
+            let definitions = crate::items::load_tag_definitions_with(
+                resources,
+                namespaces,
+                &kind,
+                overlay,
+                conventions,
+            );
             let Some(names) = Self::registry_names(builtin, dynamic, key) else {
                 continue;
             };
             let tags = definitions.build_resources(|id| names.get(id).copied());
-            if !tags.is_empty() {
-                registries.push(RegistryTags {
-                    registry: key.clone(),
-                    tags: tags
-                        .into_iter()
-                        .map(|(name, ids)| TagEntry { name, ids })
-                        .collect(),
-                });
-            }
+            // Keep a registry even when it has no tags: UpdateTags replaces the
+            // registries it names, so a reload that removes a registry's last tag
+            // must send its explicit empty entry or clients keep the old tags.
+            registries.push(RegistryTags {
+                registry: key.clone(),
+                tags: tags
+                    .into_iter()
+                    .map(|(name, ids)| TagEntry { name, ids })
+                    .collect(),
+            });
         }
         UpdateTags { registries }
     }
@@ -1534,9 +1585,28 @@ impl SyncData {
     }
 }
 
-/// The vanilla dimension type `name` (its NBT `data`) with the shape the
-/// world gives the level of that name, if its data packs changed it.
-fn changed_dimension_type(name: &str, data: &Tag, levels: &LevelShapes) -> Option<Tag> {
+/// The type the stem of the built-in level `name` writes out, which has no id of its own to be sent
+/// under and goes by the level's. None when the stem names a type.
+fn written_out_type(name: &str, levels: &LevelShapes) -> Option<&'static Value> {
+    if levels.dimension_type(name) != name {
+        return None;
+    }
+    let types = crate::environment::Environment::level_types();
+    types
+        .into_iter()
+        .find(|(level, _)| level == name)
+        .map(|(_, json)| json)
+}
+
+/// The vanilla dimension type `name` (its NBT `data`) as the level of that
+/// name has it, if the world's data packs changed it: its own type `own`
+/// (`written_out_type`) and the level's shape.
+fn changed_dimension_type(
+    name: &str,
+    data: &Tag,
+    levels: &LevelShapes,
+    own: Option<&Value>,
+) -> Option<Tag> {
     if !matches!(
         name,
         "minecraft:overworld" | "minecraft:the_nether" | "minecraft:the_end"
@@ -1544,10 +1614,11 @@ fn changed_dimension_type(name: &str, data: &Tag, levels: &LevelShapes) -> Optio
         return None;
     }
     let shape = levels.get(name);
-    if shape == LevelShapes::VANILLA.get(name) {
+    let own = own.map(json_to_nbt).filter(|own| own != data);
+    if own.is_none() && shape == LevelShapes::VANILLA.get(name) {
         return None;
     }
-    let mut data = data.clone();
+    let mut data = own.unwrap_or_else(|| data.clone());
     let Tag::Compound(fields) = &mut data else {
         return None;
     };
@@ -1589,6 +1660,108 @@ mod tests {
         let menus = &sent.registries[0].tags[0];
         assert_eq!(menus.name, "test:menus");
         assert_eq!(menus.ids, [0]);
+    }
+
+    /// Vanilla's `serializeTagsToNetwork` sends the tags its data files and packs
+    /// define. Horizon's built-in `c:` layer is not among them: it reaches clients
+    /// only with content mods or a pack that names a convention tag, while the
+    /// server's own queries always keep it.
+    #[test]
+    fn convention_tags_are_not_sent_for_a_vanilla_root() {
+        let root = tempfile::tempdir().unwrap();
+        let names = ["minecraft:gold_ingot", "minecraft:stick"];
+        std::fs::write(
+            root.path().join("command-registries.json"),
+            serde_json::json!({"by_registry": {"minecraft:item": {"ids": names}}}).to_string(),
+        )
+        .unwrap();
+        let tags_dir = root.path().join("data/minecraft/tags/item");
+        std::fs::create_dir_all(&tags_dir).unwrap();
+        std::fs::write(
+            tags_dir.join("sticks.json"),
+            r#"{"values":["minecraft:stick"]}"#,
+        )
+        .unwrap();
+        let builtin = Builtin {
+            registries: HashMap::from([(
+                "minecraft:item".to_owned(),
+                horizon_protocol::registry::Ids::from_names(names.map(str::to_owned).to_vec()),
+            )]),
+        };
+        let sent_names = |overlay: &horizon_world::loot::PackOverlay| {
+            let sent = SyncData::load_tags(root.path(), &builtin, &Dynamic::default(), overlay);
+            sent.registries[0]
+                .tags
+                .iter()
+                .map(|t| t.name.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let none = horizon_world::loot::PackOverlay::NONE;
+        assert_eq!(sent_names(&none), ["minecraft:sticks"]);
+        // The server's own queries still bind the layer.
+        let local = crate::items::load_tags(root.path(), "item", &none).unwrap();
+        assert!(local["c:ingots/gold"].contains("minecraft:gold_ingot"));
+
+        // A pack that defines tags and names no convention tag sends exactly its own.
+        let files = [(
+            "tags/test:item/extra".to_owned(),
+            vec![br#"{"values":["minecraft:stick"]}"#.to_vec()],
+        )];
+        assert_eq!(
+            sent_names(&horizon_world::loot::PackOverlay::new(&files)),
+            ["minecraft:sticks", "test:extra"]
+        );
+
+        // Nor does a file of another `neoforge:` tag, which holds no convention reference.
+        let files = [(
+            "tags/neoforge:item/custom".to_owned(),
+            vec![br#"{"values":["minecraft:stick"]}"#.to_vec()],
+        )];
+        assert_eq!(
+            sent_names(&horizon_world::loot::PackOverlay::new(&files)),
+            ["minecraft:sticks", "neoforge:custom"]
+        );
+
+        // A pack naming a convention tag (in a tag value, a recipe, or as a tag file of
+        // its own in `c:`) brings the layer the server resolves it with.
+        for (key, json) in [
+            ("tags/test:item/extra", r##"{"values":["#c:ingots"]}"##),
+            (
+                "recipe/test:thing",
+                r##"{"ingredient":"#c:ingots/gold","type":"x"}"##,
+            ),
+            (
+                "tags/c:item/ingots/gold",
+                r#"{"values":["minecraft:stick"]}"#,
+            ),
+            // An escaped name, as the tag reader decodes it.
+            ("tags/test:item/extra", r##"{"values":["#\u0063:ingots"]}"##),
+            // A file extending a built-in `neoforge:` tag, which holds `c:` references.
+            (
+                "tags/neoforge:item/enchanting_fuels",
+                r#"{"values":["minecraft:stick"]}"#,
+            ),
+        ] {
+            let files = [(key.to_owned(), vec![json.as_bytes().to_vec()])];
+            let sent = sent_names(&horizon_world::loot::PackOverlay::new(&files));
+            assert!(
+                sent.contains(&"c:ingots/gold".to_owned()),
+                "{key}: {sent:?}"
+            );
+        }
+
+        // So does a root built with content mods.
+        std::fs::write(
+            root.path().join(horizon_items::content_namespaces::MARKER),
+            r#"["salvage"]"#,
+        )
+        .unwrap();
+        let with_mods = sent_names(&none);
+        assert!(
+            with_mods.contains(&"c:ingots/gold".to_owned()),
+            "{with_mods:?}"
+        );
     }
 
     #[test]
@@ -1725,6 +1898,63 @@ mod tests {
         };
         assert_eq!(sent("minecraft:mineable/pickaxe"), None);
         assert_eq!(sent("minecraft:climbable"), Some(vec![1]));
+    }
+
+    /// A reload that removes a registry's last tag sends an explicit empty
+    /// entry, so clients replace their old tags instead of keeping them.
+    #[test]
+    fn retired_tag_registries_are_sent_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let entity = root.path().join("data/minecraft/tags/entity_type");
+        let block_entity = root.path().join("data/minecraft/tags/block_entity_type");
+        std::fs::create_dir_all(&entity).unwrap();
+        std::fs::create_dir_all(&block_entity).unwrap();
+        std::fs::write(
+            entity.join("undead.json"),
+            br#"{"values":["minecraft:zombie"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            block_entity.join("machines.json"),
+            br#"{"values":["minecraft:furnace"]}"#,
+        )
+        .unwrap();
+        let builtin = Builtin {
+            registries: HashMap::from([
+                (
+                    "minecraft:block_entity_type".to_owned(),
+                    horizon_protocol::registry::Ids::from_names(vec!["minecraft:furnace".into()]),
+                ),
+                (
+                    "minecraft:entity_type".to_owned(),
+                    horizon_protocol::registry::Ids::from_names(vec!["minecraft:zombie".into()]),
+                ),
+            ]),
+        };
+        let tags = SyncData::load_tags(
+            root.path(),
+            &builtin,
+            &Dynamic::default(),
+            &horizon_world::loot::PackOverlay::NONE,
+        );
+        assert_eq!(tags.registries.len(), 2);
+        assert!(tags.registries.iter().all(|r| !r.tags.is_empty()));
+        std::fs::remove_dir_all(&entity).unwrap();
+        std::fs::remove_dir_all(&block_entity).unwrap();
+        let retired = SyncData::load_tags(
+            root.path(),
+            &builtin,
+            &Dynamic::default(),
+            &horizon_world::loot::PackOverlay::NONE,
+        );
+        assert_eq!(retired.registries.len(), 2);
+        for registry in &retired.registries {
+            assert!(
+                registry.tags.is_empty(),
+                "{} is sent empty",
+                registry.registry
+            );
+        }
     }
 
     #[test]
@@ -2202,7 +2432,6 @@ mod tests {
             .unwrap();
         assert_eq!(items.tags, original.tags);
         assert_eq!(sent("minecraft:item", "minecraft:sticks"), [0]);
-        assert_eq!(sent("minecraft:item", "c:rods/wooden"), [0]);
         assert_eq!(
             tags.registries
                 .iter()
@@ -2442,11 +2671,11 @@ mod tests {
         let vanilla = json_to_nbt(&vanilla);
         let mut levels = LevelShapes::VANILLA;
         assert_eq!(
-            changed_dimension_type("minecraft:overworld", &vanilla, &levels),
+            changed_dimension_type("minecraft:overworld", &vanilla, &levels, None),
             None
         );
         levels.overworld = crate::chunk::LevelShape::new(-64, 2096, 2096, true, true).unwrap();
-        let sent = changed_dimension_type("minecraft:overworld", &vanilla, &levels).unwrap();
+        let sent = changed_dimension_type("minecraft:overworld", &vanilla, &levels, None).unwrap();
         assert_eq!(
             (sent.get("min_y"), sent.get("height")),
             (Some(&Tag::Int(-64)), Some(&Tag::Int(2096)))
@@ -2458,13 +2687,36 @@ mod tests {
             "the rest of the type is kept"
         );
         assert_eq!(
-            changed_dimension_type("minecraft:the_nether", &vanilla, &levels),
+            changed_dimension_type("minecraft:the_nether", &vanilla, &levels, None),
             None
         );
         assert_eq!(
-            changed_dimension_type("minecraft:overworld_caves", &vanilla, &levels),
+            changed_dimension_type("minecraft:overworld_caves", &vanilla, &levels, None),
             None
         );
+    }
+
+    /// A built-in level whose stem writes its type out: the client gets that type's attributes under
+    /// the level's name.
+    #[test]
+    fn a_built_in_levels_written_out_type_is_sent() {
+        let json = |height: f32| serde_json::json!({"attributes": {"minecraft:visual/cloud_height": height}});
+        let vanilla = json_to_nbt(&json(192.33));
+        let sent = |own: &Value| {
+            changed_dimension_type(
+                "minecraft:overworld",
+                &vanilla,
+                &LevelShapes::VANILLA,
+                Some(own),
+            )
+        };
+        assert_eq!(sent(&json(192.33)), None, "the type every client has");
+        let sent = sent(&json(480.0)).unwrap();
+        assert_eq!(
+            sent.get("attributes"),
+            json_to_nbt(&json(480.0)).get("attributes")
+        );
+        assert_eq!(sent.get("min_y"), Some(&Tag::Int(-64)));
     }
 
     #[test]

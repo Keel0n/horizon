@@ -2861,11 +2861,47 @@ def world_misc():
         cmd('/summon minecraft:arrow 16.5 230 12.5 {NoGravity:1b,inGround:1b,Motion:[0.0d,0.0d,0.0d],Tags:[\"rotarrow\"]}'),
         cmd('/rotate @e[type=minecraft:arrow,tag=rotarrow,limit=1] 90 -45'),
         cmd('/data get entity @e[type=minecraft:arrow,tag=rotarrow,limit=1] Rotation'),
+        # /rotate on the remaining kinds turns the slot each save reads Rotation from.
+        cmd('/summon minecraft:tnt 18.5 230 12.5 {NoGravity:1b,Fuse:10000,Tags:["rottnt"]}'),
+        cmd('/rotate @e[type=minecraft:tnt,tag=rottnt,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:tnt,tag=rottnt,limit=1] Rotation'),
+        cmd('/summon minecraft:falling_block 20.5 230 12.5 {BlockState:{Name:"minecraft:sand"},Time:10000,NoGravity:1b,Tags:["rotfall"]}'),
+        cmd('/rotate @e[type=minecraft:falling_block,tag=rotfall,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:falling_block,tag=rotfall,limit=1] Rotation'),
+        cmd('/summon minecraft:trident 22.5 230 12.5 {NoGravity:1b,inGround:1b,Motion:[0.0d,0.0d,0.0d],Tags:["rottrident"]}'),
+        cmd('/rotate @e[type=minecraft:trident,tag=rottrident,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:trident,tag=rottrident,limit=1] Rotation'),
+        cmd('/summon minecraft:end_crystal 24.5 230 12.5 {Tags:["rotcrystal"]}'),
+        cmd('/rotate @e[type=minecraft:end_crystal,tag=rotcrystal,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:end_crystal,tag=rotcrystal,limit=1] Rotation'),
+        cmd('/summon minecraft:area_effect_cloud 26.5 230 12.5 {Duration:100000,Tags:["rotcloud"]}'),
+        cmd('/rotate @e[type=minecraft:area_effect_cloud,tag=rotcloud,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:area_effect_cloud,tag=rotcloud,limit=1] Rotation'),
+        cmd('/summon minecraft:ominous_item_spawner 28.5 230 12.5 {item:{id:"minecraft:diamond",count:1},spawn_item_after_ticks:1000000,Tags:["rotspawn"]}'),
+        cmd('/rotate @e[type=minecraft:ominous_item_spawner,tag=rotspawn,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:ominous_item_spawner,tag=rotspawn,limit=1] Rotation'),
+        # The rotation readers see the turn (paintings, the dragon, rockets and cushions are
+        # covered by the Rust daily test: a painting's saved yaw is its facing's, a dragon
+        # summon loads a fight, and a rocket or cushion does not stay put to be read back).
+        cmd('/execute if entity @e[type=minecraft:tnt,tag=rottnt,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:falling_block,tag=rotfall,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:trident,tag=rottrident,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:end_crystal,tag=rotcrystal,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:area_effect_cloud,tag=rotcloud,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:ominous_item_spawner,tag=rotspawn,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute as @e[type=minecraft:tnt,tag=rottnt,limit=1] at @s run rotate @s ~ ~'),
+        cmd('/data get entity @e[type=minecraft:tnt,tag=rottnt,limit=1] Rotation'),
         cmd('/kill @e[tag=rotstand]'),
         cmd('/kill @e[tag=rotitem]'),
         cmd('/kill @e[tag=rotpig]'),
         cmd('/kill @e[tag=rotororb]'),
         cmd('/kill @e[tag=rotarrow]'),
+        cmd('/kill @e[tag=rottnt]'),
+        cmd('/kill @e[tag=rotfall]'),
+        cmd('/kill @e[tag=rottrident]'),
+        cmd('/kill @e[tag=rotcrystal]'),
+        cmd('/kill @e[tag=rotcloud]'),
+        cmd('/kill @e[tag=rotspawn]'),
         cmd('/tp @s 8.5 230 8.5 0 0'),
         cmd('/locate biome minecraft:plains'),
         cmd('/locate biome #minecraft:is_ocean'),
@@ -2945,21 +2981,53 @@ def progression():
 
 
 def advancement_reward_fixtures(group_names):
+    # Every selected group's advancements, so a run of several groups installs all of them.
+    fixtures = {}
+    if 'projectile nbt predicates' in group_names:
+        def hit(trigger, conditions):
+            return {'criteria': {'hit': {'trigger': trigger, 'conditions': conditions}}}
+        def target(item):
+            return hit('minecraft:target_hit', {'projectile': {
+                'type': 'minecraft:entity_properties', 'entity': 'this',
+                'predicate': {'minecraft:nbt': '{Item:{id:"minecraft:%s"}}' % item}}})
+        def arrow(nbt):
+            return hit('minecraft:player_hurt_entity', {'damage': {'type': {'direct_entity': {
+                'minecraft:entity_type': 'minecraft:arrow', 'minecraft:nbt': nbt}}}})
+        def struck(nbt):
+            return hit('minecraft:target_hit', {'projectile': {
+                'type': 'minecraft:entity_properties', 'entity': 'this', 'predicate': {'minecraft:nbt': nbt}}})
+        def kill(nbt):
+            return hit('minecraft:player_killed_entity', {'killing_blow': {'direct_entity': {
+                'minecraft:entity_type': 'minecraft:arrow', 'minecraft:nbt': nbt}}})
+        fixtures.update({'h24865:snow_target': target('snowball'), 'h24865:egg_target': target('egg'),
+                         'h24865:crit': arrow('{crit:1b}'), 'h24865:pick2': arrow('{pickup:2b}'),
+                         'h24865:crit_target': struck('{crit:1b,inGround:0b}'),
+                         'h24865:stuck_target': struck('{inGround:1b}'),
+                         'h24865:rider_target': struck('{Passengers:[{id:"minecraft:armor_stand"}]}'),
+                         'h24865:crit_kill': kill('{crit:1b}'), 'h24865:plain_kill': kill('{crit:0b}'),
+                         'h24865:damage_kill': kill('{pickup:2b}')})
+    if 'inventory changed components' in group_names:
+        def sword(predicates):
+            return {'criteria': {'held': {'trigger': 'minecraft:inventory_changed', 'conditions': {
+                'items': [{'items': 'minecraft:iron_sword', 'predicates': predicates}]}}}}
+        fixtures.update({'h24861:worn': sword({'minecraft:damage': {'damage': 5}}),
+                         'h24861:sharp': sword({'minecraft:enchantments': [{'enchantments': 'minecraft:sharpness'}]}),
+                         'h24861:smite': sword({'minecraft:enchantments': [{'enchantments': 'minecraft:smite'}]})})
     if 'crafting recipe priority' in group_names:
-        return {f'h295:{name}': {'criteria': {'crafted': {
-                    'trigger': 'minecraft:crafter_recipe_crafted', 'conditions': {'recipes': recipe}}}}
-                for name, recipe in [('custom_crafted', 'parity:aaa_star'), ('wrong_recipe', 'parity:zzz_star')]}
-    if 'advancement reward functions' not in group_names:
-        return {}
-    def advancement(function=None):
-        value = {'criteria': {'never': {'trigger': 'minecraft:impossible'}}}
-        if function is not None:
-            value['rewards'] = {'function': function}
-        return value
-    return {'h291:reward': advancement('h291:reward'),
-            'h291:no_function': advancement(),
-            'h291:missing_function': advancement('h291:missing'),
-            'h291:alias': advancement('h291_alias')}
+        fixtures.update({f'h295:{name}': {'criteria': {'crafted': {
+                             'trigger': 'minecraft:crafter_recipe_crafted', 'conditions': {'recipes': recipe}}}}
+                         for name, recipe in [('custom_crafted', 'parity:aaa_star'), ('wrong_recipe', 'parity:zzz_star')]})
+    if 'advancement reward functions' in group_names:
+        def advancement(function=None):
+            value = {'criteria': {'never': {'trigger': 'minecraft:impossible'}}}
+            if function is not None:
+                value['rewards'] = {'function': function}
+            return value
+        fixtures.update({'h291:reward': advancement('h291:reward'),
+                         'h291:no_function': advancement(),
+                         'h291:missing_function': advancement('h291:missing'),
+                         'h291:alias': advancement('h291_alias')})
+    return fixtures
 
 
 def function_return_fixtures(group_names):
@@ -5514,9 +5582,11 @@ def stand_saved_fall():
                 ops.append(cmd(f'/execute if data entity {uuid} {{NoGravity:1b,Pos:[{x}d,205d,4.5d],Motion:[0d,0d,0d],fall_distance:0d}}', expect_result=1))
             else:
                 ops.append(cmd(f'/execute unless data entity {uuid} {{NoGravity:1b}}', expect_result=1))
-                # Independently measured on Java 26.3; the suffix also checks Double type.
-                distance = {0: '0.0', 1: '0.0', 2: '0.07840000092983246',
-                            3: '0.23363199830055237', 5: '0.7684761881828308'}[ticks]
+                # 26.4: gravity/drag and fallDistance accumulation are double
+                # (travelInAir doubles, fallDistance is a double field), so the
+                # one-tick-lagged descent sums differ from 26.3's float values.
+                distance = {0: '0.0', 1: '0.0', 2: '0.07840000152589255',
+                            3: '0.2336320060424839', 5: '0.7684762024129839'}[ticks]
                 ops.append(cmd(f'/execute if data entity {uuid} {{fall_distance:{distance}d}}', expect_result=1))
             full = cmd(f'/data get entity {uuid}', record=False)
             full['trace'] = True
@@ -7144,6 +7214,72 @@ def crafting_recipe_priority(world=True):
     return ops + setup('/setblock 4 200 5 air', '/scoreboard objectives remove recipe_order')
 
 
+def projectile_nbt_predicates():
+    """`EntityNbtPredicate` on a projectile: `NbtPredicate.getEntityTagToCompare` is its `saveWithoutId`, so
+    `target_hit`'s projectile and `player_hurt_entity`'s direct entity can be told apart by their saved data
+    (#24865). The player's own snowball and arrow (Owner is the harness player); the egg and `pickup:2b`
+    criteria are the negative controls. A target block sees an arrow before `AbstractArrow.onHitBlock` sticks it:
+    still crit and not in the ground (`inGround:1b` the negative control). A snowball's compound carries its rider
+    as it lands, and `player_killed_entity`'s killing blow is the killing arrow's compound (`crit:0b` the negative
+    control). `/damage … by` an arrow gives the kill that arrow's compound."""
+    owner = '[I;-1608632253,-450807400,-1786055591,-2146546415]'
+    def granted(advancement, done):
+        sign = 'if' if done else 'unless'
+        return cmd(f'/execute {sign} entity @s[advancements={{{advancement}=true}}]', expect_result=1)
+    names = ('h24865:snow_target', 'h24865:egg_target', 'h24865:crit', 'h24865:pick2', 'h24865:crit_target',
+             'h24865:stuck_target', 'h24865:rider_target', 'h24865:crit_kill', 'h24865:plain_kill',
+             'h24865:damage_kill')
+    ops = setup(*('/advancement revoke @s only ' + name for name in names), '/setblock 6 210 4 minecraft:target')
+    ops += [cmd(f'/summon minecraft:snowball 4.5 210.5 4.5 {{NoGravity:1b,Motion:[1.0d,0d,0d],Owner:{owner}}}'),
+            {'op': 'tick', 'n': 3},
+            granted('h24865:snow_target', True), granted('h24865:egg_target', False)]
+    ops += setup('/summon minecraft:zombie 6.5 210 8.5 {NoAI:1b,NoGravity:1b}')
+    ops += [cmd('/summon minecraft:arrow 4.5 210.9 8.5 {NoGravity:1b,HasBeenShot:1b,crit:1b,pickup:1b,'
+                f'Motion:[1.5d,0d,0d],Owner:{owner}}}'),
+            {'op': 'tick', 'n': 3},
+            granted('h24865:crit', True), granted('h24865:pick2', False)]
+    ops += [cmd('/summon minecraft:arrow 4.5 210.5 4.5 {NoGravity:1b,HasBeenShot:1b,crit:1b,'
+                f'Motion:[1.0d,0d,0d],Owner:{owner}}}'),
+            {'op': 'tick', 'n': 3},
+            granted('h24865:crit_target', True), granted('h24865:stuck_target', False)]
+    ops += [cmd('/summon minecraft:snowball 4.5 210.5 4.5 {NoGravity:1b,Motion:[1.0d,0d,0d],'
+                f'Owner:{owner},Passengers:[{{id:"minecraft:armor_stand",Marker:1b,NoGravity:1b}}]}}'),
+            {'op': 'tick', 'n': 3},
+            granted('h24865:rider_target', True)]
+    ops += setup('/summon minecraft:zombie 6.5 210 12.5 {NoAI:1b,NoGravity:1b,Health:1f}')
+    ops += [cmd('/summon minecraft:arrow 4.5 210.9 12.5 {NoGravity:1b,HasBeenShot:1b,crit:1b,'
+                f'Motion:[1.5d,0d,0d],Owner:{owner}}}'),
+            {'op': 'tick', 'n': 8},
+            granted('h24865:crit_kill', True), granted('h24865:plain_kill', False)]
+    ops += setup('/summon minecraft:zombie 6.5 210 16.5 {NoAI:1b,NoGravity:1b,Health:1f}',
+                 '/summon minecraft:arrow 2.5 215.5 16.5 {NoGravity:1b,pickup:2b,Tags:["h24865_by"]}')
+    ops += [cmd('/damage @e[type=minecraft:zombie,x=6.5,y=210,z=16.5,distance=..1,limit=1] 5 minecraft:arrow '
+                'by @e[type=minecraft:arrow,tag=h24865_by,limit=1] from @s'),
+            {'op': 'tick', 'n': 3},
+            granted('h24865:damage_kill', True)]
+    return ops + setup('/kill @e[type=!player]', '/setblock 6 210 4 air')
+
+
+def inventory_changed_components():
+    """`InventoryChangeTrigger` through `AbstractContainerMenu.triggerSlotListeners`: a slot whose stack no longer
+    `ItemStack.matches` fires, so a change of the damage alone, or of a component alone, is checked again (#24861).
+    The smite criterion is the negative control."""
+    def granted(advancement, done):
+        sign = 'if' if done else 'unless'
+        return cmd(f'/execute {sign} entity @s[advancements={{{advancement}=true}}]', expect_result=1)
+    ops = setup('/tp @s 8.5 230 8.5 0 0', '/clear @s')
+    for advancement in ('h24861:worn', 'h24861:sharp', 'h24861:smite'):
+        ops += setup('/advancement revoke @s only ' + advancement)
+    steps = [('iron_sword', False, False),
+             ('iron_sword[damage=5]', True, False),
+             ('iron_sword[damage=5,enchantments={sharpness:1}]', True, True)]
+    for stack, worn, sharp in steps:
+        ops += [cmd('/item replace entity @s hotbar.0 with ' + stack), {'op': 'tick', 'n': 2},
+                cmd('/execute if items entity @s hotbar.0 minecraft:iron_sword', expect_result=1),
+                granted('h24861:worn', worn), granted('h24861:sharp', sharp), granted('h24861:smite', False)]
+    return ops + setup('/clear @s')
+
+
 def advancement_reward_functions():
     """Function-only impossible advancements isolate reward dispatch from triggers and XP/loot."""
     ops = setup('/forceload add 0 0 15 15', '/setblock 8 229 8 stone',
@@ -8279,7 +8415,10 @@ def reinforcement_room(legacy=False):
     ops = setup('/tick freeze', '/gamerule spawn_mobs false', '/gamerule spawn_monsters true',
                 '/gamerule mob_drops false', '/gamerule advance_time false', '/scoreboard objectives add h300 dummy',
                 '/forceload add -64 -64 63 63', '/tp @s 0.5 -63 3.5 0 0')
-    ops += [{'op': 'settle'}]
+    # The loaded checks below cover the whole forceloaded 8x8 chunks, beyond
+    # the 5x5 the driver's settle waits for by itself: wait for those chunks
+    # to be entity-ticking (`/execute if loaded`'s bar) explicitly.
+    ops += [{'op': 'settle', 'required_chunks': [[cx, cz] for cx in range(-4, 4) for cz in range(-4, 4)]}]
     for x in range(-64, 64, 16):
         for z in range(-64, 64, 16):
             ops += [cmd(f'/execute if loaded {x} -63 {z}', expect_result=1)]
@@ -9153,6 +9292,8 @@ def groups():
         ('mob team command names', mob_team_command_names()),
         ('bell server glow', bell_server_glow()),
         ('advancement reward functions', advancement_reward_functions()),
+        ('projectile nbt predicates', projectile_nbt_predicates()),
+        ('inventory changed components', inventory_changed_components()),
         ('named weather predicates', named_weather_predicates()),
         ('named smoke predicates', named_smoke_predicates()),
         ('mining_efficiency_9021', mining_efficiency_9021()),

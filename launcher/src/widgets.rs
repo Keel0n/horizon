@@ -152,6 +152,84 @@ pub(crate) fn hover_move(
     el.into_any_element()
 }
 
+thread_local! {
+    /// The press transition for each button that has been clicked.
+    static PRESSES: std::cell::RefCell<std::collections::HashMap<SharedString, motion::PressState>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Records left-button presses on `el` for [`press_fade`]. Mouse down and up are discrete input
+/// events, unlike hover, so this does not ride the hover tracking that buttons avoid (#23838).
+pub(crate) fn track_press(el: Stateful<Div>, id: SharedString) -> Stateful<Div> {
+    let down = id.clone();
+    let up = id.clone();
+    let out = id;
+    el.on_mouse_down(gpui::MouseButton::Left, move |_, window, _| {
+        note_press(&down, true, window)
+    })
+    .on_mouse_up(gpui::MouseButton::Left, move |_, window, _| {
+        note_press(&up, false, window)
+    })
+    .on_mouse_up_out(gpui::MouseButton::Left, move |_, window, _| {
+        note_press(&out, false, window)
+    })
+}
+
+fn note_press(id: &SharedString, down: bool, window: &mut Window) {
+    let now = Instant::now();
+    let changed = PRESSES.with_borrow_mut(|presses| {
+        let Some(state) =
+            motion::PressState::transition(presses.get(id).copied(), down, now, motion::still())
+        else {
+            return false;
+        };
+        presses.insert(id.clone(), state);
+        true
+    });
+    if changed {
+        window.refresh();
+    }
+}
+
+/// The button's face `el` eased between its rest look and its pressed look: `paint` draws it at
+/// a strength from 0 (rest) to 1 (pressed) on QUICK, and back out when released. Under reduced
+/// motion the pressed look is drawn at once while down.
+pub(crate) fn press_fade(
+    id: &SharedString,
+    el: Div,
+    paint: impl Fn(Div, f32) -> Div + 'static,
+) -> AnyElement {
+    let state = PRESSES.with_borrow(|presses| presses.get(id).copied());
+    let Some(state) = state else {
+        return el.into_any_element();
+    };
+    let now = Instant::now();
+    let still = motion::still();
+    if !still && state.is_animating(now) {
+        // GPUI schedules frames. Use elapsed time from the input event for painting and
+        // reversing so the two paths agree even if the first repaint is delayed.
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let start = *START.get_or_init(|| state.changed);
+        let key = ElementId::named_usize(
+            format!("{id}-press"),
+            state.changed.saturating_duration_since(start).as_nanos() as usize,
+        );
+        return el
+            .with_animation(
+                key,
+                gpui::Animation::new(horizon_theme::QUICK.duration()),
+                move |d, _| paint(d, state.strength_at(Instant::now(), false)),
+            )
+            .into_any_element();
+    }
+    let strength = state.strength_at(now, still);
+    if strength == 0. {
+        el.into_any_element()
+    } else {
+        paint(el, strength).into_any_element()
+    }
+}
+
 /// Text set in one step of the type scale: headings (heading, title, display) in the pixel face.
 pub(crate) fn text(step: theme::Step) -> Div {
     let d = div().text_size(px(step.px)).line_height(px(step.line_px()));
@@ -299,8 +377,9 @@ pub(crate) fn button(
         Kind::Secondary => t.button.blend(hover.opacity(hover.a)),
         Kind::Ghost => hover.opacity(hover.a),
     };
-    let base = div()
-        .id(id.clone())
+    // The face moves inside the stateful button, so the press can ease it down and back without
+    // changing the button's layout or the element callers attach `on_click` to.
+    let face = div()
         .relative()
         .flex()
         .flex_none()
@@ -310,29 +389,28 @@ pub(crate) fn button(
         .px(px(14.))
         .font_family(theme::PIXEL)
         .text_size(px(15.))
-        .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer();
-    let base = match kind {
-        Kind::Primary => base
+        .font_weight(FontWeight::MEDIUM);
+    let face = match kind {
+        Kind::Primary => face
             .border_2()
             .border_color(t.outline)
             .children(blocks::edges(t.face_bevel, t.face_lip, theme::LIP))
             .bg(t.face)
             .hover(move |s| s.bg(hover_bg))
             .text_color(t.on_face),
-        Kind::Secondary => base
+        Kind::Secondary => face
             .border_2()
             .border_color(t.outline)
             .children(blocks::edges(t.button_bevel, t.lip, theme::LIP))
             .bg(t.button)
             .hover(move |s| s.bg(hover_bg))
             .text_color(t.ink),
-        Kind::Ghost => base
+        Kind::Ghost => face
             .text_color(t.muted)
             .hover(move |s| s.bg(hover_bg).text_color(t.ink)),
     };
     // The label sits on the block's face, above its lip; pressing pushes it down.
-    let base = base.child(
+    let face = face.child(
         div()
             .relative()
             .flex()
@@ -341,7 +419,18 @@ pub(crate) fn button(
             .pb(px(if kind == Kind::Ghost { 0. } else { 2. }))
             .child(label),
     );
-    keyboard(track_hover(base, id), &t).active(|s| s.opacity(theme::PRESSED).top(px(1.)))
+    let face = press_fade(&id, face, move |d, p| {
+        d.top(px(motion::PRESS * p))
+            .opacity(1. - (1. - theme::PRESSED) * p)
+    });
+    let base = div()
+        .id(id.clone())
+        .relative()
+        .flex()
+        .flex_none()
+        .cursor_pointer()
+        .child(face);
+    keyboard(track_hover(track_press(base, id.clone()), id), &t)
 }
 
 /// Bytes of a copied single line shown whole in a confirmation toast; a longer line is cut
@@ -1060,6 +1149,7 @@ pub(crate) fn progress_bar(fraction: Option<(f32, f32)>, t: &Theme) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_lock::poison_lock;
 
     #[test]
     fn a_notices_copy_button_id_follows_its_text() {
@@ -1090,20 +1180,6 @@ mod tests {
             copied_message(&emoji),
             format!("Copied {}…", "a".repeat(78))
         );
-    }
-
-    /// Poisons `lock` with a scoped thread that panics holding it, as a panicking launcher thread would.
-    fn poison_lock<T: Send>(lock: &std::sync::Mutex<T>) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            std::thread::scope(|scope| {
-                let thread = scope.spawn(|| {
-                    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    panic!("deliberately poisoned lock");
-                });
-                let _ = thread.join();
-            });
-        }));
-        assert!(lock.lock().is_err(), "the lock is poisoned");
     }
 
     #[test]

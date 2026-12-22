@@ -80,17 +80,23 @@ pub(super) fn load_world_rest(
         ))
     };
     let load_behaviours = || {
+        // The core collision step resolved `cached-collision.nbt` already;
+        // the behaviours read its shapes from there instead of the table again.
+        let shapes = resources.collision().cached_shapes();
         startup::time("rest.behaviours", || {
             match behaviour_sources {
-                Some((behaviour_json, gameplay_projection)) => Behaviours::load_with_gameplay(
-                    registry,
-                    root,
-                    behaviour_json,
-                    gameplay_projection,
-                ),
+                Some((behaviour_json, gameplay_projection)) => {
+                    Behaviours::load_with_gameplay_and_shapes(
+                        registry,
+                        root,
+                        behaviour_json,
+                        gameplay_projection,
+                        shapes,
+                    )
+                }
                 // The block facts came from their snapshot: the behaviours
                 // take theirs, or read the sources themselves.
-                None => Behaviours::load(registry, root),
+                None => Behaviours::load_with_shapes(registry, root, shapes),
             }
         })
     };
@@ -349,6 +355,20 @@ pub(super) fn load_world_rest(
         nether_environment,
         end_environment,
         behaviours: behaviours?,
+        spawn_mob_types: mob_types
+            .iter()
+            .map(|(k, t)| {
+                (
+                    k.clone(),
+                    (
+                        t.species,
+                        t.width as f32,
+                        t.height as f32,
+                        horizon_client::mobs::spawn_selection::Category::from_name(&t.category),
+                    ),
+                )
+            })
+            .collect(),
         mob_types,
         mob_data,
         player_type,

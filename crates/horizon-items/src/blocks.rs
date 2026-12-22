@@ -1,7 +1,9 @@
 //! Per-state gameplay facts exported from vanilla's own block-state accessors
 //! (`gameplay-facts.json`), indexed by registry state ID.
+pub mod contact;
 mod decode;
 mod snapshot;
+mod state_table;
 use crate::Result;
 use horizon_world::level::removal::BreakExperience;
 use horizon_world::{
@@ -10,6 +12,7 @@ use horizon_world::{
     registry::{BlockRegistry, BlockStateId},
 };
 use serde_json::Value;
+pub use state_table::{StateTable, StateTableBuilder};
 use std::{collections::HashMap, path::Path, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +83,9 @@ pub struct StateFacts {
     pub random_offset: bool,
     /// Whether the outline, not just the model, follows BlockState.getOffset.
     pub outline_offset: bool,
+    /// `BlockState.shouldSpawnTerrainParticles`: false only for the blocks
+    /// `Blocks` builds with `noTerrainParticles` (the barrier, the structure void).
+    pub spawn_terrain_particles: bool,
     /// `BlockState.isSolid()` (legacy solidity; fluid surfaces read it).
     pub legacy_solid: bool,
     /// `isFaceSturdy(.., SupportType.FULL)` by Direction ordinal.
@@ -289,8 +295,19 @@ impl GameplayStateSource for GameplayProjection {
     }
 }
 
+// Test only: the records the source loader makes, one per state as they were
+// before they were deduplicated, when a test asks for them.
+#[cfg(test)]
+thread_local! {
+    static FLAT: std::cell::RefCell<Option<Vec<StateFacts>>> = const { std::cell::RefCell::new(None) };
+}
+
 pub struct BlockFacts {
-    pub states: Vec<StateFacts>,
+    /// Per registry state, deduplicated: see [`StateTable`].
+    pub states: StateTable,
+    /// Each state's [`contact`] bits by id, worked out from `states` on first use
+    /// ([`Self::contacts`]): build it as `Default::default()`.
+    pub contacts: std::sync::OnceLock<contact::Table>,
     pub air: BlockStateId,
     /// Each sign block's `SignBlock.getWoodType` name.
     pub woods: HashMap<Arc<str>, Arc<str>>,
@@ -489,7 +506,7 @@ impl BlockFacts {
             name
         };
         let mut shapes = decode::Shapes::default();
-        let mut states = Vec::with_capacity(entries.len());
+        let mut states = StateTableBuilder::with_capacity(entries.len());
         // Consecutive states are usually variants of one block, so the name,
         // item, pick item, sounds and class chain repeat verbatim, as do the
         // raw outline shapes. Reuse the previous state's interned values when
@@ -650,7 +667,7 @@ impl BlockFacts {
                 names
             };
             let [break_sound, step, place, hit, fall] = sound_names;
-            states.push(StateFacts {
+            let facts = StateFacts {
                 map_color,
                 outline,
                 outline_edges,
@@ -693,15 +710,24 @@ impl BlockFacts {
                 waterlogged: is_waterlogged(state),
                 random_offset: entry.offset,
                 outline_offset: entry.outline_offset.unwrap_or(entry.offset),
+                spawn_terrain_particles: entry.spawn_terrain_particles.unwrap_or(true),
                 legacy_solid: behaviour_states[index][1].as_u64().unwrap_or(0) & 1 != 0,
                 sturdy_full: (behaviour_states[index][0].as_u64().unwrap_or(0) & 63) as u8,
                 classes: state_classes,
+            };
+            #[cfg(test)]
+            FLAT.with(|flat| {
+                if let Some(flat) = flat.borrow_mut().as_mut() {
+                    flat.push(facts.clone());
+                }
             });
+            states.push(facts);
         }
         let extra = callback(entries)?;
         Ok((
             Self {
-                states,
+                states: states.finish(),
+                contacts: Default::default(),
                 air: registry
                     .default_state("minecraft:air")
                     .ok_or("missing air")?,
@@ -719,6 +745,21 @@ impl BlockFacts {
         self.states
             .get(id.0 as usize)
             .unwrap_or_else(|| &self.states[self.air.0 as usize])
+    }
+    /// Each state's [`contact`] bits, by id.
+    #[inline]
+    pub fn contacts(&self) -> &[u16] {
+        &self.contact_table().bits
+    }
+    /// The [`contact::Table`] itself, with the id a cache of its answers keys on.
+    #[inline]
+    pub fn contact_table(&self) -> &contact::Table {
+        self.contacts.get_or_init(|| contact::table(&self.states))
+    }
+    /// The state's [`contact`] bits; none for a state the registry doesn't have.
+    #[inline]
+    pub fn contact(&self, id: BlockStateId) -> u16 {
+        self.contacts().get(id.0 as usize).copied().unwrap_or(0)
     }
     /// `SignBlock.getWoodType`'s name for a sign block.
     pub fn wood_type(&self, block: &str) -> Option<&str> {
@@ -785,7 +826,84 @@ fn is_waterlogged(state: &horizon_world::chunk::BlockState) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::map_color_rgba;
+    use super::{BlockFacts, FLAT, map_color_rgba};
+
+    /// The whole pack (`HORIZON_TEST_RESOURCES`: a prepared resource root):
+    /// every state of the deduplicated table reads exactly the record the
+    /// loader made for it, from the sources and from the snapshot.
+    #[test]
+    #[ignore = "daily"]
+    fn the_deduplicated_table_reads_the_record_of_every_state_of_the_pack() {
+        let root = std::path::PathBuf::from(
+            std::env::var("HORIZON_TEST_RESOURCES").expect("HORIZON_TEST_RESOURCES"),
+        );
+        let (registry, _) =
+            horizon_world::level::data::load_registry_with_flags(&root).expect("registry");
+        let registry: &'static _ = Box::leak(Box::new(registry));
+        FLAT.with(|flat| *flat.borrow_mut() = Some(Vec::new()));
+        let facts = BlockFacts::load(&root, registry).expect("facts");
+        let flat = FLAT.with(|flat| flat.borrow_mut().take()).expect("flat");
+        assert_eq!(flat.len(), registry.len());
+        assert_eq!(facts.states.len(), flat.len());
+        for (i, old) in flat.iter().enumerate() {
+            assert_eq!(
+                format!("{:?}", facts.states[i]),
+                format!("{old:?}"),
+                "state {i}"
+            );
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    facts.get(horizon_world::registry::BlockStateId(i as u32))
+                ),
+                format!("{old:?}")
+            );
+        }
+        assert!(
+            facts
+                .states
+                .iter()
+                .zip(&flat)
+                .all(|(a, b)| format!("{a:?}") == format!("{b:?}"))
+        );
+        // Lookup cost, the flat table against the deduplicated one: a world
+        // reads a few thousand states over and over, in no order.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for hot in [3_000usize, 100_000, flat.len()] {
+            let ids: Vec<usize> = (0..hot).map(|_| next() as usize % flat.len()).collect();
+            let walk: Vec<usize> = (0..4_000_000).map(|_| ids[next() as usize % hot]).collect();
+            let time = |read: &dyn Fn(usize) -> f32| {
+                let start = std::time::Instant::now();
+                let mut sum = 0.0;
+                for _ in 0..5 {
+                    for &id in &walk {
+                        sum += read(id);
+                    }
+                }
+                (start.elapsed().as_secs_f64() * 1e9 / 20_000_000.0, sum)
+            };
+            let (flat_ns, a) = time(&|id| flat[id].hardness + f32::from(flat[id].emission));
+            let (table_ns, b) =
+                time(&|id| facts.states[id].hardness + f32::from(facts.states[id].emission));
+            assert_eq!(a, b);
+            println!(
+                "{hot} hot states: flat {flat_ns:.2} ns/lookup, deduplicated {table_ns:.2} ns/lookup"
+            );
+        }
+        println!(
+            "{} states, {} distinct records, {} MB of table (the flat table was {} MB)",
+            flat.len(),
+            facts.states.distinct(),
+            facts.states.heap_bytes() >> 20,
+            (flat.len() * std::mem::size_of::<super::StateFacts>()) >> 20,
+        );
+    }
 
     #[test]
     fn map_color_rgba_decodes_palette_and_shades() {

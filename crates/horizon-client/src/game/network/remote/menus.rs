@@ -1,6 +1,7 @@
 //! Container menus on a server: clicks, quick moves, opening and closing screens.
 
 use super::*;
+use crate::game::ReplacedScreen;
 
 const DROP_COST: u32 = 20;
 const LOCAL_DROP_THRESHOLD: u32 = 1280;
@@ -18,6 +19,70 @@ impl Game<'_> {
         } else {
             None
         }
+    }
+
+    /// Receive an inventory mod-slot snapshot over `horizon:menu_extra` (revision 2).
+    pub(in crate::game) fn receive_inventory_extra_snapshot(&mut self, data: &[u8]) {
+        let snapshot = match horizon_protocol::menu_extra_inventory::decode_snapshot(data) {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                log::debug!("Horizon: bad inventory extra snapshot: {e}");
+                return;
+            }
+        };
+        let generation = snapshot.generation;
+        let converted: Vec<_> = snapshot
+            .slots
+            .into_iter()
+            .map(|slot| {
+                let stack = self.to_stack(&slot.stack);
+                crate::game::native_inventory_slots::ClientInventoryExtraSlot {
+                    id: slot.id,
+                    x: slot.x,
+                    y: slot.y,
+                    empty_sprite: slot.empty_sprite,
+                    stack,
+                }
+            })
+            .collect();
+        let Some(r) = self.remote.as_mut() else {
+            return;
+        };
+        let geometry_changed = r.inventory_extra_slots.len() != converted.len()
+            || r.inventory_extra_slots
+                .iter()
+                .zip(&converted)
+                .any(|(a, b)| a.id != b.id || a.x != b.x || a.y != b.y);
+        r.inventory_extra_slots = converted;
+        r.inventory_extra_generation = generation;
+        if geometry_changed {
+            r.inventory_extra_geometry_rev = r.inventory_extra_geometry_rev.wrapping_add(1);
+        }
+    }
+
+    /// Send a pickup click on a mod inventory slot over `horizon:menu_extra` (never a window-0 index).
+    pub(in crate::game) fn send_inventory_extra_pickup(&mut self, id: &str, right: bool) {
+        if !self.shows_inventory_extra_slots() {
+            return;
+        }
+        let Ok(data) = horizon_protocol::menu_extra_inventory::encode_pickup(
+            &horizon_protocol::menu_extra_inventory::Pickup {
+                id: id.to_owned(),
+                generation: self
+                    .remote
+                    .as_ref()
+                    .map_or(0, |remote| remote.inventory_extra_generation),
+                right,
+            },
+        ) else {
+            return;
+        };
+        self.send(S::CustomPayload(
+            horizon_protocol::packets::custom_payload::CustomPayload {
+                channel: horizon_protocol::menu_extra::CHANNEL.into(),
+                data,
+            },
+        ));
     }
 
     /// The server's open menu: its window id and menu type (0, "inventory"
@@ -40,6 +105,24 @@ impl Game<'_> {
             // The menu the shown mod screen was over is closed: its slot
             // sends are refused, so a kept screen cannot act on it.
             return false;
+        }
+        if self.shows_inventory_extra_slots() {
+            if let [(Some(internal), button, input)] = ops
+                && let Some(slot_id) = self
+                    .inventory_extra_slot(*internal)
+                    .map(|slot| slot.id.clone())
+            {
+                if *input == Input::Pickup && matches!(*button, 0 | 1) {
+                    self.send_inventory_extra_pickup(&slot_id, *button == 1);
+                }
+                return true;
+            }
+            if ops
+                .iter()
+                .any(|(slot, _, _)| slot.is_some_and(Self::is_inventory_extra_slot))
+            {
+                return false;
+            }
         }
         // CrafterScreen.slotClicked: a slot toggle goes out before the click.
         if let [(Some(slot), button, input)] = ops {
@@ -396,7 +479,6 @@ impl Game<'_> {
             // `Gui.setScreen(null)` for a dying player: a new DeathScreen,
             // its buttons waiting again (`DeathScreen.init`).
             self.close_chat_interrupted();
-            self.ui.death_time = 0;
             self.ui.death_confirm = None;
             return;
         }
@@ -476,7 +558,7 @@ impl Game<'_> {
         // server-close path stores its fresh capture after this, every
         // other close or replacement leaves it dropped.
         self.native_mod_screen_menu = None;
-        if self.native_replaced_screen == Some(Screen::Inventory) {
+        if self.native_replaced_screen == Some(ReplacedScreen::Stock(Screen::Inventory)) {
             self.native_replaced_screen = None;
         }
         self.mod_screen_detached_menu = None;
@@ -965,16 +1047,6 @@ mod tests {
         with_game(|game| {
             let (mut reader, _writer) = connect_menu_test(game);
             let spawn = spawn_menu_test(game);
-            game.handle_packet(C::PlayerPosition(play::PlayerPosition {
-                teleport: 1,
-                position: [0.5, 65.0, 0.5],
-                delta: [0.0; 3],
-                yaw: 0.0,
-                pitch: 0.0,
-                relatives: 0,
-            }))
-            .unwrap();
-            assert!(game.player.is_some());
             reader
                 .set_read_timeout(Some(std::time::Duration::from_millis(50)))
                 .unwrap();
@@ -999,6 +1071,18 @@ mod tests {
             closed_windows(&mut reader);
 
             for with_chat in [false, true] {
+                // After a respawn the replacement body needs its position
+                // too, before it can open chat or receive a death screen.
+                game.handle_packet(C::PlayerPosition(play::PlayerPosition {
+                    teleport: 1,
+                    position: [0.5, 65.0, 0.5],
+                    delta: [0.0; 3],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    relatives: 0,
+                }))
+                .unwrap();
+                assert!(game.player.is_some());
                 game.handle_packet(C::OpenScreen(play::OpenScreen {
                     container: 12,
                     menu: chest,

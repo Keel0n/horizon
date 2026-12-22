@@ -331,6 +331,9 @@ pub(super) fn emit<'a>(
                     "& ItemStack" => {
                         format!("{table}(|| super::content::registry_keys::item_id({key}.item()))")
                     }
+                    "& PlacementContext" if table == "item" => format!(
+                        "item(|| {key}.item.and_then(super::content::registry_keys::item_id))"
+                    ),
                     "BlockEntityTypeKey" if table == "block_entity" => format!(
                         "block_entity_kind(|| super::content::registry_keys::block_entity_type_name({key}))"
                     ),
@@ -991,14 +994,20 @@ pub(super) fn emit<'a>(
                 ),
             ),
             // The one mod the hook names (its `owner` argument) is the only one told.
-            None if matches!(name, "setting_changed" | "http_response") => (
-                String::new(),
-                format!(
-                    "{{ let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if owner.id != {event}.{field} {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
-                    call(&mod_item, "break"),
-                    field = hook.owner.as_deref().unwrap_or("mod_id"),
-                ),
-            ),
+            None if matches!(
+                name,
+                "setting_changed" | "http_response" | "client_http_response" | "websocket_event"
+            ) =>
+            {
+                (
+                    String::new(),
+                    format!(
+                        "{{ let mut {entered} = super::runtime::ListenerScope::new(); for (_, owner) in super::listening(HookId::{hook_id}) {{ if owner.id != {event}.{field} {{ continue; }} let {mod_item} = {entered}.enter(owner, \"{name}\"); {} }} }}",
+                        call(&mod_item, "break"),
+                        field = hook.owner.as_deref().unwrap_or("mod_id"),
+                    ),
+                )
+            }
             None if name == "apply_effect_tick" => (
                 String::new(),
                 format!(

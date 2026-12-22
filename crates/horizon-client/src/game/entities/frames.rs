@@ -138,6 +138,8 @@ struct PreparedFrameQuad {
     corners: [glam::DVec3; 4],
     uv: [[f32; 2]; 4],
     normal: [i8; 4],
+    /// True when the quad sits flush on the backing block face pointing into it.
+    back_face: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +172,7 @@ impl PreparedFrameCache {
         sprites: &std::collections::HashMap<String, horizon_client::hud::Rect>,
     ) -> &[PreparedFrameQuad] {
         self.variants[variant][facing].get_or_insert_with(|| {
-            prepare_frame_quads(model, frame_facing_rotations()[facing], sprites)
+            prepare_frame_quads(model, facing, frame_facing_rotations()[facing], sprites)
         })
     }
 }
@@ -208,11 +210,24 @@ fn frame_item_rotations() -> &'static [glam::DMat4; 8] {
     })
 }
 
+fn frame_facing_step(facing: usize) -> glam::DVec3 {
+    match facing {
+        0 => glam::DVec3::NEG_Y,
+        1 => glam::DVec3::Y,
+        2 => glam::DVec3::NEG_Z,
+        3 => glam::DVec3::Z,
+        4 => glam::DVec3::NEG_X,
+        _ => glam::DVec3::X,
+    }
+}
+
 fn prepare_frame_quads(
     model: &FrameModel,
+    facing: usize,
     rot: glam::DMat4,
     sprites: &std::collections::HashMap<String, horizon_client::hud::Rect>,
 ) -> Vec<PreparedFrameQuad> {
+    let step = frame_facing_step(facing);
     let mut out = Vec::with_capacity(model.len());
     for (corners, uv, sprite) in model {
         let Some(r) = sprites.get(sprite) else {
@@ -234,11 +249,16 @@ fn prepare_frame_quads(
             (n.z.clamp(-1.0, 1.0) * 127.0) as i8,
             -127,
         ];
+        let within_backing = rotated.iter().all(|p| {
+            p.x.abs() <= 0.5 + 1.0e-5 && p.y.abs() <= 0.5 + 1.0e-5 && p.z.abs() <= 0.5 + 1.0e-5
+        });
+        let back_face = within_backing && n.dot(-step) > 0.99 && rotated[0].dot(step) <= -0.49;
         let mapped_uv = uv.map(|[u, v]| [r.u0 + u * (r.u1 - r.u0), r.v0 + v * (r.v1 - r.v0)]);
         out.push(PreparedFrameQuad {
             corners: rotated,
             uv: mapped_uv,
             normal,
+            back_face,
         });
     }
     out
@@ -595,36 +615,40 @@ impl Game<'_> {
     /// gives way to a creative player's shot (`canHurtWhenFixed`), and then
     /// breaks whole (`BlockAttachedEntity.hurtServer`). `creative`: that player
     /// has infinite materials. False when the frame refused the hit.
-    #[allow(dead_code)] // The mod point's original signature; callers with a source use the `_from` form.
-    pub(super) fn projectile_hurts_frame(
-        &mut self,
-        id: u32,
-        by_player: bool,
-        creative: bool,
-    ) -> bool {
-        let source = by_player.then_some(super::commands::Target::Player);
-        self.projectile_hurts_frame_from(id, source, creative)
-    }
-    /// `ItemFrame.hurtServer` from a projectile, with the damage source's entity:
-    /// `source` is that entity and `creative` says it has infinite materials.
     pub(super) fn projectile_hurts_frame_from(
         &mut self,
         id: u32,
         source: Option<super::commands::Target>,
         creative: bool,
+        damage_type: &str,
     ) -> bool {
+        use super::commands::Target;
         let Some(i) = self.item_frames.iter().position(|f| f.id == id) else {
             return false;
         };
-        if self.item_frames[i].fixed {
-            if !creative {
-                return false;
-            }
-            // `ItemFrame.dropItem` does nothing for a fixed frame: the item goes
-            // with the frame, so leave it in place for the break below.
-            return self.hit_frame_from(i, true, source, creative);
+        // `BlockAttachedEntity.hurtServer`: `isInvulnerableToBase` refuses the hit.
+        if self.saved_refuses_damage(id, damage_type, creative) {
+            return false;
         }
-        let with_frame = self.item_frames[i].item.is_none();
+        let fixed = self.item_frames[i].fixed;
+        if fixed && !creative {
+            return false;
+        }
+        // `BlockAttachedEntity.hurtServer`: without `mobGriefing` a mob's hit
+        // is refused when the frame itself would break, not when only its
+        // item comes out (`ItemFrame.dropItem` before the super call).
+        let mob_refused = !self
+            .ui
+            .rules
+            .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING)
+            && matches!(source, Some(Target::Mob(_)));
+        if mob_refused && (fixed || self.item_frames[i].item.is_none()) {
+            return false;
+        }
+        // A fixed frame keeps its item until the frame breaks whole
+        // (`ItemFrame.dropItem` does nothing for it); a filled non-fixed
+        // frame only gives its item up.
+        let with_frame = fixed || self.item_frames[i].item.is_none();
         self.hit_frame_from(i, with_frame, source, creative)
     }
     /// `ItemFrame.hurtServer`'s non-fixed part: a filled frame gives its item
@@ -831,9 +855,12 @@ impl Game<'_> {
         }
         // DamageSource.isCreativePlayer: a creative player's blast can hurt
         // a fixed frame; another player's, a mob's or an ownerless one cannot.
-        let creative = self
-            .blast_attacker()
-            .is_some_and(|(id, _)| self.creative_damage_source_id(id as i32));
+        // The causing entity is the kill credit (`DamageSource.getEntity`),
+        // whose crystal fallback names the player who broke the crystal
+        // (`EndCrystal.hurtServer` builds its blast from that player):
+        // `blast_attacker` names no one there, and the hanging path already
+        // credits the crystal player.
+        let creative = self.creative_source_of(self.explosion_kill_credit());
         let mut i = 0;
         while i < self.item_frames.len() {
             let c = center(&self.item_frames[i]);
@@ -845,13 +872,17 @@ impl Game<'_> {
                 i += 1;
                 continue;
             }
+            // No `isInvulnerableToBase` refusal here: vanilla's blast kills
+            // blocklike entities without going through `hurtServer`, so a
+            // saved-`Invulnerable` frame breaks to an ownerless blast too
+            // (the frame-projectile parity harness's blast lanes).
             let gone = if self.item_frames[i].fixed {
                 if !creative {
                     i += 1;
                     continue;
                 }
                 // A fixed frame breaks whole and drops neither itself nor its
-                // item, as on the projectile path (`projectile_hurts_frame`).
+                // item, as on the projectile path (`projectile_hurts_frame_from`).
                 let before = self.item_frames.len();
                 self.hit_frame(i, true, true, true);
                 self.item_frames.len() < before
@@ -937,6 +968,16 @@ impl Game<'_> {
                 .removals
                 .contains(&super::commands::Target::Frame(id))
             {
+                continue;
+            }
+            // `Entity.checkBelowWorld`: discarded silently every tick, before
+            // the 100-tick survival check below (no drop, no sound).
+            if at[1] < self.world.below_world_y() {
+                let f = self.item_frames.remove(i);
+                self.world.modified.insert((f.pos[0] >> 4, f.pos[2] >> 4));
+                if f.item.is_some() {
+                    self.frame_output_changed(f.pos);
+                }
                 continue;
             }
             self.item_frames[i].check_interval = self.item_frames[i].check_interval.wrapping_add(1);
@@ -1082,9 +1123,14 @@ impl Game<'_> {
                         &mut entity,
                     );
                 }
+                // A frame never moves or turns between ticks: its pose is its centre at
+                // every partial tick.
+                let rotation = [visual_rotation_y_degrees(f), pitch];
+                let transform = mod_api::EntityTransform::new(c, c, rotation, Some(rotation));
                 if self.mod_entity_renderer_geometry(
                     &resolved,
                     &entity,
+                    transform,
                     glam::DVec3::from(c) - camera,
                     f.pos,
                     frame_packed,
@@ -1109,9 +1155,20 @@ impl Game<'_> {
                 } else {
                     0
                 };
+                let s = f.step();
+                let backing_opaque = horizon_client_gameplay::occlusion_culling::opaque(
+                    self.res.facts().get(self.world.block(
+                        f.pos[0] - s[0],
+                        f.pos[1] - s[1],
+                        f.pos[2] - s[2],
+                    )),
+                );
                 let quads = frame_cache.quads(variant, facing_idx, model, sprites);
                 out.reserve(quads.len() * 4);
                 for q in quads {
+                    if backing_opaque && q.back_face {
+                        continue;
+                    }
                     for (corner, uv) in q.corners.into_iter().zip(q.uv) {
                         out.push(Vertex {
                             normal: q.normal,
@@ -1443,6 +1500,7 @@ mod source_tests {
 
             let prepared = super::prepare_frame_quads(
                 &model,
+                usize::from(facing),
                 super::frame_facing_rotations()[usize::from(facing)],
                 &sprites,
             );
@@ -1785,6 +1843,113 @@ mod game_event_tests {
                 "{case}: a fixed frame drops nothing"
             );
         }
+    }
+
+    /// Vanilla's blast kills blocklike entities without `hurtServer`'s
+    /// `isInvulnerableToBase` refusal: an ownerless blast breaks a
+    /// saved-`Invulnerable` frame (item included) and drops both.
+    #[test]
+    #[ignore = "daily"]
+    fn an_invulnerable_frame_breaks_to_a_blast() {
+        use horizon_core::nbt::Tag;
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.item_frames.clear();
+        game.item_frames.extend([frame(
+            1,
+            [0, 64, 1],
+            Some(ItemStack::new("minecraft:stick", 1)),
+        )]);
+        game.persist
+            .raw
+            .insert(1, Tag::compound([("Invulnerable", Tag::Byte(1))]));
+        game.combat = Default::default();
+        game.explosion_breaks_frames(
+            [0.5, 64.5, 1.0],
+            2.0,
+            super::super::explosion::BlockInteraction::Keep,
+        );
+        assert!(
+            game.item_frames.is_empty(),
+            "the blast breaks it despite the flag"
+        );
+        assert_eq!(game.dropped.len(), 2, "frame and item drop");
+    }
+
+    /// `EndCrystal.hurtServer`: a crystal's blast carries the player who
+    /// broke the crystal as its causing entity (`DamageSource.getEntity`),
+    /// so a crystal-credited creative player's blast passes the fixed-frame
+    /// gate (`ItemFrame.canHurtWhenFixed`) for frames too; a survival
+    /// player's crystal blast does not. `blast_attacker` names no one for a
+    /// crystal blast, so the credit must come from the kill credit.
+    #[test]
+    #[ignore = "daily"]
+    fn a_crystal_credited_creative_blast_breaks_a_fixed_frame() {
+        use horizon_core::nbt::Tag;
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.item_frames.clear();
+        let mut f = frame(
+            1,
+            [0, 64, 1],
+            Some(ItemStack::new("minecraft:stick", 1)),
+        );
+        f.fixed = true;
+        game.item_frames.extend([f]);
+        game.persist
+            .raw
+            .insert(1, Tag::compound([("Invulnerable", Tag::Byte(1))]));
+        game.combat = Default::default();
+        // No blast owner, no attacker: only the crystal credit names a player.
+        game.set_blast_by_player(true);
+        game.creative = false;
+        game.explosion_breaks_frames(
+            [0.5, 64.5, 1.0],
+            2.0,
+            super::super::explosion::BlockInteraction::Keep,
+        );
+        assert_eq!(
+            game.item_frames.len(),
+            1,
+            "a survival crystal credit leaves it"
+        );
+        assert!(game.dropped.is_empty(), "and drops nothing");
+
+        game.creative = true;
+        game.explosion_breaks_frames(
+            [0.5, 64.5, 1.0],
+            2.0,
+            super::super::explosion::BlockInteraction::Keep,
+        );
+        assert!(
+            game.item_frames.is_empty(),
+            "a creative crystal blast breaks it"
+        );
+        assert!(game.dropped.is_empty(), "a fixed frame drops nothing");
+    }
+
+    /// `Entity.checkBelowWorld`: a frame more than 64 blocks under the level
+    /// floor is discarded silently on the next tick, without waiting for the
+    /// 100-tick check, without dropping and without a game event.
+    #[test]
+    #[ignore = "daily"]
+    fn a_frame_below_the_world_is_discarded_without_a_drop() {
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.item_frames.clear();
+        game.item_frames.extend([frame(
+            1,
+            [0, -200, 1],
+            Some(ItemStack::new("minecraft:stick", 1)),
+        )]);
+        reset();
+        game.tick_item_frames();
+        assert!(
+            game.item_frames.is_empty(),
+            "below the line it is gone at once"
+        );
+        assert!(game.dropped.is_empty(), "and no drop");
+        assert_eq!(posted(), [], "no game event");
     }
 }
 

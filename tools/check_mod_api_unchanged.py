@@ -71,10 +71,11 @@ NOTE_UPDATES = "tools/mod_api_hook_notes_updates.txt"
 # Files the generator writes into the output folder that are not output: phase timings (and incremental-*/ or, from
 # older builds, interfaces-*/, its cache).
 SCRATCH_FILES = {"points-timing.txt"}
-# Files the head has to write, compared exactly: the published loops and the exposed internals (internals.json passes an
-# addition or a change with --allow-added; see internals_diff).
+# Files the head has to write, compared strictly: the published loops (new entries pass with --allow-added) and the
+# exposed internals (internals.json passes an addition or a change with --allow-added; see internals_diff).
 INTERNALS = "internals.json"
-STRICT_FILES = {"loops.json", INTERNALS}
+LOOPS = "loops.json"
+STRICT_FILES = {LOOPS, INTERNALS}
 HOOK_CATALOG = "catalog.json"
 GUEST_WIRE = "wire_guest_generated.rs"
 PARTS_REGISTRATION = "parts_registration_modules.rs"
@@ -83,6 +84,21 @@ HOOK_FILES = {HOOK_CATALOG, "hook-notes.md", GUEST_WIRE}
 # The guest's `hook` function and its arms, one per export a mod is called through, in the generator's method order.
 GUEST_DISPATCH = "pub fn hook(id: u32,"
 GUEST_ARM = re.compile(r"^\d+ => \{.*?(?=^\d+ => \{|^_ =>)", re.MULTILINE | re.DOTALL)
+# One-arm stack isolation wraps each normal arm's body in an `invoke` function. Strip that wrapper before
+# comparing, so only real dispatch changes need an added hook or host call to explain them.
+GUEST_WRAPPED_ARM = re.compile(
+    r"^(\d+ => \{ )#\[inline\(never\)\] #\[allow\(unused_mut, unused_variables\)\] fn invoke"
+    r"\(input: &mut crate::wire::Reader<'_>, out: &mut crate::wire::Writer\) "
+    r"-> Result<\(\), crate::wire::WireError> \{ let mut host = Guest; (.*?) Ok\(\(\)\) \} invoke\(input, out\)\? \}",
+    re.MULTILINE | re.DOTALL,
+)
+GUEST_HOOK_MATCH = re.compile(r"^(pub fn hook\(id: u32,[^\n]*\{\n)match id \{", re.MULTILINE)
+def canonical_guest_wire(text):
+    """Undo one-arm stack isolation's wrapper so dispatch comparisons see only semantic changes."""
+    text, wrapped = GUEST_WRAPPED_ARM.subn(r"\1\2 }", text)
+    if wrapped:
+        text, _ = GUEST_HOOK_MATCH.subn(r"\1let mut host = Guest;\nmatch id {", text, count=1)
+    return text
 GUEST_HOOK_ARM = re.compile(
     r"\d+ => \{ let receiver = (?:"
     r"super::hooks\(\)"
@@ -125,6 +141,9 @@ GUEST_HELD_HANDLER_HEADER = re.compile(
 )
 # A handler a host call takes, in its forwarder's parameters.
 GUEST_HANDLER_PARAM = re.compile(r"std\s*::\s*sync\s*::\s*Arc\s*<\s*dyn\s+crate\s*::\s*(\w+)\s*>")
+# A plain handler trait registered in the vocab with handler!(dyn Trait, ..); generic forms
+# (ResourceHandler<ItemResource>) are followed by <, not matched here.
+HANDLER_REGISTRATION = re.compile(r"handler!\(\s*dyn\s+([A-Za-z_]\w*)\s*[,)]")
 
 
 def read_text(path, root_marks):
@@ -156,10 +175,39 @@ def diff_files(base_dir, head_dir, base_root=None, head_root=None):
     for name in sorted(base_files & head_files):
         old = read_text(base_dir / name, [base_root] if base_root else [])
         new = read_text(head_dir / name, [head_root] if head_root else [])
+        if name == GUEST_WIRE:
+            old, new = canonical_guest_wire(old), canonical_guest_wire(new)
         if old != new:
             diffs.append((name, list(difflib.unified_diff(
                 old.splitlines(), new.splitlines(), f"base/{name}", f"head/{name}", lineterm="", n=1))))
     return sorted(head_files - base_files), sorted(base_files - head_files), diffs
+
+
+def added_loops(base_dir, head_dir):
+    """Names of loops newly added to loops.json when every existing loop and top-level field
+    matches base identically; None when anything else changed or the JSON is invalid."""
+    try:
+        base = json.loads((base_dir / LOOPS).read_text(encoding="utf-8"))
+        head = json.loads((head_dir / LOOPS).read_text(encoding="utf-8"))
+        if not isinstance(base, dict) or not isinstance(head, dict):
+            return None
+        base_loops = base["loops"]
+        head_loops = head["loops"]
+        if not isinstance(base_loops, list) or not isinstance(head_loops, list):
+            return None
+        before = [loop["name"] for loop in base_loops]
+        after = [loop["name"] for loop in head_loops]
+    except (TypeError, KeyError, ValueError):
+        return None
+    if not all(isinstance(name, str) for name in before + after):
+        return None
+    if len(set(before)) != len(before) or len(set(after)) != len(after):
+        return None
+    before_set = set(before)
+    retained = [loop for loop in head_loops if loop["name"] in before_set]
+    if {**head, "loops": retained} != base:
+        return None
+    return set(after) - before_set
 
 
 def added_catalog_hooks(base_dir, head_dir):
@@ -543,12 +591,29 @@ def handlers_taken_by_calls(guest, calls):
             for handler in GUEST_HANDLER_PARAM.findall(line.partition("host_import!")[0])}
 
 
+def registered_handler_traits(root):
+    """Plain handler traits the vocab registers with handler! under root.
+
+    Only the head's root is read: a base built in a worktree has its source, but a stored snapshot's
+    marker names the path it was generated from, which on another run is the head's own checkout.
+    The generated wire already says what the base had (its view lines), so the traits new there are
+    the ones to explain."""
+    if root is None:
+        return set()
+    path = Path(root) / "crates/horizon-mod-vocab/src/wire/wire_handlers.rs"
+    if not path.is_file():
+        return set()
+    return set(HANDLER_REGISTRATION.findall(path.read_text(encoding="utf-8", errors="replace")))
+
+
 def guest_wire_without_handlers(guest, base, taken):
     """The head's guest wire with the handler traits it adds removed, and the names of those traits.
 
     A handler is a mod's object the game calls back (`Arc<dyn Trait>`, `handler!` in the vocab); a mod hands one over
     through a host call, so a trait the base has no handler line for is removed only when it is in `taken`, the traits
-    the added calls take. Any other added trait stays and fails the comparison. Its view line, held impl and method
+    the added calls take (or a plain trait newly registered with handler! in the vocab: a new capability's handler,
+    whose provider-generic codec lines go with it). Any other added trait stays and fails the comparison.
+    Its view line, held impl and method
     dispatch arms go; an existing trait's lines stay and have to match the base, so a method added to or changed in an
     existing handler still fails. Each method's arm id is a hash of its name and
     signature, not a position, so no other arm moves; the records an arm names go with it, and the caller compares the
@@ -564,7 +629,8 @@ def guest_wire_without_handlers(guest, base, taken):
         kept, index = [], 0
         while index < len(lines):
             header = GUEST_HELD_HANDLER_HEADER.match(lines[index])
-            if not header or header[1] not in added:
+            removed = names_added_provider(lines[index]) or (header is not None and header[1] in added)
+            if not removed:
                 kept.append(lines[index])
                 index += 1
                 continue
@@ -575,11 +641,23 @@ def guest_wire_without_handlers(guest, base, taken):
                 index += 1
         return "".join(kept)
 
-    guest = remove_added_held_impls(guest)
+    def names_added_provider(text):
+        # The provider-generic forms of an added trait, as the generator spaces them: a block's, an
+        # item's, and an entity's, whose context follows the handler.
+        compact = text.replace(" ", "")
+        return any(form.format(trait) in compact for trait in added
+                   for form in ("crate::BlockCapabilityProvider<dyncrate::{}>",
+                                "crate::ItemCapabilityProvider<dyncrate::{}>",
+                                "crate::EntityCapabilityProvider<dyncrate::{},"))
+
     arms = [arm for arm in GUEST_ARM.finditer(guest, max(guest.find(GUEST_DISPATCH), 0))
-            if (handler := GUEST_HANDLER_ARM.match(arm[0])) and handler[1] in added]
+            if ((handler := GUEST_HANDLER_ARM.match(arm[0])) and handler[1] in added)
+            or names_added_provider(arm[0])]
     for arm in reversed(arms):
         guest = guest[:arm.start()] + guest[arm.end():]
+    guest = remove_added_held_impls(guest)
+    guest = "".join(line for line in guest.splitlines(keepends=True)
+                    if not names_added_provider(line))
     return guest, added
 
 
@@ -719,16 +797,32 @@ def explained_additions(base_dir, head_dir, diffs, base_root, head_root, base_re
     calls, handlers, shared = set(), set(), set()
     explained_bumped = set()
     if GUEST_WIRE in changed:
-        base = read_text(base_dir / GUEST_WIRE, [base_root] if base_root else [])
-        head = read_text(head_dir / GUEST_WIRE, [head_root] if head_root else [])
+        base = canonical_guest_wire(read_text(base_dir / GUEST_WIRE, [base_root] if base_root else []))
+        head = canonical_guest_wire(read_text(head_dir / GUEST_WIRE, [head_root] if head_root else []))
         full, base_full = head, base
         head, held_calls = guest_wire_without_held_additions(head, base)
         if head is None:
             return nothing
+        # Find the added calls first: a handler an added call takes is removed with it, and a
+        # newly registered handler trait explains its own lines. Then remove the handlers while
+        # their held impls are still whole, and the calls after, so neither removal eats the
+        # other's lines.
+        stripped, _, calls = guest_wire_without_calls(head, base)
+        if stripped is None:
+            return nothing
+        taken = handlers_taken_by_calls(full, calls)
+        taken |= registered_handler_traits(head_root)
+        # An existing forwarder can already take a callback whose export was missing.
+        # Require both its published parameter and the vocabulary's explicit export.
+        # The forwarder itself and every existing handler still have to match below.
+        if head_root is not None:
+            roles = Path(head_root) / "crates/horizon-mod-vocab/src/wire/traits"
+            existing = handlers_taken_by_calls(base, set(HOST_IMPORT.findall(base)))
+            taken.update(name for name in existing if (roles / f"{name}.export").is_file())
+        head, handlers = guest_wire_without_handlers(head, base, taken)
         head, base, calls = guest_wire_without_calls(head, base)
         if head is None:
             return nothing
-        head, handlers = guest_wire_without_handlers(head, base, handlers_taken_by_calls(full, calls))
         head, shared = guest_wire_without_shared_items(head, base)
         calls.update(held_calls)
         if hooks:
@@ -740,7 +834,7 @@ def explained_additions(base_dir, head_dir, diffs, base_root, head_root, base_re
                 head, hooks, base, added_calls=bool(calls), native_records=native_records)
             if calls:
                 base = records_in_order(base)
-        elif calls:
+        elif calls or handlers:
             head, base = records_in_order(head), records_in_order(base)
             explained = head
         elif bumped:
@@ -815,11 +909,6 @@ def made_ambiguous(base_text, head_text):
     base, head = kinds(base_text), kinds(head_text)
     return sorted(path for path, by_kind in base.items()
                   if len(by_kind) == 1 and "" in next(iter(by_kind.values())) and len(head.get(path, ())) > 1)
-
-
-def short(value):
-    text = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
-    return text if len(text) <= 80 else text[:77] + "..."
 
 
 LISTING = re.compile(r"(\S+)(?:\s+kind=(\S+))?(?:\s+cfg=(.*?))?\s+(#\d+)")
@@ -921,8 +1010,9 @@ def summary(files_added, files_removed, diffs, max_lines=MAX_DIFF_LINES, max_lis
 
 def verdict(files_added, files_removed, diffs, explained, allow_added=False, internals=None, failing=(), stale=()):
     """0 when the generated API is as it was, or differs only in ways accepted: catalog hooks added (`explained`, with
-    allow_added), internals added or changed (with allow_added) and internals removed that the removal file lists. An
-    unlisted removal or a stale listing always fails, and so does a loops.json difference."""
+    allow_added), internals added or changed (with allow_added), loops added (with allow_added, handled before verdict)
+    and internals removed that the removal file lists. An unlisted removal or a stale listing always fails, and so does
+    any non-additive loops.json difference."""
     if failing or stale:
         return 1
     if internals is not None and (internals[0] or internals[2]) and not allow_added:
@@ -958,6 +1048,12 @@ def compare(base_dir, head_dir, allow_added=False, base_root=None, head_root=Non
     files_added = [n for n in files_added if n not in STRICT_FILES]
     for name in skipped:
         print(f"note: {name} exists on one side only, not compared.")
+    loops_added = None
+    if allow_added and any(name == LOOPS for name, _ in diffs):
+        loops_added = added_loops(base_dir, head_dir)
+        if loops_added:
+            print("Published loops added (accepted): " + ", ".join(sorted(loops_added)))
+            diffs = [(name, lines) for name, lines in diffs if name != LOOPS]
     internals = None
     ambiguous = []
     if any(name == INTERNALS for name, _ in diffs):
@@ -999,13 +1095,17 @@ def compare(base_dir, head_dir, allow_added=False, base_root=None, head_root=Non
         if notes_revised:
             print(f"Hook notes revised under a listed exact revision (accepted): {NOTE_UPDATES}")
         explained = bool(
-            hook_additions or bumped_hooks or call_additions or parts_additions or shared or notes_revised
+            hook_additions or bumped_hooks or call_additions or handler_additions or parts_additions
+            or shared or notes_revised
         )
     status = verdict(files_added, files_removed, diffs, explained, allow_added, internals, failing + ambiguous, stale)
     lines = summary(files_added, files_removed, diffs, internals=internals, accepted=accepted, stale=stale,
                     ambiguous=ambiguous)
     if not lines:
-        print("Mod API unchanged: the loops, internals, hook catalog and generated dispatch are the same.")
+        if loops_added:
+            print("Mod API check passed: only accepted additions.")
+        else:
+            print("Mod API unchanged: the loops, internals, hook catalog and generated dispatch are the same.")
         return 0
     print("\n".join(lines))
     if status:
@@ -1021,7 +1121,7 @@ def compare(base_dir, head_dir, allow_added=False, base_root=None, head_root=Non
         if internals is not None and (internals[0] or internals[2]) and not allow_added:
             print("internals.json may add or change entries only with --allow-added.")
         if any(name in STRICT_FILES for name, _ in diffs) or any(name in STRICT_FILES for name in files_removed):
-            print("loops.json has to match the base exactly, and the head has to write it and internals.json.")
+            print("loops.json may only add entries with --allow-added, and the head has to write it and internals.json.")
         if (diffs or files_added or files_removed) and not explained:
             print("The generated API differs from the base with no added catalog hook, noted version-bumped "
                   "hook, or host call to explain it.")

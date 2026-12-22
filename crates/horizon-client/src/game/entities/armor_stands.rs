@@ -184,7 +184,9 @@ impl ArmorStandAssets {
         let mut layers = HashMap::new();
         let mut player = HashMap::new();
         for slot in ["helmet", "chestplate", "leggings", "boots"] {
-            if let Some(part) = load(&format!("minecraft:player#{slot}")) {
+            if let Some(mut part) = load(&format!("minecraft:player#{slot}")) {
+                // The player's armour bends with its limbs (`set_player_pose`).
+                part.split_limbs();
                 player.insert(slot, part);
             }
             for (small, model) in [(false, "armor_stand"), (true, "armor_stand_small")] {
@@ -310,6 +312,9 @@ pub(super) fn worn_equipment_layers<'a>(
 ) -> horizon_client::mobs::render::WornArmor<'a> {
     use horizon_client::mobs::Species;
     use horizon_items::equipment::{ARMOR, BODY, LEGS, SLOT_NAMES};
+    if m.extra.equipment.is_empty() {
+        return Default::default();
+    }
     let body_kind = match m.species() {
         Species::Wolf => Some("wolf_body"),
         Species::Horse | Species::ZombieHorse | Species::SkeletonHorse => Some("horse_body"),
@@ -593,47 +598,42 @@ impl Game<'_> {
         let items = self.items();
         let mut wanted: Vec<TrimTexture> = Vec::new();
         let guests = self.lan.iter().flat_map(|host| host.hub.guests.iter());
-        // A mob's effective stacks (`finalize::item_stack`): spawned
-        // equipment keeps the plain item, its trim only in the gear store.
-        // Only a slot whose effective stack can carry a trim (on the kept
-        // stack or in the gear store) is materialised; the rest stay
-        // `None`, which the consumer below skips anyway, and the four
-        // entries per mob stay in place so the layer-name cycle aligns.
-        let mob_stacks: Vec<Option<ItemStack>> = self
-            .mobs
+        // Keep only actual trims. Spawned gear may store its trim separately
+        // from the stack, so resolve that overlay before looking up the sprite.
+        // Carry the slot with it instead of allocating four placeholders per mob.
+        use horizon_client::mobs::{finalize, gear};
+        use horizon_items::equipment::ARMOR;
+        let layers = ["helmet", "chestplate", "leggings", "boots"];
+        let mut mob_trims = Vec::new();
+        for m in &self.mobs {
+            if m.extra.equipment.is_empty() || m.is_baby() {
+                continue;
+            }
+            for (slot, layer) in ARMOR.into_iter().zip(layers) {
+                let Some(stack) = m.extra.slot_stack(slot) else {
+                    continue;
+                };
+                if (stack.extra.as_ref().is_some_and(|e| e.trim.is_some())
+                    || gear::gear(m).is_some_and(|g| g.trims[finalize::gear_slot(slot)].is_some()))
+                    && let Some(stack) = finalize::item_stack(m, slot)
+                {
+                    mob_trims.push((stack, layer));
+                }
+            }
+        }
+        let stacks = self
+            .armor
             .iter()
-            .filter(|m| !m.is_baby())
-            .flat_map(|m| {
-                horizon_items::equipment::ARMOR.map(|slot| {
-                    let store_trim = horizon_client::mobs::gear::gear(m).is_some_and(|g| {
-                        g.trims[horizon_client::mobs::finalize::gear_slot(slot)].is_some()
-                    });
-                    let stack_trim = m.extra.slot_stack(slot).is_some_and(|s| {
-                        s.extra.as_ref().and_then(|e| e.trim.as_ref()).is_some()
-                    });
-                    (store_trim || stack_trim)
-                        .then(|| horizon_client::mobs::finalize::item_stack(m, slot))
-                        .flatten()
-                })
-            })
-            .collect();
-        let stacks =
-            self.armor
-                .iter()
-                .chain(guests.flat_map(|g| g.armor.iter()))
-                // A baby's `humanoid_baby` layers carry no trim.
-                .chain(mob_stacks.iter())
-                .zip(
-                    ["helmet", "chestplate", "leggings", "boots"]
-                        .into_iter()
-                        .cycle(),
-                )
-                .chain(self.armor_stands.iter().flat_map(|a| {
-                    [5usize, 4, 3, 2]
-                        .map(|slot| &a.equipment[slot])
-                        .into_iter()
-                        .zip(["helmet", "chestplate", "leggings", "boots"])
-                }));
+            .chain(guests.flat_map(|g| g.armor.iter()))
+            .map(Option::as_ref)
+            .zip(layers.into_iter().cycle())
+            .chain(mob_trims.iter().map(|(stack, layer)| (Some(stack), *layer)))
+            .chain(self.armor_stands.iter().flat_map(|a| {
+                ARMOR
+                    .map(|slot| a.equipment[slot].as_ref())
+                    .into_iter()
+                    .zip(layers)
+            }));
         // The smithing screen's preview stand wears the result slot's item.
         let preview = self
             .station
@@ -651,8 +651,7 @@ impl Game<'_> {
                 };
                 (Some(stack), layer)
             });
-        let stacks = stacks.map(|(s, l)| (s.as_ref(), l)).chain(preview);
-        for (stack, layer) in stacks {
+        for (stack, layer) in stacks.chain(preview) {
             let Some(stack) = stack.filter(|s| s.extra.is_some()) else {
                 continue;
             };
@@ -1532,7 +1531,7 @@ impl Game<'_> {
             if (a.health > 0.0 && a.air_supply < 300)
                 || a.hurt_time > 0
                 || a.health <= 0.0
-                || a.effects.iter().any(|e| e.duration > 0)
+                || a.effects_will_tick()
             {
                 let a = &mut self.armor_stands[i];
                 // Air below the max refills by 4 a tick (`increaseAirSupply`), in
@@ -1547,17 +1546,10 @@ impl Game<'_> {
                 if a.hurt_time > 0 {
                     a.hurt_time -= 1;
                 }
-                // `LivingEntity.tickEffects`: durations count down (an
-                // infinite -1 never expires) and spent effects drop out.
-                if a.effects.iter().any(|e| e.duration > 0) {
-                    for e in &mut a.effects {
-                        if e.duration > 0 {
-                            e.duration -= 1;
-                        }
-                    }
-                    a.effects.retain(|e| e.duration != 0);
-                    let live: Vec<&'static str> = a.effects.iter().map(|e| e.id).collect();
-                    a.hidden_effects.retain(|h| live.contains(h));
+                // `LivingEntity.tickEffects` counts the stand's active
+                // effects down (and drops the spent ones).
+                if a.effects_will_tick() {
+                    a.tick_effects();
                 }
                 // `LivingEntity.baseTick` -> `tickDeath`: a stand at zero health
                 // (loaded or merged so; damage breaks a stand at once instead)
@@ -1633,13 +1625,28 @@ impl Game<'_> {
             a.push_by_fluid(&self.world, &self.res.motion().fluids, &self.loop_context);
         let in_water = water_height > 0.0;
         let medium = horizon_client::entities::StandMedium::from_heights(water_height, lava_height);
-        // Entity.collide asks for the entities meeting the box stretched
-        // by this tick's movement (the fluid push is already in it).
-        pass.nearby.clear();
-        if let Some(grid) = pass.obstacles.as_mut().filter(|_| travels) {
-            let area = a.bounds().expand_towards(a.velocity);
-            let area = area.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
-            grid.near_except(area, Some(a.id), &mut pass.nearby);
+        // `LivingEntity.aiStep` -> `updateFallFlying`, before travel: a
+        // fall-flying stand that cannot glide (on the ground, a passenger,
+        // levitating, or wearing no working glider) stops this tick.
+        // It runs before the collider query below, so the planned delta
+        // the query expands by is the one travel will move by.
+        if a.fall_flying {
+            let items = self.res.items();
+            let glides = !a.on_ground
+                && a.vehicle.is_none()
+                && !a.effects.iter().any(|e| e.id == "minecraft:levitation")
+                && (0..horizon_items::equipment::SLOT_NAMES.len()).any(|s| {
+                    a.equipment[s].as_ref().is_some_and(|stack| {
+                        horizon_client::item_sync::can_glide_using(
+                            stack,
+                            horizon_items::equipment::SLOT_NAMES[s],
+                            items,
+                        )
+                    })
+                });
+            if !glides {
+                a.fall_flying = false;
+            }
         }
         let (world, registry, facts, collision, climbing) = (
             &self.world,
@@ -1653,6 +1660,17 @@ impl Game<'_> {
             binding: collision,
             subject: None,
         };
+        // Entity.collide asks for the entities meeting the box stretched
+        // by this tick's movement (the fluid push is already in it): the
+        // planned delta, fall-flying shaping included, not the velocity
+        // travel starts from.
+        pass.nearby.clear();
+        if let Some(grid) = pass.obstacles.as_mut().filter(|_| travels) {
+            let planned = a.planned_move_velocity(world, climbing, medium);
+            let area = a.bounds().expand_towards(planned);
+            let area = area.inflate(Vec3::new(1.0e-7, 1.0e-7, 1.0e-7));
+            grid.near_except(area, Some(a.id), &mut pass.nearby);
+        }
         let mut tops: Vec<BlockPos> = Vec::new();
         // Entity.checkFallDamage: a stand not yet in water looks again after its move
         // (`updateInWaterStateAndDoWaterCurrentPushing`, water alone), so the move that
@@ -1673,31 +1691,11 @@ impl Game<'_> {
                 entered = water > 0.0;
             }
         };
-        // `LivingEntity.aiStep` -> `updateFallFlying`, before travel: a
-        // fall-flying stand that cannot glide (on the ground, a passenger,
-        // or wearing no glider in the slot it equips to) stops this tick.
-        if a.fall_flying {
-            let items = self.res.items();
-            let glides = !a.on_ground
-                && a.vehicle.is_none()
-                && (0..horizon_items::equipment::SLOT_NAMES.len()).any(|s| {
-                    a.equipment[s].as_ref().is_some_and(|stack| {
-                        horizon_client::item_sync::can_glide_using(
-                            stack,
-                            horizon_items::equipment::SLOT_NAMES[s],
-                            items,
-                        )
-                    })
-                });
-            if !glides {
-                a.fall_flying = false;
-            }
-        }
         if let Some(step) = a.tick_move_looking(
             &mut scene,
             facts,
             climbing,
-            in_water,
+            medium,
             Some(self.border.geometry()),
             &pass.nearby,
             &self.loop_context,
@@ -1712,21 +1710,24 @@ impl Game<'_> {
         for pos in tops {
             self.bubble_column_particles(pos);
         }
-        let a = &mut self.armor_stands[i];
         let in_water = in_water || entered;
+        // Entity.applyEffectsFromBlocks (26.4): the blocks the stand is inside
+        // run first -- a honey slide, cobweb or powder snow each forget the
+        // fall so far -- and only then does updateFallDistanceAndCheckFallDamage
+        // add this tick's summed movement (un-narrowed) to the fall distance.
+        self.armor_stands[i].apply_honey_slide(&self.world, self.res.facts());
+        self.armor_stands[i].stick_in_blocks(&self.world, self.res.facts());
+        let a = &mut self.armor_stands[i];
         if in_water {
             a.enchantment_fall_distance = 0.0;
         } else {
-            // Entity.checkFallDamage narrows each movement before adding to the double.
-            a.enchantment_fall_distance += f64::from((a.previous.y - a.position.y).max(0.0) as f32);
+            a.enchantment_fall_distance += (a.previous.y - a.position.y).max(0.0);
         }
         let landed = a.on_ground && a.enchantment_fall_distance > 0.0;
         if a.on_ground {
             a.enchantment_fall_distance = 0.0;
         }
-        // LivingEntity.checkFallDamage: onChangedBlock before the block's
-        // fallOn, then aiStep's applyEffectsFromBlocks (stepOn, then the
-        // blocks it is inside).
+        // LivingEntity.checkFallDamage: onChangedBlock before the block's fallOn.
         loud |= landed;
         if landed {
             self.armor_stand_location_effects(i, true);
@@ -1737,8 +1738,6 @@ impl Game<'_> {
             let (position, bounds) = (stand.position, stand.bounds());
             self.post_landing_event(position, Some(self.landing_pos(position, bounds)), true);
         }
-        self.armor_stands[i].apply_honey_slide(&self.world, self.res.facts());
-        self.armor_stands[i].stick_in_blocks(&self.world, self.res.facts());
         let a = &self.armor_stands[i];
         if !a.marker && !a.no_gravity {
             // `Entity.getKnownMovement`: the move this tick made. The
@@ -1746,13 +1745,7 @@ impl Game<'_> {
             // sets, so it would gate the snowflake away while the stand
             // still travels sideways.
             let known = a.position.subtract(a.previous);
-            self.entity_powder_snow_particles(
-                a.previous,
-                a.position,
-                a.bounds(),
-                known,
-                true,
-            );
+            self.entity_powder_snow_particles(a.previous, a.position, a.bounds(), known, true);
         }
         // LivingEntity.aiStep calls pushEntities after travel. The stand's
         // own doPush is empty; only this shove runs.
@@ -1959,10 +1952,9 @@ impl Game<'_> {
         if !in_snow && frozen == 0 {
             return false;
         }
-        let cleared =
-            a.freeze_cleared_by_blocks(&self.world, self.res.facts(), self.pack.assets.registry);
+        let cleared = a.freeze_cleared_by_blocks(&self.world, self.res.facts());
         // ArmorStand inherits LivingEntity.canFreeze: not a spectator, not a
-        // `#freeze_immune_entity_types` type (armor_stand is not), and no
+        // `#immune_to_freezing` type (armor_stand is not), and no
         // `#freeze_immune_wearables` piece in an armor slot (the body's too).
         let immune = self
             .res
@@ -2612,11 +2604,7 @@ impl Game<'_> {
                 .props
                 .get(&stack.item)
                 .and_then(|p| p.glint);
-            let has_trim = stack
-                .extra
-                .as_ref()
-                .and_then(|e| e.trim.as_ref())
-                .is_some();
+            let has_trim = stack.extra.as_ref().and_then(|e| e.trim.as_ref()).is_some();
             let (overlay, trim_overlay) = horizon_client::mobs::render::armor_glint_overlays(
                 stack.has_foil(item_glint),
                 has_trim,
@@ -3121,7 +3109,6 @@ impl Game<'_> {
     /// items in the third-person contexts, and a non-armour head item on the
     /// head (`translateToHead`: down a quarter, turned, 0.625 scale). With
     /// `skin`, items that can are posed on the GPU with the stand.
-    #[allow(clippy::too_many_arguments)]
     fn armor_stand_items(
         &self,
         a: &ArmorStand,
@@ -3619,6 +3606,7 @@ mod worn_equipment_tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Default::default(),
             item_stack_limits: Default::default(),
             attribute_bounds: Default::default(),
@@ -4149,8 +4137,9 @@ mod stand_stuck_tests {
     }
 
     /// `PowderSnowBlock.entityInside` -> `makeStuckInBlock` for a living entity whose feet are
-    /// in powder snow: the fall is forgotten, and the next move goes 1.5 times the speed and
-    /// stops it (vanilla 26.3: a stand in powder snow sinks 0.1176 a tick, fall 0).
+    /// in powder snow: the fall so far is forgotten, and the next move goes 1.5 times the
+    /// speed and stops it. Since 26.4 the fall update runs after the inside effects, so the
+    /// entry tick's own sink (0.37663049823865435 from y=192) is what remains recorded.
     #[test]
     #[ignore = "daily"]
     fn a_stand_in_powder_snow_is_stuck_and_forgets_its_fall() {
@@ -4174,7 +4163,11 @@ mod stand_stuck_tests {
                 return;
             }
             if a.position.y < 191.0 {
-                assert_eq!(a.enchantment_fall_distance, 0.0, "tick {t}: in the snow");
+                assert!(
+                    (a.enchantment_fall_distance - 0.37663049823865435).abs() < 1.0e-12,
+                    "tick {t}: in the snow, fall {}",
+                    a.enchantment_fall_distance
+                );
                 inside = true;
             }
         }
@@ -4242,8 +4235,8 @@ mod stand_stuck_tests {
     }
 
     /// `Entity.applyEffectsFromBlocks` sweeps the whole move: a stand falling 4 blocks in one
-    /// tick straight through a single cobweb is stuck by it and forgets its fall, though its
-    /// box at the end of the move is below the web.
+    /// tick straight through a single cobweb is stuck by it and forgets its fall so far;
+    /// since 26.4 the fall update then adds this tick's movement, recording the full 4.
     #[test]
     #[ignore = "daily"]
     fn a_stand_falling_fast_through_a_cobweb_is_stuck_by_it() {
@@ -4257,7 +4250,10 @@ mod stand_stuck_tests {
             "the move passed the web: y {}",
             a.position.y
         );
-        assert_eq!(a.enchantment_fall_distance, 0.0, "the web forgot the fall");
+        assert_eq!(
+            a.enchantment_fall_distance, 4.0,
+            "the web forgot the fall so far"
+        );
         assert!(a.stuck.length_squared() > 0.0, "the web left it stuck");
     }
 

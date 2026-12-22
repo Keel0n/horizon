@@ -175,21 +175,43 @@ impl SpriteAnimation {
     /// A frame nearest-resampled to `width` x `height`. A frame that is not square yet reads as
     /// its square (of its longer side) would: the texels the layer will hold.
     pub fn resized_pixels(&self, frame: usize, width: u32, height: u32) -> Vec<u8> {
+        let mut scratch = Vec::new();
+        let len = self.frame_pixels(frame, width, height, &mut scratch).len();
+        if len == 0 {
+            return Vec::new();
+        }
+        if scratch.is_empty() {
+            self.pixels(frame).to_vec()
+        } else {
+            scratch
+        }
+    }
+    /// Returns the frame's RGBA8 bytes at `width` x `height`, borrowing the raw frame directly
+    /// when its dimensions already match, or resampling into `scratch` without reallocating it
+    /// once large enough.
+    pub(crate) fn frame_pixels<'a>(
+        &'a self,
+        frame: usize,
+        width: u32,
+        height: u32,
+        scratch: &'a mut Vec<u8>,
+    ) -> &'a [u8] {
+        scratch.clear();
         let source = self.pixels(frame);
         let [fw, fh] = self
             .shape
             .unwrap_or_else(|| [(source.len() / 4).isqrt() as u32; 2]);
         if width == 0 || height == 0 || fw == 0 || fh == 0 {
-            return Vec::new();
+            return &[];
         }
         if fw == fh {
             if width == fw && height == fh {
-                return source.to_vec();
+                return source;
             }
             if width == height {
-                let mut out = Vec::with_capacity(width as usize * height as usize * 4);
-                resample_into(source, fw, width, &mut out);
-                return out;
+                scratch.reserve(width as usize * height as usize * 4);
+                resample_into(source, fw, width, scratch);
+                return scratch;
             }
         }
         let side = u64::from(fw.max(fh));
@@ -199,15 +221,15 @@ impl SpriteAnimation {
         let col_map: smallvec::SmallVec<[usize; 64]> =
             (0..width).map(|x| pick(x, width, fw)).collect();
         let fw_usize = fw as usize;
-        let mut out = Vec::with_capacity(width as usize * height as usize * 4);
+        scratch.reserve(width as usize * height as usize * 4);
         for y in 0..height {
             let row = pick(y, height, fh) * fw_usize;
             for &sx in &col_map {
                 let offset = (row + sx) * 4;
-                out.extend_from_slice(&source[offset..offset + 4]);
+                scratch.extend_from_slice(&source[offset..offset + 4]);
             }
         }
-        out
+        scratch
     }
     pub fn pixels(&self, frame: usize) -> &[u8] {
         self.frames.pixels(frame)
@@ -400,17 +422,25 @@ pub fn set_texture_budget(mib: u32) {
     };
     TEXTURE_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
-/// Whether resource loads read the resource packs' LabPBR maps (`set_labpbr_maps`).
-static LABPBR_MAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether each split-screen seat's resource loads read the resource packs' LabPBR maps
+/// (`set_labpbr_maps`). The sprite loader is shared by all games, but each renderer has its own
+/// shader-pack material state, so this must not be a single process-wide flag.
+static LABPBR_MAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Whether resource loads from now on read the resource packs' LabPBR maps beside their block
 /// textures. Native material stages and terrain shader packs read them; without a pack they cost
 /// neither loading time nor video memory.
 pub fn set_labpbr_maps(on: bool) {
-    LABPBR_MAPS.store(on, std::sync::atomic::Ordering::Relaxed);
+    let bit = 1u32.checked_shl(horizon_hooks::seat() as u32).unwrap_or(0);
+    if on {
+        LABPBR_MAPS.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        LABPBR_MAPS.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 /// Whether resource loads read the LabPBR maps (`set_labpbr_maps`).
 pub fn labpbr_maps() -> bool {
-    LABPBR_MAPS.load(std::sync::atomic::Ordering::Relaxed)
+    let bit = 1u32.checked_shl(horizon_hooks::seat() as u32).unwrap_or(0);
+    LABPBR_MAPS.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
 }
 /// The LabPBR maps' budget in bytes from the `pbrBudgetMiB` setting (0 follows the block
 /// textures' budget), for resources loaded from now on.

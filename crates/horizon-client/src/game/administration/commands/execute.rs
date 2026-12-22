@@ -231,6 +231,80 @@ impl Game<'_> {
                 .raw
                 .get(&id)
                 .map_or([0.0; 2], horizon_client::entity_nbt::loaded_rotation),
+            // The kinds `/rotate` turns in `set_rotation_in_level`: each reads
+            // back the slot its writer wrote (see vehicle_teleport.rs), so a
+            // rotation selector or a relative turn (`rotate @s ~ ~` under
+            // `at @s`) sees the turn instead of [0, 0].
+            Target::Tnt(id) => self
+                .tnts
+                .iter()
+                .find(|t| t.id == id)
+                .map_or([0.0; 2], |t| t.rotation),
+            Target::Falling(id) => self
+                .falling
+                .iter()
+                .find(|f| f.id == id)
+                .map_or([0.0; 2], |f| f.rotation),
+            Target::Rocket(id) => self
+                .rockets
+                .iter()
+                .find(|r| r.id == id)
+                .map_or([0.0; 2], |r| r.rotation),
+            Target::Trident(id) => self
+                .tridents
+                .iter()
+                .find(|t| t.id == id)
+                .map_or([0.0; 2], |t| [t.yaw, t.pitch]),
+            Target::Crystal(id) => self
+                .crystals
+                .iter()
+                .find(|c| c.id == id)
+                .map_or([0.0; 2], |c| c.rotation),
+            // The dragon model keeps no pitch: its save writes 0.0.
+            Target::Dragon(id) => self
+                .dragon
+                .as_ref()
+                .filter(|d| d.id == id)
+                .map_or([0.0; 2], |d| [d.yaw, 0.0]),
+            // A cushion's yaw is its own; its pitch stays in its saved
+            // compound, as `cushion_to_nbt` reads it.
+            Target::Cushion(id) => self.cushions.iter().find(|c| c.id == id).map_or(
+                [0.0; 2],
+                |c| {
+                    [
+                        c.yaw,
+                        self.persist
+                            .raw
+                            .get(&id)
+                            .map_or(0.0, |raw| horizon_client::entity_nbt::loaded_rotation(raw)[1]),
+                    ]
+                },
+            ),
+            // A spawner's rotation lives in its saved compound (normalized
+            // at load), where `/rotate` writes it.
+            Target::Spawner(id) => self
+                .ominous_spawners
+                .iter()
+                .find(|s| s.id == id)
+                .map_or([0.0; 2], |s| {
+                    s.raw
+                        .as_deref()
+                        .map_or([0.0; 2], horizon_client::entity_nbt::loaded_rotation)
+                }),
+            // A painting's yaw is its facing's (`painting_to_nbt`); its pitch
+            // is the loaded one `/rotate` writes into its saved compound.
+            Target::Painting(id) => self
+                .paintings
+                .iter()
+                .find(|p| p.id == id)
+                .map_or([0.0; 2], |p| {
+                    [
+                        f32::from(p.facing) * 90.0,
+                        self.persist.raw.get(&id).map_or(0.0, |raw| {
+                            horizon_client::entity_nbt::loaded_rotation(raw)[1]
+                        }),
+                    ]
+                }),
             _ => [0.0; 2],
         }
     }
@@ -1441,7 +1515,7 @@ impl Game<'_> {
     /// Render light is no part of it: a far forceloaded column reads loaded
     /// before its light job, as vanilla's FULL chunk does.
     fn command_chunk_loaded(&self, x: i32, z: i32) -> bool {
-        self.tickets.levels().loaded_entity_ticking(x, z)
+        self.tickets.propagated_entity_ticking(x, z)
             && self.world.chunks.contains_key(&(x, z))
             // Streaming queues the saved tags before making the column resident;
             // spawn_loaded_entities applies them before this chunk's entities run.
@@ -1640,15 +1714,27 @@ impl Game<'_> {
         }
         Ok((true, count))
     }
-    /// The stored biome id `LevelReader.getBiome(BlockPos)` reads at `p`: the
-    /// quart cell `BiomeManager.getBiome`'s zoom picks among the eight around
-    /// the block, which near a border can be a neighbouring cell. The zoom is
-    /// seeded with `BiomeManager.obfuscateSeed(seed)`. None where the picked
-    /// cell's chunk isn't loaded.
+    /// The stored biome id `LevelReader.getBiome(BlockPos)` reads at `p`.
+    /// A column holding a biome per block (26.4's `ChunkAccess.getBiome`)
+    /// is read at the block itself: the zoom was already applied when the
+    /// sections were baked. A quart column still applies
+    /// `BiomeManager.getBiome`'s zoom to pick among the eight quart cells
+    /// around the block. None where the needed chunk isn't loaded.
     pub(in crate::game) fn zoomed_biome_id(&self, p: [i32; 3]) -> Option<u16> {
-        let at = horizon_core::position::BlockPos::new(p[0], p[1], p[2]);
-        let [x, y, z] = self.streaming.biome_zoom.quart_at_block(at).map(|q| q << 2);
-        Some(self.world.chunks.get(&(x >> 4, z >> 4))?.biome(x, y, z))
+        let [x, y, z] = p;
+        let chunk = self.world.chunks.get(&(x >> 4, z >> 4))?;
+        if chunk.block_biomes() {
+            return Some(chunk.biome(x, y, z));
+        }
+        let at = horizon_core::position::BlockPos::new(x, y, z);
+        if horizon_core::biome::BiomeZoom::stays_in_column(at) {
+            let max_y = chunk.min_y() + chunk.sections.len() as i32 * 16 - 1;
+            if let Some(biome) = chunk.uniform_zoomed_biome_y(y, chunk.min_y(), max_y) {
+                return Some(biome);
+            }
+        }
+        let [qx, qy, qz] = self.streaming.biome_zoom.quart_at_block(at).map(|q| q << 2);
+        Some(self.world.chunks.get(&(qx >> 4, qz >> 4))?.biome(qx, qy, qz))
     }
     /// The biome name at a block position, as `LevelReader.getBiome` zooms it.
     pub(in crate::game) fn biome_name_at_block(&self, p: [i32; 3]) -> Option<String> {
@@ -1785,6 +1871,25 @@ mod loaded_condition_tests {
         game.spawn_loaded_entities();
         assert_eq!(loaded_score(&mut game, "5832 200 4104", "if"), 1);
         assert_eq!(loaded_score(&mut game, "5832 200 4104", "unless"), -99);
+    }
+
+    /// A column forced in another level reaches `ENTITY_TICKING` when that level's next tick
+    /// propagates its tickets, so `execute in <level> if loaded` right after the `forceload add`
+    /// fails, as vanilla's does.
+    #[test]
+    #[ignore = "daily"]
+    fn loaded_in_another_level_waits_for_the_ticket_propagation() {
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        assert!(game.run_command("scoreboard objectives add loadedtest dummy"));
+        assert!(game.run_command("execute in minecraft:the_nether run forceload add 0 0"));
+        assert!(game.run_command("scoreboard players set #s loadedtest -99"));
+        game.run_command(
+            "execute in minecraft:the_nether if loaded 8 100 8 run scoreboard players set #s loadedtest 1",
+        );
+        assert_eq!(game.score.board.score("#s", "loadedtest").unwrap().value, -99);
     }
 }
 

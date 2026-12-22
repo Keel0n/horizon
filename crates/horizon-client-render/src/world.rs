@@ -204,14 +204,20 @@ pub struct World {
     /// Writes of this tick's block events and block entities, held out of
     /// the log while it is sent: they go out with the next tick's.
     pub block_log_held: Vec<(i32, i32, i32)>,
+    /// A state to send guests in the next block-change broadcast of its position
+    /// instead of the authoritative one (`ServerLevel.sendBlockUpdated(pos, old,
+    /// old, 3)` after a block entity load: the packet carries the pre-load state
+    /// while the world keeps the loaded one). The hub clears each entry once it
+    /// has broadcast that position.
+    pub block_packet_states: FxHashMap<(i32, i32, i32), BlockStateId>,
     /// The state each position had before its first write since the hub last took it, for the
     /// projections of the players whose view of the terrain differs (`lan::terrain_view`); kept
     /// only while that hub asks for it.
     pub block_previous: Option<FxHashMap<(i32, i32, i32), u32>>,
-    /// Every write since the mobs last ticked (position, old and new state),
+    /// Every write since the mobs last ticked (position, old and new state, game time),
     /// for `ServerLevel.sendBlockUpdated`'s path recomputing; kept only while
     /// the mobs of this world tick (`game/mobs/creatures/mod.rs`).
-    pub path_writes: Option<Vec<((i32, i32, i32), u32, u32)>>,
+    pub path_writes: Option<Vec<((i32, i32, i32), u32, u32, i64)>>,
     /// Every write since the anticheat's recorder last took them (position, old and new state,
     /// [`recorder_order`]), at most [`RECORDER_WRITES_KEPT`]; kept only while it runs
     /// (`lan::recorder`).
@@ -441,6 +447,7 @@ impl World {
             weather: Weather::default(),
             block_log: None,
             block_log_held: Vec::new(),
+            block_packet_states: FxHashMap::default(),
             block_previous: None,
             path_writes: None,
             recorder_writes: None,
@@ -1014,7 +1021,7 @@ impl World {
                 log.push((x, y, z));
             }
             if let Some(writes) = &mut self.path_writes {
-                writes.push(((x, y, z), previous, state.0));
+                writes.push(((x, y, z), previous, state.0, self.game_time));
             }
             if let Some(writes) = &mut self.recorder_writes
                 && writes.len() < RECORDER_WRITES_KEPT
@@ -1065,6 +1072,14 @@ impl World {
             Some(chunk) => chunk.block(x & 15, y, z & 15),
             None => self.air,
         }
+    }
+    /// The state a block-change broadcast sends for `pos`: the packet override
+    /// ([`World::block_packet_states`]) when one is pending, else the authoritative one.
+    pub fn packet_block(&self, pos: (i32, i32, i32)) -> BlockStateId {
+        self.block_packet_states
+            .get(&pos)
+            .copied()
+            .unwrap_or_else(|| self.block(pos.0, pos.1, pos.2))
     }
     /// The six cardinal neighbours of `(x, y, z)` in [`horizon_core::geometry::Direction::ALL`]
     /// order (`Down, Up, North, South, West, East`). Interior cells resolve with a single chunk
@@ -1205,6 +1220,43 @@ impl World {
             }
         }
         false
+    }
+    /// [`Self::may_hold`] as bits: the OR of what `section` answers for the block
+    /// container of each section the box `lo..=hi` reaches, and of what `state`
+    /// answers for a state the box reads outside every section (air in a missing
+    /// column, state 0 above and below the sections). A bit the answer lacks is
+    /// in none of the box's cells, when `section` sets every bit of a state its
+    /// palette may hold. Stops early once every bit is set.
+    pub fn palette_bits(
+        &self,
+        lo: [i32; 3],
+        hi: [i32; 3],
+        mut section: impl FnMut(&horizon_core::paletted::PalettedContainer) -> u16,
+        mut state: impl FnMut(BlockStateId) -> u16,
+    ) -> u16 {
+        let layout = self.layout();
+        let (bottom, top) = (layout.min_y(), layout.max_y() - 1);
+        let mut bits = 0;
+        // Heights outside the sections read as state 0.
+        if lo[1] < bottom || hi[1] > top {
+            bits |= state(BlockStateId(0));
+        }
+        let sections = (lo[1].max(bottom) - bottom) >> 4..=(hi[1].min(top) - bottom) >> 4;
+        for cx in lo[0] >> 4..=hi[0] >> 4 {
+            for cz in lo[2] >> 4..=hi[2] >> 4 {
+                if bits == u16::MAX {
+                    return bits;
+                }
+                let Some(chunk) = self.chunks.get_chunk(cx, cz) else {
+                    bits |= state(self.air);
+                    continue;
+                };
+                for s in sections.clone() {
+                    bits |= section(&chunk.sections[s as usize].blocks);
+                }
+            }
+        }
+        bits
     }
     /// The block entities to tick this tick, in order (`BlockEntities::tickers`).
     pub fn block_entity_tickers(

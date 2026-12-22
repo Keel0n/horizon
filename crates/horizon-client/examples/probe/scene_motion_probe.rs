@@ -337,6 +337,7 @@ pub fn main() -> Result<()> {
             };
             match op["mode"].as_str().unwrap() {
                 "shift" => world.player.shift_key_down = op["value"].as_bool().unwrap(),
+                "passenger" => world.player.is_passenger = op["value"].as_bool().unwrap(),
                 "pose_tick" => world.update_player_pose()?,
                 "refresh_dimensions" => world.player.refresh_dimensions()?,
                 "refresh_attributes" => world.player.refresh_attributes()?,
@@ -498,8 +499,7 @@ pub fn main() -> Result<()> {
                         p[2].as_i64().unwrap() as i32,
                     );
                     let state = world.scene.block(p.x, p.y, p.z);
-                    horizon_world::entity_move::EntityMoveWorld::check_fall_damage(
-                        &mut world,
+                    world.check_fall_damage(
                         number(&op["value"]),
                         op["ground"].as_bool().unwrap(),
                         state,
@@ -523,6 +523,7 @@ pub fn main() -> Result<()> {
                             status.water_breathing = on
                         }
                         "minecraft:breath_of_the_nautilus" => status.breath_of_the_nautilus = on,
+                        "minecraft:freezing" => status.freezing = on,
                         other => return Err(format!("unknown fixture effect {other}").into()),
                     }
                 }

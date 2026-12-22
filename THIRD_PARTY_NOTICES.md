@@ -92,7 +92,8 @@ where WebGL2's minimum 16 was reported before), so a pipeline layout the driver 
 not refused. Its GL backend copies depth and stencil textures with a framebuffer blit, where
 `glCopyTexSubImage` read only colour and left the copy empty. Its DirectX 12 backend leaves out
 an adapter that offers neither `IDXGIAdapter4` nor `IDXGIAdapter3`, where an `unwrap` ended the
-program. It is licensed under MIT or
+program. Its Vulkan backend answers a device poll on a lost device with unfinished work, where
+wgpu panicked on the error. It is licensed under MIT or
 Apache-2.0; both licenses are in that folder
 (`LICENSE.MIT`, `LICENSE.APACHE`).
 
@@ -117,9 +118,13 @@ The shared interpolation defaults also compile with `glsl-in` alone, without nee
 SPIR-V or WGSL frontend to enable them.
 The HLSL backend's texture-sampling offset cast preserves the offset's scalar or vector width,
 including `int` for 1D and `int3` for 3D textures instead of always using `int2`.
-The SPIR-V backend leaves out the counter and exit it adds to every loop (`force_loop_bounding`) where
-`back/bounded_loop.rs`, a module of Horizon's, proves that the loop ends by itself: a local integer
-counter that only the loop's own step changes, compared with a bound it cannot wrap past.
+The SPIR-V and MSL backends leave out the counter and exit they add to every loop
+(`force_loop_bounding`) where `back/bounded_loop.rs`, a module of Horizon's, proves that the loop
+ends by itself: a local integer counter that only the loop's own step changes, compared with a
+bound it cannot wrap past.
+The SPIR-V backend preserves unordered float inequality and switch fall-through past shared case
+labels. GLSL image atomics carry the previous texel value through the IR so writers can use the
+atomic result.
 
 ## DirectX Shader Compiler
 

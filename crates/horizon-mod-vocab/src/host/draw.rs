@@ -378,6 +378,37 @@ pub trait DrawContext {
     fn input_glyph(&mut self, glyph: &InputGlyph, at: [f32; 2], argb: u32) -> bool {
         false
     }
+    /// Registers `rect` (`[x, y, w, h]` in GUI pixels) as a controller focus target of `kind` for
+    /// this frame, as the game's own sliders, list rows and tabs register theirs. It draws nothing:
+    /// draw the control yourself. Register what takes input each frame you draw it, from a screen's
+    /// drawing hook (`screen_render_post`); a frame that registers nothing leaves nothing to focus.
+    ///
+    /// A target with the same rectangle as a button drawn this frame
+    /// ([`widget_button`](Self::widget_button)) gives that button the explicit kind. Call
+    /// this after drawing the button to make it a slider, row or tab. A target whose middle the open
+    /// clip ([`push_clip`](Self::push_clip)) cuts away is not registered, so a scrolled list's
+    /// hidden rows stay out of reach until it scrolls them in. A slider's `track` follows the
+    /// translation as `rect` does. True when the target was registered. False, with nothing
+    /// registered, for a rectangle that is not finite or has no area, a slider whose value or
+    /// track is not finite or whose track has no width, a target clipped away, or a kind this game
+    /// doesn't know. A full frame (1,024 targets) also returns false.
+    /// A slider's value is clamped to 0..=1.
+    fn focus_target(&mut self, rect: [f32; 4], kind: FocusKind) -> bool {
+        false
+    }
+    /// Registers `rect` (`[x, y, w, h]` in GUI pixels) as a list drawn this frame, scrolled
+    /// `amount` GUI pixels of `max`, as the game's own lists register theirs: a D-pad step past the
+    /// last row it shows scrolls it on (send the scroll to your list through
+    /// `screen_mouse_scrolled_pre`, as the mouse wheel's) and the focus goes on to the row it
+    /// brings in. Route the right stick's wheel events to the intended list in your
+    /// scroll handler. Register visible rows with [`focus_target`](Self::focus_target).
+    /// It draws nothing. True when the list was registered. False, with nothing registered, for a
+    /// rectangle that is not finite or has no area, an amount or maximum that is not finite, or a
+    /// list with nothing to scroll (`max` 0 or less). A list with its center outside
+    /// the clip or beyond the frame's 1,024 lists returns false too. `amount` is clamped to 0..=`max`.
+    fn scroll_area(&mut self, rect: [f32; 4], amount: f32, max: f32) -> bool {
+        false
+    }
 
     /// Save the current GUI translation. Returns false without changing it when eight
     /// translations are already saved. Every listener of a hook call shares the translation,
@@ -517,6 +548,20 @@ pub trait BlockEntityDrawContext {
     /// models and fluids show none.
     fn set_glint(&mut self, glint: bool) {
         unimplemented!("BlockEntityDrawContext::draw_set_glint")
+    }
+    /// `RenderTypes.text`: with `false`, what is drawn next is lit as text is (`AllIcons.render`
+    /// draws Create's in-world icons so), by its light and tint alone, with no shading by the way
+    /// it faces, until `set_shade(true)`. Shaded, an entity's faces take `Lighting`'s two level
+    /// lights (a face towards north or south about 0.74 of its colour, east or west about 0.5,
+    /// down 0.4). It covers quads, boxes, blocks, models and model parts. Text and fluid boxes are
+    /// never shaded by direction, `terrain_model` has its own `shade` option, and items keep their
+    /// own lighting. Each call starts shaded; kept geometry (`keep`) stays as it was drawn. Under
+    /// a shader pack the pack gets these faces' unshaded colour and their normal, and lights
+    /// them as the rest of the block entity or mob.
+    /// `unlit(true)` overrides shading and light. `unlit(false)` restores the latest
+    /// `set_shade` and `set_light` settings.
+    fn set_shade(&mut self, shade: bool) {
+        unimplemented!("BlockEntityDrawContext::draw_set_shade")
     }
     /// What is drawn next is full bright with no directional shading while `on`, until
     /// `unlit(false)` or the end of the draw: vanilla's `eyes` render type (`RenderTypes.eyes`,
@@ -794,6 +839,17 @@ pub trait BlockEntityDrawContext {
     ) -> Result<(), FluidBoxError> {
         unimplemented!("BlockEntityDrawContext::draw_fluid_box")
     }
+    /// The pose of the entity being drawn this frame, when one is: its
+    /// current and previous position and rotation, for a renderer that
+    /// places passengers, mounted blocks or a camera relative to it
+    /// ([`EntityTransform::position_at`] and [`EntityTransform::rotation_at`]
+    /// resample it at a partial tick). None in a block entity's own draw, and
+    /// for a draw with no entity behind it. Poses are stored per server tick
+    /// and interpolated by the partial tick; the client does not predict a
+    /// custom entity's movement.
+    fn entity_transform(&self) -> Option<EntityTransform> {
+        unimplemented!("BlockEntityDrawContext::draw_entity_transform")
+    }
 }
 /// What `block_screen_effect_draw` draws with, one per hook call: quads in camera space, in
 /// blocks, with `+x` right, `+y` up and the camera at the origin looking down `-z`. It is the
@@ -872,6 +928,18 @@ pub trait WorldDrawContext {
     ) -> Result<(), PipelineDrawError> {
         unimplemented!("WorldDrawContext::pipeline_quads")
     }
+    /// Draw the mod pipeline `pipeline` once over the whole view, at the current stage, as one
+    /// quad of the per-view capacity. It lies on the near plane, so the far plane never cuts it
+    /// and it passes a depth test against the world: a shader that marches along its rays stops
+    /// them itself, at `pipeline_scene_distance` when its pipeline
+    /// [reads the scene depth](crate::RenderPipeline::reads_scene_depth). Its shader gets
+    /// `position`, a point on the pixel's ray just past the near plane
+    /// (`normalize(input.position - frame.eye)` is the ray), `uv` from 0 to 1 from the top left
+    /// and white.
+    /// On `Err`, nothing is drawn.
+    fn pipeline_screen(&mut self, pipeline: RenderPipelineRef) -> Result<(), PipelineDrawError> {
+        unimplemented!("WorldDrawContext::pipeline_screen")
+    }
     /// Write `bytes` into `pipeline`'s buffer at place `buffer` among those it registered with
     /// [`RenderPipeline::reads_buffer`](crate::RenderPipeline::reads_buffer) (the first is 0),
     /// from byte `offset`. The rest of the buffer keeps what it held, frame to frame, so write
@@ -918,5 +986,16 @@ pub trait WorldDrawContext {
     ) -> Result<(), InstanceError> {
         let _ = (model, instances);
         unimplemented!("WorldDrawContext::draw_model_instances")
+    }
+    /// Supply a per-frame shader-pack uniform declared by a registered [`RenderPipeline`]'s
+    /// [`PackBinding`]. Unknown uniform names or mismatched value types are ignored without
+    /// panicking.
+    fn set_pack_uniform(&mut self, name: &str, value: PackUniformValue) {
+        let _ = (name, value);
+    }
+    /// Report how the active shader pack (if any) is handling `pipeline` in this view.
+    fn pack_override_state(&self, pipeline: RenderPipelineRef) -> PackOverrideState {
+        let _ = pipeline;
+        PackOverrideState::Inactive
     }
 }

@@ -93,20 +93,16 @@ impl Game<'_> {
                     self.pause_menu = true;
                     self.capture(false);
                 }
-                Screen::Creative => {
-                    self.pad_clear_focus();
-                    self.mod_browser_closed();
-                    self.carried = None;
-                    self.set_screen(Screen::Playing);
-                    self.capture(true);
-                }
-                Screen::Paused | Screen::Inventory => {
+                Screen::Paused | Screen::Inventory | Screen::Creative => {
                     // RecipeBookComponent.keyPressed: a narrow window's open
                     // book takes Escape to close itself, not the screen.
                     if self.screen == Screen::Inventory && self.recipe_book_escape() {
                         return Ok(false);
                     }
-                    self.close_container();
+                    // Only AbstractContainerScreen.onClose calls LocalPlayer.closeContainer.
+                    if self.screen != Screen::Paused {
+                        self.close_container();
+                    }
                     self.pause_focus = None;
                     self.set_screen(Screen::Playing);
                     self.pause_menu = true;
@@ -176,7 +172,19 @@ impl Game<'_> {
             _ if self.screen == Screen::Creative
                 && self.creative_screen.tab().search
                 && self.search_tab_hotbar_key(key) => {}
-            KeyCode::KeyT if self.screen == Screen::Inventory => self.recipe_focus_search(),
+            KeyCode::KeyT if self.screen == Screen::Inventory => {
+                self.recipe_focus_search();
+                // The search box is the keyboard's field target too: Tab
+                // goes on from it, and Space or Enter type into it instead
+                // of pressing the recipe the focus was left on.
+                if let Some(field) = self
+                    .recipe_book_targets()
+                    .into_iter()
+                    .find(|t| t.kind == horizon_client::widgets::Kind::Field)
+                {
+                    self.pad.menu.focus = Some(field);
+                }
+            }
             KeyCode::KeyT if self.screen == Screen::Playing => self.open_chat_method(""),
             // CreativeModeInventoryScreen.keyPressed: the chat key opens the
             // search tab from another tab, and `ignoreTextInput` drops the
@@ -251,15 +259,7 @@ impl Game<'_> {
                         self.open_player_inventory();
                     }
                 }
-                Screen::Creative => {
-                    self.pad_clear_focus();
-                    if let Some(c) = self.carried.take() {
-                        let _ = self.add_stack_to_inventory(c);
-                    }
-                    self.set_screen(Screen::Playing);
-                    self.capture(true);
-                }
-                Screen::Inventory => {
+                Screen::Creative | Screen::Inventory => {
                     self.close_container();
                     self.set_screen(Screen::Playing);
                     self.capture(true);
@@ -510,7 +510,7 @@ mod swap_hands_tests {
             // in the last inventory the client was sent.
             let press = |game: &mut crate::game::Game<'_>| {
                 let swap = S::PlayerAction(play::PlayerAction {
-                    action: 7,
+                    action: 8,
                     pos: [0; 3],
                     direction: 0,
                     sequence: 0,

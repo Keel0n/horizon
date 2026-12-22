@@ -1,11 +1,17 @@
 //! Client layout roles; never inspect stacks or server container identities.
-use super::{Game, Screen};
+use super::{Game, ReplacedScreen, Screen};
 use horizon_client::containers::{ModMenuType, mod_menu_type};
 use mod_api::{MenuRef, MenuSlotKind};
 
 impl Game<'_> {
     pub(super) fn menu_slot_kinds(&self, menu: MenuRef) -> Option<Vec<MenuSlotKind>> {
-        if !matches!(self.screen, Screen::Inventory | Screen::Creative) {
+        let layout_screen = matches!(self.screen, Screen::Inventory | Screen::Creative)
+            || (self.screen == Screen::Mod
+                && matches!(
+                    self.native_replaced_screen,
+                    Some(ReplacedScreen::Stock(Screen::Inventory | Screen::Creative))
+                ));
+        if !layout_screen {
             return None;
         }
         self.remote.as_ref().filter(|remote| remote.has_level())?;

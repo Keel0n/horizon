@@ -42,6 +42,9 @@ impl LevelAccess for GameLevel<'_> {
     fn disable_carpet_duplication(&self) -> bool {
         self.exploits.disable_carpet_duplication
     }
+    fn disable_tnt_duplication(&self) -> bool {
+        self.exploits.disable_tnt_duplication
+    }
     fn place_sound_type(
         &self,
         pos: BlockPos,
@@ -682,6 +685,30 @@ impl LevelAccess for GameLevel<'_> {
             );
         }
     }
+    fn placement_source(&self, context: &PlacementContext) -> Option<PlacementSource> {
+        if !self.native_authoritative
+            || !mod_api::__private::item_listens(mod_api::HookId::PlacementContext, &context.item)
+        {
+            return None;
+        }
+        let mut answer = None;
+        self.native_placement_context(self.dimension, context, &mut answer);
+        match answer? {
+            mod_api::PlacementSource::Player {
+                yaw,
+                pitch,
+                sneaking,
+            } if yaw.is_finite() && pitch.is_finite() => Some(PlacementSource::Player {
+                yaw,
+                pitch,
+                sneaking,
+            }),
+            mod_api::PlacementSource::Directional { direction } => {
+                Some(PlacementSource::Directional { direction })
+            }
+            _ => None,
+        }
+    }
     #[allow(clippy::option_option)]
     fn before_state_for_placement(
         &self,
@@ -836,6 +863,24 @@ impl LevelAccess for GameLevel<'_> {
     fn container_open(&self, pos: BlockPos) -> bool {
         let key = (pos.x, pos.y, pos.z);
         self.open_containers.contains(&key) || self.golem_chests.contains(&key)
+    }
+    /// `getBlockEntity(pos) instanceof Container` for
+    /// `JukeboxBlockEntity.isInPlaylistMode`, mirroring `Containers::view`'s
+    /// block-entity test.
+    fn block_entity_is_container(&self, pos: BlockPos) -> bool {
+        let key = (pos.x, pos.y, pos.z);
+        match self.world.block_entities.get(&key) {
+            Some(BlockEntity::Mod(m)) => {
+                !m.id().is_empty()
+                    && self
+                        .world
+                        .block_entities
+                        .mod_container(self.world.block(pos.x, pos.y, pos.z).0)
+                        .is_some()
+            }
+            Some(entity) => !entity.slots().is_empty(),
+            None => false,
+        }
     }
     /// `ContainerOpenersCounter.recheckOpeners` for the block entity at `pos`,
     /// through `ChestBlock.tick`, `EnderChestBlock.tick` and `BarrelBlock.tick`:
@@ -1277,6 +1322,9 @@ impl LevelAccess for GameLevel<'_> {
         state: BlockStateId,
     ) -> Option<bool> {
         self.piston_carries_block_entity(pos, state)
+    }
+    fn piston_block_entity_carriable(&self, pos: BlockPos, state: BlockStateId) -> bool {
+        self.block_entity_carriable(pos, state)
     }
     fn carry_block_entity(&mut self, from: BlockPos, to: BlockPos) {
         self.carry_mod_block_entity(from, to);

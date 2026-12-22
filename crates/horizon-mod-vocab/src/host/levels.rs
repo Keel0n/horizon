@@ -243,6 +243,22 @@ pub trait LevelsBackend {
     #[access(WorldOnly)]
     fn level_biome_properties(&self, level: LevelRef, biome: &str) -> Option<BiomeProperties>;
     /// Side: both.
+    /// `Biome.getHeightAdjustedTemperature` for the biome at `pos` (`LevelReader.getBiome`),
+    /// applying the biome's temperature modifier (such as `frozen`) and altitude cooling above
+    /// `sea_level + 17` using the level's sea level. Reads an active or parked server level,
+    /// or the client's current synchronized level. None for a stale or unavailable handle, or
+    /// an unloaded selected noise column. Never loads or generates chunks.
+    #[access(WorldOnly)]
+    fn level_temperature_at(&self, level: LevelRef, pos: [i32; 3]) -> Option<f32>;
+    /// Side: both.
+    /// `Biome.getPrecipitationAt` for the biome at `pos` (`LevelReader.getBiome`), using the
+    /// level's sea level: `None` if the biome has no precipitation, `Rain` if its
+    /// height-adjusted temperature at `pos` is at least `0.15`, else `Snow`. Reads an active
+    /// or parked server level, or the client's current synchronized level. None for a stale or
+    /// unavailable handle, or an unloaded selected noise column. Never loads or generates chunks.
+    #[access(WorldOnly)]
+    fn level_precipitation_at(&self, level: LevelRef, pos: [i32; 3]) -> Option<BiomePrecipitation>;
+    /// Side: both.
     /// The dimension's logical height (`ServerLevel.getLogicalHeight`), which may differ
     /// from build height. Reads active and parked server levels or the client's current level.
     /// None for a stale or unavailable level. Does not load chunks.
@@ -834,8 +850,10 @@ pub trait LevelsBackend {
     /// None for a stale handle, an unavailable level or a client not logged in.
     #[access(WorldOnly)]
     fn level_weather(&self, level: LevelRef) -> Option<(f32, f32)>;
-    /// Side: server.
-    /// Whether it rains (`Level.isRaining`: a rain level above 0.2).
+    /// Side: both.
+    /// Whether it rains (`Level.isRaining`: a rain level above 0.2). Reads
+    /// any open server level or the client's current synchronized level;
+    /// None for a stale handle, an unavailable level or a client not logged in.
     #[access(WorldOnly)]
     fn level_is_raining(&self, level: LevelRef) -> Option<bool>;
     /// Side: server.
@@ -850,8 +868,11 @@ pub trait LevelsBackend {
     /// the world's flags. None for a stale handle and on a client.
     #[access(WorldOnly)]
     fn level_enabled_features(&self, level: LevelRef) -> Option<FeatureFlags>;
-    /// Side: server.
+    /// Side: both.
     /// Whether it thunders (`Level.isThundering`: a thunder level above 0.9).
+    /// Reads any open server level or the client's current synchronized
+    /// level; None for a stale handle, an unavailable level or a client not
+    /// logged in.
     #[access(WorldOnly)]
     fn level_is_thundering(&self, level: LevelRef) -> Option<bool>;
     /// Side: server.
@@ -2013,6 +2034,24 @@ pub trait LevelsBackendMut {
         count: i32,
     ) -> bool;
     /// Side: server.
+    /// `level_send_particles` for a mod's own particle type (`options` names it) with four
+    /// numbers of its own: a provider reads them as `ModParticle::state` when the particle
+    /// spawns, on this server's window and on each client that offers `horizon:mod_particle_data`
+    /// (a Horizon build without it draws the particle with zero state). False for a type
+    /// that is not a mod's, for a non-finite number, and for what `level_send_particles`
+    /// refuses. Block state is not taken: a mod's type has none. True means queued, not drawn.
+    #[access(WorldOnly)]
+    fn level_send_particles_data(
+        &mut self,
+        level: LevelRef,
+        options: &ParticleOptions,
+        data: [f32; 4],
+        at: [f64; 3],
+        spread: [f64; 3],
+        speed: f64,
+        count: i32,
+    ) -> bool;
+    /// Side: server.
     /// Plays level event `id` at `pos` with `data` for the players near it
     /// (`Level.levelEvent(null, id, pos, data)`): `1000`s are sounds, `2000`s
     /// particles, as vanilla's `LevelEvent` numbers them (`2001` breaks a
@@ -2417,6 +2456,16 @@ pub trait LevelsBackendMut {
         portal_pos: [i32; 3],
         size: [f64; 2],
     ) -> Result<PortalExit, PortalError>;
+    /// Side: both.
+    /// Place one of the biome's bone meal features (its flower patches, vanilla's
+    /// `getBoneMealFeatures`) at the air block `pos`, as the 12.5 % branch of
+    /// `GrassBlock.performBonemeal` does, for a block that runs the grass spread from its own
+    /// position (a mod's grass slab, whose own bone meal cannot ask the biome). The feature
+    /// is vanilla's, so a mod biome's flowers are included. False for a refused write, a block
+    /// that is not air, a biome with no such feature, a feature that did not place, a stale or parked handle
+    /// and a client.
+    #[access(WorldOnly)]
+    fn level_bone_meal_flower(&mut self, level: LevelRef, pos: [i32; 3]) -> bool;
 }
 /// The handles' client reads of the `levels` area, implemented by the game and reached through [`Backend`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait

@@ -437,6 +437,9 @@ impl Game<'_> {
         self.stop_pearls_taken.clear();
         self.native_players_leaving();
         self.save_leaving_guests();
+        // A region has a recorder of its own: its open alert windows are made here, while the
+        // server's writer still takes them.
+        self.lan_recorder_stop();
         let autosave_err = self.finish_player_autosaves(true).err();
         if let Some(h) = self.lan.as_mut() {
             let conns: Vec<u32> = h.hub.guests.iter().map(|g| g.conn).collect();
@@ -520,7 +523,7 @@ impl Game<'_> {
             return Ok(());
         };
         host.hub.guests.update_all(|g| {
-            if g.placed && !is_abandoned() {
+            if g.placed && g.participates_in_player_simulation() && !is_abandoned() {
                 self.player_autosaves.enqueue(g, &self.world_root);
             }
         });

@@ -1,6 +1,39 @@
 //! Registry contents and source state that commands validate and complete
 //! arguments against (what the server's registry access holds).
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Large command tables are read by every resident region. A reload or a
+/// local edit detaches only the table being changed. Source state such as
+/// permission, sender and player names stays directly on each Registries.
+#[derive(Clone, Debug, Default)]
+pub struct RegistryMap<V>(Arc<BTreeMap<String, V>>);
+
+impl<V> From<Arc<BTreeMap<String, V>>> for RegistryMap<V> {
+    fn from(map: Arc<BTreeMap<String, V>>) -> Self {
+        Self(map)
+    }
+}
+
+impl<V> FromIterator<(String, V)> for RegistryMap<V> {
+    fn from_iter<I: IntoIterator<Item = (String, V)>>(iter: I) -> Self {
+        Self(Arc::new(iter.into_iter().collect()))
+    }
+}
+
+impl<V> std::ops::Deref for RegistryMap<V> {
+    type Target = BTreeMap<String, V>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<V: Clone> std::ops::DerefMut for RegistryMap<V> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
 
 /// Registry contents and source state used to validate and complete arguments.
 /// A selector token a mod registered: the word after `@` and the base selection it parses to,
@@ -38,7 +71,7 @@ pub struct Registries {
     pub items: Vec<String>,
     pub item_tags: Vec<String>,
     /// Block id -> (property, allowed values).
-    pub blocks: BTreeMap<String, Vec<(String, Vec<String>)>>,
+    pub blocks: RegistryMap<Vec<(String, Vec<String>)>>,
     pub block_tags: Vec<String>,
     /// Entity types that `summon` can create.
     pub summonable: Vec<String>,
@@ -100,19 +133,19 @@ pub struct Registries {
     pub target_point: Option<[String; 3]>,
     /// Every registry's element and tag ids (`minecraft:item` -> ...), as
     /// the server's registry access and reloadable registries hold them.
-    pub by_registry: BTreeMap<String, RegistryIds>,
+    pub by_registry: RegistryMap<RegistryIds>,
     /// The selector tokens mods registered (`@allies`), in registration order.
     pub selector_tokens: Vec<SelectorToken>,
     /// Blocks whose default state has a block entity.
     pub block_entities: std::collections::BTreeSet<String>,
     /// Block tag -> member blocks.
-    pub block_tag_members: BTreeMap<String, Vec<String>>,
+    pub block_tag_members: RegistryMap<Vec<String>>,
     /// Data component types with a codec (not transient).
     pub persistent_components: Vec<String>,
     /// Recipes `/recipe` can give (not special).
     pub learnable_recipes: Vec<String>,
     /// Advancement id -> criterion names.
-    pub advancement_criteria: BTreeMap<String, Vec<String>>,
+    pub advancement_criteria: RegistryMap<Vec<String>>,
     /// World clock -> time markers shown in commands.
     pub clock_time_markers: BTreeMap<String, Vec<String>>,
     /// Trigger objectives the source may use (`/trigger` suggestions).
@@ -152,6 +185,15 @@ pub struct RegistryIds {
     pub tags: Vec<String>,
 }
 const EMPTY: &[String] = &[];
+/// Registries data packs reload: their ids come from the loaded packs, not
+/// from vanilla's export, whose lists would shadow the live ones.
+const RELOADED: [&str; 5] = [
+    "minecraft:advancement",
+    "minecraft:recipe",
+    "minecraft:loot_table",
+    "minecraft:predicate",
+    "minecraft:item_modifier",
+];
 /// ClientboundCustomChatCompletionsPacket.Action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CustomCompletionAction {
@@ -238,13 +280,6 @@ impl Registries {
             self.entity_types.sort();
             self.entity_types.dedup();
         }
-        const RELOADED: [&str; 5] = [
-            "minecraft:advancement",
-            "minecraft:recipe",
-            "minecraft:loot_table",
-            "minecraft:predicate",
-            "minecraft:item_modifier",
-        ];
         for (name, entry) in r["by_registry"].as_object().into_iter().flatten() {
             if RELOADED.contains(&name.as_str()) || self.by_registry.contains_key(name) {
                 continue;
@@ -311,10 +346,11 @@ impl Registries {
             self.entity_types.sort();
             self.entity_types.dedup();
         }
-        for (name, ids) in &e.by_registry {
-            if !self.by_registry.contains_key(name) {
-                self.by_registry.insert(name.clone(), ids.clone());
+        for (name, ids) in e.by_registry.iter() {
+            if RELOADED.contains(&name.as_str()) || self.by_registry.contains_key(name) {
+                continue;
             }
+            self.by_registry.insert(name.clone(), ids.clone());
         }
         if self.block_entities.is_empty() {
             self.block_entities.clone_from(&e.block_entities);
@@ -361,9 +397,13 @@ impl Registries {
             .or_default()
             .ids = ids;
     }
-    /// The element ids of a registry (sorted).
+    /// The element ids of a registry (sorted). An entry the export or a
+    /// sync left empty never shadows the field the game filled: a reloaded
+    /// registry's live ids are the field's (`recipes`, `advancements`).
     pub fn ids(&self, registry: &str) -> &[String] {
-        if let Some(r) = self.by_registry.get(registry) {
+        if let Some(r) = self.by_registry.get(registry)
+            && !r.ids.is_empty()
+        {
             return &r.ids;
         }
         match registry {
@@ -401,7 +441,61 @@ impl Registries {
 
 #[cfg(test)]
 mod tests {
-    use super::Registries;
+    use super::{Registries, RegistryIds};
+
+    /// A reloaded registry's ids are the game's live field's: an exported
+    /// `by_registry` entry for recipes or advancements (vanilla-only lists)
+    /// never shadows them, and neither does an entry left empty.
+    #[test]
+    fn reloaded_registries_keep_the_games_live_ids() {
+        let mut export = Registries::default();
+        export.by_registry.insert(
+            "minecraft:recipe".into(),
+            RegistryIds {
+                ids: vec!["minecraft:stick".into()],
+                tags: Vec::new(),
+            },
+        );
+        export.by_registry.insert(
+            "minecraft:advancement".into(),
+            RegistryIds {
+                ids: vec!["minecraft:story/root".into()],
+                tags: Vec::new(),
+            },
+        );
+        let mut reg = Registries {
+            recipes: vec!["minecraft:stick".into(), "testpack:hot_iron".into()],
+            advancements: vec!["minecraft:story/root".into(), "testpack:custom".into()],
+            ..Registries::default()
+        };
+        reg.fill_from_exported(&export);
+        assert_eq!(
+            reg.ids("minecraft:recipe"),
+            ["minecraft:stick", "testpack:hot_iron"],
+            "the export's recipe entry must not hide the packs' recipes"
+        );
+        assert_eq!(
+            reg.ids("minecraft:advancement"),
+            ["minecraft:story/root", "testpack:custom"]
+        );
+        reg.by_registry
+            .insert("minecraft:recipe".into(), RegistryIds::default());
+        assert_eq!(
+            reg.ids("minecraft:recipe"),
+            ["minecraft:stick", "testpack:hot_iron"],
+            "an empty entry must not shadow the live field"
+        );
+    }
+
+    #[test]
+    fn editing_a_region_catalog_keeps_the_other_command_views_intact() {
+        let mut server = Registries::default();
+        server.set_enchantment_ids(vec!["minecraft:sharpness".into()]);
+        let mut region = server.clone();
+        region.set_enchantment_ids(vec!["example:local".into()]);
+        assert_eq!(server.ids("minecraft:enchantment"), ["minecraft:sharpness"]);
+        assert_eq!(region.ids("minecraft:enchantment"), ["example:local"]);
+    }
 
     /// A content mod's damage type joins vanilla's in the commands' ids, the
     /// export's tags stay, and a second world open lists each type once.

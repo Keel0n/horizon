@@ -94,6 +94,7 @@ impl Sections {
         resident: &resident::Resident<super::SectionGpu>,
         draws: &mut Vec<[u32; 5]>,
         pages: &mut Vec<(u32, Option<u32>)>,
+        index_quads: u32,
         mut instance: u32,
     ) {
         for (visible, at) in self.visible.iter().zip(&mut self.draws) {
@@ -109,10 +110,17 @@ impl Sections {
             let translucent = draws.len() as u32;
             for (i, v) in visible.iter().enumerate().rev() {
                 let s = resident.get(v.slot);
-                if let Some((index_page, index_start)) = s.sorted_indices {
+                if s.translucent > 0 {
                     let (page, first) = s.translucent_at;
+                    let (index_page, index_start) = match s.sorted_indices {
+                        Some((p, off)) => (p, off as u32),
+                        None if s.translucent <= index_quads => {
+                            (super::UNSORTED_TRANSLUCENT_INDEX, 0)
+                        }
+                        None => continue,
+                    };
                     let i = instance + i as u32;
-                    draws.push([s.translucent * 6, 1, index_start as u32, first as u32, i]);
+                    draws.push([s.translucent * 6, 1, index_start, first as u32, i]);
                     pages.push((page, Some(index_page)));
                 }
             }
@@ -133,10 +141,9 @@ fn view_sections<T>(
     radius: i32,
     out: &mut Vec<resident::Visible>,
 ) {
-    let own = Frustum {
-        planes: frustum(ViewCamera::new(view, view.camera, far).own_view_proj),
-        warp: None,
-    };
+    let own = Frustum::new(frustum(
+        ViewCamera::new(view, view.camera, far).own_view_proj,
+    ));
     sections.visible(view.camera, radius, &own, |_| true, |_, _| false, out);
     for v in out.iter_mut() {
         v.origin = resident::origin(v.key, sections.min_y(), frame_camera)
@@ -173,10 +180,11 @@ impl Renderer {
         let sections = &mut self.world_views.sections;
         sections.ask(max_side, cube);
         sections.asked = true;
-        let views = sections.views.views().iter().map(|v| Frustum {
-            planes: super::frustum(ViewCamera::new(v, camera, far).view_proj),
-            warp: None,
-        });
+        let views = sections
+            .views
+            .views()
+            .iter()
+            .map(|v| Frustum::new(super::frustum(ViewCamera::new(v, camera, far).view_proj)));
         let seen = JoinedFrusta::new(frustum, views);
         sections.seen = Some(seen);
         seen

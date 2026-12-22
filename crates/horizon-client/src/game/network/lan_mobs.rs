@@ -67,11 +67,26 @@ pub(super) fn player_for(
     // 100 ticks of `getLastHurtByMob`: while it lasts, the mob keeps that
     // player, not whoever is nearest.
     let angry = m.extra.angry_at == Some(Who::Player)
+        || (m.extra.anger > 0 && m.extra.piglin.angry_at == Some(Who::Player))
         || (m.species() == Species::Bee
             && horizon_client::mobs::bee::get(m).and_then(|b| b.angry_at) == Some(Who::Player));
     let targeting = m.ai.target == Some(Who::Player)
         || angry
-        || m.ai.last_hurt_by == Some(Who::Player) && m.age as i32 - m.ai.last_hurt_by_time <= 100;
+        || m.ai.last_hurt_by == Some(Who::Player)
+            && (m.age as i32).wrapping_sub(m.ai.last_hurt_by_time) <= 100;
+    // Keep an absent guest's slot empty until the goals release it. A new
+    // connection can take that slot only for the same UUID. An explicit
+    // rebind (e.g. another player hitting the mob) supersedes this memory.
+    if targeting && let Some(conn) = bound {
+        if let Some((old, uuid)) = m.ai.guest_identity
+            && old == conn
+            && !guests.iter().any(|(id, _)| *id == conn)
+            && let Some((new, _)) = guests.iter().find(|(_, v)| v.uuid == uuid)
+        {
+            return (Some(*new), true);
+        }
+        return (Some(conn), true);
+    }
     // A tame wolf, cat or parrot sees its owner (`TamableAnimal.getOwner`), while they
     // are in play, whoever is nearer. Not while it targets or was just hurt by
     // a player: then `Who::Player` is that attacker, whoever it is, and the
@@ -100,9 +115,70 @@ pub(super) fn player_for(
             return (Some(*conn), true);
         }
     }
+    // A warden or allay with a vibration on its way sees the player it came
+    // from, not the nearest: the info names that one player by UUID
+    // (`source_uuid`, a guest boat driver's splash included, or the
+    // projectile owner's), and what it does when the vibration arrives —
+    // the warden's anger above all — reads the player this tick sees. Seeing
+    // a nearer guest would put that anger on the wrong player. A player
+    // vibration with no UUID is the window player's own (a guest's context
+    // always names its guest), so the host is seen, not the nearest guest.
+    if let Some(player) = vibration_player(m) {
+        match player {
+            VibrationPlayer::Host => return (None, true),
+            VibrationPlayer::Named(uuid) => {
+                if host.is_some_and(|v| v.uuid == uuid) {
+                    return (None, true);
+                }
+                if let Some((conn, _)) = guests.iter().find(|(_, v)| v.uuid == uuid) {
+                    return (Some(*conn), true);
+                }
+            }
+        }
+    }
     let aimed = m.ai.target == Some(Who::Player);
     let held = m.ai.player_hold > m.age as i32;
     choose(m.position, targeting, aimed, held, host, guests, bound)
+}
+
+/// The player a mob's pending vibration names: the source player, or the
+/// player who shot the projectile (`owner`) — by the UUID its info saved
+/// when the event was posted, or the window player when it saved none (a
+/// guest's context always carries its UUID, the window player's never
+/// does). A loaded vibration's info has no live source or owner, so a
+/// `None` source or owner with a UUID counts too (a mob's UUID names no
+/// player view and falls through). `None` when no vibration is travelling
+/// or waiting, or it names no player.
+fn vibration_player(m: &Mob) -> Option<VibrationPlayer> {
+    let data = match (&m.extra.warden, &m.extra.allay) {
+        (Some(w), _) => Some(&w.vibration),
+        (_, Some(a)) => Some(&a.vibration),
+        _ => None,
+    }?;
+    let pending = [data.current, data.selector.current.map(|(info, _)| info)];
+    for info in pending.into_iter().flatten() {
+        if (info.source == Some(Who::Player.into()) || info.source.is_none())
+            && let Some(uuid) = info.source_uuid
+        {
+            return Some(VibrationPlayer::Named(uuid));
+        }
+        if (info.owner == Some(Who::Player) || info.owner.is_none())
+            && let Some(uuid) = info.owner_uuid
+        {
+            return Some(VibrationPlayer::Named(uuid));
+        }
+        if info.source == Some(Who::Player.into()) || info.owner == Some(Who::Player) {
+            return Some(VibrationPlayer::Host);
+        }
+    }
+    None
+}
+
+/// [`vibration_player`]'s answer: the window player, or the named player by
+/// the UUID its info saved.
+enum VibrationPlayer {
+    Host,
+    Named([i32; 4]),
 }
 
 fn choose(
@@ -213,7 +289,6 @@ pub(super) fn acts_on_player(e: &MobEvent) -> bool {
 /// helps whoever owns it (`OwnerHurtByTargetGoal`, `OwnerHurtTargetGoal`), and
 /// the window's own player is a guest of its server thread.
 fn guest_view(mut v: PlayerView, uuid: u128, moved: [f64; 3], hidden: bool) -> PlayerView {
-    v.hero = false;
     v.velocity = Vec3::new(moved[0], moved[1], moved[2]);
     v.uuid = horizon_client::lan::playerdata::uuid_ints(uuid);
     v.allies = Default::default();
@@ -347,7 +422,7 @@ impl Game<'_> {
             m.flying = g.abilities.flying;
             m.flying_speed = g.abilities.flying_speed;
             m.fall_flying = g.fall_flying;
-            m.client_loaded = g.client_loaded();
+            m.client_loaded = g.client_loaded() && !g.restart_protected();
             m.collision_exclusions.clone_from(&g.collision_exclusions);
         }
         let (position_yaw, selected) = ((g.yaw, g.pitch), g.selected);
@@ -374,6 +449,7 @@ impl Game<'_> {
             self.lan_acting_name.replace(name),
             self.lan_acting_uuid.replace(uuid),
             std::mem::replace(&mut self.lan_acting_fake, false),
+            std::mem::replace(&mut self.lan_acting_virtual_operator, false),
         );
         // The view can call a native armor hook. Restore both players before unwinding.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view(self)));
@@ -382,6 +458,7 @@ impl Game<'_> {
             self.lan_acting_name,
             self.lan_acting_uuid,
             self.lan_acting_fake,
+            self.lan_acting_virtual_operator,
         ) = acting;
         self.sleep_timer = sleep_timer;
         self.sleeping = sleeping;
@@ -440,6 +517,23 @@ impl Game<'_> {
         Some((uuid, id))
     }
 
+    /// The entity id of the guest whose saved UUID `uuid` is: the concrete
+    /// player a game event names by UUID (`GameEvent.Context`'s source for a
+    /// guest driver) while nobody is acting, so a `VanillaGameEvent` hook
+    /// still hears who caused it. A fake guest names none, as
+    /// [`Self::guest_identity`] does.
+    pub(in crate::game) fn guest_entity_by_uuid(&self, uuid: [i32; 4]) -> Option<u32> {
+        let host = self.lan.as_ref()?;
+        for g in host.hub.guests.iter() {
+            if let Some((u, id)) = self.guest_identity(g.conn)
+                && u == uuid
+            {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     /// Runs `f` as each guest in play here, for what strikes every player in
     /// an area (`Level.getEntities`), not only the window's own.
     pub(super) fn each_guest_hit(&mut self, f: impl FnMut(&mut Self)) {
@@ -468,21 +562,24 @@ impl Game<'_> {
         }
     }
 
-    /// [`Self::each_guest_hit_except`] for what reaches only the players whose box
-    /// meets `area`: the same guests in the same (row) order for every guest `f` can change, with the guests whose
-    /// box cannot meet `area` (`Guest::bounds`, read from the hub's box index, `GuestList::each_meeting`) left out
-    /// before their turn is entered. `f` must do nothing to a player whose box does not meet `area`. The guest whose
-    /// turn is running keeps its place whatever its row says (its body is the one in play). A mace's smash entered every
-    /// guest of the level.
+    /// Run a hit as each potential victim when no attacker-side veto is needed.
     pub(super) fn each_guest_hit_meeting_except(
         &mut self,
         area: Aabb,
         except: Option<u32>,
         mut f: impl FnMut(&mut Self),
     ) {
+        for conn in self.guests_meeting_except(area, except) {
+            self.guest_hit_by(conn, &mut f);
+        }
+    }
+
+    /// Guests in hub order whose boxes may meet the area. Always include
+    /// the acting guest, whose current body can differ from its indexed box.
+    pub(super) fn guests_meeting_except(&self, area: Aabb, except: Option<u32>) -> Vec<u32> {
         let acting = self.lan_acting;
         let Some(host) = self.lan.as_ref() else {
-            return;
+            return Vec::new();
         };
         let guests = &host.hub.guests;
         let mut rows: Vec<usize> = Vec::new();
@@ -510,9 +607,7 @@ impl Game<'_> {
                 .all(|g| !g.bounds().intersects(area)),
             "a guest left out of the area's loop meets it"
         );
-        for conn in conns {
-            self.guest_hit_by(conn, &mut f);
-        }
+        conns
     }
 
     /// Mob events aimed at a guest, run as that guest (`guest_hit_by`).
@@ -697,8 +792,9 @@ impl Game<'_> {
 impl Game<'_> {
     /// Hurt a guest: `f` runs as them, and the knockback it gave reaches
     /// their client. A hurt marks the velocity (Entity.markHurt), which goes
-    /// out once the guest's server copy has travelled (`guest_server_tick`);
-    /// a push with no hurt goes out at once.
+    /// out in the guest's tick with the velocity the hit gave it, before
+    /// that travel decays it (`guest_server_tick`); a push with no hurt
+    /// goes out at once.
     pub(super) fn guest_hit_by<R>(
         &mut self,
         conn: u32,
@@ -870,6 +966,7 @@ mod tests {
             alive: true,
             health: 20.0,
             invulnerable: false,
+            entity_invulnerable: false,
             creative,
             sneaking: false,
             swimming: false,
@@ -894,6 +991,7 @@ mod tests {
             sprinting: false,
             riding: false,
             hero: false,
+            knockback_resistance: 0.0,
             effects: Vec::new(),
             uuid: [0; 4],
             allies: Default::default(),
@@ -1070,62 +1168,100 @@ mod tests {
         );
     }
 
+    fn make_mob(species: Species, id: &str) -> Mob {
+        let kind = std::sync::Arc::new(horizon_client::mobs::MobType {
+            shadow: None,
+            id: id.into(),
+            species,
+            width: 1.4,
+            height: 2.7,
+            eye_height: 2.2,
+            category: "misc".into(),
+            max_health: 100.0,
+            speed: 0.25,
+            flying_speed: 0.4,
+            attack_damage: 15.0,
+            attack_knockback: 1.0,
+            follow_range: 16.0,
+            step_height: 1.0,
+            armor: 0.0,
+            armor_toughness: 0.0,
+            knockback_resistance: 1.0,
+            jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
+            attributes: std::sync::Arc::default(),
+            item_stack_limits: Default::default(),
+            attribute_bounds: Default::default(),
+            gravity: 0.08,
+            safe_fall_distance: 3.0,
+            fall_damage_multiplier: 1.0,
+            water_efficiency: 0.0,
+            water_slowdown: 0.8,
+            air_speed: 0.02,
+            baby_scale: 0.5,
+            head_rot_speed: 10.0,
+            max_head_x_rot: 40.0,
+            max_head_y_rot: 75.0,
+            ambient_interval: 120,
+            flags: Default::default(),
+            model: std::sync::Arc::new(horizon_client::mobs::Part {
+                name: "root".into(),
+                pose: [0.0; 9],
+                polygons: Vec::new(),
+                children: Vec::new(),
+            }),
+            layers: Default::default(),
+            texture: String::new(),
+            brain: horizon_client::mobs::Brain::Passive,
+            anim: horizon_client::mobs::anim::Anim::Rabbit,
+            sounds: [""; 3],
+            sound_overrides: Default::default(),
+            food: std::sync::Arc::default(),
+            tempt: std::sync::Arc::default(),
+            passenger_attachments: Vec::new(),
+        });
+        Mob::new(1, kind, MOB, 0.0)
+    }
+
+    #[test]
+    fn combat_follows_the_attacker_across_reconnects() {
+        let mut attacker = view(12.0, false);
+        attacker.uuid = [1, 2, 3, 4];
+        let bystander = view(1.0, false);
+        for species in [
+            Species::IronGolem,
+            Species::Wolf,
+            Species::ZombifiedPiglin,
+            Species::Piglin,
+            Species::Zombie,
+        ] {
+            let mut m = make_mob(species, "minecraft:test");
+            m.ai.guest_identity = Some((7, attacker.uuid));
+            m.ai.hurt_by(Who::Player, 1);
+            m.age = 2;
+            let mut guests = vec![(8, bystander.clone())];
+            assert_eq!(player_for(&m, None, &guests, Some(7)).0, Some(7));
+            guests.push((9, attacker.clone()));
+            assert_eq!(player_for(&m, None, &guests, Some(7)).0, Some(9));
+            assert_eq!(player_for(&m, None, &guests, Some(8)).0, Some(8));
+            m.age = 200;
+            assert_eq!(player_for(&m, None, &guests, Some(7)).0, Some(8));
+            if species == Species::Piglin {
+                m.extra.piglin.angry_at = Some(Who::Player);
+                m.extra.anger = 300;
+            } else if species == Species::Zombie {
+                m.ai.target = Some(Who::Player);
+            } else {
+                m.extra.angry_at = Some(Who::Player);
+            }
+            assert_eq!(player_for(&m, None, &guests, Some(7)).0, Some(9));
+            guests[1].1.creative = true;
+            assert_eq!(player_for(&m, None, &guests, Some(9)).0, Some(9));
+        }
+    }
+
     #[test]
     fn hidden_attacker_retaliation_does_not_transfer_to_bystander() {
-        let make_mob = |species: Species, id: &str| {
-            let kind = std::sync::Arc::new(horizon_client::mobs::MobType {
-                shadow: None,
-                id: id.into(),
-                species,
-                width: 1.4,
-                height: 2.7,
-                eye_height: 2.2,
-                category: "misc".into(),
-                max_health: 100.0,
-                speed: 0.25,
-                flying_speed: 0.4,
-                attack_damage: 15.0,
-                attack_knockback: 1.0,
-                follow_range: 16.0,
-                step_height: 1.0,
-                armor: 0.0,
-                armor_toughness: 0.0,
-                knockback_resistance: 1.0,
-                jump_strength: 0.42,
-                attributes: std::sync::Arc::default(),
-                item_stack_limits: Default::default(),
-                attribute_bounds: Default::default(),
-                gravity: 0.08,
-                safe_fall_distance: 3.0,
-                fall_damage_multiplier: 1.0,
-                water_efficiency: 0.0,
-                water_slowdown: 0.8,
-                air_speed: 0.02,
-                baby_scale: 0.5,
-                head_rot_speed: 10.0,
-                max_head_x_rot: 40.0,
-                max_head_y_rot: 75.0,
-                ambient_interval: 120,
-                flags: Default::default(),
-                model: std::sync::Arc::new(horizon_client::mobs::Part {
-                    name: "root".into(),
-                    pose: [0.0; 9],
-                    polygons: Vec::new(),
-                    children: Vec::new(),
-                }),
-                layers: Default::default(),
-                texture: String::new(),
-                brain: horizon_client::mobs::Brain::Passive,
-                anim: horizon_client::mobs::anim::Anim::Rabbit,
-                sounds: [""; 3],
-                sound_overrides: Default::default(),
-                food: std::sync::Arc::default(),
-                tempt: std::sync::Arc::default(),
-                passenger_attachments: Vec::new(),
-            });
-            Mob::new(1, kind, MOB, 0.0)
-        };
-
         let mut hidden_attacker = view(8.0, false);
         hidden_attacker.hidden = true;
         let visible_bystander = view(2.0, false);
@@ -1338,6 +1474,76 @@ mod tests {
             player_for(&cow, Some(&holder), &vec![(8, nearby)], None).0,
             None
         );
+    }
+
+    /// A warden with a guest's vibration travelling to it sees that guest,
+    /// not the nearer bystander: the anger the vibration raises on arrival
+    /// is read against the player the tick sees, so seeing the nearest would
+    /// put it on the wrong guest.
+    #[test]
+    fn a_warden_sees_the_guest_its_vibration_came_from_not_the_nearest() {
+        let Some(mut warden) = mob_of("minecraft:warden") else {
+            return;
+        };
+        horizon_client::mobs::warden::register(&mut warden);
+        let mut driver = view(20.0, false);
+        driver.uuid = [1, 2, 3, 4];
+        let mut nearby = view(2.0, false);
+        nearby.uuid = [5, 6, 7, 8];
+        let mut host = view(3.0, false);
+        host.uuid = [9, 10, 11, 12];
+        let guests = vec![(7, nearby.clone()), (8, driver.clone())];
+        // No vibration on its way: the nearest player is seen.
+        assert_eq!(player_for(&warden, Some(&host), &guests, None).0, Some(7));
+        // The driver's splash is travelling to the warden.
+        let info = horizon_client::sculk::Info {
+            event: "minecraft:splash",
+            distance: 4.0,
+            pos: [20.0, 64.0, 0.0],
+            source: Some(Who::Player.into()),
+            owner: None,
+            source_uuid: Some(driver.uuid),
+            owner_uuid: None,
+        };
+        warden.extra.warden.as_mut().unwrap().vibration.current = Some(info);
+        assert_eq!(player_for(&warden, Some(&host), &guests, None).0, Some(8));
+        // From the host: the host is seen.
+        let mut info = info;
+        info.source_uuid = Some(host.uuid);
+        warden.extra.warden.as_mut().unwrap().vibration.current = Some(info);
+        assert_eq!(player_for(&warden, Some(&host), &guests, None).0, None);
+        // The host's own splash names no UUID (only a guest's context
+        // carries one): the host is still seen, not the nearer guest.
+        info.source_uuid = None;
+        warden.extra.warden.as_mut().unwrap().vibration.current = Some(info);
+        assert_eq!(player_for(&warden, Some(&host), &guests, None).0, None);
+        // A guest's landed arrow: the source is the projectile, the player
+        // it names is the projectile's owner.
+        let shot = horizon_client::sculk::Info {
+            event: "minecraft:projectile_land",
+            distance: 4.0,
+            pos: [20.0, 64.0, 0.0],
+            source: Some(Who::Mob(42).into()),
+            owner: Some(Who::Player),
+            source_uuid: None,
+            owner_uuid: Some(driver.uuid),
+        };
+        warden.extra.warden.as_mut().unwrap().vibration.current = Some(shot);
+        assert_eq!(player_for(&warden, Some(&host), &guests, None).0, Some(8));
+        // The host shot it: the host is seen.
+        let mut shot = shot;
+        shot.owner_uuid = Some(host.uuid);
+        warden.extra.warden.as_mut().unwrap().vibration.current = Some(shot);
+        assert_eq!(player_for(&warden, Some(&host), &guests, None).0, None);
+        // Saved and reloaded while travelling (`Info` from NBT): no live
+        // source or owner survives, only the shooter's UUID, and it still
+        // binds the warden to that guest, not the nearer bystander.
+        let mut loaded = shot;
+        loaded.source = None;
+        loaded.owner = None;
+        loaded.owner_uuid = Some(driver.uuid);
+        warden.extra.warden.as_mut().unwrap().vibration.current = Some(loaded);
+        assert_eq!(player_for(&warden, Some(&host), &guests, None).0, Some(8));
     }
 
     /// The mob of the prepared resources' type `kind` (None without them).

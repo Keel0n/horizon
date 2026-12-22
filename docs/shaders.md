@@ -56,10 +56,10 @@ my_pack 0.1.0 (shader API 0.2): FAILED
 Put the pack folder (or its `.hshader`) in `shaderpacks/` beside `options.txt` (Open Pack Folder opens it) and pick
 it on Options > Video Settings > Shaders > Shader Packs..., which lists Horizon's packs, marked (Horizon), beside packs in the
 `shaders/` format; one runs at a time, and clicking it again turns it off. Pressing the Extras shader pack key (`K` by default, rebound or unbound on Options > Horizon Settings > Extras) toggles the picked pack off and remembers it (`lastShaderPack` in `horizon-extras.txt`) so pressing it again restores the same pack even after a restart. `HORIZON_SHADER_PACK=<its folder or file
-name>` runs a pack whatever the page says, for development (and disables the toggle key). wgpu bounds every loop of a shader. On Vulkan, a loop that provably ends by itself (a counter stepped toward a
+name>` runs a pack whatever the page says, for development (and disables the toggle key). wgpu bounds every loop of a shader. On Vulkan and Metal, a loop that provably ends by itself (a counter stepped toward a
 bound it cannot wrap past, as in `for (int i = 0; i < 9; i++)`) gets no such bound, in a pack's programs as in
 Horizon's own shaders, so the driver can still unroll it; `HORIZON_SHADER_LOOP_PROOFS=0` bounds every loop again,
-for comparing. DirectX 12 and Metal still bound every loop. `HORIZON_TERRAIN_LOOKS=1` makes terrain keep each quad's
+for comparing. DirectX 12 still bounds every loop. `HORIZON_TERRAIN_LOOKS=1` makes terrain keep each quad's
 own tint, directional shade, ambient occlusion and face beside its vertices while one of Horizon's packs
 runs, as a pack whose material or vertex stage reads `tint`, `shade`, `ao` or `face` does, for the engine's
 own tests: they take a third again the terrain's memory, and the world loads again when such a pack starts or stops. The game checks the pack first, and refuses one that
@@ -404,7 +404,8 @@ if input.translucent && frame.has_ray_tracing == 1u {
 - **Where a ray is paid.** A ray in `material` is paid for every terrain fragment drawn, hidden ones included where
   the depth test hasn't rejected them yet; a ray in a post pass once a pixel. But a post pass knows only the solid
   terrain's surface (`surface_at` isn't `present` behind water or glass, nor on entities without
-  `[entity] surface = true`) and has no albedo, so direct light that must be right there is traced in `material`. With `[material] reads`, a pack can also trace in a compute or
+  `[entity] surface = true`; `[material] translucent_surface` adds the frontmost water or glass as
+  `translucent_surface_at`) and has no albedo, so direct light that must be right there is traced in `material`. With `[material] reads`, a pack can also trace in a compute or
   `[[before_world]]` pass and apply the result in `material`.
 - **Only `material` itself traces.** `displacement` and the `[vertex]` file run in vertex shaders: the check refuses a
   pack whose `displacement` or `vertex` reaches a trace function.

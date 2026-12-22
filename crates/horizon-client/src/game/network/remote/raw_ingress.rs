@@ -3,6 +3,18 @@ use super::super::raw_backlog::BundlePart;
 use super::*;
 use crate::game::export::ExportIngress;
 
+/// The transfer packet carries its port separately. It belongs to the
+/// authority, before any query that will be replayed in the next handshake.
+fn transfer_address(host: &str, port: i32) -> String {
+    let (base, query) = host.split_at(host.find('?').unwrap_or(host.len()));
+    let (prefix, name) = base.split_at(base.rfind('@').map_or(0, |at| at + 1));
+    if name.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("{prefix}[{name}]:{port}{query}")
+    } else {
+        format!("{base}:{port}{query}")
+    }
+}
+
 #[inline(always)]
 fn backlog_item_overdue(queued_at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(queued_at) >= BACKLOG_LIMIT
@@ -92,6 +104,36 @@ fn prepare_export_ingress(
         ExportIngress::Through(fence) => Ok(Some(fence)),
         ExportIngress::Blocked => Err(()),
     }
+}
+
+/// RegistryDataCollector.collectGameRegistries reuses the live registries
+/// (including Play tag updates) when no registry contents arrived.
+fn reconfigured_registries(mut previous: Arc<Dynamic>, incoming: Arc<Dynamic>) -> Arc<Dynamic> {
+    if !incoming.registries.is_empty() {
+        return incoming;
+    }
+    // An empty configuration usually needs no copy. Horizon's protocol
+    // extensions are negotiated anew even when registry data is reused.
+    if incoming.tags.is_empty()
+        && previous.custom_components == incoming.custom_components
+        && previous.menu_extra_revision == incoming.menu_extra_revision
+    {
+        return previous;
+    }
+    let current = Arc::make_mut(&mut previous);
+    current.custom_components = incoming.custom_components;
+    current.menu_extra_revision = incoming.menu_extra_revision;
+    // Configuration already bounded its snapshot. Only old Play keys compete
+    // for the remaining slots, and a repeated key replaces its entire tag set.
+    let mut tags = Arc::unwrap_or_clone(incoming).tags;
+    for (key, retained) in current.tags.drain() {
+        if tags.len() >= horizon_protocol::registry::MAX_TAG_REGISTRIES {
+            break;
+        }
+        tags.entry(key).or_insert(retained);
+    }
+    current.tags = tags;
+    previous
 }
 
 impl Game<'_> {
@@ -274,6 +316,11 @@ impl Game<'_> {
                             "Loading terrain...",
                         );
                     }
+                    if let Some(external_server) = self.remote.as_ref().map(|r| r.external_server) {
+                        // Fabric ClientPlayConnectionEvents.INIT: configuration finished and play
+                        // begins, before login and with the new play handler.
+                        self.native_client_connection_init(external_server, false);
+                    }
                     self.begin_book_negotiation();
                 }
                 Event::Features(features) => {
@@ -319,6 +366,9 @@ impl Game<'_> {
                     // own features again.
                     if let Some(remote) = &mut self.remote {
                         remote.viewed.clear();
+                        remote.inventory_extra_slots.clear();
+                        remote.inventory_extra_geometry_rev =
+                            remote.inventory_extra_geometry_rev.wrapping_add(1);
                         remote.far_terrain = None;
                         remote.initial_data_maps = None;
                         remote.data_map_transfer = Default::default();
@@ -351,7 +401,17 @@ impl Game<'_> {
                         r.was_sprinting = false;
                     }
                 }
+                Event::ResetChat => {
+                    self.ui.chat.clear_with_history();
+                    if let Some(r) = self.remote.as_mut() {
+                        r.chat.clear();
+                    }
+                }
                 Event::Reconfigured(epoch, registries) => {
+                    let registries = match &self.remote {
+                        Some(r) => reconfigured_registries(r.registries.clone(), registries),
+                        None => registries,
+                    };
                     if let Err(why) = self.set_registries(registries) {
                         return self.packet_error(&why.to_string());
                     }
@@ -378,6 +438,11 @@ impl Game<'_> {
                         r.general_entities.clear();
                         r.players.clear();
                         r.tab_players.clear();
+                        // PlayerInfo owns the profile properties. Downloaded
+                        // images stay in the client's skin cache.
+                        r.skin_textures.clear();
+                        r.skins.clear();
+                        r.skins_revision = r.skins_revision.wrapping_add(1);
                         r.listed.clear();
                         r.signatures = Default::default();
                         r.next_chat_index = 0;
@@ -386,6 +451,11 @@ impl Game<'_> {
                         r.custom_completions.clear();
                     }
                     self.ui.registries.custom_completions.clear();
+                    if let Some(external_server) = self.remote.as_ref().map(|r| r.external_server) {
+                        // Fabric ClientPlayConnectionEvents.INIT: configuration finished and a
+                        // new play handler begins, before login.
+                        self.native_client_connection_init(external_server, true);
+                    }
                 }
                 // handleTransfer: "Cannot transfer to server from
                 // singleplayer" (no ServerData), so the world just closes.
@@ -393,7 +463,7 @@ impl Game<'_> {
                     if let Some(r) = self.remote.as_mut()
                         && r.session.address != "local"
                     {
-                        r.transfer = Some(format!("{host}:{port}"));
+                        r.transfer = Some(transfer_address(&host, port));
                     }
                 }
                 Event::PackPush(p) => self.handle_pack_push(p),
@@ -498,6 +568,48 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn transfer_port_and_handshake_query_survive_reconnection_parsing() {
+        use horizon_protocol::servers::parse_address_with_query;
+
+        for (host, expected, suffix) in [
+            ("127.0.0.1?_id=panel", "127.0.0.1", "?_id=panel"),
+            ("panel@play.example", "play.example", "?_id=panel"),
+            ("[::1]?_id=a%3Ab&x=1", "::1", "?_id=a%3Ab&x=1"),
+            ("::1?_id=panel", "::1", "?_id=panel"),
+            ("play.example", "play.example", ""),
+        ] {
+            assert_eq!(
+                parse_address_with_query(&super::transfer_address(host, 25570)),
+                Some((expected.to_owned(), 25570, suffix.to_owned())),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconfiguration_prioritizes_incoming_tags_at_capacity() {
+        use horizon_protocol::registry::MAX_TAG_REGISTRIES;
+
+        let mut previous = Dynamic::default();
+        for index in 0..MAX_TAG_REGISTRIES {
+            previous
+                .tags
+                .insert(format!("test:{index}"), Default::default());
+        }
+        let mut incoming = Dynamic::default();
+        for key in ["test:0", "test:new"] {
+            incoming
+                .tags
+                .insert(key.into(), [("test:tag".into(), vec![42])].into());
+        }
+
+        let merged = reconfigured_registries(Arc::new(previous), Arc::new(incoming));
+        assert_eq!(merged.tags.len(), MAX_TAG_REGISTRIES);
+        assert_eq!(merged.tags["test:0"]["test:tag"], [42]);
+        assert_eq!(merged.tags["test:new"]["test:tag"], [42]);
+    }
+
     #[test]
     fn completed_export_batch_returns_credit_before_its_fence_arrives() {
         let packet_charge = horizon_mod_runtime::byte_channel::message_overhead::<Event>() + 1;
@@ -664,5 +776,61 @@ mod tests {
         assert_eq!(drained, ["fresh_2"]);
         assert!(since.is_none());
         assert!(events.is_empty());
+    }
+
+    struct Probe(Arc<std::sync::Mutex<Vec<(bool, bool)>>>);
+
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Probe {
+        fn client_connection_init(
+            &self,
+            _host: &mut dyn mod_api::ClientHost,
+            event: &mut mod_api::ClientConnectionInitEvent,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((event.external_server, event.reconfigured));
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn client_connection_init_fires_at_play_start_and_reconfiguration() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "client_connection_init_probe",
+            Box::new(Probe(calls.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_client_game(|game| {
+                let (client, _server) = horizon_protocol::connection::Pipe::pair();
+                game.connect_local(client, "ConnectionInitProbe").unwrap();
+                let registries = game.remote.as_ref().unwrap().registries.clone();
+                game.remote.as_mut().unwrap().backlog.push_back((
+                    Received::Event(
+                        Event::Joined {
+                            registries,
+                            uuid: 1,
+                            name: "ConnectionInitProbe".into(),
+                        },
+                        None,
+                    ),
+                    Instant::now(),
+                ));
+                game.poll_remote().unwrap();
+                let registries = game.remote.as_ref().unwrap().registries.clone();
+                game.remote.as_mut().unwrap().backlog.push_back((
+                    Received::Event(Event::Reconfigured(1, registries), None),
+                    Instant::now(),
+                ));
+                game.poll_remote().unwrap();
+            });
+        });
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [(false, false), (false, true)]
+        );
     }
 }

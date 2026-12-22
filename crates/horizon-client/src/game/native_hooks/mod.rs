@@ -14,11 +14,12 @@ pub(in crate::game) use fire::{
 };
 use mod_api::{
     BlockEntityDataSource, BlockEntityRef, BlockSoundCause, BlockSoundType, ClockAdjustment,
+    WebSocketEvent, WebSocketTicket,
 };
 
 use super::native_data_maps::DataMapType;
 use super::{
-    Game, GameLevel, LevelDimension, Screen,
+    Game, GameLevel, LevelDimension, ReplacedScreen, Screen,
     execution_role::{self, ExecutionRole},
     mod_api_host::{self, LevelView},
     native_block_entity_draw::BlockEntityDraw,
@@ -80,15 +81,16 @@ pub use mod_api::game::{PhantomSpawnResult, Shake, SleepProblem};
 use mod_api::{
     self, Answered, BlockPlacement, BlockTintSources, CameraDrawContext, CauldronFluidContents,
     CauldronInteractions, ClientAudioOptions, ClientChatOptions, ClientGraphicsOptions,
-    ClientGuiOptions, ClientInputOptions, ClientMiningPrediction, ClientModifiers, ClientOption,
-    ClientOptionError, ClientOptionValue, ClientReloadListeners, ColorResolvers, CommandInvocation,
-    EnchantmentDamageEffects, EnchantmentInfo, EntityLayers, EntityRef, EntityRenderStateModifiers,
-    EntityRenderers, GameRuleActor, HandRender, InsideEffects, InteractionAttempt, InteractionKey,
-    ItemEntityRef, JsonAnimationType, LayerDefinition, LifecycleContext, LivingRef, LoadConditions,
-    NoteBlockChange, ParticleProviders, PathComputationType, Placement, PlayerRef,
-    PoiTypeExtensions, RecipeBookCategory, ScreenId, ScreenOpening, ScreenshotImage,
-    ServerReloadListeners, ServerTickPhase, SpecialModelRenderers, TicketController, ToolUse,
-    VillagerProfessions, VillagerTypes, WorldPhase,
+    ClientGuiOptions, ClientInputOptions, ClientItemExtensionsRegistrar, ClientMiningPrediction,
+    ClientModifiers, ClientOption, ClientOptionError, ClientOptionValue, ClientReloadListeners,
+    ColorResolvers, CommandInvocation, EnchantmentDamageEffects, EnchantmentInfo, EntityLayers,
+    EntityRef, EntityRenderStateModifiers, EntityRenderers, GameRuleActor, HandRender,
+    InsideEffects, InteractionAttempt, InteractionKey, ItemEntityRef, JsonAnimationType,
+    LayerDefinition, LifecycleContext, LivingRef, LoadConditions, NoteBlockChange,
+    ParticleProviders, PathComputationType, Placement, PlayerRef, PoiTypeExtensions,
+    RecipeBookCategory, ScreenId, ScreenOpening, ScreenshotImage, ServerReloadListeners,
+    ServerTickPhase, SpecialModelRenderers, TicketController, ToolUse, VillagerProfessions,
+    VillagerTypes, WorldPhase,
 };
 use mod_api::{
     ActiveEffect, AttachmentStore, BlockClick, BlockUpdateFlags, BonemealSource, ChunkRef,
@@ -97,12 +99,12 @@ use mod_api::{
 };
 use mod_api::{
     BlockKey, DebugEntry, DebugRenderer, EffectKey, GuiLayer, HiddenParts, HttpOutcome, HttpTicket,
-    MapDecorationType, ParticleGroup, PosedParts, RuntimeSprite, SkullModel, TaskId,
-    TextureAtlasRegistration,
+    MapDecorationType, ParticleGroup, PlayerBodyPose, PosedParts, RuntimeSprite, SkullModel,
+    TaskId, TextureAtlasRegistration,
 };
 pub(crate) use mod_api::{
     BlockRim, ClientPacket, ClientPayload, ColoredLight, ContainerLootFilled, ExplosionStart,
-    ItemFished, LootDrops, PanelEvent, PortalShape, ScreenChild, ScreenView,
+    ItemFished, LootDrops, PanelEvent, PortalShape, ScreenChild, ScreenView, ScreenWidget,
 };
 use mod_api::{
     CameraType, Despawn, Identifier, MobRef, PermissionLevel, RailShape, SoundPlay, SoundRef,

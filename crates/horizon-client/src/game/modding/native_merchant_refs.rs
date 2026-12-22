@@ -630,7 +630,10 @@ pub(super) mod tests {
                 .try_into_engine(game.items())
                 .unwrap();
             let tag = horizon_client::entity_nbt::offers_to_nbt(&saved);
-            assert_eq!(horizon_client::entity_nbt::offers_from_nbt(&tag), saved);
+            assert_eq!(
+                horizon_client::entity_nbt::offers_from_nbt(&tag),
+                Some(saved)
+            );
 
             let stale = MerchantRef::new(EntityRef::new(
                 WorldEpoch::new(villager.entity().epoch().get() + 1),
@@ -678,10 +681,8 @@ pub(super) mod tests {
                 spawn: play::SpawnInfo {
                     dimension_type: 0,
                     dimension: "minecraft:overworld".into(),
-                    seed: 1,
                     game_type: 0,
                     previous_game_type: None,
-                    debug: false,
                     flat: false,
                     last_death: None,
                     portal_cooldown: 0,

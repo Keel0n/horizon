@@ -417,6 +417,10 @@ fn target_unchanged(w: &MobWorld, t: &Target) -> bool {
 }
 
 impl Transport {
+    /// Whether the golem is actively targeting, queuing at, or interacting with a container.
+    pub(super) fn is_active(&self) -> bool {
+        self.running && (self.target.is_some() || self.state != State::Travelling)
+    }
     /// `Behavior.tryStart`: no transport cooldown, not panicking, not
     /// leashed; the duration draw, then `start`.
     pub(super) fn try_start(&mut self, m: &mut Mob, cx: &mut Bx) -> bool {
@@ -1195,6 +1199,7 @@ mod tests {
                         waterlogged: false,
                         random_offset: false,
                         outline_offset: false,
+                        spawn_terrain_particles: true,
                         legacy_solid: *solid,
                         sturdy_full: 0,
                         classes: if matches!(*name, "minecraft:copper_chest" | "minecraft:chest") {
@@ -1213,6 +1218,7 @@ mod tests {
                     woods: Default::default(),
                     sign_texts: Default::default(),
                     experience: Default::default(),
+                    contacts: Default::default(),
                 };
 
                 let encode_shape = |shape: &VoxelShape| {

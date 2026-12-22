@@ -6,7 +6,7 @@ use crate::{
 use std::{
     collections::{
         VecDeque,
-        hash_map::{Iter, ValuesMut},
+        hash_map::{Entry, Iter, ValuesMut},
     },
     ops::Deref,
     sync::{
@@ -333,6 +333,18 @@ impl ChunkMap {
         self.mutate_chunk_with(key, true, f)
     }
 
+    /// [`Self::mutate_chunk`] for a change of how a column is stored, never of what it holds
+    /// (`terrain_tiers`' packing and unpacking): the consumers that keep what they read
+    /// (`touched_since`) are not told, as nothing they read changed.
+    #[inline]
+    pub fn mutate_storage<R>(
+        &mut self,
+        key: Key,
+        f: impl FnOnce(&mut Arc<Chunk>) -> R,
+    ) -> Option<R> {
+        self.mutate_chunk_with(key, false, f)
+    }
+
     #[inline]
     fn mutate_chunk_with<R>(
         &mut self,
@@ -509,11 +521,7 @@ impl ChunkMap {
                 observer.unload(Holder::Chunk([key.0, key.1]));
             }
         }
-        if chunk.fresh {
-            self.fresh.insert(key);
-        } else if !self.fresh.is_empty() {
-            self.fresh.remove(&key);
-        }
+        let was_fresh = chunk.fresh;
         if !self.transferred.is_empty() {
             self.transferred.remove(&key);
         }
@@ -522,6 +530,14 @@ impl ChunkMap {
         let changed = previous
             .as_ref()
             .is_none_or(|old| !Arc::ptr_eq(old, &cached));
+        if was_fresh {
+            self.fresh.insert(key);
+        } else if previous.is_some() && !self.fresh.is_empty() {
+            // `fresh` only ever holds resident keys, so a brand-new key has
+            // nothing to stale and the remove would be a wasted hash probe.
+            // A replacement may stale the previous column's entry.
+            self.fresh.remove(&key);
+        }
         if let Some(loads) = &mut self.recorder_loads
             && loads.len() < crate::world::RECORDER_WRITES_KEPT
             && changed
@@ -640,10 +656,14 @@ impl ChunkMap {
             if !self.alias.is_some() {
                 for z in key.1 - 1..=key.1 + 1 {
                     for x in key.0 - 1..=key.0 + 1 {
-                        if let Some(n) = self.near.get_mut(&(x, z)) {
-                            *n -= 1;
-                            if *n == 0 {
-                                self.near.remove(&(x, z));
+                        if let Entry::Occupied(mut entry) = self.near.entry((x, z)) {
+                            let zero = {
+                                let n = entry.get_mut();
+                                *n -= 1;
+                                *n == 0
+                            };
+                            if zero {
+                                entry.remove();
                             }
                         }
                     }
@@ -677,6 +697,29 @@ impl ChunkMap {
             self.recent_deltas
                 .push_back((self.revision, ChunkMembershipDelta::Reset));
             self.min_valid_revision = self.revision;
+        }
+    }
+    /// Shrinks backing storage of resident membership tables after a large
+    /// view-distance shrink settles, leaving `grid` untouched so `grid_mask` /
+    /// `grid_missing` invariants stay intact (#19332).
+    pub fn shrink_to_fit(&mut self) {
+        if self.columns.capacity() > self.columns.len().saturating_mul(2).max(256) {
+            self.columns.shrink_to_fit();
+        }
+        if self.near.capacity() > self.near.len().saturating_mul(2).max(256) {
+            self.near.shrink_to_fit();
+        }
+        if self.fresh.capacity() > self.fresh.len().saturating_mul(2).max(256) {
+            self.fresh.shrink_to_fit();
+        }
+        if self.transferred.capacity() > self.transferred.len().saturating_mul(2).max(256) {
+            self.transferred.shrink_to_fit();
+        }
+        if self.recent_deltas.capacity() > self.recent_deltas.len().saturating_mul(2).max(256) {
+            self.recent_deltas.shrink_to_fit();
+        }
+        if self.touched.capacity() > self.touched.len().saturating_mul(2).max(256) {
+            self.touched.shrink_to_fit();
         }
     }
     /// Whether the column at `key` and its eight neighbours are all resident. With an alias the
@@ -1951,5 +1994,51 @@ pub(crate) mod tests {
         assert!(map.remove(&(-8, 0)).is_some());
         assert!(!map.contains_key(&(0, 0)) && !map.surrounded((1, 0)) && !map.surrounded((7, 0)));
         assert_grid_invariants(&map);
+    }
+
+    #[test]
+    fn shrink_to_fit_shrinks_columns_and_near_while_keeping_grid_complete() {
+        let mut map = ChunkMap::default();
+        for cz in -32..=32 {
+            for cx in -32..=32 {
+                let mut c = Chunk::empty(cx, cz);
+                c.set(0, 64, 0, ((cx + 100) * 1000 + (cz + 100)) as u32);
+                map.insert((cx, cz), Arc::new(c));
+            }
+        }
+        assert!(map.grid_complete());
+        let cols_cap_peak = map.columns.capacity();
+        let near_cap_peak = map.near.capacity();
+
+        for cz in -32i32..=32 {
+            for cx in -32i32..=32 {
+                if cx.abs() > 4 || cz.abs() > 4 {
+                    map.remove(&(cx, cz));
+                }
+            }
+        }
+        assert_eq!(map.len(), 81);
+        assert!(map.grid_complete());
+
+        map.shrink_to_fit();
+
+        assert!(map.columns.capacity() < cols_cap_peak);
+        assert!(map.near.capacity() < near_cap_peak);
+        assert!(map.grid_complete());
+        assert_grid_invariants(&map);
+        assert!(map.surrounded((0, 0)));
+        assert!(!map.surrounded((4, 4)));
+        for cz in -5i32..=5 {
+            for cx in -5i32..=5 {
+                let kept = cx.abs() <= 4 && cz.abs() <= 4;
+                assert_eq!(map.contains_key(&(cx, cz)), kept);
+                if kept {
+                    assert_eq!(
+                        map.get_chunk(cx, cz).unwrap().get(0, 64, 0),
+                        ((cx + 100) * 1000 + (cz + 100)) as u32
+                    );
+                }
+            }
+        }
     }
 }

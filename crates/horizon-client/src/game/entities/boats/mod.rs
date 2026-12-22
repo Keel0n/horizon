@@ -359,25 +359,27 @@ impl Game<'_> {
             fall
         }
     }
+    /// `Entity.updateFallDistanceAndCheckFallDamage` and
     /// `AbstractBoat.checkFallDamage` after a move that went `moved_y` (with
-    /// `b` already where it landed): on the ground the fall resets; a move
-    /// down over anything but water (the block under its `blockPosition`)
-    /// adds to it.
+    /// `b` already where it landed): a move down adds to the fall in double,
+    /// the whole fall scales by the fluids multiplier of the block under its
+    /// `blockPosition` (water 0, lava 0.5), and on the ground it resets.
     pub(super) fn boat_fall(&self, b: &Boat, moved_y: f64) -> f64 {
-        if b.on_ground {
-            return 0.0;
-        }
+        let mut fall = b.fall_distance;
         if moved_y < 0.0 {
-            let below = self.res.facts().get(self.world.block(
-                b.position.x.floor() as i32,
-                (b.position.y.floor() as i32).wrapping_sub(1),
-                b.position.z.floor() as i32,
-            ));
-            if below.fluid != Fluid::Water {
-                return b.fall_distance - f64::from(moved_y as f32);
-            }
+            fall -= moved_y;
         }
-        b.fall_distance
+        let below = self.res.facts().get(self.world.block(
+            b.position.x.floor() as i32,
+            (b.position.y.floor() as i32).wrapping_sub(1),
+            b.position.z.floor() as i32,
+        ));
+        fall *= match below.fluid {
+            Fluid::Water => 0.0,
+            Fluid::Lava => 0.5,
+            _ => 1.0,
+        };
+        if b.on_ground { 0.0 } else { fall }
     }
     /// `AbstractBoat.tick` for one boat (`controlled` when the player rides it).
     pub(super) fn tick_boat(&mut self, mut b: Boat, controlled: bool) -> Boat {
@@ -896,10 +898,13 @@ impl Game<'_> {
             self.boat_bubble_splash(i);
         }
         let (id, p) = (self.boats[i].id, self.boats[i].position);
-        // Entity.gameEvent(SPLASH, getControllingPassenger()): the window's
-        // own player when it drives the boat.
+        // Entity.gameEvent(SPLASH, getControllingPassenger()): whoever drives
+        // the boat, the window's own player or a guest (its first player
+        // passenger); a mob or an empty boat has no controlling passenger.
         let ctx = if self.riding == Some(id) && self.player.is_some() {
             self.player_context(None)
+        } else if let Some(ctx) = self.boat_guest_driver_context(id) {
+            ctx
         } else {
             self.who_context(None, None)
         };
@@ -1071,7 +1076,7 @@ impl Game<'_> {
             // old-to-current segment, even for a player-driven boat.
             let cauldrons = horizon_client::entities::swept_lava_cauldrons(
                 &self.world,
-                self.pack.assets.registry,
+                self.res.facts(),
                 Boat::bounds_at,
                 from,
                 at,
@@ -1711,8 +1716,9 @@ impl Game<'_> {
             let b = self.boats.remove(i);
             // `AbstractChestBoat.remove` spills the chest through
             // `Containers.dropContents` for every destroying removal reason
-            // (the kill below, and a creative hit's discard); that has no
-            // `entity_drops` gate of its own. A plain boat has no slots.
+            // (the kill below, and a creative hit's discard); 26.4 gates that
+            // spill on the entity_drops gamerule (inside
+            // drop_vehicle_contents). A plain boat has no slots.
             self.drop_vehicle_contents(at, &b.items);
             // AbstractBoat.remove, after that: a destroyed boat drops its lead.
             self.boat_removed(&b);
@@ -1939,18 +1945,16 @@ mod tests {
         });
     }
 
-    /// `controlBoat`'s push with `Mth`'s sine table (`(float) Math.sin(i /
-    /// 10430.378350470453)`, indexed by `(long) (radians * 10430.378350470453)
-    /// & 65535`) and float products. Expected values worked out apart from
-    /// Horizon, in Python with float32 rounding; the platform's sine gives
-    /// -0.011894993484020233 for the first x.
+    /// `controlBoat`'s push with `Mth`'s sine table and float products.
+    /// Expected values computed on the 26.4 client jar (`Mth.sin`/`Mth.cos`):
+    /// 26.4 rounds to the nearest table entry, which moves the last case.
     #[test]
     fn paddling_pushes_along_the_sine_table() {
         for (yaw, acceleration, push) in [
             (17.3, 0.04, (-0.011893643997609615, 0.03819085285067558)),
             (-123.45, 0.04, (0.03337550163269043, -0.022047126665711403)),
             (250.0, 0.04, (0.03758755698800087, -0.013681206852197647)),
-            (-6.736, 0.005, (0.0005863539990969002, 0.004965443629771471)),
+            (-6.736, 0.005, (0.0005863539990969002, 0.004965499974787235)),
         ] {
             assert_eq!(paddle_push(yaw, acceleration), push, "yaw {yaw}");
         }
@@ -2064,6 +2068,84 @@ mod tests {
             }
             assert_eq!(fired, vec![(60, down), (120, down)]);
         }
+    }
+
+    /// `AbstractBoat.onAboveBubbleColumn`: the SPLASH game event's source is
+    /// `getControllingPassenger()` — the guest who drives the boat, the
+    /// window player when it drives, and nobody when no player is at the
+    /// reins (a mob-driven or empty boat reads the same null).
+    #[test]
+    #[ignore = "daily"]
+    fn a_bubble_column_splash_names_whoever_drives_the_boat() {
+        use horizon_client::mobs::Who;
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.player =
+                Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            crate::game::native_entity_refs::tests::bind_local_player(game, 50, 0x5eed);
+            game.lan_acting = Some(3);
+            game.lan_acting_name = Some("Driver".into());
+            crate::game::native_entity_refs::tests::bind_acting_guest(game);
+            // The common server tick: nobody is acting.
+            game.lan_acting = None;
+            game.lan_acting_entity = None;
+            game.lan_acting_uuid = None;
+            game.lan_acting_name = None;
+            game.boats.push(Boat::new(7, "oak".into(), Vec3::new(1.5, 200.0, 1.5), 0.0));
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.vehicle = Some(7);
+                g.vehicle_order = 1;
+            });
+            assert_eq!(
+                game.guest_entity_by_uuid(horizon_client::lan::playerdata::uuid_ints(0x5eed)),
+                Some(50),
+                "the guest driver's UUID resolves to its entity for the hook cause"
+            );
+
+            // The actor of the first splash the roll brings up (the roll is
+            // one in a hundred a tick).
+            fn splash_actor(game: &mut Game<'_>) -> Option<Option<horizon_client::mobs::Who>> {
+                crate::game::sculk::TEST_POSTED_EVENTS
+                    .with(|e| *e.borrow_mut() = Some(Vec::new()));
+                let mut found = None;
+                for _ in 0..20_000 {
+                    game.boat_above_bubble_column(0, false);
+                    found = crate::game::sculk::TEST_POSTED_EVENTS.with(|e| {
+                        e.borrow()
+                            .as_ref()
+                            .and_then(|events| {
+                                events
+                                    .iter()
+                                    .find(|(event, _, _)| *event == "minecraft:splash")
+                                    .map(|(_, _, actor)| *actor)
+                            })
+                    });
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                crate::game::sculk::TEST_POSTED_EVENTS.with(|e| *e.borrow_mut() = None);
+                found
+            }
+
+            assert_eq!(
+                splash_actor(game),
+                Some(Some(Who::Player)),
+                "a guest driving the boat is the splash's source"
+            );
+            game.riding = Some(7);
+            assert_eq!(
+                splash_actor(game),
+                Some(Some(Who::Player)),
+                "the window player driving the boat stays its source"
+            );
+            game.riding = None;
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| g.vehicle = None);
+            assert_eq!(
+                splash_actor(game),
+                Some(None),
+                "no player at the reins: the splash has no source"
+            );
+        });
     }
 
     /// Leaving the column resets the time: nothing fires, and a boat with no

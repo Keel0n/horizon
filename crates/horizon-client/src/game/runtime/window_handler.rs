@@ -97,12 +97,17 @@ impl Game<'_> {
         }
     }
 
-    /// A run that a person's stray key, click or mouse move would spoil: a screenshot sequence, a
-    /// `HORIZON_TICK_SCRIPT` scenario or a `record-replay`. While one runs, the keyboard, mouse
-    /// and pad at this computer don't reach the game (`locks_out`, `poll_pads`), the window's
+    /// A run that a person's stray key, click or mouse move would spoil: a benchmark, a screenshot
+    /// sequence, a `HORIZON_TICK_SCRIPT` scenario or a `record-replay`. While one runs, the keyboard,
+    /// mouse and pad at this computer don't reach the game (`locks_out`, `poll_pads`), the window's
     /// focus stays as the run found it (`held_focus`) and its pointer grab stays inside the game
     /// (`internal_grab`).
     pub(super) fn scripted_run(&self) -> bool {
+        self.options.benchmark.is_some() || self.has_scripted_frames()
+    }
+
+    /// These runs ask for their own frames. Benchmarks use the normal redraw loop.
+    fn has_scripted_frames(&self) -> bool {
         self.export.is_some()
             || self.screenshot_sequence.is_some()
             || self.tick_script.playing()
@@ -251,6 +256,8 @@ impl Game<'_> {
         event: WindowEvent,
         origin: input_trace::InputOrigin,
     ) {
+        // A pointer a mod's screen moved (`set_pointer`) moves before this event is heard.
+        self.apply_pointer_request(event_loop);
         let input = matches!(
             event,
             WindowEvent::KeyboardInput { .. }
@@ -452,6 +459,8 @@ impl Game<'_> {
     /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
     /// save, world entry, the control socket, pads), then the next frame.
     pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
+        // A pointer a mod's screen moved (`set_pointer`) moves before the next frame.
+        self.apply_pointer_request(event_loop);
         // This frame's draw has not answered yet; pacing falls back to asking (see
         // `frame_limit_answer`) only for a frame that never draws.
         self.framerate_limit_answer = None;
@@ -562,7 +571,7 @@ impl Game<'_> {
             if synthesizes_the_frame(
                 self.options.offscreen,
                 self.options.paced_by_split,
-                self.scripted_run(),
+                self.has_scripted_frames(),
                 self.frame_drawn,
             ) {
                 // Offscreen frames don't wait for the window to be drawn: an
@@ -1153,6 +1162,30 @@ mod tests {
             assert!(locks_out(InputOrigin::User, true, &event), "{event:?}");
             assert!(!locks_out(InputOrigin::User, false, &event), "{event:?}");
         }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn benchmark_locks_local_input_without_taking_over_frame_pacing() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.options.benchmark = Some("village".into());
+            let locked = game.scripted_run();
+            for event in inputs() {
+                assert!(locks_out(InputOrigin::User, locked, &event), "{event:?}");
+                assert!(!locks_out(InputOrigin::Agent, locked, &event), "{event:?}");
+            }
+            assert!(!locks_out(
+                InputOrigin::User,
+                locked,
+                &WindowEvent::CloseRequested,
+            ));
+            assert!(synthesizes_the_frame(
+                false,
+                false,
+                game.has_scripted_frames(),
+                false,
+            ));
+        });
     }
 
     #[test]

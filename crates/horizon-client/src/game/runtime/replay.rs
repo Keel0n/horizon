@@ -515,6 +515,14 @@ impl Game<'_> {
         error
     }
 
+    /// A fresh ClientLevel starts at Difficulty.NORMAL; a recording changes it only when
+    /// ChangeDifficulty is replayed (`ClientPacketListener.java:507,1864`).
+    fn reset_replay_difficulty(&mut self) {
+        self.ui.difficulty = 2;
+        self.level.difficulty_locked = false;
+        self.remote_world_options_difficulty(self.ui.difficulty, self.level.difficulty_locked);
+    }
+
     /// What the recording's packets set on the game outside the replay's session (which
     /// `init_remote_for_replay` makes anew), back as a fresh open has it, so the world rebuilt
     /// from the start shows only what the packets replayed set.
@@ -542,9 +550,7 @@ impl Game<'_> {
         self.cooldowns = Default::default();
         self.sleeping = None;
         self.sleep_timer = 0;
-        self.ui.difficulty = 0;
-        self.level.difficulty_locked = false;
-        self.remote_world_options_difficulty(self.ui.difficulty, self.level.difficulty_locked);
+        self.reset_replay_difficulty();
         self.remote_close_local();
         self.close_dialogs();
         self.link_prompt = None;
@@ -1080,6 +1086,11 @@ impl Game<'_> {
         self.audio.resume();
         self.capture(false);
         self.dragging = false;
+        // A standalone replay is a fresh ClientLevel; one opened over another already reset
+        // this, and an in-world replay keeps its world's difficulty.
+        if standalone {
+            self.reset_replay_difficulty();
+        }
         // After the resets: a screen the snapshot opens (a workstation's) stays open.
         self.dispatch_studio_replay_packets(opening);
         // Apply timestamp-zero login, player pose, and chunk packets before the first rendered
@@ -1124,6 +1135,7 @@ impl Game<'_> {
             }
             self.using = None;
             self.end_mod_use();
+            self.close_udp_sockets();
             if let Err(error) = self.finish_close_world() {
                 log::error!("Failed to close standalone Studio replay cleanly: {error}");
             }
@@ -1252,7 +1264,7 @@ impl Game<'_> {
                 hardcore: self.level.hardcore,
                 levels: vec![r.level.clone()],
                 max_players: 20,
-                chunk_radius: self.settings.render_distance,
+                chunk_radius: r.view_distance,
                 simulation_distance: self.settings.simulation_distance,
                 reduced_debug_info: false,
                 show_death_screen: true,
@@ -1264,10 +1276,8 @@ impl Game<'_> {
                         .id("minecraft:dimension_type", &r.dimension.name)
                         .unwrap_or(0),
                     dimension: r.level.clone(),
-                    seed: 0,
                     game_type: 0,
                     previous_game_type: None,
-                    debug: false,
                     flat: false,
                     last_death: None,
                     portal_cooldown: 0,
@@ -1289,13 +1299,12 @@ impl Game<'_> {
         } else {
             (glam::DVec3::ZERO, self.yaw, self.pitch)
         };
-        let chunk_x = (pos.x.floor() as i32) >> 4;
-        let chunk_z = (pos.z.floor() as i32) >> 4;
-
+        // The cache's own centre, not the player's chunk: playback must take and keep the same
+        // slots, also while a proxy switch holds the two apart.
         let center_chunk = horizon_protocol::packets::play::Clientbound::SetChunkCacheCenter(
             horizon_protocol::packets::play::SetChunkCacheCenter {
-                x: chunk_x,
-                z: chunk_z,
+                x: r.chunk_center.0,
+                z: r.chunk_center.1,
             },
         );
         record_cb(center_chunk);
@@ -1348,8 +1357,15 @@ impl Game<'_> {
             &registry,
         );
 
+        // In view first: no two of those share a cache slot, so playback keeps a column outside
+        // the view that shares one with a column inside.
+        let mut chunks: Vec<_> = self.world.chunks.iter().collect();
+        chunks.sort_unstable_by_key(|&(&(x, z), _)| {
+            let inside = Self::chunk_inside_remote_range(r.chunk_center, r.view_distance, x, z);
+            (!inside, x, z)
+        });
         let mut count = 0;
-        for chunk in self.world.chunks.values() {
+        for (_, chunk) in chunks {
             let level_chunk = encoder.encode(chunk, &self.world.block_entities);
             record_cb(
                 horizon_protocol::packets::play::Clientbound::LevelChunkWithLight(level_chunk),
@@ -1454,4 +1470,5 @@ mod tests {
         assert_eq!(replay.recording_error(Some(&status)), status.error);
         assert_eq!(replay.recording_error(Some(&status)), None);
     }
+
 }

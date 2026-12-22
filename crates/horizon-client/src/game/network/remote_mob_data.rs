@@ -469,6 +469,9 @@ fn apply_registry_data(
             // Wolf.DATA_ANGER_END_TIME: the angry texture while it lies ahead.
             (Species::Wolf, 22, Value::Long(end)) => {
                 m.extra.anger = (end - game_time).clamp(0, i64::from(i32::MAX)) as i32;
+                // The server's end time replaces any legacy `AngerTime` a
+                // loaded copy still carries unsettled, as a bee's does.
+                m.extra.anger_time = None;
                 continue;
             }
             _ => continue,
@@ -634,6 +637,7 @@ mod tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Arc::default(),
             item_stack_limits: Arc::default(),
             attribute_bounds: Default::default(),
@@ -749,6 +753,7 @@ mod tests {
                         spectator: false,
                         permission: 0,
                         horizon: i == 0,
+                        head_sync: false,
                         general_entity: false,
                         moved: false,
                         position: [0.0; 3],
@@ -937,6 +942,7 @@ mod tests {
                     spectator: false,
                     permission: 0,
                     horizon: true,
+                    head_sync: false,
                     general_entity: false,
                     moved: true,
                     position: [0.0; 3],
@@ -1102,6 +1108,7 @@ mod tests {
                     spectator: false,
                     permission: 0,
                     horizon: true,
+                    head_sync: false,
                     general_entity: false,
                     moved: true,
                     position: [0.0; 3],
@@ -1960,7 +1967,7 @@ mod tests {
                 steer: true,
                 ..Default::default()
             });
-            equine::ridden_step(&mut m, &context);
+            equine::ridden_step(&mut m, &context, None);
             // tickBoost post-increments, then boostFactor reads boostTime 1.
             let boost = 1.0 + FACTOR * (1.0_f32 / TOTAL as f32 * std::f32::consts::PI).msin();
             let expected = (0.25_f64 * steer) as f32 * boost;

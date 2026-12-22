@@ -35,16 +35,19 @@ const JUMP: u8 = 16;
 const SHIFT: u8 = 32;
 const SPRINT: u8 = 64;
 
-/// The checks a packet stream alone can fail, writing no log and no strikes file. `timer` needs
-/// the wall clock and `prediction` the game's replay: both are fuzzed where they live.
+/// The checks a packet stream alone can fail, writing no log. `timer` needs the wall clock and
+/// `prediction` the game's replay: both are fuzzed where they live. `ground` and `combat` restrict
+/// from their first flag, so every packet they judge false is dropped: these tests are about which
+/// packets are judged, and the thresholds before a restriction are the anticheat crate's to test.
 fn quiet() -> Config {
     let mut config = Config {
         log: String::new(),
-        strikes: String::new(),
         ..Config::default()
     };
     config.timer.enabled = false;
     config.prediction.enabled = false;
+    (config.ground.restrict, config.ground.min_samples) = (1.0, 1);
+    (config.combat.restrict, config.combat.min_samples) = (1.0, 1);
     config
 }
 
@@ -513,10 +516,12 @@ impl<'a> Bench<'a> {
     }
 
     fn level(&self, check: Check) -> f32 {
-        let config = &self.hub.anticheat.as_deref().unwrap().config;
-        self.hub.guests[0]
-            .anticheat
-            .vl(config, check, self.hub.ticks)
+        let anticheat = self.hub.anticheat.as_deref().unwrap();
+        self.hub.guests[0].anticheat.vl_at(
+            &anticheat.config,
+            check,
+            anticheat.now_ms(self.hub.ticks),
+        )
     }
 
     /// One client tick and the server's tick that hears it. Returns whether the client was on the
@@ -582,13 +587,28 @@ impl<'a> Bench<'a> {
         over
     }
 
+    /// The answers to the pings among what the server sent since the client last read it
+    /// (ClientCommonPacketListenerImpl.handlePing): one each, in order, and none it did not send.
+    fn pongs(&mut self) -> Vec<S> {
+        let mut pongs = Vec::new();
+        while let Ok(out) = self.out.try_recv() {
+            let crate::lan::Out::Packet(body) = out else {
+                continue;
+            };
+            let mut reader = horizon_protocol::buf::Reader::new(&body);
+            let id = reader.varint().unwrap();
+            if let Ok(C::Ping(ping)) = C::decode(id, &body[reader.position()..]) {
+                pongs.push(S::Pong(Ping { id: ping.id }));
+            }
+        }
+        pongs
+    }
+
     /// One client tick with these keys and this look, as a vanilla client sends it
     /// (LocalPlayer.tick, sendPosition): its packets, and whether it was on the ground.
     fn step(&mut self, input: u8, yaw: f32, claim: Claim, count: u64) -> (Vec<S>, bool) {
-        // The ping that ended the server's last tick, answered first.
-        let mut packets = vec![S::Pong(Ping {
-            id: self.hub.ticks as u32 as i32,
-        })];
+        // The pings the server sent since, answered first.
+        let mut packets = self.pongs();
         // A teleport the server sent: the client goes there and says so.
         if let Some((id, at)) = self.hub.guests[0].awaiting_teleport {
             self.teleports += 1;
@@ -639,7 +659,7 @@ impl<'a> Bench<'a> {
         if self.client.sprinting != self.told.4 {
             let action = if self.client.sprinting { 1 } else { 2 };
             packets.push(S::PlayerCommand(play::PlayerCommand {
-                id: 0,
+                id: self.hub.guests[0].entity_id,
                 action,
                 data: 0,
             }));
@@ -722,7 +742,7 @@ fn place(f: &Vanilla, world: &World, rng: &mut Rng, high: bool) -> Vec3 {
     Vec3::new(f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5)
 }
 
-/// An honest client wherever it goes: `ground` never flags it, the server never sends it back
+/// An honest client wherever it goes: `ground` and `packets` never flag it, the server never sends it back
 /// (`moved wrongly`, `moved too quickly`), vanilla's floating kick never comes, and what it says of
 /// the ground stands.
 #[test]
@@ -748,11 +768,16 @@ fn an_honest_clients_packets_are_never_flagged_sent_back_or_kicked() {
                     ticks += 1;
                     let (input, yaw) = pilot.next(&mut rng);
                     let grounded = bench.tick(input, yaw, Claim::Honest, 0);
+                    // As at the end of every server tick; the client answers in its next one.
+                    bench.hub.anticheat_ping();
                     let level = bench.level(Check::Ground);
+                    let packets = bench.level(Check::Packets);
                     let wrong = if let Some(reason) = bench.kicked() {
                         Some(format!("kicked: {reason}"))
                     } else if level > 0.0 {
                         Some(format!("ground level {level}"))
+                    } else if packets > 0.0 {
+                        Some(format!("packets level {packets}"))
                     } else if bench.teleports > 0 {
                         Some("sent back".to_owned())
                     } else if !bench.warns.is_empty() {
@@ -1144,8 +1169,8 @@ fn attacks_as_a_vanilla_client_sends_them_are_never_flagged() {
 /// What `combat` makes of the attacks no vanilla client sends: an attack without its swing is
 /// flagged when its tick ends, or when the next attack comes in a tick that never ends
 /// (ServerboundClientTickEndPacket withheld, which was never counted), and a second entity in one
-/// tick at once, however the packets are ordered or batched. From its setback on, the attacks are
-/// dropped.
+/// tick at once, however the packets are ordered or batched. From its restriction on, the attacks
+/// are dropped; the anticheat never kicks.
 #[test]
 fn attacks_no_vanilla_client_sends_are_flagged_and_then_dropped() {
     let Some(f) = fixture() else {
@@ -1215,7 +1240,7 @@ fn attacks_no_vanilla_client_sends_are_flagged_and_then_dropped() {
             flagged_by.is_some_and(|tick| tick <= 1),
             "{aura}: {flagged_by:?}"
         );
-        assert!(bench.kicked().is_some(), "{aura}: level {level}");
+        assert_eq!(bench.kicked(), None, "{aura}: level {level}");
         assert!(hits <= 6, "{aura}: {hits} attacks landed");
     }
 }

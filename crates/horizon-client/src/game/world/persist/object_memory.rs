@@ -415,6 +415,7 @@ impl Game<'_> {
                 in_water: false,
                 owner: None,
                 guest: None,
+                primer: None,
                 // PrimedTnt.readAdditionalSaveData: 4 by default,
                 // kept to 0..128.
                 power: entity_nbt::tnt_power(&tag),
@@ -592,6 +593,15 @@ impl Game<'_> {
         self.resolve_loaded_profession(&mut m);
         if horizon_client::mobs::camel::is_camel(m.species()) {
             horizon_client::mobs::camel::finish_load(&mut m, self.world.game_time);
+        }
+        if m.species() == horizon_client::mobs::Species::Bee {
+            // `NeutralMob.setTimeToRemainAngry` for a legacy `AngerTime`.
+            horizon_client::mobs::bee::finish_load(&mut m, self.world.game_time);
+        }
+        if horizon_client::mobs::persistent_anger(m.species()) {
+            // The same legacy settle for the other `NeutralMob`s, before the
+            // countdown below is read from the end time.
+            horizon_client::mobs::finish_load_anger(&mut m, self.world.game_time);
         }
         // `NeutralMob.readPersistentAngerSaveData`: the anger runs until its
         // end time, and the mob is angry at the target again, through
@@ -1020,6 +1030,7 @@ impl Game<'_> {
             |other| self.persist.uuid_of(other),
         );
         self.put_last_hurt_by_mob(self.mob_at(object), &mut tag);
+        self.put_angry_at_guest(self.mob_at(object), &mut tag);
         if horizon_client::mobs::camel::is_camel(self.mob_at(object).species())
             && let Tag::Compound(c) = &mut tag
         {

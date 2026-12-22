@@ -86,8 +86,7 @@ impl ModTerrain {
     }
 
     /// The fill of `buildTerrain`: the mod's blocks in `chunk`, which is air, within the noise's
-    /// `min_y` and `height` as the noise fill writes, and the worldgen heightmaps the noise fill
-    /// keeps (`ChunkStatus.NOISE`'s), which the material rule and the carvers read.
+    /// `min_y` and `height` as the noise fill writes.
     pub(super) fn fill(
         &self,
         chunk: &mut TerrainChunk<'_, GenBlockStates>,
@@ -108,7 +107,7 @@ impl ModTerrain {
             min_y,
             height,
         });
-        chunk.prime_heightmaps(&[HeightmapType::OceanFloorWg, HeightmapType::WorldSurfaceWg])
+        Ok(())
     }
 }
 
@@ -381,6 +380,9 @@ impl OverworldGenerator {
             owned_stages,
             declines,
         };
+        // The level's map moves the vanilla stages the mod keeps (biomes, surface, aquifers,
+        // carvers), as it does for a noise level.
+        let coordinate_map = crate::worldgen::coordinate_map::coordinate_map_for(level, seed);
         Ok(Self::from_stem(
             data,
             seed,
@@ -388,6 +390,7 @@ impl OverworldGenerator {
             stages.structures,
             None,
             Some(terrain),
+            coordinate_map,
             Some(level),
         )?
         .with_chunk_shaper(level, seed))

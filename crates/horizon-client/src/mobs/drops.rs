@@ -57,6 +57,10 @@ pub struct Death<'a> {
     /// dying raider's `hasRaid` reads at the roll, since `Raider.die` takes
     /// it out of its own raid before `super.die` drops the loot.
     pub raid_at: bool,
+    /// `Entity.get(CUSTOM_DATA)` of the dying mob: its saved `data`
+    /// compound (empty when it has none). `None` is an unprojected capture
+    /// (a `custom_data` predicate fails closed there).
+    pub custom_data: Option<horizon_core::nbt::Tag>,
 }
 
 /// What a death's loot rolls with: the world's random sequences, the level's
@@ -104,6 +108,7 @@ pub fn is_monster(s: Species) -> bool {
             | S::Enderman
             | S::Endermite
             | S::Evoker
+            | S::Frostbite
             | S::Giant
             | S::Guardian
             | S::Husk
@@ -207,7 +212,7 @@ fn zombie_family(s: Species) -> bool {
     use Species as S;
     matches!(
         s,
-        S::Zombie | S::Husk | S::Drowned | S::ZombieVillager | S::ZombifiedPiglin
+        S::Zombie | S::Husk | S::Drowned | S::Frostbite | S::ZombieVillager | S::ZombifiedPiglin
     )
 }
 fn is_raider(s: Species) -> bool {
@@ -323,6 +328,16 @@ fn slot_drop(m: &Mob, slot: &str, stack: LootStack) -> Drop {
         }
         None => Drop::Item(stack),
     }
+}
+/// `ItemStack.isBroken` as `Entity.spawnAtLocation` checks it since 26.4: a
+/// damageable stack whose damage reached its max spawns nothing (the slot is
+/// still cleared, as vanilla clears it after the null return).
+fn stack_is_broken(
+    loot: &LootData,
+    stack: &LootStack,
+    full: Option<&crate::items::ItemStack>,
+) -> bool {
+    damageable_max(loot, stack, full).is_some_and(|max| max > 0 && stack.damage >= max)
 }
 /// `setItemSlot(slot, EMPTY)`.
 pub fn clear_slot(m: &mut Mob, slot: &str) {
@@ -467,7 +482,19 @@ pub fn loot_entity(m: &Mob, vehicle: Option<LootEntity>) -> LootEntity {
     if s == S::Chicken {
         e.chicken_variant = super::finalize::variant_component(m).map(|(_, id)| id);
     }
+    // `Villager.getVillagerData().type()` (also ZombieVillager's), the
+    // `minecraft:villager/variant` a predicate reads.
+    if matches!(s, S::Villager | S::ZombieVillager) {
+        let table = super::render::VILLAGER_TYPES;
+        e.villager_variant = Some(format!(
+            "minecraft:{}",
+            table[m.extra.variant as usize % table.len()]
+        ));
+    }
     e.powered = s == S::Creeper && m.extra.charged;
+    // `Entity.get(CUSTOM_NAME)` and `CopyNameFunction`'s entity source: the
+    // mob's custom name as its saved component tag.
+    e.custom_name = m.custom_name_tag();
     e.equipment = SLOTS
         .iter()
         .filter_map(|slot| slot_item(m, slot).map(|i| (slot.to_string(), i)))
@@ -534,6 +561,7 @@ pub fn roll_death(m: &mut Mob, d: &Death, rolls: &mut dyn DeathRolls) -> Rolled 
     if this.captain.is_some() {
         this.has_raid = d.raid_at;
     }
+    this.custom_data = d.custom_data.clone();
     let mut skulls = false;
     // Creeper.killedEntity: a charged creeper's victim drops its head.
     if let Some(source) = d.damage.as_ref().and_then(|x| x.source.as_ref())
@@ -632,14 +660,14 @@ pub fn finish_death(
             if m.random.next_float() >= chance {
                 continue;
             }
-            if !preserve
-                && let Some(max) =
-                    damageable_max(d.loot, &stack, stored_slot_stack(m, slot).as_ref())
-            {
+            let full = stored_slot_stack(m, slot);
+            if !preserve && let Some(max) = damageable_max(d.loot, &stack, full.as_ref()) {
                 let inner = m.random.next_int_bound((max - 3).max(1)).unwrap_or(0);
                 stack.damage = max - m.random.next_int_bound(1 + inner).unwrap_or(0);
             }
-            out.push(slot_drop(m, slot, stack));
+            if !stack_is_broken(d.loot, &stack, full.as_ref()) {
+                out.push(slot_drop(m, slot, stack));
+            }
             clear_slot(m, slot);
         }
         // Enderman.dropCustomDeathLoot: after Monster's, the carried block.
@@ -663,6 +691,7 @@ pub fn finish_death(
         }
         if let Some(stack) = slot_item(m, "mainhand")
             && !d.loot.prevents_equipment_drop(&stack)
+            && !stack_is_broken(d.loot, &stack, stored_slot_stack(m, "mainhand").as_ref())
         {
             out.push(slot_drop(m, "mainhand", stack));
             clear_slot(m, "mainhand");
@@ -676,6 +705,7 @@ pub fn finish_death(
         }
         if let Some(stack) = slot_item(m, "mainhand")
             && !d.loot.prevents_equipment_drop(&stack)
+            && !stack_is_broken(d.loot, &stack, stored_slot_stack(m, "mainhand").as_ref())
         {
             out.push(slot_drop(m, "mainhand", stack));
             clear_slot(m, "mainhand");
@@ -958,6 +988,7 @@ mod death_loot_table_tests {
             mob_drops: true,
             world_seed: 0,
             raid_at: false,
+            custom_data: None,
         };
         let items = |seed: i64, own: bool| {
             let kind = crate::mobs::sensor_scan_tests::kind();
@@ -979,6 +1010,52 @@ mod death_loot_table_tests {
         assert_eq!(items(42, true), ["minecraft:diamond"]);
         // Without one, the type's table (a cow's beef and leather).
         assert!(items(0, false).iter().all(|i| i != "minecraft:diamond"));
+    }
+
+    /// The death roll carries `Entity.get(CUSTOM_DATA)` captured on the
+    /// death (as `mob_loot_entity` projects a live mob), so a
+    /// `custom_data` partial predicate gates the dying mob's own table:
+    /// present and matching rolls, mismatched or unprojected does not.
+    #[test]
+    fn a_death_roll_reads_custom_data_predicates() {
+        let root = std::env::temp_dir().join(format!("drops-custom-data-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("data/minecraft/loot_table");
+        std::fs::create_dir_all(&dir).unwrap();
+        let table = r#"{"type":"minecraft:entity","pools":[{"rolls":1,
+            "condition":{"type":"minecraft:entity_properties","entity":"this",
+                "predicate":{"minecraft:predicates":{"minecraft:custom_data":"{h:1b}"}}},
+            "entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#;
+        std::fs::write(dir.join("test.json"), table).unwrap();
+        std::fs::write(root.join("items.json"), "{}").unwrap();
+        let defaults = horizon_world::item_defaults::read(&root).unwrap();
+        let loot = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let rolls_diamond = |custom_data: Option<horizon_core::nbt::Tag>| {
+            let death = Death {
+                loot: &loot,
+                damage: None,
+                player: None,
+                player_killed: false,
+                luck: 0.0,
+                vehicle: None,
+                mob_drops: true,
+                world_seed: 0,
+                raid_at: false,
+                custom_data,
+            };
+            let kind = crate::mobs::sensor_scan_tests::kind();
+            let mut m = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
+            m.extra.death_loot_table = Some("minecraft:test".into());
+            let mut sequences = RandomSequences::default();
+            let (out, _) = die(&mut m, &death, &mut sequences, &mut level_random(7));
+            out.iter()
+                .any(|d| matches!(d, Drop::Item(s) if s.item == "minecraft:diamond"))
+        };
+        let tag = |snbt: &str| Some(horizon_core::nbt::parse_snbt(snbt).unwrap().0);
+        assert!(rolls_diamond(tag("{h:1b}")));
+        assert!(!rolls_diamond(tag("{h:2b}")));
+        assert!(!rolls_diamond(None));
     }
 
     /// `LootTable.createStackSplitter` on a death, through `die`, with
@@ -1007,6 +1084,7 @@ mod death_loot_table_tests {
             mob_drops: true,
             world_seed: 0,
             raid_at: false,
+            custom_data: None,
         };
         let kind = crate::mobs::sensor_scan_tests::kind();
         let mut m = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
@@ -1051,6 +1129,7 @@ mod death_loot_table_tests {
                 mob_drops: true,
                 world_seed: 0,
                 raid_at,
+                custom_data: None,
             };
             let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
             kind.id = "minecraft:pillager".into();
@@ -1151,6 +1230,7 @@ mod death_loot_table_tests {
             mob_drops: true,
             world_seed: 0,
             raid_at: false,
+            custom_data: None,
         };
         let run = |mut level_random: LegacyRandom, draws: bool| {
             let mut sequences = RandomSequences::default();
@@ -1195,6 +1275,7 @@ mod death_loot_table_tests {
             mob_drops: true,
             world_seed: 0,
             raid_at: false,
+            custom_data: None,
         };
         let run = |chosen: Option<f32>| {
             let kind = crate::mobs::sensor_scan_tests::kind();
@@ -1336,6 +1417,7 @@ mod slot_tests {
             mob_drops: true,
             world_seed: 0,
             raid_at: false,
+            custom_data: None,
         };
         let zombie = |helmet: bool| {
             let mut m = mob("minecraft:zombie", Species::Zombie);

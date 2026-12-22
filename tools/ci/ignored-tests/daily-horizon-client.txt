@@ -98,6 +98,7 @@ horizon-client game::gui_clips::dispatch_tests::a_hook_call_clips_what_its_mod_d
 horizon-client game::gui_entity::tests::a_screen_draws_a_mob_by_type_once_and_refuses_what_it_cant_draw lib daily game-boot
 horizon-client game::horse_jump_sound_tests::a_guests_riding_jump_plays_the_jump_sound_once lib daily resources
 horizon-client game::initial_spawn_tests::a_spawn_search_follows_the_level_seed lib daily resources
+horizon-client game::integrated::tests::a_split_guest_cannot_drain_edits_while_the_owner_waits_for_its_lod_source lib daily resources
 horizon-client game::item_actions::interaction_click_tests::a_click_on_a_server_interaction_records_it_and_ends_there lib daily game-boot
 horizon-client game::item_entities::give_fake_item_tests::give_that_fits_draws_from_the_players_random lib daily resources
 horizon-client game::item_entities::give_fake_item_tests::give_that_fits_spawns_a_fake_item_that_is_never_picked_up lib daily resources
@@ -112,6 +113,7 @@ horizon-client game::lan_actions::admin_feedback::tests::only_the_owner_hears_an
 horizon-client game::lan_actions::interaction_target_box_tests::a_guests_click_reaches_the_levels_own_interaction lib daily game-boot
 horizon-client game::lan_actions::interaction_target_box_tests::a_guests_left_click_does_not_reach_the_mob_behind_the_interaction lib daily game-boot
 horizon-client game::lan_actions::pickup_xp_tests::a_guest_picks_an_orb_with_their_own_random lib daily resources
+horizon-client game::lan_chat::chat_command_tests::a_message_command_resolves_selectors_only_for_a_source_that_may_use_them lib daily resources
 horizon-client game::lan_entities::tests::glowing_display_metadata_reaches_the_model_silhouettes lib daily resources
 horizon-client game::last_hurt_by_player_tests::a_death_without_a_causing_entity_is_no_murder lib daily resources
 horizon-client game::launch_api::tests::developer_offline_never_consumes_inherited_sessions lib daily child-process
@@ -325,9 +327,21 @@ horizon-client game::server_travel::changed_dimension_tests::a_command_teleport_
 horizon-client game::server_travel::changed_dimension_tests::a_nether_portal_trip_is_heard_once_on_every_server lib daily resources
 horizon-client game::server_travel::changed_dimension_tests::an_end_gateway_jump_within_the_level_is_not_heard_on_any_server lib daily resources
 horizon-client game::server_travel::credits_respawn_tests::the_credits_respawn_waits_for_the_client_to_load lib daily resources
+horizon-client game::server_travel::end_exit_tests::a_gone_bed_at_the_end_exit_sends_no_respawn_block_available lib daily resources
+horizon-client game::server_travel::end_exit_tests::a_player_with_no_respawn_point_leaves_the_end_facing_the_spawn_angle lib daily resources
+horizon-client game::server_travel::end_exit_tests::the_end_exit_arrives_level_at_the_bed_it_slept_in lib daily resources
 horizon-client game::server_travel::hold_tests::a_cross_level_tp_finds_the_sleeper_again_after_a_listener_removes_a_fake lib daily resources
 horizon-client game::server_travel::hold_tests::a_cross_level_tp_stops_the_item_in_use lib daily resources
 horizon-client game::server_travel::hold_tests::a_cross_level_tp_wakes_the_sleeper_it_moves lib daily resources
+horizon-client game::server_travel::respawn_data_tests::a_guest_from_another_level_uses_the_destination_border lib daily resources
+horizon-client game::server_travel::respawn_data_tests::a_missing_bed_faces_the_world_spawn_angle lib daily resources
+horizon-client game::server_travel::respawn_data_tests::a_nether_spawn_search_starts_below_the_roof lib daily resources
+horizon-client game::server_travel::respawn_data_tests::a_new_guest_starts_at_the_stored_spawn_outside_the_border lib daily resources
+horizon-client game::server_travel::respawn_data_tests::a_respawn_at_the_world_spawn_faces_the_saved_angle lib daily resources
+horizon-client game::server_travel::respawn_data_tests::a_stored_point_without_a_block_stays_in_the_overworld lib daily resources
+horizon-client game::server_travel::respawn_data_tests::a_world_spawn_outside_the_border_respawns_inside_it lib daily resources
+horizon-client game::server_travel::respawn_data_tests::a_world_spawn_set_in_the_nether_respawns_the_guest_there lib daily resources
+horizon-client game::server_travel::respawn_data_tests::an_overworld_bed_takes_precedence_over_a_nether_world_spawn lib daily resources
 horizon-client game::split::players::tests::offline_guests_join_only_local_servers lib daily network
 horizon-client game::star_stage_tests::star_build_and_cancellation_reach_world_pixels lib daily resources
 horizon-client game::stations::tests::resource_tooltip_includes_mod_edits_and_falls_back_to_base_lines_reentrantly lib daily resources

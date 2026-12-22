@@ -342,7 +342,9 @@ impl Game<'_> {
                         true,
                     );
                 }
-                self.stop_sprint_after_extra_knockback();
+                // causeExtraKnockback cuts the attacker's horizontal speed
+                // to 0.6 and stops its sprint.
+                self.special_attack_slowdown(knockback);
             }
             let mob = &self.mobs[index];
             let actual = old_health - mob.health; // Player.damageStatsAndHearts
@@ -425,13 +427,17 @@ impl Game<'_> {
             for event in queued {
                 match event {
                     horizon_client::mobs::MobEvent::Sound(s, at, volume, pitch) => {
-                        self.audio
-                            .play(&format!("minecraft:{s}"), Some(at), volume, pitch);
+                        self.audio.play(
+                            &horizon_client::mobs::entity_sounds::full_id(s),
+                            Some(at),
+                            volume,
+                            pitch,
+                        );
                     }
                     horizon_client::mobs::MobEvent::SourcedSound(s, source, at, volume, pitch) => {
                         self.audio.play_on(
                             source.index(),
-                            &format!("minecraft:{s}"),
+                            &horizon_client::mobs::entity_sounds::full_id(s),
                             Some(at),
                             volume,
                             pitch,

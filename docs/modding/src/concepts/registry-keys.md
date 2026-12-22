@@ -158,8 +158,8 @@ Retain keys to avoid formatting identifiers on hot paths.
 Use `level.recipe_for(host, &recipe_type, &inputs)` to find a matching recipe.
 Use `RecipeInput::Crafting { width, height, slots }` for `minecraft:crafting`
 (row-major slots, dimensions 1 through 3), `Single(stack)` for smelting, blasting,
-smoking, campfire cooking and stonecutting, or `Smithing { template, base, addition }`
-for `minecraft:smithing`. Recipe **types** are not serializers: shaped and shapeless
+smoking, campfire cooking and stonecutting, `Smithing { template, base, addition }`
+for `minecraft:smithing`, or `Brewing { input, reagent }` for `minecraft:brewing`. Recipe **types** are not serializers: shaped and shapeless
 files both belong to `minecraft:crafting`, and transform/trim both belong to smithing.
 
 The server uses the same engine matchers and assembled outputs as its menus,
@@ -302,9 +302,19 @@ resolve to vanilla or custom named sprite providers without parsing identifiers 
 ## Placement and loot snapshots
 
 `mod_api::PlacementContext` owns the placement inputs, including world-space click
-coordinates and the placer view/flags. Its `item` is `Option<ItemKey>`: `None` is a
+coordinates and its `source: PlacementSource` (`PlacementSource::Player { yaw, pitch, sneaking }`
+for a player placement, or `PlacementSource::Directional { direction }` for a non-player
+directional placement such as a dispenser). Its `item` is `Option<ItemKey>`: `None` is a
 real empty hand, including falling-block placement contexts, not an invented air
-item. Nonempty items resolve through the load-owned item table. The game applies the returned block state.
+item. Nonempty items resolve through the load-owned item table.
+
+`ItemPart::placement_context` can return a source on the server before replacement is
+resolved. At this point `pos` is `hit_pos` and `replace_clicked` is provisional.
+Return `None` to keep the original source or let another part answer. For example,
+`Some(PlacementSource::Directional { direction: Direction::East })` uses east-facing
+placement rules and fails on a solid target rather than shifting to its neighbour.
+`BlockPart::state_for_placement` sees the selected source and resolved destination.
+The game applies the returned block state.
 
 The `snapshots` module owns placement inputs and loot-roll facts. Placement and tool
 items are resolved `ItemKey`s. Loot context entities, damage sources, tools, biome,
@@ -344,6 +354,10 @@ member returns `None` for the entire list, not a partial result.
 The other direction, the tags a member is in (`Holder.tags()`), is `tags.item_tags(item_key)`,
 `tags.block_tags(block_key)` and `tags.fluid_tags(fluid_key)`: the tags whose merged members hold
 it, sorted by tag name (`tags.name(tag_key)` gives a key's name back), an empty list for a member of none, and `None` as for the member reads.
+`tags.entity_type_tags(entity_type)` (`EntityType.getTags()`) and
+`tags.block_entity_type_tags(block_entity_type)` list the tags of an entity type id (`minecraft:zombie`)
+or block entity type id (`minecraft:furnace`) in the same form: an empty list for a type in no
+tag (or one no registry defines), and `None` when authoritative tags are unavailable.
 Each call walks that registry's tags, so a mod that asks often (a filter matching `c:ingots/*`)
 caches the answer until the next `tags_updated`.
 The engine `TagRegistry`, `StackData`, `StackView` and `DisplayContext` are not API types.

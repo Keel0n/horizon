@@ -366,6 +366,12 @@ impl Game<'_> {
             };
             attack.player_uuid = self.player_uuid_of(guest);
         }
+        // A projectile named as the direct entity lends its compound as a shot one does.
+        if let Some(shot @ (Target::Projectile(_) | Target::Trident(_))) = by {
+            attack.direct_nbt = self
+                .predicate_nbt(|g| g.command_target_nbt(shot))
+                .map(std::sync::Arc::new);
+        }
         self.with_attack(attack, |g| {
             g.hurt_target_from_source(target, amount, ty, by, cause, from)
         })
@@ -429,6 +435,18 @@ impl Game<'_> {
             _ => {}
         }
         attack
+    }
+
+    /// `DamageSource.getDirectEntity` of `/damage ... by`: the type of the `by`
+    /// entity (`Some(None)`: no direct entity). `None` when it has no type.
+    fn command_direct_type(&self, by: Option<Target>) -> Option<Option<String>> {
+        match by {
+            None => Some(None),
+            Some(t) => {
+                let ty = self.target_type(t);
+                (!ty.is_empty()).then_some(Some(ty))
+            }
+        }
     }
 
     fn hurt_target_from_source(
@@ -525,13 +543,7 @@ impl Game<'_> {
                 };
                 // `DamageSource.getDirectEntity`: the command's `by` entity, which the
                 // damage type cannot name (`/damage ... trident by @s` has a player direct).
-                let direct_type = match by {
-                    None => Some(None),
-                    Some(t) => {
-                        let ty = self.target_type(t);
-                        (!ty.is_empty()).then_some(Some(ty))
-                    }
-                };
+                let direct_type = self.command_direct_type(by);
                 // Keep the source in scope across the replaceable mob damage call.
                 let previous_bullet_damage =
                     std::mem::replace(&mut self.command_damage_by_shulker_bullet, bullet);
@@ -573,17 +585,27 @@ impl Game<'_> {
             Target::Boat(_) | Target::Cart(_) => {
                 self.command_damage_vehicle(target, amount, ty, by, cause.or(by), from)
             }
-            Target::Dragon(id) => self.command_damage_dragon(
-                id,
-                amount,
-                ty,
-                Self::damage_kind(&self.health_resources.damage, ty),
-                (
-                    by,
-                    cause.or(by),
-                    from.map(|[x, y, z]| horizon_core::geometry::Vec3::new(x, y, z)),
-                ),
-            ),
+            Target::Dragon(id) => {
+                // `DamageSource.getDirectEntity`: the command's `by` entity.
+                let direct_type = self.command_direct_type(by);
+                let previous = std::mem::replace(
+                    &mut self.fight.command_direct,
+                    direct_type.map(|ty| (ty, from)),
+                );
+                let hurt = self.command_damage_dragon(
+                    id,
+                    amount,
+                    ty,
+                    Self::damage_kind(&self.health_resources.damage, ty),
+                    (
+                        by,
+                        cause.or(by),
+                        from.map(|[x, y, z]| horizon_core::geometry::Vec3::new(x, y, z)),
+                    ),
+                );
+                self.fight.command_direct = previous;
+                hurt
+            }
             Target::Crystal(id) => self.command_damage_crystal(
                 id,
                 ty,
@@ -1965,6 +1987,24 @@ impl Game<'_> {
             }),
             _ => None,
         };
+        // `AttributeCommand.getAttributeInstance` (the base-set and modifier
+        // add/remove arms) creates the instance before the write is even
+        // tried, so a stand's save packs it (`AttributeMap.pack`) from then
+        // on — a failed modifier remove included. The get arms and base
+        // reset create none (the map's cached reads; `resetBaseValue` on an
+        // absent instance is a no-op). A stand's live map is the one the
+        // save packs, so it is the one that registers the instance here.
+        if let Target::Stand(stand_id) = target
+            && matches!(
+                id,
+                "attribute.base.set" | "attribute.modifier.add" | "attribute.modifier.remove"
+            )
+            && catalog.default_base("minecraft:armor_stand", key).is_some()
+            && let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == stand_id)
+        {
+            a.live
+                .ensure_instance(&catalog, "minecraft:armor_stand", attribute, Vec::new);
+        }
         let map = self
             .generic_attributes(target, attribute)
             .ok_or_else(no_attribute)?;
@@ -2835,6 +2875,10 @@ fn command_operation(ctx: &Context) -> horizon_world::attributes::Operation {
 #[cfg(test)]
 #[path = "attribute_missing_tests.rs"]
 mod attribute_missing_tests;
+
+#[cfg(test)]
+#[path = "stand_effect_tests.rs"]
+mod stand_effect_tests;
 
 #[cfg(test)]
 #[path = "swing_command_tests.rs"]

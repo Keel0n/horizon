@@ -15,6 +15,7 @@ use std::{cell::Cell, sync::Arc};
 struct NativeCriterion<'a> {
     conditions: &'a Value,
     world: &'a dyn adv::World,
+    defaults: Arc<std::collections::HashMap<String, horizon_core::nbt::Compound>>,
 }
 
 impl CriterionContext for NativeCriterion<'_> {
@@ -32,7 +33,39 @@ impl CriterionContext for NativeCriterion<'_> {
         let Ok(stack) = super::api_values::stack_value(stack) else {
             return false;
         };
-        adv::item(&self.conditions[key], &item_view(&stack), self.world)
+        adv::item(
+            &self.conditions[key],
+            &item_view(&stack, &self.defaults),
+            self.world,
+        )
+    }
+
+    /// Whether `entity_type` passes the entity-type predicate under `key` in
+    /// the conditions, as vanilla's `EntityTypePredicate` reads one: a single
+    /// entity identifier, a list of identifiers or `#tag`s, or a `#tag`. A
+    /// missing key passes, as an absent `Optional<EntityTypePredicate>` does.
+    /// Tag lookups use the target player's world.
+    fn entity_type(&self, key: &str, entity_type: &str) -> bool {
+        let Ok(id) = Identifier::parse(entity_type) else {
+            return false;
+        };
+        if id.path().is_empty() {
+            return false;
+        }
+        let predicate = &self.conditions[key];
+        // A list holds ids and tags only; `id_matches` would pass a null in it.
+        if predicate
+            .as_array()
+            .is_some_and(|list| list.iter().any(|x| !x.is_string()))
+        {
+            return false;
+        }
+        adv::id_matches(
+            predicate,
+            "entity_type",
+            &id.to_string(),
+            self.world,
+        )
     }
 }
 
@@ -158,12 +191,13 @@ impl Game<'_> {
         test: &dyn CriterionTest,
     ) -> Result<(), TriggerCriterionError> {
         let me = self.player_entity_for(trigger);
+        let defaults = self.items().component_defaults.clone();
         let refused = Cell::new(None);
         self.trigger(trigger, |conditions, world| {
             if refused.get().is_some() {
                 return false;
             }
-            match passes(conditions, &me, world, test) {
+            match passes(conditions, &me, world, &defaults, test) {
                 Ok(pass) => pass,
                 Err(error) => {
                     refused.set(Some(error));
@@ -184,6 +218,7 @@ fn passes(
     conditions: &Value,
     me: &EntityView,
     world: &dyn adv::World,
+    defaults: &Arc<std::collections::HashMap<String, horizon_core::nbt::Compound>>,
     test: &dyn CriterionTest,
 ) -> Result<bool, CriterionTestError> {
     let player = adv::Entities {
@@ -192,7 +227,11 @@ fn passes(
         tool: None,
         block_pos: None,
     };
-    Ok(test.test(&NativeCriterion { conditions, world })?
+    Ok(test.test(&NativeCriterion {
+        conditions,
+        world,
+        defaults: defaults.clone(),
+    })?
         && adv::conditions(&conditions["player"], &player, world))
 }
 
@@ -233,7 +272,10 @@ mod tests {
             false
         }
         fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool {
-            registry == "item" && tag == "c:ingots/copper" && id == "minecraft:copper_ingot"
+            (registry == "item" && tag == "c:ingots/copper" && id == "minecraft:copper_ingot")
+                || (registry == "entity_type"
+                    && ((tag == "minecraft:undead" && id == "minecraft:zombie")
+                        || (tag == "c:bosses" && id == "mymod:iron_titan")))
         }
     }
 
@@ -289,9 +331,9 @@ mod tests {
             stack: stack.clone(),
         };
         let c = criterion();
-        assert_eq!(passes(&c, &burning, &Plains, &pipe(&copper)), Ok(true));
+        assert_eq!(passes(&c, &burning, &Plains, &Arc::new(std::collections::HashMap::new()), &pipe(&copper)), Ok(true));
         assert_eq!(
-            passes(&c, &calm, &Plains, &pipe(&copper)),
+            passes(&c, &calm, &Plains, &Arc::new(std::collections::HashMap::new()), &pipe(&copper)),
             Ok(false),
             "the player predicate"
         );
@@ -301,7 +343,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            passes(&c, &burning, &Plains, &pipe(&one)),
+            passes(&c, &burning, &Plains, &Arc::new(std::collections::HashMap::new()), &pipe(&one)),
             Ok(false),
             "the item's count"
         );
@@ -311,7 +353,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            passes(&c, &burning, &Plains, &pipe(&iron)),
+            passes(&c, &burning, &Plains, &Arc::new(std::collections::HashMap::new()), &pipe(&iron)),
             Ok(false),
             "the tag"
         );
@@ -320,11 +362,12 @@ mod tests {
             key: "filter",
             stack: iron,
         };
-        assert_eq!(passes(&c, &burning, &Plains, &any), Ok(true));
-        assert_eq!(passes(&Value::Null, &calm, &Plains, &any), Ok(true));
+        assert_eq!(passes(&c, &burning, &Plains, &Arc::new(std::collections::HashMap::new()), &any), Ok(true));
+        assert_eq!(passes(&Value::Null, &calm, &Plains, &Arc::new(std::collections::HashMap::new()), &any), Ok(true));
         let context = NativeCriterion {
             conditions: &c,
             world: &Plains,
+            defaults: Default::default(),
         };
         assert_eq!(
             serde_json::from_str::<Value>(&context.conditions_json()).unwrap(),
@@ -333,7 +376,8 @@ mod tests {
         assert_eq!(
             NativeCriterion {
                 conditions: &Value::Null,
-                world: &Plains
+                world: &Plains,
+                defaults: Default::default()
             }
             .conditions_json(),
             "null"
@@ -349,8 +393,107 @@ mod tests {
             }
         }
         assert_eq!(
-            passes(&criterion(), &EntityView::default(), &Plains, &Unavailable),
+            passes(
+                &criterion(),
+                &EntityView::default(),
+                &Plains,
+                &Arc::new(std::collections::HashMap::new()),
+                &Unavailable,
+            ),
             Err(CriterionTestError::Unavailable)
+        );
+    }
+
+    struct EntityTypeTest {
+        key: &'static str,
+        entity_type: &'static str,
+    }
+
+    impl CriterionTest for EntityTypeTest {
+        fn test(&self, criterion: &dyn CriterionContext) -> Result<bool, CriterionTestError> {
+            Ok(criterion.entity_type(self.key, self.entity_type))
+        }
+    }
+
+    #[test]
+    fn a_mods_criterion_matches_entity_type_ids_lists_and_tags() {
+        let conditions = json!({
+            "exact": "minecraft:zombie",
+            "short": "cow",
+            "tag": "#undead",
+            "custom_tag": "#c:bosses",
+            "list": ["minecraft:cow", "#c:bosses"],
+            "empty_list": [],
+            "null_list": [null],
+            "empty_namespace": ":zombie",
+            "bad_shape": {"type": "minecraft:zombie"},
+            "player": [{
+                "condition": "minecraft:entity_properties",
+                "entity": "this",
+                "predicate": {"flags": {"is_on_fire": true}}
+            }]
+        });
+        let context = NativeCriterion {
+            conditions: &conditions,
+            world: &Plains,
+            defaults: Default::default(),
+        };
+
+        // Exact identifier (qualified and unqualified input/condition).
+        assert!(context.entity_type("exact", "minecraft:zombie"));
+        assert!(context.entity_type("exact", "zombie"));
+        assert!(!context.entity_type("exact", "minecraft:skeleton"));
+        assert!(context.entity_type("short", "minecraft:cow"));
+        assert!(context.entity_type("short", "cow"));
+
+        // Entity-type tag lookup through the target player's world.
+        assert!(context.entity_type("tag", "minecraft:zombie"));
+        assert!(context.entity_type("tag", "zombie"));
+        assert!(!context.entity_type("tag", "minecraft:cow"));
+        assert!(context.entity_type("custom_tag", "mymod:iron_titan"));
+        assert!(!context.entity_type("custom_tag", "minecraft:zombie"));
+
+        // Collection of identifiers and tags; empty list matches nothing.
+        assert!(context.entity_type("list", "minecraft:cow"));
+        assert!(context.entity_type("list", "mymod:iron_titan"));
+        assert!(!context.entity_type("list", "minecraft:pig"));
+        assert!(!context.entity_type("empty_list", "minecraft:cow"));
+        assert!(!context.entity_type("null_list", "minecraft:cow"));
+        assert!(context.entity_type("empty_namespace", "minecraft:zombie"));
+
+        // Missing key and absent conditions pass; invalid ids and non-predicate shapes fail.
+        assert!(context.entity_type("missing", "minecraft:pig"));
+        assert!(!context.entity_type("missing", ""));
+        assert!(!context.entity_type("missing", "minecraft:"));
+        assert!(!context.entity_type("missing", "bad id!"));
+        assert!(!context.entity_type("bad_shape", "minecraft:zombie"));
+
+        let burning = EntityView {
+            kind: "minecraft:player".into(),
+            on_fire: true,
+            ..EntityView::default()
+        };
+        let calm = EntityView {
+            on_fire: false,
+            ..burning.clone()
+        };
+        let test = EntityTypeTest {
+            key: "list",
+            entity_type: "mymod:iron_titan",
+        };
+        assert_eq!(
+            passes(&conditions, &burning, &Plains, &Default::default(), &test),
+            Ok(true)
+        );
+        assert_eq!(
+            passes(&conditions, &calm, &Plains, &Default::default(), &test),
+            Ok(false),
+            "the player predicate still gates the criterion"
+        );
+        assert_eq!(
+            passes(&Value::Null, &calm, &Plains, &Default::default(), &test),
+            Ok(true),
+            "absent conditions pass"
         );
     }
 }

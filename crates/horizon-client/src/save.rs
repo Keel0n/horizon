@@ -1,4 +1,4 @@
-//! World persistence in the vanilla 26.3 layout, readable by both Horizon and
+//! World persistence in the vanilla 26.4 layout, readable by both Horizon and
 //! the vanilla game:
 //! - `level.dat` (`Data`: name, game type, time, spawn, difficulty, version)
 //!   plus the saved-data files `data/minecraft/{weather,world_clocks,
@@ -45,7 +45,9 @@ use crate::{
     Result,
     beehive::BeehiveExt,
     biome::Biomes,
-    chunk::{BIOME_STRATEGY, Chunk, ColumnLayout, Light, Section, block_strategy},
+    chunk::{
+        BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, Chunk, ColumnLayout, Light, Section, block_strategy,
+    },
     mobs::{spawner::SpawnerExt, trial_spawner::TrialSpawnerExt},
     streaming::ChunkGenerator,
 };
@@ -72,7 +74,7 @@ use {
         nbt::{Compound, JavaString, Limits, NamedTag, Tag},
     },
     horizon_world::{
-        DATA_VERSION,
+        WORLD_DATA_VERSION,
         chunk::{BlockState, block_entity_pos},
         chunk_status::ChunkStatus,
         compression::Compression,
@@ -262,7 +264,7 @@ pub fn upgrade_older_world_with(
     let Some(version) = saved_data_version(world) else {
         return Ok(());
     };
-    if version >= i64::from(DATA_VERSION)
+    if version >= i64::from(WORLD_DATA_VERSION)
         && !horizon_world::datafix::files::data_files_need_upgrade(world)
     {
         return Ok(());
@@ -286,13 +288,13 @@ pub fn upgrade_older_world_with(
 /// [`upgrade_older_world`]) needs it too.
 pub fn needs_world_upgrade(world: &Path) -> bool {
     saved_data_version(world).is_some_and(|version| {
-        version < i64::from(DATA_VERSION)
+        version < i64::from(WORLD_DATA_VERSION)
             || horizon_world::datafix::files::data_files_need_upgrade(world)
     })
 }
 fn saved_data_version(world: &Path) -> Option<i64> {
     let root = read_current_level_dat(world)?;
-    Some(root.get("Data").map_or(i64::from(DATA_VERSION), |d| {
+    Some(root.get("Data").map_or(i64::from(WORLD_DATA_VERSION), |d| {
         number(d.get("DataVersion")).unwrap_or(-1) // saves of 1.8 and before have none
     }))
 }
@@ -337,9 +339,9 @@ pub fn downgraded_from(world: &Path) -> Option<String> {
     let root = read_current_level_dat(world)?;
     let version = root.get("Data")?.get("Version");
     let id = version.map_or(0, |v| {
-        number(v.get("Id")).unwrap_or_else(|| i64::from(DATA_VERSION))
+        number(v.get("Id")).unwrap_or_else(|| i64::from(WORLD_DATA_VERSION))
     });
-    if id <= i64::from(DATA_VERSION) {
+    if id <= i64::from(WORLD_DATA_VERSION) {
         return None;
     }
     Some(saved_version_name(version))
@@ -797,7 +799,7 @@ fn fluid_id(name: &str) -> Option<u32> {
     use horizon_world::fluid::FluidKind;
     FluidKind::from_name(name)
         .filter(|kind| *kind != FluidKind::Empty)
-        .map(FluidKind::tick_id)
+        .map(FluidKind::tick_type_id)
 }
 
 pub use horizon_items::item_nbt::{
@@ -1242,6 +1244,7 @@ pub fn decode_block_entity(tag: &Tag) -> Option<((i32, i32, i32), crate::contain
                 song_clock_present: clocked,
                 playing: clocked,
                 loaded_clock: clocked,
+                playlist_slot: None,
             }),
         ));
     }
@@ -1253,17 +1256,17 @@ pub fn decode_block_entity(tag: &Tag) -> Option<((i32, i32, i32), crate::contain
         return Some((pos, BlockEntity::CreakingHeart(Box::new(heart))));
     }
     if id == "minecraft:lectern" {
-        // `LecternBlockEntity.loadAdditional`: the page is `Mth.clamp(Page, 0,
-        // getPageCount(book) - 1)`, so a stored page before the book's first
-        // page or past its last comes back as the page the block holds. No
-        // book, or a book with no pages, counts 0 pages: the maximum is then
-        // -1, and `Mth.clamp` (`Math.min(Math.max(value, min), max)`) answers
-        // it, -1.
+        // `LecternBlockEntity.loadAdditional`: the page is
+        // `LecternBlockEntity.getPageInRange(Page)` =
+        // `Math.clamp(Page, 0, Math.max(getPageCount(book) - 1, 0))`, so a
+        // stored page before the book's first page or past its last comes
+        // back as the page the block holds. No book, or a book with no
+        // pages, counts 0 pages: the maximum is then 0, and the page is 0.
         let book = tag.get("Book").and_then(item_from_nbt);
         let count = book.as_ref().map_or(0, crate::menu::book_pages) as i32;
         let lectern = crate::containers::Lectern {
             book,
-            page: int("Page").unwrap_or(0).max(0).min(count - 1),
+            page: int("Page").unwrap_or(0).max(0).min((count - 1).max(0)),
         };
         return Some((pos, BlockEntity::Lectern(lectern)));
     }
@@ -1507,7 +1510,7 @@ fn poi_root(sections: Compound) -> NamedTag {
     NamedTag {
         name: "".into(),
         tag: Tag::compound([
-            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             ("Sections", Tag::Compound(sections)),
         ]),
     }
@@ -1614,14 +1617,8 @@ pub fn client_heightmaps_in(
 }
 /// Vanilla light layer (nibbles, index y<<8|z<<4|x, low nibble first).
 fn nibbles(light: &Light, sky: bool) -> Vec<u8> {
-    let mut out = vec![0u8; 2048];
-    for (i, byte) in out.iter_mut().enumerate() {
-        let value = |j: usize| {
-            let v = light.get(j);
-            if sky { v >> 4 } else { v & 15 }
-        };
-        *byte = value(2 * i) | value(2 * i + 1) << 4;
-    }
+    let mut out = Vec::with_capacity(2048);
+    light.extend_layer(sky, &mut out);
     out
 }
 
@@ -2118,11 +2115,11 @@ fn encode_root(
         .map(|e| Tag::Compound(e.root.clone()))
         .unwrap_or_else(|| Tag::Compound(Compound::new()));
     for (key, value) in [
-        ("DataVersion", Tag::Int(DATA_VERSION)),
+        ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
         ("xPos", Tag::Int(chunk.x)),
         ("zPos", Tag::Int(chunk.z)),
         ("yPos", Tag::Int(shape.min_section())),
-        ("Status", string("minecraft:full")),
+        ("status", string("minecraft:full")),
         ("LastUpdate", Tag::Long(extras.map_or(0, |e| e.last_update))),
         ("isLightOn", Tag::Byte(i8::from(chunk.lit))),
         ("sections", Tag::List(sections)),
@@ -2200,12 +2197,15 @@ fn encode_root(
     }
 }
 /// Root keys `encode_with` regenerates; everything else is kept as loaded.
-const GENERATED_KEYS: [&str; 14] = [
+const GENERATED_KEYS: [&str; 17] = [
     "DataVersion",
     "xPos",
     "zPos",
     "yPos",
     "Status",
+    "status",
+    "retrogen",
+    "below_zero_retrogen",
     "LastUpdate",
     "isLightOn",
     "sections",
@@ -2216,6 +2216,31 @@ const GENERATED_KEYS: [&str; 14] = [
     "entities",
     "CarvingMask",
 ];
+// Fix 5116 rewinds even completed chunks to noise_biomes. When the
+// only pending work is baking biomes, retain the target's blocks and
+// decoration. Other retrogen must still go through generation.
+fn biome_upgrade(tag: &Tag) -> Option<&Tag> {
+    let retro = tag.get("retrogen")?;
+    let Tag::List(stages) = retro.get("statuses_to_rerun")? else {
+        return None;
+    };
+    if matches!(stages.as_slice(), [stage] if ChunkStatus::from_nbt(stage).ok() == Some(ChunkStatus::Biomes))
+        && ChunkStatus::from_nbt(tag.get("status")?).ok() == Some(ChunkStatus::NoiseBiomes)
+    {
+        retro.get("target_status")
+    } else {
+        None
+    }
+}
+
+fn chunk_status(tag: &Tag) -> Option<String> {
+    text(
+        biome_upgrade(tag)
+            .or_else(|| tag.get("status"))
+            .or_else(|| tag.get("Status")),
+    )
+}
+
 pub fn decode(root: &NamedTag, registry: &BlockRegistry, biomes: &Biomes) -> Option<Chunk> {
     decode_with(root, registry, biomes, None, ColumnLayout::VANILLA)
 }
@@ -2228,7 +2253,7 @@ pub fn decode_with(
     tables: Option<&SaveTables>,
     layout: ColumnLayout,
 ) -> Option<Chunk> {
-    if text(root.tag.get("Status")).is_some_and(|s| s != "minecraft:full" && s != "full") {
+    if chunk_status(&root.tag).is_some_and(|s| s != "minecraft:full" && s != "full") {
         return None;
     }
     decode_column(root, registry, biomes, tables, layout)
@@ -2256,6 +2281,7 @@ fn decode_column(
     layout: ColumnLayout,
 ) -> Option<Chunk> {
     let tag = &root.tag;
+    let block_biomes = number(tag.get("DataVersion")).is_some_and(|v| v >= 5116);
     let Tag::Int(x) = tag.get("xPos")? else {
         return None;
     };
@@ -2295,35 +2321,45 @@ fn decode_column(
                 target.blocks = blocks;
             }
         }
-        if let Some(b) = section.get("biomes")
-            && let Some(Tag::List(palette)) = b.get("palette")
-        {
-            let ids: Vec<u16> = palette
-                .iter()
-                .map(|p| match p {
-                    Tag::String(s) => biomes.saved_id(&s.to_string_lossy()),
-                    _ => 0,
-                })
-                .collect();
-            let data = match b.get("data") {
-                Some(Tag::LongArray(data)) => {
-                    Some(data.iter().map(|&w| w as u64).collect::<Vec<_>>())
-                }
-                _ => None,
-            };
-            let palette: Vec<u32> = ids.iter().map(|&id| u32::from(id)).collect();
-            let target = Arc::make_mut(&mut chunk.sections[si]);
-            if let Ok(container) =
-                PalettedContainer::from_packed(BIOME_STRATEGY, palette.clone(), data.as_deref())
-            {
-                target.biomes = container;
-            } else if let Some(&first) = palette.first() {
-                target.biomes = PalettedContainer::new(BIOME_STRATEGY, first);
-            }
+        if let Some(container) = section_biomes(section, biomes, block_biomes) {
+            Arc::make_mut(&mut chunk.sections[si]).biomes = container;
         }
     }
     decode_after_sections(root, &mut chunk, registry, tables);
     Some(chunk)
+}
+
+fn section_biomes(section: &Tag, biomes: &Biomes, per_block: bool) -> Option<PalettedContainer> {
+    if let Some(b) = section.get("biomes") {
+        biome_palette(b, biomes, per_block)
+    } else {
+        biome_palette(section.get("noise_biomes")?, biomes, false)
+    }
+}
+
+fn biome_palette(b: &Tag, biomes: &Biomes, per_block: bool) -> Option<PalettedContainer> {
+    let Tag::List(names) = b.get("palette")? else {
+        return None;
+    };
+    let palette = names
+        .iter()
+        .map(|p| match p {
+            Tag::String(s) => u32::from(biomes.saved_id(&s.to_string_lossy())),
+            _ => 0,
+        })
+        .collect::<Vec<_>>();
+    let data = match b.get("data") {
+        Some(Tag::LongArray(data)) => Some(data.iter().map(|&w| w as u64).collect::<Vec<_>>()),
+        _ => None,
+    };
+    if per_block
+        && let Ok(container) =
+            PalettedContainer::from_packed(BLOCK_BIOME_STRATEGY, palette.clone(), data.as_deref())
+    {
+        return Some(container);
+    }
+    // Early Horizon 26.4 builds stamped quart palettes as 5136.
+    PalettedContainer::from_packed(BIOME_STRATEGY, palette, data.as_deref()).ok()
 }
 
 fn decode_structure_refs(tag: &Tag, chunk: &mut Chunk) {
@@ -2548,6 +2584,22 @@ pub fn encode_proto(
     shape: LevelShape,
 ) -> NamedTag {
     let mut root = encode_with(&proto.column, registry, biomes, tables, shape);
+    if let Some(noise_biomes) = &proto.noise_biomes
+        && let Some(Tag::List(sections)) = root.tag.get_mut("sections")
+    {
+        for (index, section) in sections.iter_mut().enumerate() {
+            let Tag::Compound(section) = section else {
+                continue;
+            };
+            let Some(noise) = noise_biomes.get(index) else {
+                continue;
+            };
+            section.insert(
+                "noise_biomes".into(),
+                noise.pack_nbt(None, |id| string(&biomes.saved_name(id as u16))),
+            );
+        }
+    }
     let status = if proto.decorated {
         ChunkStatus::Features
     } else {
@@ -2564,7 +2616,7 @@ pub fn encode_proto(
         }
     }
     for (key, value) in [
-        ("Status", string(status.name())),
+        ("status", string(status.name())),
         ("isLightOn", Tag::Byte(0)),
         ("block_entities", Tag::List(proto.block_entities.clone())),
         ("entities", Tag::List(proto.entities.clone())),
@@ -2574,6 +2626,9 @@ pub fn encode_proto(
         ),
     ] {
         put(&mut root.tag, key, value);
+    }
+    if let Some(retrogen) = &proto.retrogen {
+        put(&mut root.tag, "retrogen", retrogen.to_nbt());
     }
     root
 }
@@ -2587,12 +2642,36 @@ pub fn decode_proto(
     tables: Option<&SaveTables>,
     layout: ColumnLayout,
 ) -> Option<SavedProto> {
-    let status = ChunkStatus::parse(&text(root.tag.get("Status"))?).ok()?;
+    let status = ChunkStatus::parse(&chunk_status(&root.tag)?).ok()?;
     if !(ChunkStatus::Terrain..ChunkStatus::Full).contains(&status) {
         return None;
     }
     let mut column = decode_column(root, registry, biomes, tables, layout)?;
     column.block_entities.clear();
+    let noise_biomes = root.tag.get("sections").and_then(|tag| {
+        let Tag::List(sections) = tag else {
+            return None;
+        };
+        if !sections.iter().any(|s| s.get("noise_biomes").is_some()) {
+            return None;
+        }
+        let mut values = vec![PalettedContainer::new(BIOME_STRATEGY, 0); layout.sections()];
+        for section in sections {
+            let Some(y) = number(section.get("Y")) else {
+                continue;
+            };
+            let Some(si) = layout.section_index(y as i32 * 16) else {
+                continue;
+            };
+            if let Some(container) = section
+                .get("noise_biomes")
+                .and_then(|b| biome_palette(b, biomes, false))
+            {
+                values[si] = container;
+            }
+        }
+        Some(values)
+    });
     let base = number(root.tag.get("yPos")).map_or(column.min_y(), |y| y as i32 * 16);
     if let Some(Tag::List(sections)) = root.tag.get("PostProcessing") {
         for (si, marks) in sections.iter().enumerate() {
@@ -2620,6 +2699,12 @@ pub fn decode_proto(
         decorated: status >= ChunkStatus::Features,
         block_entities: list("block_entities"),
         entities: list("entities"),
+        noise_biomes,
+        retrogen: root
+            .tag
+            .get("retrogen")
+            .filter(|_| biome_upgrade(&root.tag).is_none())
+            .and_then(|tag| horizon_world::retrogen::BelowZeroRetrogen::from_nbt(tag).ok()),
     })
 }
 
@@ -2700,9 +2785,7 @@ pub fn load_light(tag: &Tag, chunk: &mut Chunk, sky_light: bool) {
             .then_some(first & 15)
     };
     let copy_layer = |layer: &[u8]| {
-        let mut out = Box::new([0u8; 2048]);
-        out.copy_from_slice(layer);
-        out
+        crate::chunk::NibbleRows::from_layer(layer.try_into().expect("a 2048-byte layer"))
     };
     let mut above = [if sky_light { 15 } else { 0 }; 256];
     for (si, (sky, block)) in layers.into_iter().enumerate().rev() {
@@ -2729,7 +2812,7 @@ pub fn load_light(tag: &Tag, chunk: &mut Chunk, sky_light: bool) {
                     // No stored sky: the same 256-byte bottom row over and
                     // over, which is exactly `Light::packed`'s layer here.
                     None => {
-                        let mut layer = Box::new([0u8; 2048]);
+                        let mut layer = [0u8; 2048];
                         for row in layer.as_chunks_mut::<128>().0 {
                             for (out, v) in
                                 row.iter_mut().zip(above.as_chunks::<2>().0.iter().cycle())
@@ -2737,7 +2820,7 @@ pub fn load_light(tag: &Tag, chunk: &mut Chunk, sky_light: bool) {
                                 *out = v[0] | v[1] << 4;
                             }
                         }
-                        layer
+                        crate::chunk::NibbleRows::from_layer(&layer)
                     }
                 };
                 Light::Sky(layer, block_first)
@@ -2767,7 +2850,7 @@ pub fn load_light(tag: &Tag, chunk: &mut Chunk, sky_light: bool) {
                     }
                     _ => unreachable!("both light kinds vary"),
                 }
-                Light::Full(data)
+                Light::full(&data)
             }
         };
         if let Some(sky) = sky {
@@ -3208,8 +3291,7 @@ impl std::error::Error for StorageFailed {}
 
 /// Replace the region-file storage for a dimension (`region`, `entities`, and `poi`).
 /// `SaveDir` still owns its write queue, writer thread, pending records, POI merge, and
-/// NBT data fixes. `carrier_store`, `horizon-server prune` and the world upgrader
-/// still assume region files; PR 5 will route those paths.
+/// NBT data fixes. The world upgrader still assumes region files.
 pub trait Backend: Send + Sync {
     /// A fatal store error can outlive an acknowledged commit (e.g. failed
     /// maintenance). A barrier must see it even if no record reached `write_batch`.
@@ -3229,6 +3311,17 @@ pub trait Backend: Send + Sync {
         z: i32,
         context: &BackendContext<'_>,
     ) -> Result<Option<BackendChunk>>;
+    /// Strictly validate and load a saved chunk before rewriting it (for example
+    /// during carrier crash recovery), rejecting legacy inline entities or lossy
+    /// block-entity decodes before the record is normalized.
+    fn load_chunk_strict(
+        &self,
+        x: i32,
+        z: i32,
+        context: &BackendContext<'_>,
+    ) -> Result<Option<BackendChunk>> {
+        self.load_chunk(x, z, context)
+    }
     /// A record as NBT. For a native chunk this is its rest data ([`encode_rest`]), with an
     /// empty `sections` list and without heightmaps or saved ticks, as saved: readers of
     /// single fields need its `DataVersion`, `Status`, `blending_data` and
@@ -3257,6 +3350,10 @@ pub trait Backend: Send + Sync {
     }
     /// Chunk coordinates saved in region `rx rz`.
     fn region_chunks(&self, rx: i32, rz: i32) -> Result<Vec<(i32, i32)>>;
+    /// Every chunk coordinate persisted in this dimension store (for one-time frontier snapshots).
+    fn saved_chunk_positions(&self) -> Result<Vec<(i32, i32)>> {
+        Err("dimension backend cannot enumerate saved chunks".into())
+    }
 }
 
 /// Chooses a dimension folder's [`Backend`]: `Ok(None)` keeps its region files. An error
@@ -3272,6 +3369,20 @@ static BACKEND_FACTORY: OnceLock<BackendFactory> = OnceLock::new();
 /// Register the factory used by [`SaveDir::for_world`]. It can be set once before a world opens.
 pub fn set_backend_factory(factory: BackendFactory) -> bool {
     BACKEND_FACTORY.set(factory).is_ok()
+}
+
+/// A platform can select an alternate placement seed from the saved dimension.
+pub type SpreadSeedFactory =
+    fn(
+        &SaveDir,
+        &Path,
+        &str,
+        i64,
+    ) -> Result<Arc<dyn horizon_world::worldgen::structure::start::SpreadSeed>>;
+static SPREAD_SEED_FACTORY: OnceLock<SpreadSeedFactory> = OnceLock::new();
+
+pub fn set_spread_seed_factory(factory: SpreadSeedFactory) -> bool {
+    SPREAD_SEED_FACTORY.set(factory).is_ok()
 }
 
 /// Target format for the installed offline world converter.
@@ -3504,6 +3615,7 @@ fn read_anvil_record(
 /// The `__context` the chunk fixes read: the dimension and its generator type
 /// (`ChunkMap.getChunkDataFixContextTag`).
 struct DatafixContext {
+    biome_seed: i64,
     dimension: String,
     generator: Option<String>,
 }
@@ -3522,7 +3634,11 @@ impl RecordUpgrader {
                     .get("type"),
             )
         });
+        let seed = world_gen_settings(world)
+            .and_then(|s| number(s.get("seed")))
+            .unwrap_or_default();
         Self(DatafixContext {
+            biome_seed: horizon_core::biome::obfuscate_seed(seed),
             dimension: dimension.to_owned(),
             generator,
         })
@@ -3572,7 +3688,11 @@ impl DatafixContext {
             .ok()
             .and_then(|g| g.into_iter().find(|(d, _)| *d == dimension))
             .map(|(_, g)| g);
+        let seed = world_gen_settings(world)
+            .and_then(|s| number(s.get("seed")))
+            .unwrap_or_default();
         Some(Self {
+            biome_seed: horizon_core::biome::obfuscate_seed(seed),
             dimension,
             generator,
         })
@@ -3591,7 +3711,7 @@ fn upgrade_record<'a>(
 ) -> Result<()> {
     use horizon_world::datafix::{self, schema::Ty};
     let default = if folder == Folder::Poi { 1945 } else { -1 };
-    if number(record.tag.get("DataVersion")).unwrap_or(default) >= i64::from(DATA_VERSION) {
+    if number(record.tag.get("DataVersion")).unwrap_or(default) >= i64::from(WORLD_DATA_VERSION) {
         return Ok(());
     }
     let context = match folder {
@@ -3700,7 +3820,7 @@ pub struct SaveDir {
     /// holds, and a save of entities adds its chunk.
     entity_records: Arc<Mutex<HashSet<(i32, i32)>>>,
 }
-fn intern_saved_fluids(root: &NamedTag) {
+pub(crate) fn intern_saved_fluids(root: &NamedTag) {
     if let Some(Tag::List(entities)) = root.tag.get("block_entities") {
         for entity in entities {
             if let Tag::Compound(nbt) = entity {
@@ -3725,7 +3845,7 @@ fn intern_fluid_tanks(nbt: &Compound) {
 
 /// [`intern_saved_fluids`] for a chunk the native backend decoded itself: its block
 /// entities never pass through the saved NBT, so their tank names are interned here.
-fn intern_chunk_fluids(chunk: &Chunk) {
+pub(crate) fn intern_chunk_fluids(chunk: &Chunk) {
     for (_, entity) in &chunk.block_entities {
         if let crate::containers::BlockEntity::Mod(entity) = entity {
             intern_fluid_tanks(&entity.nbt);
@@ -3844,7 +3964,7 @@ impl SaveDir {
             &path,
             Tag::compound([
                 ("data", Tag::Compound(data)),
-                ("DataVersion", Tag::Int(DATA_VERSION)),
+                ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             ]),
         )
     }
@@ -4126,7 +4246,7 @@ impl SaveDir {
             &path,
             Tag::compound([
                 ("data", Tag::compound([("tickets", Tag::List(list))])),
-                ("DataVersion", Tag::Int(DATA_VERSION)),
+                ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             ]),
         )
     }
@@ -4138,6 +4258,67 @@ impl SaveDir {
     }
     fn region_path(&self, folder: &str, rx: i32, rz: i32) -> PathBuf {
         region_path(&self.root, folder, rx, rz)
+    }
+    /// Resolve the platform selector before generation starts.
+    pub fn structure_seed_selector(
+        &self,
+        world: &Path,
+        dimension: &str,
+        salt: i64,
+    ) -> Result<Arc<dyn horizon_world::worldgen::structure::start::SpreadSeed>> {
+        let factory = SPREAD_SEED_FACTORY
+            .get()
+            .ok_or("no structure seed selector installed")?;
+        factory(self, world, dimension, salt)
+    }
+
+    /// Every chunk coordinate already persisted on disk for this dimension.
+    /// Reads only the 4 KiB Anvil location header per region file,
+    /// or queries the native chunk store index when a backend is active.
+    pub fn saved_chunk_positions(&self) -> Result<Vec<ChunkPos>> {
+        if let Some(backend) = &self.backend {
+            return Ok(backend
+                .saved_chunk_positions()?
+                .into_iter()
+                .map(|(x, z)| ChunkPos::new(x, z))
+                .collect());
+        }
+        let region_dir = self.root.join("region");
+        let entries = match fs::read_dir(&region_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Vec::new();
+        let mut header = [0u8; 4096];
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix("r.").and_then(|s| s.strip_suffix(".mca")) else {
+                continue;
+            };
+            let Some((rx_s, rz_s)) = rest.split_once('.') else {
+                continue;
+            };
+            let (Ok(rx), Ok(rz)) = (rx_s.parse::<i32>(), rz_s.parse::<i32>()) else {
+                continue;
+            };
+            let mut file = fs::File::open(entry.path())?;
+            std::io::Read::read_exact(&mut file, &mut header)?;
+            for (slot, &chunk_bytes) in header.as_chunks::<4>().0.iter().enumerate() {
+                if u32::from_be_bytes(chunk_bytes) != 0 {
+                    let lx = (slot & 31) as i32;
+                    let lz = (slot >> 5) as i32;
+                    let x = rx.checked_mul(32).ok_or("region x out of range")?;
+                    let z = rz.checked_mul(32).ok_or("region z out of range")?;
+                    out.push(ChunkPos::new(x + lx, z + lz));
+                }
+            }
+        }
+        Ok(out)
     }
     /// The chunks of a region file that an older version generated, as
     /// `IOWorker.createOldDataForRegion` finds them (bit `x + z * 32`): saved
@@ -4325,7 +4506,8 @@ impl SaveDir {
             if self.backend.is_some()
                 && root
                     .tag
-                    .get("Status")
+                    .get("status")
+                    .or_else(|| root.tag.get("Status"))
                     .and_then(|tag| ChunkStatus::from_nbt(tag).ok())
                     == Some(ChunkStatus::Full)
             {
@@ -4340,13 +4522,89 @@ impl SaveDir {
         }
         Ok(Some(chunk))
     }
+    /// Complete datafix 5116 without regenerating player-edited terrain. Read only
+    /// the neighbours' palettes, never recursively load or generate a chunk.
+    fn bake_upgraded_biomes(&self, tag: &Tag, chunk: &mut Chunk, biomes: &Biomes) {
+        if biome_upgrade(tag).is_none() {
+            return;
+        }
+        let seed = self
+            .datafix_context
+            .get_or_init(|| DatafixContext::of(&self.root))
+            .as_ref()
+            .map_or_else(|| horizon_core::biome::obfuscate_seed(0), |c| c.biome_seed);
+        let pos = ChunkPos::new(chunk.x, chunk.z);
+        let layout = chunk.layout();
+        let mut neighbours = HashMap::new();
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
+                let (Some(nx), Some(nz)) = (pos.x.checked_add(dx), pos.z.checked_add(dz)) else {
+                    continue;
+                };
+                let key = (nx, nz);
+                let Some(root) = self.far_record(key.0, key.1) else {
+                    continue;
+                };
+                let Some(Tag::List(sections)) = root.tag.get("sections") else {
+                    continue;
+                };
+                let per_block = number(root.tag.get("DataVersion")).is_some_and(|v| v >= 5116);
+                for section in sections {
+                    if let Some(y) = number(section.get("Y"))
+                        && let Some(palette) = section_biomes(section, biomes, per_block)
+                    {
+                        neighbours.insert((key, y as i32), palette);
+                    }
+                }
+            }
+        }
+        let Ok(baked) = horizon_world::worldgen::biome_chunk::bake_block_biomes(
+            pos,
+            layout.min_y(),
+            layout.height(),
+            seed,
+            |[x, y, z]| {
+                let y = y.clamp(layout.min_y() >> 2, (layout.max_y() - 1) >> 2);
+                if let Some(palette) = neighbours.get(&((x >> 2, z >> 2), y >> 2)) {
+                    let index = if palette.strategy().entries() == 64 {
+                        (y & 3) << 4 | (z & 3) << 2 | (x & 3)
+                    } else {
+                        (y & 3) << 10 | (z & 3) << 6 | (x & 3) << 2 | 0x222
+                    };
+                    return palette.get(index as usize);
+                }
+                // At the edge of saved terrain extend the last available cell.
+                let x = x.wrapping_sub(pos.x.wrapping_mul(4)).clamp(0, 3);
+                let z = z.wrapping_sub(pos.z.wrapping_mul(4)).clamp(0, 3);
+                u32::from(chunk.biome(x * 4 + 2, y * 4 + 2, z * 4 + 2))
+            },
+        ) else {
+            return;
+        };
+        for (index, section) in chunk.sections.iter_mut().enumerate() {
+            if let Some(id) = baked.uniform_section(index) {
+                Arc::make_mut(section).biomes = PalettedContainer::new(BLOCK_BIOME_STRATEGY, *id);
+            } else if let Some(baked_section) = baked.section(index) {
+                let mut values = [0u32; 4096];
+                for (value, id) in values.iter_mut().zip(baked_section) {
+                    *value = *id;
+                }
+                Arc::make_mut(section).biomes =
+                    PalettedContainer::from_values(BLOCK_BIOME_STRATEGY, &values);
+            }
+        }
+    }
+
     fn decode_full_chunk(
         &self,
         root: &NamedTag,
         registry: &BlockRegistry,
         biomes: &Biomes,
     ) -> Option<Chunk> {
-        crate::lan::provenance::maybe_disk_codec(self.provenance_on(), || {
+        let mut chunk = crate::lan::provenance::maybe_disk_codec(self.provenance_on(), || {
             decode_saved_full(
                 root,
                 &BackendContext {
@@ -4356,7 +4614,9 @@ impl SaveDir {
                     shape: self.shape,
                 },
             )
-        })
+        })?;
+        self.bake_upgraded_biomes(&root.tag, &mut chunk, biomes);
+        Some(chunk)
     }
     /// Read a pending snapshot instead of consulting the backend if a write is queued.
     fn backend_chunk(
@@ -4432,6 +4692,7 @@ impl SaveDir {
         };
         let tables = self.tables.get().map(|t| &**t);
         let mut chunk = decode_with(&root, registry, biomes, tables, self.shape.column())?;
+        self.bake_upgraded_biomes(&root.tag, &mut chunk, biomes);
         load_light(&root.tag, &mut chunk, self.shape.sky_light);
         // Without its saved light (`isLightOn`) it would need the light engine: not one for the far ring.
         chunk.light_loaded.then_some(chunk)
@@ -4439,6 +4700,14 @@ impl SaveDir {
     /// Chunks queued for the writer thread and not yet in their region files.
     pub fn pending_writes(&self) -> usize {
         self.pending.lock().map_or(0, |p| p.len())
+    }
+    /// The storage backend replacing region files for this dimension, if any.
+    pub(crate) fn backend(&self) -> Option<&dyn Backend> {
+        self.backend.as_deref()
+    }
+    /// Whether fluid tank names from loaded block entities should be interned.
+    pub(crate) fn trusted_fluid_load(&self) -> bool {
+        self.trusted_fluid_load
     }
     /// A proto chunk saved before it became final (`decode_proto`).
     pub fn load_proto(
@@ -4450,11 +4719,13 @@ impl SaveDir {
     ) -> Option<SavedProto> {
         let root = self.read_record("region", x, z)?;
         let tables = self.tables.get().map(|t| &**t);
-        let Some(proto) = decode_proto(&root, registry, biomes, tables, self.shape.column()) else {
+        let Some(mut proto) = decode_proto(&root, registry, biomes, tables, self.shape.column())
+        else {
             if self.backend.is_some()
                 && root
                     .tag
-                    .get("Status")
+                    .get("status")
+                    .or_else(|| root.tag.get("Status"))
                     .and_then(|tag| ChunkStatus::from_nbt(tag).ok())
                     .is_some_and(|status| {
                         (ChunkStatus::Terrain..ChunkStatus::Full).contains(&status)
@@ -4468,6 +4739,7 @@ impl SaveDir {
             self.report_read_failure("region", x, z, &"invalid native proto coordinates");
             return None;
         }
+        self.bake_upgraded_biomes(&root.tag, &mut proto.column, biomes);
         Some(proto)
     }
     /// Queue proto chunks for the writer thread; loads see them meanwhile.
@@ -4806,7 +5078,7 @@ impl SaveDir {
         }
         match self.try_read_record_raw("region", x, z) {
             Ok(Some(root)) => {
-                !text(root.tag.get("Status")).is_some_and(|s| s != "minecraft:full" && s != "full")
+                !chunk_status(&root.tag).is_some_and(|s| s != "minecraft:full" && s != "full")
             }
             _ => false,
         }
@@ -4880,10 +5152,20 @@ impl SaveDir {
     ) -> Result<()> {
         self.write_entities(chunks, wait, fence)
     }
-    fn write_entities(
+    /// Wait for the census columns even when every empty record was elided.
+    pub fn save_entities_for_census(
         &self,
         chunks: Vec<((i32, i32), Vec<Tag>)>,
-        wait: bool,
+        keys: &HashSet<(i32, i32)>,
+        fence: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let columns: Vec<_> = keys.iter().copied().collect();
+        self.write_entities(chunks, writes::Wait::Columns(&columns), fence)
+    }
+    fn write_entities<'a>(
+        &self,
+        chunks: Vec<((i32, i32), Vec<Tag>)>,
+        wait: impl Into<writes::Wait<'a>>,
         fence: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         // A chunk whose entity read failed keeps its stored record: writing
@@ -4930,7 +5212,7 @@ impl SaveDir {
                         Some(NamedTag {
                             name: "".into(),
                             tag: Tag::compound([
-                                ("DataVersion", Tag::Int(DATA_VERSION)),
+                                ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
                                 ("Position", Tag::IntArray(vec![x, z])),
                                 ("Entities", Tag::List(entities)),
                             ]),
@@ -5018,13 +5300,13 @@ fn saved_data_type_of(path: &Path) -> Option<horizon_world::datafix::schema::Ty>
         })
 }
 fn upgrade_tag(tag: &mut Tag, default: i64, what: &str, fix: impl FnOnce(&mut Tag)) {
-    if number(tag.get("DataVersion")).unwrap_or(default) >= i64::from(DATA_VERSION) {
+    if number(tag.get("DataVersion")).unwrap_or(default) >= i64::from(WORLD_DATA_VERSION) {
         return;
     }
     let mut fixed = tag.clone();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fix(&mut fixed))) {
         Ok(()) => {
-            put(&mut fixed, "DataVersion", Tag::Int(DATA_VERSION));
+            put(&mut fixed, "DataVersion", Tag::Int(WORLD_DATA_VERSION));
             *tag = fixed;
         }
         Err(_) => log::warn!("Horizon: upgrading an older {what} failed; it is read as saved"),
@@ -5094,7 +5376,8 @@ pub fn validate_saved_chunk_header(record: &NamedTag) -> Result<ChunkStatus> {
     let status = ChunkStatus::from_nbt(
         record
             .tag
-            .get("Status")
+            .get("status")
+            .or_else(|| record.tag.get("Status"))
             .ok_or("missing saved chunk status")?,
     )?;
     if !matches!(
@@ -5347,7 +5630,7 @@ fn native_guard(initializing: bool) -> Tag {
         "Data",
         Tag::compound([
             ("version", Tag::Int(NATIVE_GUARD_VERSION)),
-            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             (NATIVE_INITIALIZING, Tag::Byte(i8::from(initializing))),
             (
                 "Version",
@@ -6072,11 +6355,13 @@ pub(crate) fn uuid_from_tag(tag: Option<&Tag>) -> Option<[i32; 4]> {
 /// The players this process has seen join, by name as the user cache
 /// compares them (lower-cased): `PlayerList.placeNewPlayer`'s cache add, kept
 /// for the process. Vanilla checks its name-to-id cache before every other
-/// branch of `convertMobOwnerIfNecessary`, single player included; this is
-/// that cache where no usercache.json is loaded (single player loads none
-/// here, so a name known only from an earlier session's file still misses
-/// and converts offline). A dedicated server answers from its own cache
-/// instead (see `LEGACY_OWNER_RESOLVER`).
+/// branch of `convertMobOwnerIfNecessary`, single player included, and a
+/// join is added to that same cache; this list is the session's adds to it,
+/// ahead of the cache `LEGACY_OWNER_CACHE` reads (the integrated server's
+/// usercache.json, loaded before any chunk loads, so a name known only
+/// from an earlier session's file converts to its cached UUID). A
+/// dedicated server answers from its own cache instead (see
+/// `LEGACY_OWNER_RESOLVER`).
 static KNOWN_PLAYERS: Mutex<Vec<(String, u128)>> = Mutex::new(Vec::new());
 
 /// `PlayerList.placeNewPlayer`'s cache add for a joined player, remembered
@@ -6103,14 +6388,30 @@ fn known_player_uuid(name: &str) -> Option<u128> {
 }
 /// How a legacy owner name becomes its player's UUID when nothing installed
 /// knows better: the known player's UUID if one joined under this name,
-/// else the offline player — vanilla's cache-first order (this session's
-/// joins), then its singleplayer branch. The integrated server's
-/// usercache.json load and the profile-service lookup vanilla's cache
-/// makes are not consulted here (gaps: `rest-019`). A dedicated server
-/// installs its resolver at startup
+/// else the installed user cache's entry for it (the integrated server's
+/// usercache.json, `LEGACY_OWNER_CACHE`), else the offline player —
+/// vanilla's cache-first order (this session's joins are adds to that
+/// cache, so they stand ahead of the file's earlier entries), then its
+/// singleplayer branch. The profile-service lookup vanilla's cache makes
+/// on a miss is not consulted off a dedicated server (gap: `rest-019`).
+/// A dedicated server installs its resolver at startup
 /// (`OldUsersConverter.convertMobOwnerIfNecessary` over its user cache and
 /// the profile service).
 static LEGACY_OWNER_RESOLVER: Mutex<Option<fn(&str) -> Option<u128>>> = Mutex::new(None);
+
+/// The integrated server's name-to-id cache by name, for legacy owners:
+/// `convertMobOwnerIfNecessary`'s cache check, over the usercache.json
+/// `load_integrated_user_cache` loaded (and its joins keep filling).
+/// Read live, so an expired entry misses here as vanilla's cache drops
+/// it. Consulted only when no dedicated resolver is installed.
+static LEGACY_OWNER_CACHE: Mutex<Option<fn(&str) -> Option<u128>>> = Mutex::new(None);
+
+/// `Services.create`'s integrated name-to-id cache, for legacy owner names.
+pub fn install_legacy_owner_cache(cache: fn(&str) -> Option<u128>) {
+    *LEGACY_OWNER_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
+}
 
 /// `DedicatedServer.initServer`'s installation of the legacy-owner resolver.
 pub fn install_legacy_owner_resolver(resolver: fn(&str) -> Option<u128>) {
@@ -6127,9 +6428,17 @@ fn legacy_owner_uuid(name: &str) -> Option<u128> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match resolver {
         Some(resolve) => resolve(name),
-        None => Some(
-            known_player_uuid(name).unwrap_or_else(|| horizon_protocol::crypto::offline_uuid(name)),
-        ),
+        None => {
+            // Copied out like the resolver, for the same reason.
+            let cache = *LEGACY_OWNER_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Some(
+                known_player_uuid(name)
+                    .or_else(|| cache.and_then(|find| find(name)))
+                    .unwrap_or_else(|| horizon_protocol::crypto::offline_uuid(name)),
+            )
+        }
     }
 }
 /// `EntityReference.readWithOldOwnerConversion` for a `TamableAnimal` or
@@ -6544,10 +6853,20 @@ impl Level {
             (false, m) => m.clamp(0, 3),
         }
     }
+    /// Read level.dat (or its `.dat_old` fallback) without loading any player
+    /// into the game: a probe read, for the world's name, settings or enabled
+    /// features. Vanilla's summary and feature-flag reads
+    /// (`LevelStorageSource.makeLevelSummary`, `parseFeatureFlagsFromSummary`)
+    /// never reach `PlayerDataStorage.load`, so this copies no unreadable
+    /// player file aside — listing worlds or probing flags mints no copies.
+    /// The actual world opening is `Level::read_with_registry`.
     pub fn read(dir: &Path) -> Option<Self> {
-        Self::read_root(dir, read_level_dat(dir)?, Default::default(), true)
+        Self::read_root(dir, read_level_dat(dir)?, Default::default(), false)
     }
-    /// Load a world using its session rule definitions.
+    /// Load a world using its session rule definitions: the actual world
+    /// opening, whose player-file read is vanilla `PlayerDataStorage.load`'s
+    /// (`load_owner`): an unreadable named player file is copied aside before
+    /// its `.dat_old` is tried.
     pub fn read_with_registry(
         dir: &Path,
         registry: std::sync::Arc<crate::gamerules::RuleRegistry>,
@@ -6570,10 +6889,13 @@ impl Level {
             false,
         )
     }
-    /// `backup_unreadable`: an actual load backs a player file that does not
-    /// read up aside first (vanilla `load`); a summary read (the world list)
-    /// writes nothing — the broken file stays broken, so listing must not
-    /// copy it once per visit.
+    /// `backup_unreadable`: only an actual player load backs a player file
+    /// that does not read up aside first (vanilla `PlayerDataStorage.load`,
+    /// reached by the world opening and by `load_owner`/`load` for the
+    /// joining player). Probe reads — `read_summary` (the world list) and
+    /// `read` (feature-flag and settings probes) — write nothing: the broken
+    /// file stays broken until a real load, so listing or probing a world
+    /// must not copy it once per visit.
     fn read_root(
         dir: &Path,
         root: Tag,
@@ -6705,8 +7027,10 @@ impl Level {
         // own file, not another player's (`PlayerList.loadPlayerData`): `load_owner` does.
         let uuid = uuid_from_tag(data.get("singleplayer_uuid"));
         let player_dir = dir.join("players").join("data");
-        // `PlayerDataStorage.load`: the player's file; if it does not read, copy it aside
-        // (`<uuid>_corrupted_<time>.dat`) before its `.dat_old` is tried, as the guest load does.
+        // `PlayerDataStorage.load` (actual loads only, `backup_unreadable`): the player's
+        // file; if it does not read, copy it aside (`<uuid>_corrupted_<time>.dat`) before
+        // its `.dat_old` is tried, as the guest load does. Probe reads try the same files
+        // for their settings and copy nothing.
         let owner = uuid.and_then(|u| {
             let name = uuid_text(u);
             let main = player_dir.join(format!("{name}.dat"));
@@ -7012,7 +7336,7 @@ impl Level {
             .unwrap_or(Tag::Byte(0));
         let uuid = self.player_uuid.unwrap_or([0, 0, 0, 0]);
         let mut entries: Vec<(&str, Tag)> = vec![
-            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             ("UUID", uuid_tag(uuid)),
             ("Rotation", floats(&self.rotation)),
             ("Motion", doubles(&self.motion)),
@@ -7221,8 +7545,8 @@ impl Level {
             .join("data")
             .join(format!("{}.dat", uuid_text(uuid)));
         // Safety net for a destination no load backed up (a legacy world whose
-        // `Data.Player` names this file, which `Level::read` never tried to
-        // read): copy an unreadable file aside before replacing it. A file the
+        // `Data.Player` names this file, which `read_with_registry` never tried
+        // to read): copy an unreadable file aside before replacing it. A file the
         // load already copied is not copied again (same bytes, see
         // `back_up_unreadable_player`).
         back_up_unreadable_player(&player_file);
@@ -7346,8 +7670,8 @@ impl Level {
             Some(Tag::List(l)) => l.clone(),
             _ => Vec::new(),
         };
-        if history.last() != Some(&Tag::Int(DATA_VERSION)) {
-            history.push(Tag::Int(DATA_VERSION));
+        if history.last() != Some(&Tag::Int(WORLD_DATA_VERSION)) {
+            history.push(Tag::Int(WORLD_DATA_VERSION));
         }
         let mut brands: Vec<Tag> = match data.get("ServerBrands") {
             Some(Tag::List(l)) => l.clone(),
@@ -7380,12 +7704,12 @@ impl Level {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
         for (key, value) in [
-            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             (
                 "Version",
                 Tag::compound([
-                    ("Name", string(VERSION_NAME)),
-                    ("Id", Tag::Int(DATA_VERSION)),
+                    ("Name", string(horizon_world::WORLD_VERSION_NAME)),
+                    ("Id", Tag::Int(WORLD_DATA_VERSION)),
                     ("Snapshot", Tag::Byte(0)),
                     ("Series", string("main")),
                 ]),
@@ -7718,12 +8042,20 @@ fn decode_lod_surfaces(
             if !palette.iter().flatten().any(|&(_, _, kept)| kept) {
                 continue;
             }
-            // Each 4x4x4 cell's biome; 0 where the section's biomes do not say.
-            let mut cell_biomes = [0u16; 64];
-            if let Some(container) = section.get("biomes")
+            let mut values = [0u16; 4096];
+            let mut per_block = false;
+            if let Some(container) = section
+                .get("biomes")
+                .or_else(|| section.get("noise_biomes"))
                 && let Some(Tag::List(names)) = container.get("palette")
-                && lod_palette_indices(container, &mut cell_biomes, 1).is_some()
             {
+                per_block = lod_palette_indices(container, &mut values, 1).is_some();
+                let cell_biomes = if per_block {
+                    &mut values[..]
+                } else {
+                    lod_palette_indices(container, &mut values[..64], 1)?;
+                    &mut values[..64]
+                };
                 let ids: Vec<u16> = names
                     .iter()
                     .map(|entry| match entry {
@@ -7731,7 +8063,7 @@ fn decode_lod_surfaces(
                         _ => 0,
                     })
                     .collect();
-                for biome in &mut cell_biomes {
+                for biome in cell_biomes {
                     *biome = ids.get(usize::from(*biome)).copied().unwrap_or(0);
                 }
             }
@@ -7745,7 +8077,11 @@ fn decode_lod_surfaces(
                         else {
                             continue;
                         };
-                        let biome = cell_biomes[(y / 4) * 16 + (z / 4) * 4 + x / 4];
+                        let biome = values[if per_block {
+                            y * 256 + cell
+                        } else {
+                            (y / 4) * 16 + (z / 4) * 4 + x / 4
+                        }];
                         let height = section_y * 16 + y as i32 + 1;
                         if column.surface.is_none() {
                             if fluid {
@@ -8053,6 +8389,8 @@ fn effect_details(e: &crate::effects::SavedEffect) -> Vec<(&'static str, Tag)> {
 #[cfg(test)]
 mod backend_tests;
 #[cfg(test)]
+mod cross_file_tests;
+#[cfg(test)]
 mod tests;
 
 /// Far-terrain floating-cell census on a real save: `HORIZON_TEST_RESOURCES`
@@ -8214,6 +8552,42 @@ mod durable_batch_tests {
                 let read = read_dat(&dir.join(format!("r{refused_from}-{i}.dat"))).unwrap();
                 assert_eq!(read.get("n"), Some(&Tag::Int(i)), "{refused_from} {i}");
             }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bake_upgraded_biomes_handles_extreme_chunk_coords_without_overflow() {
+        let dir = std::env::temp_dir().join(format!("horizon-save-extreme-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let biomes_dir = dir.join("data/minecraft/worldgen/biome");
+        fs::create_dir_all(&biomes_dir).unwrap();
+        fs::write(
+            biomes_dir.join("plains.json"),
+            r#"{"temperature": 0.8, "downfall": 0.4, "effects": {"water_color": 4159204}}"#,
+        )
+        .unwrap();
+        let save = SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
+        let biomes = Biomes::load_for_server(
+            &horizon_assets::resource_source::ResourceRoot::directory(dir.clone()),
+        )
+        .unwrap();
+        let tag = Tag::compound([
+            ("status", Tag::String("minecraft:noise_biomes".into())),
+            (
+                "retrogen",
+                Tag::compound([
+                    (
+                        "statuses_to_rerun",
+                        Tag::List(vec![Tag::String("minecraft:biomes".into())]),
+                    ),
+                    ("target_status", Tag::String("minecraft:full".into())),
+                ]),
+            ),
+        ]);
+        for (cx, cz) in [(i32::MAX, i32::MIN), (i32::MIN, i32::MAX)] {
+            let mut chunk = Chunk::with_layout(cx, cz, crate::chunk::ColumnLayout::default());
+            save.bake_upgraded_biomes(&tag, &mut chunk, &biomes);
         }
         let _ = fs::remove_dir_all(&dir);
     }

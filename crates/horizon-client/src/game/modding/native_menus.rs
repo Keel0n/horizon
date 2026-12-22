@@ -18,7 +18,6 @@ use mod_api::{MenuRef, MenuReplace};
 /// of a native menu of `size` slots landed on, when it is the player's
 /// inventory below the menu (`ChestMenu`: the menu's slots, then the
 /// inventory's 27, then the hotbar's 9).
-#[allow(dead_code)]
 pub(crate) fn native_menu_inventory_slot(size: usize, slot: i32) -> Option<usize> {
     let n = usize::try_from(slot).ok()?.checked_sub(size)?;
     match n {
@@ -78,7 +77,7 @@ impl Game<'_> {
             .hub
             .guests
             .iter()
-            .find(|g| g.placed && g.participates_online() && g.uuid == uuid)?;
+            .find(|g| g.placed && !g.disconnect_pending && g.receives_packets() && g.uuid == uuid)?;
         Some(g.conn)
     }
     /// Opens a chest menu of `rows` rows (1 to 6) titled `title` for the

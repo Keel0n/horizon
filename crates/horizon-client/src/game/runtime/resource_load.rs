@@ -106,6 +106,12 @@ pub(super) fn named_scope<'scope, T: Send + 'scope>(
     let inherited = mod_api::testing::inherit_mods(move |_: &()| f());
     #[cfg(test)]
     let f = move || inherited(&());
+    // Per-seat state (the LabPBR maps flag) is read on these threads too.
+    let seat = horizon_hooks::seat();
+    let f = move || {
+        horizon_hooks::engine::set_seat(seat);
+        f()
+    };
     horizon_guest_stack::builder()
         // Linux keeps 15 bytes of a thread name: a short prefix keeps them apart
         // ("horizon-load-core" and "horizon-load-collision" would both read
@@ -176,6 +182,26 @@ pub(super) struct GameplayTables {
     pub(super) motion: MotionResources,
 }
 
+/// `occlusion.nbt`, read once: the face visibility and the light tables both
+/// resolve it, and each used to decode it on its own thread.
+type SharedOcclusion = std::sync::OnceLock<
+    std::result::Result<horizon_world::collision::CachedCollisionRegistry<'static>, String>,
+>;
+
+fn shared_occlusion<'a>(
+    root: &std::path::Path,
+    registry: &'static horizon_world::registry::BlockRegistry,
+    shared: &'a SharedOcclusion,
+) -> std::result::Result<&'a horizon_world::collision::CachedCollisionRegistry<'static>, String> {
+    shared
+        .get_or_init(|| {
+            startup::time("core.occlusion", || models::load_occlusion(root, registry))
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 /// [`CoreTables`] at `root`. Every table reads the block registry; past it,
 /// the block models and sprites (then the item models, which share their
 /// parsed models), the face visibility, the collisions, the biomes and the
@@ -226,6 +252,8 @@ pub(super) fn load_core(
     let item_data =
         Arc::new(mods::load_item_data(root, role, load_role.owning).map_err(|e| e.to_string())?);
     let registry = assets.registry;
+    let occlusion = SharedOcclusion::default();
+    let occlusion = &occlusion;
     let entity_models_for_render = entity_models.clone();
     let (render, gameplay, visibility, biomes, environment, collision) = std::thread::scope(
         |scope| {
@@ -274,8 +302,9 @@ pub(super) fn load_core(
                 if headless {
                     return Ok(horizon_world::block_render::FaceVisibility::empty());
                 }
+                let occlusion = shared_occlusion(root, registry, occlusion)?;
                 startup::time("core.visibility", || {
-                    models::load_visibility(root, registry)
+                    models::load_visibility_with_occlusion(root, occlusion)
                 })
                 .map_err(|e| e.to_string())
             });
@@ -314,7 +343,7 @@ pub(super) fn load_core(
                 startup::time("core.collision", || collisions::load(root, registry))
                     .map_err(|e| e.to_string())
             });
-            let gameplay = gameplay_tables(root, assets, parallel, progress);
+            let gameplay = gameplay_tables(root, assets, parallel, progress, occlusion);
             (
                 render.join(),
                 gameplay,
@@ -353,6 +382,7 @@ pub(super) fn gameplay_tables(
     assets: &Assets,
     parallel: bool,
     progress: &Progress,
+    occlusion: &SharedOcclusion,
 ) -> std::result::Result<GameplayTables, String> {
     let facts_step = startup::step("core.block_facts");
     // The game folder's snapshot when it matches this build and these
@@ -384,8 +414,9 @@ pub(super) fn gameplay_tables(
     progress.set(2);
     let (light, motion) = std::thread::scope(|scope| {
         let light = Step::spawn(scope, parallel, "light", || {
+            let occlusion = shared_occlusion(root, assets.registry, occlusion)?;
             startup::time("core.light", || {
-                LightTables::load(root, assets.registry, &facts)
+                LightTables::load_with_occlusion(occlusion, &facts)
             })
             .map_err(|e| e.to_string())
         });
@@ -574,7 +605,6 @@ pub(super) fn take_modified_attribute_rows(
 /// The synchronous launch loads both phases; an ordinary launch returns the
 /// core bundle while the rest worker keeps loading. `launch_world`: the world
 /// the launch opens, whose data is preloaded meanwhile.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_resources(
     resolved: horizon_assets::resource_source::ResourceRoot,
     additional_data: Vec<Arc<horizon_client::datapack::DataPack>>,
@@ -601,7 +631,40 @@ pub(super) fn load_resources(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Registries whose ids are saved in world or player data; network-only registries such as
+/// menus are left out.
+const PERSISTENT_REGISTRIES: [&str; 15] = [
+    "minecraft:item",
+    "minecraft:entity_type",
+    "minecraft:block_entity_type",
+    "minecraft:fluid",
+    "minecraft:mob_effect",
+    "minecraft:potion",
+    "minecraft:villager_profession",
+    "minecraft:villager_type",
+    "minecraft:attribute",
+    "minecraft:data_component_type",
+    "minecraft:game_rule",
+    "minecraft:custom_stat",
+    "minecraft:stat_type",
+    "minecraft:point_of_interest_type",
+    "minecraft:memory_module_type",
+];
+
+/// The mod namespaces with entries in the persistent registries named in `builtin` or among
+/// `extra` names, sorted and distinct; `minecraft` is left out.
+fn persistent_registry_namespaces<'a>(
+    builtin: &'a horizon_protocol::registry::Builtin,
+    extra: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let names = PERSISTENT_REGISTRIES
+        .iter()
+        .filter_map(|registry| builtin.get(registry))
+        .flat_map(|ids| ids.names.iter().map(String::as_str))
+        .chain(extra);
+    horizon_client::save::level_mods::mod_namespaces(names)
+}
+
 pub(super) fn load_resources_with_source(
     mut resolved: horizon_assets::resource_source::ResourceRoot,
     additional_data: Vec<Arc<horizon_client::datapack::DataPack>>,
@@ -765,6 +828,46 @@ pub(super) fn load_resources_with_source(
             .filter_map(|id| registry.state(horizon_world::registry::BlockStateId(id)))
             .map(|state| state.name.as_str());
         level_mods::set_block_namespaces(Some(level_mods::mod_namespaces(names)));
+    }
+    // The namespaces of the mod entries in the persistent registries: item stacks, chunk
+    // entities, block entities, fluids and mob effects hold these ids, and saved data or item
+    // components name potions, villager professions and types, attributes, data component
+    // types, game rules, statistics, points of interest and memory modules by id. The
+    // data-driven world registries (mob variants, biomes, trims, ...) are named by id in saved
+    // data and item components so are recorded from their files below. A world can lose them
+    // when the mod that registered them is gone. Recorded beside `BlockNamespaces` and checked
+    // against a world before it opens (`level_mods`).
+    {
+        use horizon_client::save::level_mods;
+        use horizon_protocol::registry::Builtin;
+        let path = Builtin::find(resolved.prepared()).ok_or("registries.json not found")?;
+        // The content overlay already added the mods' entries to this report; native mods
+        // declare their custom statistics, attributes, game rules, general entity types and
+        // data component types outside it.
+        let builtin = horizon_client::lan::data::with_custom_stats(Builtin::load(&path)?);
+        let declared_attributes = mod_api::__private::attribute_declarations()
+            .iter()
+            .map(|declared| declared.id.as_str());
+        let declared_game_rules = mod_api::__private::game_rules()
+            .iter()
+            .map(|declared| declared.name.as_str());
+        let declared_entities = mod_api::__private::general_entity_type_declarations()
+            .iter()
+            .map(|declared| declared.id.as_str());
+        let custom_components = horizon_protocol::item::custom::entries().map(|(_, name)| name);
+        let mut namespaces = persistent_registry_namespaces(
+            &builtin,
+            declared_attributes
+                .chain(declared_game_rules)
+                .chain(declared_entities)
+                .chain(custom_components),
+        );
+        namespaces.extend(level_mods::registry_entry_namespaces(
+            resolved.data_changes(),
+        ));
+        namespaces.sort();
+        namespaces.dedup();
+        level_mods::set_registry_namespaces(Some(namespaces));
     }
     if let Some(folder) = launch_world {
         world_loading::preload_launch_world(

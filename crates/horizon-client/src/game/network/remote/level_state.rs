@@ -110,8 +110,13 @@ impl Game<'_> {
             r.painting_variants = painting_variants;
             let bits = ceil_log2(biomes.len());
             let column = r.chunk_format.layout();
-            r.chunk_format =
-                Arc::new(ChunkFormat::new(&r.dimension, biomes, bits).in_column(column));
+            let noise_biomes =
+                !r.session.server_version().is_pinned_layout();
+            r.chunk_format = Arc::new(
+                ChunkFormat::new(&r.dimension, biomes, bits)
+                    .with_noise_biomes(noise_biomes)
+                    .in_column(column),
+            );
             r.registries = registries;
             r.resolve_clocks();
         }
@@ -185,7 +190,10 @@ impl Game<'_> {
         self.world.day_time = r.clock_time(r.default_clock);
         r.level = spawn.dimension.clone();
         r.level_key = mod_api::__private::dimension_key(&spawn.dimension);
-        r.hashed_seed = spawn.seed;
+        // 26.4's spawn info has no seed (its chunks hold their biomes zoomed); an older server's
+        // adapter keeps the one it sent.
+        let biome_seed = r.session.biome_seed();
+        r.hashed_seed = biome_seed.unwrap_or(0);
         r.game_mode = spawn.game_type;
         r.flat = spawn.flat;
         r.loaded_sent = false;
@@ -230,7 +238,7 @@ impl Game<'_> {
             streaming.radius = self.streaming.radius;
             self.streaming = streaming;
             let (time, day) = (self.world.game_time, self.world.day_time);
-            self.reset_client_world(spawn.seed);
+            self.reset_client_world(biome_seed.unwrap_or(0));
             // Entity IDs belong to this ClientLevel, not the connection. A
             // same-level respawn keeps it; a replacement invalidates handles.
             self.native_lifecycle_open_started();
@@ -278,14 +286,18 @@ impl Game<'_> {
             }
         }
         self.streaming.relight_resent = relight_resent;
+        if biome_seed.is_none() {
+            self.clear_lod_for_world_entry();
+        }
         let has_sky = self
             .remote
             .as_ref()
             .is_none_or(|r| r.dimension.has_skylight);
         self.streaming.sky_light = has_sky;
         self.streaming.nether_shading = self.nether_lighting();
-        // The seed in SpawnInfo is already the hashed one the client's BiomeManager holds.
-        self.streaming.biome_zoom = horizon_core::biome::BiomeZoom::new(spawn.seed);
+        // An older server's seed is already the hashed one its client's BiomeManager holds; a
+        // 26.4 server's chunks hold a biome per block, which no zoom reads.
+        self.streaming.biome_zoom = horizon_core::biome::BiomeZoom::new(biome_seed.unwrap_or(0));
         let player = self.player.as_ref();
         self.particles
             .detach_tracking_target(TrackingTarget::LocalPlayer, || {
@@ -336,11 +348,33 @@ impl Game<'_> {
             .collect();
         self.forget_remote_columns(&mut gone, true)
     }
+    pub(super) fn set_remote_chunk_cache_radius_body(&mut self, distance: i32) {
+        self.streaming.radius = self.streaming_render_distance(Some(distance));
+        let Some(r) = self.remote.as_mut() else {
+            return;
+        };
+        let old_range = storage_range(r.view_distance);
+        let new_range = storage_range(distance);
+        let center = r.chunk_center;
+        r.view_distance = distance;
+        if old_range != new_range {
+            // ClientChunkCache.updateViewRadius: a new storage of that size.
+            self.drop_remote_chunks_out_of_range(center, distance);
+            let columns: Vec<(i32, i32)> = self.world.chunks.keys().copied().collect();
+            if let Some(r) = self.remote.as_mut() {
+                r.chunk_slots.rebuild(distance, &columns);
+            }
+        }
+    }
     /// Every column goes with the client level. Returns the positions it
     /// freed (`forget_remote_columns`).
     pub(super) fn forget_all_remote_columns_body(&mut self) -> Vec<(i32, i32)> {
         let mut gone = self.world.chunks.keys().copied().collect();
-        self.forget_remote_columns(&mut gone, false)
+        let freed = self.forget_remote_columns(&mut gone, false);
+        if let Some(r) = self.remote.as_mut() {
+            r.chunk_slots.clear();
+        }
+        freed
     }
     /// Forgets the `gone` columns (and empties the set): their chunks (freed on a thread
     /// of their own when there are many), their sections in the renderer and their block
@@ -387,6 +421,10 @@ impl Game<'_> {
         let gone_chunks: Vec<(i32, i32)> = gone.iter().copied().collect();
         self.world.block_entities.unload_chunks(&gone_chunks);
         if let Some(r) = self.remote.as_mut() {
+            let view_distance = r.view_distance;
+            for &pos in &freed_at {
+                r.chunk_slots.remove(view_distance, pos);
+            }
             r.attachments.retain(|holder, _| match *holder {
                 Holder::Chunk([x, z]) => !gone.contains(&(x, z)),
                 Holder::BlockEntity([x, _, z]) => !gone.contains(&(x >> 4, z >> 4)),

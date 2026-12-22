@@ -364,6 +364,24 @@ impl Assets {
         RenderAssets::load_with(root, self, false)
     }
 }
+/// Puts the first sprites in the block atlas: [`MATERIALS`], then the ones mods' face sprite pickers
+/// name (`pickers`), tile sheets no model names too. Each picker sprite, a material as well, keeps a
+/// layer of its own: a picker finds its faces by their sprites' layers and tells its sprites apart by
+/// index, so one with stone's pixels must not share stone's layer, nor two identical sprites one
+/// layer. That is decided before any texture is inserted.
+pub(crate) fn insert_first_sprites<'a>(
+    sprites: &mut crate::sprites::Sprites,
+    pickers: impl IntoIterator<Item = &'a str> + Clone,
+) -> Result<()> {
+    sprites.keep_apart(pickers.clone().into_iter().map(str::to_owned));
+    for name in MATERIALS {
+        sprites.insert(&format!("minecraft:block/{name}"))?;
+    }
+    for name in pickers {
+        sprites.insert(name)?;
+    }
+    Ok(())
+}
 impl RenderAssets {
     pub fn load(root: &crate::resource_source::ResourceRoot, assets: &Assets) -> Result<Self> {
         Self::load_with(root, assets, true)
@@ -386,9 +404,8 @@ impl RenderAssets {
     ) -> Result<Self> {
         let registry = assets.registry;
         let mut sprites = crate::sprites::Sprites::with_disk_cache(root);
-        for name in MATERIALS {
-            sprites.insert(&format!("minecraft:block/{name}"))?;
-        }
+        let pickers = crate::mesher::face_sprite_picker_sprites().filter(|_| draws);
+        insert_first_sprites(&mut sprites, pickers)?;
         if draws {
             for id in root.runtime_block_sprites() {
                 sprites.insert(id)?;
@@ -676,7 +693,7 @@ mod tests {
     #[test]
     fn always_edible_and_consume_effects_loaded() {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("items.json").exists() {
             return;
         }
@@ -715,13 +732,19 @@ mod tests {
         assert!(milk.food.is_none());
         assert_eq!(drink.effects, [ConsumeEffect::ClearAllEffects]);
         assert_eq!((drink.ticks(), drink.animation), (32, UseAnimation::Drink));
-        assert_eq!(drink.sound, "minecraft:entity.generic.drink");
+        assert_eq!(
+            drink.sound.as_deref(),
+            Some("minecraft:entity.generic.drink")
+        );
         assert!(!drink.particles);
         assert_eq!(milk.use_remainder.as_deref(), Some("minecraft:bucket"));
         let honey = items.get("minecraft:honey_bottle").expect("honey bottle");
         let sip = honey.consumable.as_ref().unwrap();
         assert_eq!(sip.ticks(), 40);
-        assert_eq!(sip.sound, "minecraft:item.honey_bottle.drink");
+        assert_eq!(
+            sip.sound.as_deref(),
+            Some("minecraft:item.honey_bottle.drink")
+        );
         assert_eq!(
             sip.effects,
             [ConsumeEffect::RemoveEffects(vec![
@@ -735,7 +758,7 @@ mod tests {
         let kelp = items.get("minecraft:dried_kelp").unwrap();
         let bite = kelp.consumable.as_ref().unwrap();
         assert_eq!((bite.ticks(), bite.animation), (16, UseAnimation::Eat));
-        assert_eq!(bite.sound, "minecraft:entity.generic.eat");
+        assert_eq!(bite.sound.as_deref(), Some("minecraft:entity.generic.eat"));
         assert!(bite.particles && kelp.use_remainder.is_none());
         let chorus = items.get("minecraft:chorus_fruit").unwrap();
         assert_eq!(

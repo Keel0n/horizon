@@ -98,12 +98,12 @@ impl Game<'_> {
             [x, y, z]
         }
     }
-    /// `AbstractMinecart.isRedstoneConductor`: the block state's own flag
-    /// (soul sand conducts without a full collision shape).
+    /// `BlockState.isRedstoneConductor(level, pos)`: the position-aware
+    /// query, so a block whose conductivity changes with its lid (an opening
+    /// shulker box) answers as the redstone engine reads it, not by its
+    /// state's static flag alone.
     fn conductor(&self, x: i32, y: i32, z: i32) -> bool {
-        self.res.behaviours().facts(self.world.block(x, y, z)).flags
-            & horizon_world::level::data::state_flags::CONDUCTOR
-            != 0
+        self.own_block_conducts_redstone([x, y, z])
     }
     /// `OldMinecartBehavior.getPos`: the point on the rail under (x, y, z), on the track the
     /// rail lays for `cart`.
@@ -148,7 +148,7 @@ impl Game<'_> {
         let mut y = f64::from(yt) + if rail.shape.is_slope() { 1.0 } else { 0.0 };
         let (e0, e1) = rail.shape.exits();
         let (mut xd, mut zd) = (f64::from(e1[0] - e0[0]), f64::from(e1[2] - e0[2]));
-        let dd = xd.hypot(zd);
+        let dd = (xd * xd + zd * zd).sqrt();
         xd /= dd;
         zd /= dd;
         x += xd * offs;
@@ -476,8 +476,8 @@ impl Game<'_> {
         ) * if c.in_water { 0.5 } else { 1.0 }
             / 20.0
     }
-    /// `AbstractMinecart.getRedstoneDirection` (over the old port's
-    /// conductor proxy): which way a powered rail pushes a resting cart.
+    /// `AbstractMinecart.getRedstoneDirection`: which way a powered rail
+    /// pushes a resting cart.
     fn redstone_direction(&self, pos: [i32; 3], shape: Shape) -> Vec3 {
         let (dx, dz) = match shape {
             Shape::NorthSouth => (0, 1),
@@ -1890,17 +1890,7 @@ impl Game<'_> {
             return true;
         }
         // ServerPlayer.getLastClientMoveIntent: getInputVector((left, 0, forward), 1, yRot).
-        let left = f64::from(i8::from(keys.left) - i8::from(keys.right));
-        let forward = f64::from(i8::from(keys.forward) - i8::from(keys.backward));
-        let len = left.hypot(forward);
-        let (left, forward) = if len > 1.0 {
-            (left / len, forward / len)
-        } else {
-            (left, forward)
-        };
-        let r = self.yaw.to_radians();
-        let (s, co) = (f64::from(r.sin()), f64::from(r.cos()));
-        let intent = [left * co - forward * s, forward * co + left * s];
+        let intent = cart_rider_intent(keys, self.yaw);
         let id = self.carts[i].id;
         let result =
             self.with_entity_held_out(id, |game| section_steps::tick_riding(game, id, i, intent));
@@ -2337,6 +2327,15 @@ impl Game<'_> {
         at: [f64; 3],
         items: &[Option<ItemStack>],
     ) {
+        // ContainerEntity.chestVehicleRemoved (26.4): the contents spill on a
+        // destroying removal only with the entity_drops gamerule on.
+        if !self
+            .ui
+            .rules
+            .bool_at(horizon_client::gamerules::vanilla::ENTITY_DROPS)
+        {
+            return;
+        }
         for stack in items {
             let count = stack.as_ref().map_or(0, |s| s.count);
             let pieces = horizon_world::level::removal::drop_item_stack_at(
@@ -2377,7 +2376,6 @@ impl Game<'_> {
     /// `block_model_vertices` with each face multiplied by `tint` of its
     /// tint index (RGB, `None` for untinted faces) and lit by `light` of
     /// each quad.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn tinted_block_model_vertices(
         &self,
         state: BlockStateId,
@@ -2927,6 +2925,23 @@ mod tnt_impact_tests {
             let push = game.redstone_direction([5, 64, 8], super::Shape::EastWest);
             assert_eq!(push.x == 1.0, pushed, "{block}");
         }
+        // `isRedstoneConductor(level, pos)`, not the state's static flag: a
+        // shulker box whose lid is moving no longer conducts, so it pushes
+        // nothing; closed, it conducts like any full block.
+        let shulker = registry.default_state("minecraft:shulker_box").unwrap();
+        game.world.set(4, 64, 8, shulker).unwrap();
+        game.be_anims.shulkers.insert(
+            [4, 64, 8],
+            horizon_client::block_entity_anim::Shulker {
+                progress: 0.5,
+                ..Default::default()
+            },
+        );
+        let push = game.redstone_direction([5, 64, 8], super::Shape::EastWest);
+        assert_eq!(push.x, 0.0, "an opening shulker box pushes nothing");
+        game.be_anims.shulkers.get_mut(&[4, 64, 8]).unwrap().progress = 0.0;
+        let push = game.redstone_direction([5, 64, 8], super::Shape::EastWest);
+        assert_eq!(push.x, 1.0, "a closed shulker box conducts");
     }
 
     #[test]
@@ -3910,6 +3925,26 @@ mod default_on_rails_tests {
             );
         });
     }
+
+    #[test]
+    fn cart_rider_intent_uses_vanilla_sine_table() {
+        let keys = Keys {
+            left: true,
+            forward: true,
+            ..Keys::default()
+        };
+        let intent = cart_rider_intent(keys, 37.42);
+        // Vanilla's 65536-entry Mth table at 37.42°, worked out from its formula.
+        assert_eq!(intent, [0.13192018374812897, 0.9912603702316614]);
+    }
+}
+
+/// `ServerPlayer.getLastClientMoveIntent`: `Entity.getInputVector((left, 0, forward), 1, yaw)`.
+fn cart_rider_intent(keys: Keys, yaw: f32) -> [f64; 2] {
+    let left = f64::from(i8::from(keys.left) - i8::from(keys.right));
+    let forward = f64::from(i8::from(keys.forward) - i8::from(keys.backward));
+    let v = horizon_world::living_air::input_vector(Vec3::new(left, 0.0, forward), 1.0, yaw);
+    [v.x, v.z]
 }
 
 #[cfg(test)]

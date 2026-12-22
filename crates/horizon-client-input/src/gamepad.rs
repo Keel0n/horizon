@@ -376,6 +376,7 @@ pub const HOTBAR_NEXT: &str = "pad.hotbarNext";
 /// Held, opens the radial menu (`radial.rs`).
 pub const RADIAL: &str = "pad.radial";
 
+pub mod fallback;
 mod radial_file;
 pub mod store;
 pub use radial_file::{RadialMode, RadialStick, opener_refused};
@@ -413,7 +414,7 @@ pub const ACTIONS: &[(&str, Option<Button>)] = &[
     // Horizon's emote wheel: no button is free by default; the stick's cursor picks.
     ("key.emote", None),
     ("key.fullscreen", None),
-    ("key.socialInteractions", None),
+    ("key.otherPlayers", None),
     ("key.quickActions", None),
     ("key.saveToolbarActivator", None),
     ("key.loadToolbarActivator", None),
@@ -2176,7 +2177,7 @@ mod tests {
         let defaults = PadSettings::default();
         for action in [
             "key.fullscreen",
-            "key.socialInteractions",
+            "key.otherPlayers",
             "key.quickActions",
             "key.saveToolbarActivator",
             "key.loadToolbarActivator",

@@ -220,6 +220,8 @@ pub enum ProjectileKind {
         critical: bool,
     },
     Snowball,
+    /// `IceBall`: a `ThrowableBallProjectile` that damages by its speed.
+    IceBall,
     Egg,
     EnderPearl,
     SmallFireball,
@@ -294,6 +296,7 @@ impl ProjectileKind {
         match self {
             Self::Arrow { .. } | Self::Trident { .. } => 0.5,
             Self::Snowball
+            | Self::IceBall
             | Self::Egg
             | Self::EnderPearl
             | Self::LlamaSpit
@@ -314,6 +317,7 @@ impl ProjectileKind {
             Self::Arrow { .. } => "minecraft:arrow",
             Self::Trident { .. } => "minecraft:trident",
             Self::Snowball => "minecraft:snowball",
+            Self::IceBall => "minecraft:ice_ball",
             Self::Egg => "minecraft:egg",
             Self::EnderPearl => "minecraft:ender_pearl",
             Self::SmallFireball => "minecraft:small_fireball",
@@ -535,7 +539,7 @@ pub trait ProjectileWorld {
         false
     }
     /// `velocity` after the currents of the water and the lava the box
-    /// touches (`EntityFluidInteraction.applyCurrentTo`): a projectile is
+    /// touches (`EntityFluidInteraction.applyCurrentsTo`): a projectile is
     /// pushed by fluids like any entity (`Entity.isPushedByFluid`).
     fn pushed_by_currents(&self, _bounds: Aabb, velocity: Vec3) -> Vec3 {
         velocity
@@ -1061,6 +1065,7 @@ impl Projectile {
         matches!(
             self.kind,
             ProjectileKind::Snowball
+                | ProjectileKind::IceBall
                 | ProjectileKind::Egg
                 | ProjectileKind::EnderPearl
                 | ProjectileKind::LlamaSpit
@@ -1332,6 +1337,7 @@ impl Projectile {
         let throwable = matches!(
             self.kind,
             ProjectileKind::Snowball
+                | ProjectileKind::IceBall
                 | ProjectileKind::Egg
                 | ProjectileKind::EnderPearl
                 | ProjectileKind::Potion(..)
@@ -1486,6 +1492,7 @@ impl Projectile {
     pub fn thrown_default_item(&self) -> Option<&'static str> {
         match &self.kind {
             ProjectileKind::Snowball
+            | ProjectileKind::IceBall
             | ProjectileKind::Egg
             | ProjectileKind::EnderPearl
             | ProjectileKind::ExperienceBottle => Some(self.kind.id()),
@@ -1986,7 +1993,9 @@ impl Projectile {
             .is_some()
     }
     /// `Projectile.onAboveBubbleColumn` / `onInsideBubbleColumn`: unlike
-    /// `Entity`'s, a projectile's pushes are not clamped.
+    /// `Entity`'s, a projectile's pushes are not clamped. `ThrownEnderpearl`
+    /// overrides both with `Entity`'s clamped handlers, which is what lets a
+    /// pearl hover at the top of a stasis chamber.
     fn bubble_column_push(&mut self, drag: bool, surface: bool, at: [i32; 3]) {
         if surface {
             self.bubble_surfaces.push(at);
@@ -1996,6 +2005,10 @@ impl Projectile {
             if let Some(arrow) = self.arrow.as_mut() {
                 arrow.fall_distance = 0.0;
             }
+        }
+        if self.kind == ProjectileKind::EnderPearl {
+            crate::motion::BubbleColumn { drag, surface }.push(&mut self.velocity);
+            return;
         }
         self.velocity.y += match (drag, surface) {
             (true, _) => -0.03,
@@ -2384,6 +2397,13 @@ impl Projectile {
         let alive = self.position.y >= w.below_world_y();
         (alive, Hit::None)
     }
+    /// `IceBall.getDamage`: `ceil(clamp(speed * 1.3, 0, 2.1474836E9))`, the
+    /// speed and the product in float as vanilla computes them.
+    pub fn ice_ball_damage(&self) -> f32 {
+        let v = self.velocity;
+        let speed = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt() as f32;
+        (speed * 1.3).clamp(0.0, 2.147_483_6e9).ceil()
+    }
     /// AbstractArrow.onHitEntity damage: ceil(speed * base) plus crit bonus.
     pub fn arrow_damage(&mut self) -> f32 {
         let ProjectileKind::Arrow { base_damage, .. } = self.kind else {
@@ -2433,6 +2453,7 @@ impl Projectile {
     pub fn item_sprite(&self) -> Option<&'static str> {
         Some(match &self.kind {
             ProjectileKind::Snowball => "item/snowball",
+            ProjectileKind::IceBall => "item/ice_ball",
             ProjectileKind::Egg => "item/egg",
             ProjectileKind::EnderPearl => "item/ender_pearl",
             ProjectileKind::SmallFireball | ProjectileKind::LargeFireball { .. } => {
@@ -2690,8 +2711,8 @@ mod tests {
     fn a_pearl_in_a_bubble_column_is_pushed_after_it_moves() {
         // ThrowableProjectile.tick: gravity 0.03, the water drag 0.8F, the
         // move, then applyEffectsFromBlocks' BubbleColumnBlock.entityInside:
-        // Projectile.onInsideBubbleColumn adds 0.06 (-0.03 dragging down) and
-        // onAboveBubbleColumn 0.1 at the surface, with no clamp.
+        // ThrownEnderpearl.onInsideBubbleColumn adds 0.06 (-0.03 dragging
+        // down) and onAboveBubbleColumn 0.1 at the surface, once a tick.
         let drag = f64::from(0.8_f32);
         for (column, push) in [
             (
@@ -2817,6 +2838,36 @@ mod tests {
         });
         assert_eq!(p.velocity.y, 0.12);
     }
+    /// `ThrownEnderpearl` overrides the bubble column handlers with `Entity`'s
+    /// clamped ones (`handleOnInsideBubbleColumn`: at least -0.3 dragging down,
+    /// at most 0.7 rising; `handleOnAboveBubbleColumn`: at least -0.9), where
+    /// any other projectile's push is unclamped. A pearl thrown hard into a
+    /// column is caught; a snowball keeps its speed.
+    #[test]
+    fn a_fast_pearl_in_a_bubble_column_is_clamped_like_an_entity() {
+        let water = f64::from(0.8_f32);
+        let tick = |kind, velocity: f64, drag, surface| {
+            let mut p = Projectile::new(kind, Vec3::new(0.5, 100.2, 0.5), None);
+            p.age = 5;
+            p.touching_water = true;
+            p.velocity = Vec3::new(0.0, velocity, 0.0);
+            p.tick_remote(&Column { drag, surface });
+            p.velocity.y
+        };
+        assert_eq!(tick(ProjectileKind::EnderPearl, -1.5, true, false), -0.3);
+        assert_eq!(tick(ProjectileKind::EnderPearl, -1.5, true, true), -0.9);
+        assert_eq!(tick(ProjectileKind::EnderPearl, 2.0, false, false), 0.7);
+        // The snowball's move sweeps its box through three column blocks
+        // (y 98..=100 falling, 100..=102 rising), each pushing it once.
+        assert_eq!(
+            tick(ProjectileKind::Snowball, -1.5, true, false),
+            -1.53 * water - 0.03 - 0.03 - 0.03
+        );
+        assert_eq!(
+            tick(ProjectileKind::Snowball, 2.0, false, false),
+            1.97 * water + 0.06 + 0.06 + 0.06
+        );
+    }
     #[test]
     fn a_pearl_outside_any_bubble_column_only_falls() {
         let mut p = resting_pearl();
@@ -2877,6 +2928,21 @@ mod tests {
             saved.has_been_shot = true;
             saved.tick(&w);
             assert_eq!(saved.take_shoot_event(), None);
+        }
+    }
+
+    #[test]
+    fn ice_ball_damage_is_its_speed_times_1_3_rounded_up() {
+        // IceBall.getDamage: Mth.ceil(clamp(length * 1.3F, 0, Integer.MAX_VALUE)).
+        for (velocity, expected) in [
+            (Vec3::new(0.0, 0.0, 0.0), 0.0),
+            (Vec3::new(0.5, 0.0, 0.0), 1.0),
+            (Vec3::new(1.0, 0.0, 0.0), 2.0),
+            (Vec3::new(0.0, 0.0, 2.0), 3.0),
+        ] {
+            let mut ball = Projectile::new(ProjectileKind::IceBall, Vec3::ZERO, None);
+            ball.velocity = velocity;
+            assert_eq!(ball.ice_ball_damage(), expected, "velocity {velocity:?}");
         }
     }
 

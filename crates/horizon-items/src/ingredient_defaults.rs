@@ -8,7 +8,10 @@ impl Items {
         let enchantments = Arc::new(crate::enchant::Enchantments::load_with(
             root, overlay, defaults,
         )?);
-        let entity_type_tags = load_tags(root, "entity_type", overlay)?;
+        let entity_type_tag_order = load_tag_lists(root, "entity_type", overlay)?;
+        let entity_type_tags = tag_sets(&entity_type_tag_order);
+        let block_entity_type_tag_order = load_tag_lists(root, "block_entity_type", overlay)?;
+        let block_entity_type_tags = tag_sets(&block_entity_type_tag_order);
         let mut items = Self {
             items: Default::default(),
             block_items: Default::default(),
@@ -26,7 +29,13 @@ impl Items {
             fluid_tag_order: Default::default(),
             biome_tag_order: load_tag_lists(root, "worldgen/biome", overlay)?,
             structure_tag_order: load_tag_lists(root, "worldgen/structure", overlay)?,
+            potion_tag_order: load_tag_lists(root, "potion", overlay)?,
             entity_type_tags: Arc::new(entity_type_tags),
+            entity_type_tag_order,
+            entity_type_tags_available: true,
+            block_entity_type_tags: Arc::new(block_entity_type_tags),
+            block_entity_type_tag_order,
+            block_entity_type_tags_available: true,
             loot: Default::default(),
             predicates: Default::default(),
             songs: HashMap::new(),
@@ -144,17 +153,19 @@ pub(super) fn block_items(root: &Path) -> Result<HashMap<String, String>> {
     struct State {
         item: Option<String>,
     }
-    let open = |name: &str| match fs::File::open(root.join(name)) {
-        Ok(file) => Ok(Some(file)),
+    // Whole files, parsed from memory: `from_reader` reads the 65 MB a byte at a
+    // time, which made this the longest step of the join's recipe sync.
+    let read = |name: &str| match fs::read(root.join(name)) {
+        Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     };
-    let (Some(registry), Some(gameplay)) = (open("facts.json")?, open("gameplay-facts.json")?)
+    let (Some(registry), Some(gameplay)) = (read("facts.json")?, read("gameplay-facts.json")?)
     else {
         return Ok(HashMap::new());
     };
-    let registry: Registry = serde_json::from_reader(std::io::BufReader::new(registry))?;
-    let gameplay: Gameplay = serde_json::from_reader(std::io::BufReader::new(gameplay))?;
+    let registry: Registry = serde_json::from_slice(&registry)?;
+    let gameplay: Gameplay = serde_json::from_slice(&gameplay)?;
     registry
         .defaults
         .into_iter()

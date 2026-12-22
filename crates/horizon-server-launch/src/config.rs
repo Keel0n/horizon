@@ -16,6 +16,7 @@ use horizon_platform::server_files::mod_http::ModHttp;
 use horizon_platform::server_files::properties::{
     DIFFICULTIES, GAME_MODES, ServerProperties, SystemEntropy,
 };
+use horizon_platform::server_files::virtual_operator::VirtualOperatorConfig;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io, path::Path};
 
@@ -25,7 +26,7 @@ pub const FILE: &str = "server.toml";
 pub const BACKUPS_KEEP: std::ops::RangeInclusive<i64> = 1..=1000;
 pub const PROPERTIES: &str = "server.properties";
 
-/// What `init` writes: every typed setting, with vanilla 26.3's defaults and what it means.
+/// What `init` writes: every typed setting, with vanilla 26.4's defaults and what it means.
 pub const TEMPLATE: &str = r##"# Horizon server settings (docs/server.md). The server writes them into server.properties before
 # every start: edit this file, not that one.
 
@@ -84,9 +85,12 @@ bind = "127.0.0.1:8130"      # the web panel: this computer only, or a tailnet a
 allow_public = false         # legacy, ignored: the panel is plain HTTP, so bind stays loopback/tailnet
 
 [api]
-bind = ""                    # the control API: "" a free port on 127.0.0.1; or a fixed one, like 127.0.0.1:8131 or a tailnet address
+bind = ""                    # the control API: "" a free port on 127.0.0.1; or a fixed one, like 127.0.0.1:8131 or a tailnet address (any address with tls = true)
 token = ""                   # its token (16 characters or more); "" a new random one at every start
-allow_public = false         # legacy, ignored: the API is plain HTTP, so bind stays loopback/tailnet
+tls = false                  # true: serve HTTPS (PKCS12 keystore below, or a self-signed certificate in .horizon/); lets bind use any address
+tls_keystore = ""            # PKCS12 keystore file, relative to the server folder; "" generates a self-signed one in .horizon/
+tls_keystore_password = ""   # its password (HORIZON_API_TLS_KEYSTORE_PASSWORD overrides it)
+allow_public = false         # legacy, ignored: plain HTTP keeps bind on loopback/tailnet (use tls = true for another address)
 
 # A proxy handing players over between servers (docs/server.md). Not vanilla's accepts-transfers (the transfer packet).
 [transfer]
@@ -104,20 +108,20 @@ webhook = ""                 # the channel's webhook URL (a secret: anyone with 
 events = ["chat", "join", "leave", "death"]   # what is posted; "kick" too if you like
 enabled = true               # false pauses it and keeps the webhook
 
-# Horizon's anticheat (docs/anticheat.md) is on: `combat` drops attacks no vanilla client sends and
-# `ground` the false ground claims of a no-fall or a walk on water; both kick, and neither bans unless ban_after is set.
-# timer and prediction only write logs/anticheat.log until they're trusted. To change it:
+# Horizon's anticheat (docs/anticheat.md) is on: `combat` drops invalid attacks and
+# `ground` drops false ground claims; neither auto-kicks or auto-bans.
+# timer, prediction and blatant only write logs/anticheat.log until configured otherwise. To change it:
 # [anticheat]
-# enabled = true             # false: the server checks only what vanilla's checks
-# alerts = true              # tell online operators (alert_level = 2) in their chat; the console always is
+# enabled = true             # false: the server checks only what vanilla checks
+# alerts = true              # tell online moderators (alert_level = 2) in their chat; the console always is
 # log = "logs/anticheat.log" # every flag, one line each
 # [anticheat.timer]          # a sped-up game: more client ticks than the server's clock allows
 # enabled = true             # false turns this check off
-# setback = 2                # the violation level from which the player is sent back; 0: never
+# mode = "log_only"          # disabled, log_only, alert_only, flag_only, flag_and_temporary_restriction
+# restrict = 2               # the violation level from which temporary restrictions apply; 0: never
 # alert = 5
-# kick = 20
-# decay = 0.02               # violation level lost each second
-# ban_after = 0              # the kick (counting this check's earlier ones) that bans instead; 0: never
+# decay = 0.05               # violation level lost each second
+# min_samples = 2            # minimum observation-window samples before alerting or restricting
 
 # [antidupe]
 # enabled = true             # record item provenance and report anomalies
@@ -125,7 +129,7 @@ enabled = true               # false pauses it and keeps the webhook
 # mod_copies = "allow"       # "alert" reports native inventory writes that make a copy
 # track = "unstackable"      # "all" also tracks stackable items
 
-# Fights follow 26.3's rules. For 1.8.9's (no attack cooldown or sweep, 1.8 weapon damage; docs/pvp.md):
+# Fights follow 26.4's rules. For 1.8.9's (no attack cooldown or sweep, 1.8 weapon damage; docs/pvp.md):
 # [combat]
 # legacy = true
 
@@ -149,12 +153,13 @@ enabled = true               # false pauses it and keeps the webhook
 # ambient = 2
 # water_ambient = 5
 
-# Vanilla item-duplication exploits stay enabled by default (1:1 26.3 parity; docs/server.md).
-# Set any of these to true to disable item duping while keeping TNT entity dupers working:
+# Set individual toggles to disable vanilla chunk loaders or duplication (docs/server.md).
 # [exploits]
 # disable_rail_duplication = true
 # disable_carpet_duplication = true
 # disable_gravity_block_duplication = true
+# disable_tnt_duplication = true
+# disable_vanilla_chunk_loaders = true  # load travel destinations without ticking them
 
 # Players in separate areas of a level are ticked in parallel, each area (a region) on a thread of its own
 # (docs/hosting.md). Not vanilla's serial tick, so off. To turn it on:
@@ -168,6 +173,14 @@ enabled = true               # false pauses it and keeps the webhook
 # local_hosts = ["nas.lan:8080"]   # names that may resolve to a local address (a name in hosts may not)
 # max_body_kib = 1024        # the longest response body, 1 to 8192
 # timeout_seconds = 10       # the longest a request may take, 1 to 30
+#
+# Server-side virtual operator for driving player-scoped mod commands and menus from the console/RCON (`vop`).
+# Hidden from players, tab list, `/list`, sleep voting, and mob caps. Off by default:
+# [virtual_operator]
+# enabled = true
+# name = "VirtualOp"         # 1 to 16 printable ASCII characters without spaces
+# uuid = ""                  # optional fixed UUID; empty derives a deterministic VirtualOperator v3 UUID
+# log_capacity = 256         # bounded in-memory capture ring buffer size (16 to 4096)
 "##;
 
 /// Each typed setting: its section, its name, and the vanilla key it writes.
@@ -285,7 +298,7 @@ pub struct Config {
     /// `[entities]` (docs/server.md): mob settings passed to the game; written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Entities::is_default")]
     pub entities: Entities,
-    /// `[exploits]` (docs/server.md): opt-in vanilla item-duplication toggles, read by the game; written only when not default.
+    /// `[exploits]` (docs/server.md): opt-in chunk loading and duplication toggles, read by the game; written only when not default.
     #[serde(default, skip_serializing_if = "Exploits::is_default")]
     pub exploits: Exploits,
     /// `[regions]` (docs/hosting.md): region ticking, passed to the game; written only when it isn't the default.
@@ -299,6 +312,10 @@ pub struct Config {
     /// written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Proxy::is_default")]
     pub proxy: Proxy,
+    /// `[virtual_operator]`: opt-in server-side virtual admin actor for the console (`vop`);
+    /// written only when it isn't the default.
+    #[serde(default, skip_serializing_if = "VirtualOperatorConfig::is_default")]
+    pub virtual_operator: VirtualOperatorConfig,
 }
 
 /// `[regions]`: `enabled = true` ticks the world by resident regions on threads of their own (the game's
@@ -630,31 +647,36 @@ impl Default for Panel {
 impl Panel {
     /// Where the panel listens; `None` when it is off.
     pub fn address(&self) -> Result<Option<std::net::SocketAddr>, String> {
-        listen_address("panel", &self.bind, 8130)
+        listen_address("panel", &self.bind, 8130, false)
     }
 }
 
-/// The control API's fixed address and token (docs/api/server.md); by default neither: a free port on
-/// 127.0.0.1 and a random token, both written to `.horizon/api.json`.
+/// The control API's fixed address, token and optional TLS settings (docs/api/server.md); by default
+/// a free port on 127.0.0.1, a random token and plain HTTP, written to `.horizon/api.json`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Api {
     pub bind: String,
     pub token: String,
-    /// Kept so older files still parse; ignored. The API is plain HTTP, so no setting opens it beyond
-    /// loopback/tailnet (see [`listen_address`]).
+    /// Serve HTTPS using `management_tls.rs`. When `true`, `bind` accepts any address, `0.0.0.0` included.
+    pub tls: bool,
+    /// PKCS12 keystore file (relative to the server folder). Empty generates a self-signed one in `.horizon/`.
+    pub tls_keystore: String,
+    /// Password for `tls_keystore`; overridden by `HORIZON_API_TLS_KEYSTORE_PASSWORD`.
+    pub tls_keystore_password: String,
+    /// Kept so older files still parse; ignored. Plain HTTP stays on loopback/tailnet (see [`listen_address`]).
     pub allow_public: bool,
 }
 
 impl Api {
     /// Where the API listens: `bind`, or a free port on 127.0.0.1.
     pub fn address(&self) -> Result<std::net::SocketAddr, String> {
-        Ok(listen_address("api", &self.bind, 8131)?
+        Ok(listen_address("api", &self.bind, 8131, self.tls)?
             .unwrap_or_else(|| (std::net::Ipv4Addr::LOCALHOST, 0).into()))
     }
 
     fn check(&self) -> Result<(), String> {
-        self.address()?;
+        let address = self.address()?;
         let token = self.token.trim();
         if !token.is_empty() && (token.len() < 16 || token.chars().any(|c| !c.is_ascii_graphic())) {
             return Err(
@@ -662,18 +684,26 @@ impl Api {
                     .into(),
             );
         }
+        if !token.is_empty() && token.len() < 32 && !private(address.ip()) {
+            return Err(
+                "api.token must be 32 characters or more when api.bind is not loopback or tailnet \
+                 (or \"\": a random one)"
+                    .into(),
+            );
+        }
         Ok(())
     }
 }
 
-/// A `bind` setting: `None` when empty; anything but this computer or the tailnet is refused, with no
-/// override. Both listeners are plain HTTP, so a public bind would put the API token (or a panel session)
-/// on the wire in cleartext — full console to anyone who can sniff or guess the path. `allow_public` stays
-/// in the structs only so older files still parse; it no longer opens anything.
+/// A `bind` setting: `None` when empty; without TLS, anything but this computer or the tailnet is refused,
+/// with no override. Plain HTTP would put the API token (or a panel session) on the wire in cleartext — full
+/// console to anyone who can sniff or guess the path. `allow_public` stays in the structs only so older files
+/// still parse; it no longer opens anything.
 fn listen_address(
     what: &str,
     bind: &str,
     example_port: u16,
+    tls: bool,
 ) -> Result<Option<std::net::SocketAddr>, String> {
     if bind.trim().is_empty() {
         return Ok(None);
@@ -683,12 +713,17 @@ fn listen_address(
             "{what}.bind is \"{bind}\": use an address and a port, like 127.0.0.1:{example_port}"
         )
     })?;
-    if !private(address.ip()) {
+    if !tls && !private(address.ip()) {
+        let tls_hint = if what == "api" {
+            ", or set [api] tls = true"
+        } else {
+            ""
+        };
         return Err(format!(
             "{what}.bind is \"{bind}\": the {what} is plain HTTP and listens only on this computer \
              (127.0.0.1) or a tailnet address (100.64.0.0/10, fd7a:115c:a1e0::/48); allow_public cannot \
-             open it further. Reach it from elsewhere over Tailscale or SSH forwarding, or put a TLS \
-             reverse proxy in front of a loopback or tailnet bind"
+             open it further. Reach it from elsewhere over Tailscale or SSH forwarding, put a TLS \
+             reverse proxy in front of a loopback or tailnet bind{tls_hint}"
         ));
     }
     Ok(Some(address))
@@ -1009,6 +1044,7 @@ impl Config {
         self.prune_chunks.check()?;
         self.entities.check()?;
         self.mod_http.check()?;
+        self.virtual_operator.check()?;
         if !(1..=3600).contains(&self.proxy.hold_seconds) {
             return Err("proxy.hold_seconds must be from 1 to 3600".into());
         }
@@ -1027,7 +1063,6 @@ impl Config {
         for (what, path) in [
             ("chat_filter.words_file", words_file),
             ("anticheat.log", self.anticheat.log.as_str()),
-            ("anticheat.strikes", self.anticheat.strikes.as_str()),
         ] {
             let p = Path::new(path);
             if p.is_absolute()
@@ -1276,6 +1311,9 @@ pub fn render(config: &Config) -> String {
         ("panel", "allow_public"),
         ("api", "bind"),
         ("api", "token"),
+        ("api", "tls"),
+        ("api", "tls_keystore"),
+        ("api", "tls_keystore_password"),
         ("api", "allow_public"),
         ("transfer", "enabled"),
         ("transfer", "expect_seconds"),
@@ -1515,6 +1553,34 @@ fn windows_rename_path(path: &Path) -> io::Result<Vec<u16>> {
     }
     wide.push(0);
     Ok(wide)
+}
+
+/// A running older supervisor only accepts the loader toggle in `[properties]`.
+/// Promote it once the upgraded supervisor owns the server directory.
+pub fn promote_loader_toggle(dir: &Path) -> Result<(), String> {
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let path = dir.join(FILE);
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let key = "disable_vanilla_chunk_loaders";
+    let Some(value) = doc
+        .get_mut("properties")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|props| props.remove(key))
+        .and_then(|item| item.as_bool())
+    else {
+        return Ok(());
+    };
+    if doc
+        .get("exploits")
+        .and_then(|section| section.get(key))
+        .is_none()
+    {
+        set(&mut doc, "exploits", key, &toml::Value::Boolean(value));
+    }
+    let updated = doc.to_string();
+    Config::parse(&updated)?;
+    replace(&path, &updated).map_err(|e| e.to_string())
 }
 
 /// Sets one typed setting in `server.toml` (`whitelist on`), keeping the owner's comments.
@@ -2142,10 +2208,10 @@ words_file = \"../a.txt\"
         assert!(Config::default().anticheat.enabled);
         assert!(!TEMPLATE.lines().any(|l| l.trim() == "[anticheat]"));
         let text =
-            format!("{TEMPLATE}\n[anticheat]\nenabled = true\n[anticheat.timer]\nkick = 20\n");
+            format!("{TEMPLATE}\n[anticheat]\nenabled = true\n[anticheat.timer]\nrestrict = 4\n");
         let c = Config::parse(&text).unwrap();
         assert!(c.anticheat.enabled);
-        assert_eq!(c.anticheat.timer.kick, 20.0);
+        assert_eq!(c.anticheat.timer.restrict, 4.0);
         let off = Config::parse(&format!("{TEMPLATE}\n[anticheat]\nenabled = false\n")).unwrap();
         assert!(!off.anticheat.enabled);
         assert_eq!(Config::parse(&render(&off)).unwrap(), off);
@@ -2290,12 +2356,39 @@ words_file = \"../a.txt\"
     }
 
     #[test]
+    fn upgrading_the_supervisor_moves_a_loader_property_once_and_respects_an_explicit_setting() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-loader-toggle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        let key = "disable_vanilla_chunk_loaders";
+        for (explicit, expected) in [
+            ("", true),
+            ("[exploits]\ndisable_vanilla_chunk_loaders = false", false),
+        ] {
+            let text = format!("[properties]\n{key} = true\nother = 1 # keep\n{explicit}\n");
+            std::fs::write(&path, text).unwrap();
+            promote_loader_toggle(&dir).unwrap();
+            let config = Config::load(&dir).unwrap();
+            assert_eq!(config.exploits.disable_vanilla_chunk_loaders, expected);
+            assert!(!config.properties.contains_key(key));
+            let updated = std::fs::read_to_string(&path).unwrap();
+            assert!(updated.contains("other = 1 # keep"));
+            promote_loader_toggle(&dir).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn exploits_toggles_default_to_vanilla_and_round_trip() {
         let def = Config::default().exploits;
         assert!(def.is_default());
         assert!(!def.disable_rail_duplication);
         assert!(!def.disable_carpet_duplication);
         assert!(!def.disable_gravity_block_duplication);
+        assert!(!def.disable_tnt_duplication);
+        assert!(!def.disable_vanilla_chunk_loaders);
         assert!(!TEMPLATE.lines().any(|l| l.trim() == "[exploits]"));
         let rendered_default = render(&Config::default());
         assert!(
@@ -2303,22 +2396,27 @@ words_file = \"../a.txt\"
             "{rendered_default}"
         );
         let smp = Config::parse(&format!(
-            "{TEMPLATE}\n[exploits]\ndisable_rail_duplication = true\ndisable_carpet_duplication = true\ndisable_gravity_block_duplication = true\n"
+            "{TEMPLATE}\n[exploits]\ndisable_rail_duplication = true\ndisable_carpet_duplication = true\ndisable_gravity_block_duplication = true\ndisable_tnt_duplication = true\ndisable_vanilla_chunk_loaders = true\n"
         ))
         .unwrap();
         assert!(!smp.exploits.is_default());
         assert!(smp.exploits.disable_rail_duplication);
         assert!(smp.exploits.disable_carpet_duplication);
         assert!(smp.exploits.disable_gravity_block_duplication);
+        assert!(smp.exploits.disable_tnt_duplication);
+        assert!(smp.exploits.disable_vanilla_chunk_loaders);
         assert_eq!(Config::parse(&render(&smp)).unwrap(), smp);
         // Partial section keeps omitted toggles at vanilla false.
         let partial = Config::parse("[exploits]\ndisable_rail_duplication = true\n").unwrap();
         assert!(partial.exploits.disable_rail_duplication);
         assert!(!partial.exploits.disable_carpet_duplication);
         assert!(!partial.exploits.disable_gravity_block_duplication);
+        assert!(!partial.exploits.disable_tnt_duplication);
+        assert!(!partial.exploits.disable_vanilla_chunk_loaders);
         // Unknown keys and wrong types are refused.
+        assert!(Config::parse("[exploits]\ndisable_vanilla_chunk_loaders = 0\n").is_err());
         assert!(Config::parse("[exploits]\ndisable_rail_duplication = 0\n").is_err());
-        assert!(Config::parse("[exploits]\ndisable_tnt_duplication = true\n").is_err());
+        assert!(Config::parse("[exploits]\ndisable_unknown_duplication = true\n").is_err());
     }
 
     #[test]
@@ -2379,7 +2477,7 @@ words_file = \"../a.txt\"
 
     #[test]
     fn defaults_are_vanilla() {
-        // Every typed default is what vanilla 26.3 writes for a missing key.
+        // Every typed default is what vanilla 26.4 writes for a missing key.
         let vanilla =
             ServerProperties::new(Properties::default(), &mut SystemEntropy::default()).unwrap();
         for (key, value) in Config::default().vanilla() {
@@ -2467,16 +2565,25 @@ words_file = \"../a.txt\"
         assert!(error.contains("Tailscale"), "{error}");
         assert!(panel("localhost", false).address().is_err());
 
-        let api = |bind: &str, allow_public| Api {
+        let api = |bind: &str, tls, allow_public| Api {
             bind: bind.into(),
             token: String::new(),
+            tls,
+            tls_keystore: String::new(),
+            tls_keystore_password: String::new(),
             allow_public,
         };
-        assert!(api("127.0.0.1:8131", false).address().is_ok());
-        assert!(api("100.101.102.103:8131", true).address().is_ok());
-        assert!(api("0.0.0.0:8131", true).address().is_err());
-        assert!(api("192.168.1.2:8131", true).address().is_err());
-        assert!(api("[::]:8131", true).address().is_err());
+        assert!(api("127.0.0.1:8131", false, false).address().is_ok());
+        assert!(api("100.101.102.103:8131", false, true).address().is_ok());
+        assert!(api("0.0.0.0:8131", false, true).address().is_err());
+        assert!(api("192.168.1.2:8131", false, true).address().is_err());
+        assert!(api("[::]:8131", false, true).address().is_err());
+        let error = api("0.0.0.0:8131", false, true).address().unwrap_err();
+        assert!(error.contains("tls = true"), "{error}");
+        assert!(api("0.0.0.0:8131", true, false).address().is_ok());
+        assert!(api("192.168.1.2:8131", true, false).address().is_ok());
+        assert!(api("[::]:8131", true, false).address().is_ok());
+        assert!(api("203.0.113.10:8131", true, false).address().is_ok());
     }
 
     #[test]
@@ -2736,19 +2843,39 @@ words_file = \"../a.txt\"
             "C:x.log",
             "C:\\Users\\mc\\x.log",
         ] {
-            for set in [
-                |c: &mut Config, p: &str| c.anticheat.log = p.into(),
-                |c: &mut Config, p: &str| c.anticheat.strikes = p.into(),
-            ] {
-                let mut c = Config::default();
-                set(&mut c, bad);
-                let e = c.check().unwrap_err();
-                assert!(e.contains("inside the server folder"), "{bad:?}: {e}");
-            }
+            let mut c = Config::default();
+            c.anticheat.log = bad.into();
+            let e = c.check().unwrap_err();
+            assert!(e.contains("inside the server folder"), "{bad:?}: {e}");
         }
         let mut c = Config::default();
         c.anticheat.log = "logs/anticheat.log".into();
-        c.anticheat.strikes = String::new();
         c.check().unwrap();
+    }
+
+    #[test]
+    fn virtual_operator_section_is_opt_in_and_validated() {
+        let default = Config::parse("").unwrap();
+        assert!(!default.virtual_operator.enabled);
+        assert!(
+            !toml::to_string(&default)
+                .unwrap()
+                .contains("virtual_operator")
+        );
+
+        let enabled = Config::parse(
+            "[virtual_operator]\nenabled = true\nname = \"OpsBot\"\nlog_capacity = 128\n",
+        )
+        .unwrap();
+        assert!(enabled.virtual_operator.enabled);
+        assert_eq!(enabled.virtual_operator.name, "OpsBot");
+        assert_eq!(enabled.virtual_operator.log_capacity, 128);
+        enabled.check().unwrap();
+
+        assert!(
+            Config::parse("[virtual_operator]\nenabled = true\nname = \"bad name\"\n").is_err()
+        );
+
+        assert!(Config::parse("[virtual_operator]\nunknown_key = true\n").is_err());
     }
 }

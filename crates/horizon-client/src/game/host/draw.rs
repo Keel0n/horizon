@@ -329,6 +329,9 @@ impl DrawContext for GameDrawContext<'_, '_> {
     ) -> Result<(), mod_api::text::TextFormError> {
         let label = label.try_into_engine(&())?;
         let rect = self.translated_rect(rect);
+        let [x, y, w, h] = rect;
+        let clipped = !self.clips.contains([x + w / 2.0, y + h / 2.0]);
+        let mark = clipped.then(horizon_client::widgets::frame_mark);
         self.game.native_widget_button(
             &mut *self.surface,
             rect,
@@ -337,6 +340,11 @@ impl DrawContext for GameDrawContext<'_, '_> {
             highlighted,
             sprites,
         );
+        // The scissor already clips the paint. Also remove the labelled
+        // button so a hidden row cannot reappear as a controller button.
+        if let Some(mark) = mark {
+            horizon_client::widgets::clip_frame(mark, 0.0, 0.0);
+        }
         Ok(())
     }
     fn widget_text_field(&mut self, field: &TextFieldView) -> TextFieldLayout {
@@ -396,6 +404,45 @@ impl DrawContext for GameDrawContext<'_, '_> {
         self.game
             .native_input_glyph_draw(&mut *self.surface, glyph, at, argb)
     }
+    fn focus_target(&mut self, rect: [f32; 4], kind: FocusKind) -> bool {
+        use horizon_client::widgets::{self, Kind};
+        let [dx, _] = self.translation();
+        let rect = self.translated_rect(rect);
+        let kind = match kind {
+            FocusKind::Slider { value, track } => FocusKind::Slider {
+                value,
+                track: [track[0] + dx, track[1]],
+            },
+            other => other,
+        };
+        let Some(kind) = mod_api::__private::game::checked_focus_target(rect, kind) else {
+            return false;
+        };
+        let [x, y, w, h] = rect;
+        if !self.clips.contains([x + w / 2.0, y + h / 2.0]) {
+            return false;
+        }
+        let kind = match kind {
+            FocusKind::Slider { value, track } => Kind::Slider { value, track },
+            FocusKind::Row => Kind::Row,
+            FocusKind::Tab { selected } => Kind::Tab(selected),
+            _ => return false,
+        };
+        let before = widgets::targets_mark();
+        widgets::target_as(rect, kind);
+        widgets::targets_mark() > before
+    }
+    fn scroll_area(&mut self, rect: [f32; 4], amount: f32, max: f32) -> bool {
+        let rect = self.translated_rect(rect);
+        let Some(amount) = mod_api::__private::game::checked_scroll_area(rect, amount, max) else {
+            return false;
+        };
+        let [x, y, w, h] = rect;
+        if !self.clips.contains([x + w / 2.0, y + h / 2.0]) {
+            return false;
+        }
+        horizon_client::widgets::try_scroll_area(rect, amount, max)
+    }
 }
 /// [`BlockEntityDrawContext`] on the game's `crate::game::native_block_entity_draw::BlockEntityDraw`.
 pub(crate) struct GameBlockEntityDrawContext<'a, 'g> {
@@ -433,6 +480,9 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     fn partial(&self) -> f32 {
         self.game.native_draw_partial(&*self.surface)
     }
+    fn entity_transform(&self) -> Option<mod_api::EntityTransform> {
+        self.game.native_draw_entity_transform(&*self.surface)
+    }
     fn game_time(&self) -> i64 {
         self.game.native_draw_game_time(&*self.surface)
     }
@@ -447,6 +497,9 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     }
     fn set_glint(&mut self, glint: bool) {
         self.game.native_draw_set_glint(&mut *self.surface, glint)
+    }
+    fn set_shade(&mut self, shade: bool) {
+        self.game.native_draw_set_shade(&mut *self.surface, shade)
     }
     fn unlit(&mut self, on: bool) {
         self.game.native_draw_unlit(&mut *self.surface, on)
@@ -663,6 +716,10 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
         self.game
             .native_world_draw_pipeline_quads(&mut *self.surface, pipeline, quads)
     }
+    fn pipeline_screen(&mut self, pipeline: RenderPipelineRef) -> Result<(), PipelineDrawError> {
+        self.game
+            .native_world_draw_pipeline_screen(&mut *self.surface, pipeline)
+    }
     fn write_pipeline_buffer(
         &mut self,
         pipeline: RenderPipelineRef,
@@ -688,6 +745,13 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
     ) -> Result<(), InstanceError> {
         self.game
             .native_world_draw_model_instances(&mut *self.surface, model, instances)
+    }
+    fn set_pack_uniform(&mut self, name: &str, value: PackUniformValue) {
+        self.game
+            .native_world_draw_set_pack_uniform(&mut *self.surface, name, value);
+    }
+    fn pack_override_state(&self, pipeline: RenderPipelineRef) -> PackOverrideState {
+        self.game.native_world_draw_pack_override_state(pipeline)
     }
 }
 

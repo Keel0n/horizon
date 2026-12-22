@@ -21,6 +21,7 @@ import argparse
 from contextlib import contextmanager
 import json
 import re
+import select
 import socket
 import sys
 import threading
@@ -85,6 +86,7 @@ class Session:
         self.lock = lock
         self.full = full
         self.start = time.time()
+        self.stopping = threading.Event()
         self.closed = threading.Event()
         self.pipes = []
         self._close_lock = threading.Lock()
@@ -97,24 +99,26 @@ class Session:
                     socks.append(sock)
         return socks
 
+    def stop_pipes(self):
+        self.stopping.set()
+        for sock in self._sockets():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     def close(self, timeout=5.0):
         """Wake pipes blocked in recv/send, join them, mark the session done.
 
-        Idempotent. Shutting the sockets down first makes a blocked recv
-        return, so the joins normally finish immediately; a pipe that still
-        has not exited after `timeout` gets its sockets hard-closed and one
-        last brief join. Safe to call from a pipe thread itself.
+        Idempotent. Signal the pipes and shut down both sockets before
+        joining. A pipe that has not exited after `timeout` gets its sockets
+        hard-closed and one last brief join. Safe to call from a pipe thread.
         """
         with self._close_lock:
             current = threading.current_thread()
             live = [p for p in self.pipes if p.is_alive() and p is not current]
-            if self.closed.is_set() and not live:
-                return
-            for sock in self._sockets():
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+            if not self.stopping.is_set():
+                self.stop_pipes()
             deadline = time.monotonic() + timeout
             for pipe in live:
                 remaining = deadline - time.monotonic()
@@ -122,14 +126,14 @@ class Session:
                     break
                 pipe.join(remaining)
             live = [p for p in live if p.is_alive()]
-            if live:
-                for sock in self._sockets():
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
-                for pipe in live:
-                    pipe.join(1.0)
+            # Even a clean shutdown leaves the socket handles open.
+            for sock in self._sockets():
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            for pipe in live:
+                pipe.join(1.0)
             self.closed.set()
 
     def name(self, direction, packet_id):
@@ -174,6 +178,12 @@ class Session:
                 s["serverbound"] = s["clientbound"] = nxt
             elif s["serverbound"] == "login" and name == "login_acknowledged":
                 s["serverbound"] = s["clientbound"] = "configuration"
+                # 26.4 enables compression framing only when the login is
+                # acknowledged (ServerLoginPacketListenerImpl.
+                # applyConnectionOptions), not when setup_compression is
+                # sent; the ack itself is still unframed.
+                if getattr(self, "requested_threshold", None) is not None:
+                    self.pending_threshold = self.requested_threshold
             elif s["serverbound"] == "configuration" and name == "finish_configuration":
                 s["serverbound"] = s["clientbound"] = "play"
             elif s["serverbound"] == "play" and name == "configuration_acknowledged":
@@ -183,8 +193,8 @@ class Session:
             # acknowledgment is still a play packet. Switch its direction only
             # after recording configuration_acknowledged above.
             s["clientbound"] = "configuration"
-        elif s["clientbound"] == "login" and name == "login_compression":
-            self.pending_threshold = read_varint(payload, 0)[0]
+        elif s["clientbound"] == "login" and name in ("login_compression", "setup_compression"):
+            self.requested_threshold = read_varint(payload, 0)[0]
 
 
 class Pipe(threading.Thread):
@@ -198,6 +208,14 @@ class Pipe(threading.Thread):
         s = self.session
         try:
             while True:
+                if sys.platform == "win32":
+                    # Winsock can leave a pending recv asleep after shutdown.
+                    # Bound the read wait without timing out the other pipe's sendall.
+                    readable, _, _ = select.select([self.src], [], [], 0.25)
+                    if s.stopping.is_set():
+                        return
+                    if not readable:
+                        continue
                 chunk = self.src.recv(1 << 16)
                 if not chunk:
                     self.clean = not buffer
@@ -252,11 +270,7 @@ class Pipe(threading.Thread):
                 if all(p.clean for p in s.pipes):
                     s.closed.set()
             else:
-                for sock in (self.src, self.dst):
-                    try:
-                        sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
+                s.stop_pipes()
                 s.closed.set()
 
 
@@ -303,7 +317,13 @@ def serve(listen, target, out_path, full=False, ready=None, stop=None, sealed=Fa
                              Pipe(session, "clientbound", upstream, client)]
                     session.pipes.extend(pipes)
                     if not fixture:
-                        sessions[:] = [s for s in sessions if any(p.is_alive() for p in s.pipes)]
+                        active = []
+                        for previous in sessions:
+                            if any(p.is_alive() for p in previous.pipes):
+                                active.append(previous)
+                            else:
+                                previous.close()
+                        sessions = active
                     sessions.append(session)
                     for pipe in pipes:
                         pipe.start()

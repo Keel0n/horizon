@@ -469,6 +469,77 @@ fn replaced_screen_records_the_stock_screen_and_inherits_its_pause() {
     });
 }
 
+#[test]
+#[ignore = "daily"]
+fn closing_a_replacement_returns_or_clears_the_carried_stack_as_stock() {
+    run(|game, _log, answer| {
+        game.title = None;
+        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+        game.set_screen(Screen::Inventory);
+        assert_eq!(game.screen, Screen::Mod);
+        game.carried = Some(ItemStack::new("minecraft:stone", 4));
+        game.craft_grid[0] = Some(ItemStack::new("minecraft:dirt", 2));
+        *answer.lock().unwrap() = None;
+        game.close_mod_screen();
+        assert_eq!(game.screen, Screen::Playing);
+        assert!(game.carried.is_none());
+        let stone: u32 = game
+            .inventory
+            .iter()
+            .flatten()
+            .filter(|stack| &*stack.item == "minecraft:stone")
+            .map(|stack| stack.count)
+            .sum();
+        assert_eq!(stone, 4);
+        let dirt: u32 = game
+            .inventory
+            .iter()
+            .flatten()
+            .filter(|stack| &*stack.item == "minecraft:dirt")
+            .map(|stack| stack.count)
+            .sum();
+        assert_eq!(dirt, 2);
+        assert_eq!(game.replaced_screen(), None);
+
+        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+        game.set_screen(Screen::Creative);
+        assert_eq!(game.screen, Screen::Mod);
+        game.carried = Some(ItemStack::new("minecraft:stone", 3));
+        *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
+        game.close_mod_screen();
+        assert_eq!(game.screen, Screen::Mod);
+        assert_eq!(game.carried.as_ref().map(|stack| stack.count), Some(3));
+        *answer.lock().unwrap() = None;
+        game.close_mod_screen();
+        assert_eq!(game.screen, Screen::Playing);
+        assert!(game.carried.is_none());
+        let stone: u32 = game
+            .inventory
+            .iter()
+            .flatten()
+            .filter(|stack| &*stack.item == "minecraft:stone")
+            .map(|stack| stack.count)
+            .sum();
+        assert_eq!(stone, 4);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_replacement_excludes_no_stock_areas() {
+    run(|game, _log, answer| {
+        let batch = HudBatch::scratch([854, 480]);
+        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+        game.set_screen(Screen::Inventory);
+        assert_eq!(game.screen, Screen::Mod);
+        assert!(game.screen_own_exclusion(&batch).is_empty());
+        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+        game.set_screen(Screen::Creative);
+        assert_eq!(game.screen, Screen::Mod);
+        assert!(game.screen_own_exclusion(&batch).is_empty());
+    });
+}
+
 /// Turning the replacement option off keeps the stock screen requested.
 #[test]
 #[ignore = "daily"]
@@ -481,6 +552,162 @@ fn disabling_mod_screen_replacement_falls_back_to_the_stock_screen() {
         );
         game.set_screen(Screen::Options);
         assert_eq!(game.screen, Screen::Options);
+        assert_eq!(game.mod_screen(), None);
+        assert_eq!(game.replaced_screen(), None);
+    });
+}
+
+/// A title mode is coverable: the mod screen records the covered mode's id,
+/// the title stays in that mode underneath, and closing returns to the stock
+/// mode even while the answer still says `ModScreen`.
+#[test]
+#[ignore = "daily"]
+fn title_main_page_replacement_records_title_and_close_returns_to_stock() {
+    use horizon_client::title::Mode;
+    run(|game, _log, answer| {
+        let saves = std::env::temp_dir().join("horizon-title-gate-test-no-saves");
+        game.title = Some(game.new_title(saves));
+        game.settle_title_mode();
+        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+        game.title.as_mut().unwrap().set_mode(Mode::Select {
+            worlds: Vec::new(),
+            selected: None,
+        });
+        game.settle_title_mode();
+        assert_eq!(game.screen, Screen::Mod);
+        assert_eq!(game.mod_screen(), Some("screens"));
+        assert_eq!(
+            game.replaced_screen(),
+            Some(mod_api::ScreenIdentity {
+                id: "title".into(),
+                menu: None,
+            })
+        );
+        assert!(matches!(game.title.as_ref().unwrap().mode, Mode::Main));
+        // The answer still says `ModScreen`: closing must not cover again.
+        game.close_mod_screen();
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(game.mod_screen(), None);
+        assert_eq!(game.replaced_screen(), None);
+        assert!(matches!(game.title.as_ref().unwrap().mode, Mode::Main));
+    });
+}
+
+/// Protected title modes are never covered: onboarding falls back to the
+/// screen asked for and preempts an up replacement.
+#[test]
+#[ignore = "daily"]
+fn protected_title_modes_fall_back_and_preempt_the_replacement() {
+    use horizon_client::title::Mode;
+    run(|game, _log, answer| {
+        let saves = std::env::temp_dir().join("horizon-title-gate-test-no-saves");
+        game.title = Some(game.new_title(saves));
+        game.settle_title_mode();
+        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+        game.title.as_mut().unwrap().set_mode(Mode::Select {
+            worlds: Vec::new(),
+            selected: None,
+        });
+        game.settle_title_mode();
+        assert_eq!(game.screen, Screen::Mod);
+        game.title
+            .as_mut()
+            .unwrap()
+            .set_mode(Mode::Onboarding(horizon_client::title::Onboarding::new()));
+        game.settle_title_mode();
+        assert!(matches!(
+            game.title.as_ref().unwrap().mode,
+            Mode::Onboarding(_)
+        ));
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(game.mod_screen(), None);
+        assert_eq!(game.replaced_screen(), None);
+    });
+}
+
+/// The replacement option also governs covering a title mode.
+#[test]
+#[ignore = "daily"]
+fn disabling_replacement_also_governs_the_title_main_page() {
+    use horizon_client::title::Mode;
+    run(|game, _log, answer| {
+        let saves = std::env::temp_dir().join("horizon-title-gate-test-no-saves");
+        game.title = Some(game.new_title(saves));
+        game.settle_title_mode();
+        game.settings.file.set(
+            "horizonAllowModScreenReplacement",
+            horizon_client::options_file::V::Bool(false),
+        );
+        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+        game.title.as_mut().unwrap().set_mode(Mode::Select {
+            worlds: Vec::new(),
+            selected: None,
+        });
+        game.settle_title_mode();
+        assert_eq!(game.screen, Screen::Playing);
+        assert!(matches!(
+            game.title.as_ref().unwrap().mode,
+            Mode::Select { .. }
+        ));
+        game.title.as_mut().unwrap().set_mode(Mode::Main);
+        game.settle_title_mode();
+        assert_eq!(game.screen, Screen::Playing);
+        assert!(matches!(game.title.as_ref().unwrap().mode, Mode::Main));
+        assert_eq!(game.mod_screen(), None);
+        assert_eq!(game.replaced_screen(), None);
+    });
+}
+
+/// Showing the title with a `ModScreen` answer opens the replacement, and
+/// hiding it takes the replacement down with the title.
+#[test]
+#[ignore = "daily"]
+fn showing_the_title_can_open_the_replacement() {
+    run(|game, log, answer| {
+        let saves = std::env::temp_dir().join("horizon-title-gate-test-no-saves");
+        game.title = None;
+        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+        game.show_title(game.new_title(saves));
+        assert_eq!(game.screen, Screen::Mod);
+        assert_eq!(
+            game.replaced_screen(),
+            Some(mod_api::ScreenIdentity {
+                id: "title".into(),
+                menu: None,
+            })
+        );
+        *answer.lock().unwrap() = None;
+        take(log);
+        game.hide_title();
+        // The replacement is the screen closing, so it reports as `mod`,
+        // not as the stock `title` underneath it.
+        assert_eq!(take(log), ["opening mod->playing", "closing mod"]);
+        assert!(game.title.is_none());
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(game.mod_screen(), None);
+        assert_eq!(game.replaced_screen(), None);
+
+        // The option governs showing too, and a protected mode shows stock.
+        let saves = std::env::temp_dir().join("horizon-title-gate-test-no-saves");
+        game.settings.file.set(
+            "horizonAllowModScreenReplacement",
+            horizon_client::options_file::V::Bool(false),
+        );
+        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+        game.show_title(game.new_title(saves.clone()));
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(game.mod_screen(), None);
+        game.settings.file.set(
+            "horizonAllowModScreenReplacement",
+            horizon_client::options_file::V::Bool(true),
+        );
+        game.title = None;
+        let mut title = game.new_title(saves);
+        title.mode = horizon_client::title::Mode::Onboarding(
+            horizon_client::title::Onboarding::new(),
+        );
+        game.show_title(title);
+        assert_eq!(game.screen, Screen::Playing);
         assert_eq!(game.mod_screen(), None);
         assert_eq!(game.replaced_screen(), None);
     });
@@ -641,6 +868,54 @@ fn an_overlay_fires_init_post_after_it_opens() {
     with_game_of(mods, |game| {
         game.open_sign_editor((0, 64, 0), true);
         assert_eq!(take(&log), ["opening sign_editor", "init sign_editor"]);
+    });
+}
+
+/// `screen_init_pre` fires after Opening and before `screen_init_post`.
+#[test]
+#[ignore = "daily"]
+fn an_overlay_fires_init_pre_before_init_post() {
+    use mod_api::{ScreenInitPostEvent, ScreenInitPreEvent};
+    /// Hears Opening, Init.Pre and Init.Post, in one log.
+    struct Ordered(Arc<Mutex<Vec<String>>>);
+    #[mod_api::__subscriptions]
+    impl Hooks for Ordered {
+        fn screen_opening(
+            &self,
+            _host: &dyn ClientHost,
+            event: &mut ScreenOpeningEvent<'_>,
+        ) -> Option<ScreenOpening> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("opening {}", event.new.id));
+            None
+        }
+        fn screen_init_pre(&self, _host: &dyn ClientHost, event: &mut ScreenInitPreEvent<'_>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("pre {}", event.screen.id));
+        }
+        fn screen_init_post(&self, _host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("post {}", event.screen.id));
+        }
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mods = vec![ModEntry::new("ordered", Box::new(Ordered(log.clone())))].into();
+    with_game_of(mods, |game| {
+        game.open_sign_editor((0, 64, 0), true);
+        assert_eq!(
+            take(&log),
+            [
+                "opening sign_editor",
+                "pre sign_editor",
+                "post sign_editor"
+            ]
+        );
     });
 }
 
@@ -1170,10 +1445,8 @@ fn connect_logged_in(game: &mut Game<'_>) -> horizon_protocol::connection::ConnR
         spawn: play::SpawnInfo {
             dimension_type: 0,
             dimension: "minecraft:overworld".into(),
-            seed: 1,
             game_type: 0,
             previous_game_type: None,
-            debug: false,
             flat: false,
             last_death: None,
             portal_cooldown: 0,
@@ -1282,7 +1555,10 @@ fn a_mod_screen_over_a_menu_keeps_it_and_escape_returns_to_its_screen() {
         let covered = game
             .screen_menu()
             .expect("covered container menu stays addressable");
-        assert_eq!(covered.kind(game), Some(Some("minecraft:generic_9x3".into())));
+        assert_eq!(
+            covered.kind(game),
+            Some(Some("minecraft:generic_9x3".into()))
+        );
         assert_eq!(take(log), ["opening inventory->mod"]);
         assert_eq!(game.screen_change_view(Screen::Mod).slots, 0);
         assert_eq!(game.screen_view_at(Screen::Mod, [0.0; 4]).slots, 0);
@@ -1695,5 +1971,128 @@ fn title_and_pause_init_post_list_and_remove_own_controls() {
         remove.store(false, Ordering::Relaxed);
         game.run_screen_init_post(&pause_view);
         assert!(game.screen_state.removed_children.is_empty());
+    });
+}
+
+/// A mod adds a widget in `screen_widgets`; the game routes a left click on it
+/// only to that mod's `screen_widget_click`, with the widget's id and owner.
+#[test]
+#[ignore = "daily"]
+fn screen_widgets_route_clicks_to_their_owner() {
+    use mod_api::{ScreenWidget, ScreenWidgetClickEvent, ScreenWidgetsEvent};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct WidgetMod {
+        moved: Arc<AtomicBool>,
+        clicks: Arc<AtomicUsize>,
+        seen: Arc<Mutex<Vec<(String, String, String)>>>,
+    }
+    #[mod_api::__subscriptions]
+    impl Hooks for WidgetMod {
+        fn screen_widgets(&self, _: &dyn ClientHost, event: &mut ScreenWidgetsEvent<'_>) {
+            if event.screen.id == "multiplayer" {
+                let x = if self.moved.load(Ordering::Relaxed) {
+                    210.0
+                } else {
+                    10.0
+                };
+                let widget = ScreenWidget::button(
+                    "auth",
+                    mod_api::Text::literal("Sign in"),
+                    [x, 10.0, 50.0, 20.0],
+                );
+                event.widgets.push(widget);
+            }
+        }
+        fn screen_widget_click(
+            &self,
+            _: &dyn ClientHost,
+            event: &mut ScreenWidgetClickEvent<'_>,
+        ) -> Option<bool> {
+            self.clicks.fetch_add(1, Ordering::Relaxed);
+            self.seen.lock().unwrap().push((
+                event.screen.id.to_owned(),
+                event.owner.to_owned(),
+                event.id.to_owned(),
+            ));
+            Some(true)
+        }
+    }
+
+    let (alpha_clicks, beta_clicks) =
+        (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let moved = Arc::new(AtomicBool::new(false));
+    let mods = vec![
+        ModEntry::new(
+            "alpha",
+            Box::new(WidgetMod {
+                moved: moved.clone(),
+                clicks: alpha_clicks.clone(),
+                seen: seen.clone(),
+            }),
+        ),
+        ModEntry::new(
+            "beta",
+            Box::new(WidgetMod {
+                moved: moved.clone(),
+                clicks: beta_clicks.clone(),
+                seen: seen.clone(),
+            }),
+        ),
+    ]
+    .into();
+    with_game_of(mods, |game| {
+        let at = |x, y| {
+            ScreenView::from(mod_api::__private::built::ScreenView {
+                id: "multiplayer",
+                menu: None,
+                title: None,
+                rect: [0.0, 0.0, 640.0, 480.0],
+                slots: 0,
+                mouse: [x, y],
+                partial_tick: 0.0,
+            })
+        };
+        let mut draw = crate::game::HudBatch::scratch([640, 480]);
+        assert!(!game.click_screen_widget(&at(20.0, 15.0), 0));
+        game.draw_screen_widgets(&mut draw, &at(20.0, 15.0));
+        moved.store(true, Ordering::Relaxed);
+        assert!(
+            !game.click_screen_widget(&at(220.0, 15.0), 0),
+            "not drawn there yet"
+        );
+        assert!(game.click_screen_widget(&at(20.0, 15.0), 0));
+        assert_eq!(alpha_clicks.load(Ordering::Relaxed), 0);
+        assert_eq!(beta_clicks.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            [(
+                "multiplayer".to_owned(),
+                "beta".to_owned(),
+                "auth".to_owned()
+            )]
+        );
+        assert!(!game.click_screen_widget(&at(100.0, 100.0), 0));
+        assert!(!game.click_screen_widget(&at(20.0, 15.0), 1));
+        assert_eq!(alpha_clicks.load(Ordering::Relaxed), 0);
+        // Another screen gets no widgets from these mods.
+        let other = ScreenView::from(mod_api::__private::built::ScreenView {
+            id: "title",
+            menu: None,
+            title: None,
+            rect: [0.0, 0.0, 640.0, 480.0],
+            slots: 0,
+            mouse: [20.0, 15.0],
+            partial_tick: 0.0,
+        });
+        assert!(!game.click_screen_widget(&other, 0));
+        game.screen_state.build.reopened();
+        assert!(!game.click_screen_widget(&at(20.0, 15.0), 0));
+        game.draw_screen_widgets(&mut draw, &at(220.0, 15.0));
+        assert!(!game.click_screen_widget(&at(20.0, 15.0), 0));
+        assert!(game.click_screen_widget(&at(220.0, 15.0), 0));
+        assert_eq!(beta_clicks.load(Ordering::Relaxed), 2);
+        assert_eq!(alpha_clicks.load(Ordering::Relaxed), 0);
     });
 }

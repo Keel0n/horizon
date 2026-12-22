@@ -133,6 +133,46 @@ fn the_options_sizing_the_shadow_map_need_no_override() {
 }
 
 #[test]
+fn the_option_controlling_sky_clouds_needs_no_override() {
+    let sky_pack = |clouds: &str, opt: &str| {
+        let manifest = format!(
+            "schema = 1\nid = \"c\"\nname = \"C\"\nversion = \"1\"\napi = \"0.2\"\n\
+             [sky]\nfile = \"sky.wgsl\"\nclouds = {clouds}\n{opt}"
+        );
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(MANIFEST.into(), manifest.into_bytes());
+        files.insert(
+            "sky.wgsl".into(),
+            b"fn sky(input: SkyInput) -> vec4<f32> { return input.color; }\n".to_vec(),
+        );
+        Pack::from_files(files).unwrap()
+    };
+    let bool_opt = "[[options]]\nid = \"vanilla_clouds\"\nname = \"Vanilla\"\n\
+                    type = \"bool\"\ndefault = false\n";
+    let report = check(&sky_pack("\"vanilla_clouds\"", bool_opt)).unwrap();
+    assert_eq!(
+        report.sky.unwrap().clouds,
+        Some(horizon_shader_api::SkyClouds::Option(
+            "vanilla_clouds".into()
+        ))
+    );
+    let choice_opt = "[[options]]\nid = \"clouds\"\nname = \"Clouds\"\ntype = \"choice\"\n\
+                      values = [\"Off\", \"Vanilla\", \"Volumetric\"]\ndefault = \"Volumetric\"\n";
+    let report = check(&sky_pack(
+        "{ option = \"clouds\", values = [1] }",
+        choice_opt,
+    ))
+    .unwrap();
+    assert_eq!(
+        report.sky.unwrap().clouds,
+        Some(horizon_shader_api::SkyClouds::Values {
+            option: "clouds".into(),
+            values: vec![1],
+        })
+    );
+}
+
+#[test]
 fn sky_orbit_and_tilt_options_need_no_override_and_day_count_compiles() {
     let manifest = "\
 schema = 1
@@ -172,6 +212,53 @@ fn sky(input: SkyInput) -> vec4<f32> {
     assert_eq!(stage.sun_path_rotation_option.as_deref(), Some("tilt"));
     assert_eq!(stage.moon_period, Some(8.0));
     assert_eq!(stage.moon_period_option.as_deref(), Some("orbit"));
+}
+
+#[test]
+fn reflection_scale_option_needs_no_override() {
+    let manifest = |keys: &str, opt: &str| {
+        format!(
+            "schema = 1\nid = \"mirror_scale\"\nname = \"Mirror scale\"\nversion = \"1\"\n\
+             api = \"0.2\"\n[material]\nfile = \"m.wgsl\"\n[reflection]\n{keys}\n{opt}"
+        )
+    };
+    let material = "fn material(input: MaterialInput) -> Surface {\n    \
+                    return Surface(textureSampleLevel(reflection, reflection_sampler, input.screen, 0.0));\n}\n";
+    let bool_opt = "[[options]]\nid = \"hi_mirror\"\nname = \"Sharp mirror\"\ntype = \"bool\"\n\
+                    default = false\n";
+    let choice_opt = "[[options]]\nid = \"mirror_res\"\nname = \"Mirror scale\"\ntype = \"choice\"\n\
+                      values = [\"0.5\", \"1\"]\ndefault = \"0.5\"\n";
+
+    for (keys, opt, expected_id) in [
+        ("scale_option = \"hi_mirror\"\n", bool_opt, "hi_mirror"),
+        ("scale_option = \"mirror_res\"\n", choice_opt, "mirror_res"),
+    ] {
+        let files = [
+            (MANIFEST.to_owned(), manifest(keys, opt).into_bytes()),
+            ("m.wgsl".to_owned(), material.as_bytes().to_vec()),
+        ]
+        .into();
+        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+        assert_eq!(
+            report.reflection.unwrap().scale_option.as_deref(),
+            Some(expected_id)
+        );
+    }
+
+    // Without `scale_option`, the unreferenced option is still rejected for missing an override.
+    let files = [
+        (MANIFEST.to_owned(), manifest("", bool_opt).into_bytes()),
+        ("m.wgsl".to_owned(), material.as_bytes().to_vec()),
+    ]
+    .into();
+    let errs = check(&Pack::from_files(files).unwrap()).unwrap_err();
+    assert!(
+        errs.iter().any(|p| {
+            p.message
+                .contains("option \"hi_mirror\": no stage declares `override hi_mirror: bool`")
+        }),
+        "{errs:?}"
+    );
 }
 
 #[test]
@@ -352,6 +439,53 @@ file = "post.wgsl"
     let composed = horizon_shader_api::compose(&pack, StageKind::Post, "post.wgsl").text;
     assert!(composed.contains("lightning: vec4<f32>"));
     assert!(!composed.contains("end_flash: f32"));
+}
+
+#[test]
+fn a_pack_with_biomes_reads_frame_biome_key() {
+    let manifest = r#"
+schema = 1
+id = "biomes"
+name = "Biomes"
+version = "1"
+api = "0.2"
+[[biomes]]
+key = 1
+biomes = ["swamp", "mangrove_swamp"]
+[[post]]
+file = "post.wgsl"
+"#;
+    let post = "fn post(input: PostInput) -> vec4<f32> {\
+        return vec4<f32>(f32(frame.biome_key) / 255.0);\
+    }";
+    let files = [(MANIFEST, manifest), ("post.wgsl", post)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    let pack = Pack::from_files(files).unwrap();
+    check(&pack).unwrap();
+    let composed = horizon_shader_api::compose(&pack, StageKind::Post, "post.wgsl").text;
+    assert!(composed.contains("biome_key: u32"));
+}
+
+#[test]
+fn biome_key_is_the_first_entry_naming_the_biome() {
+    use horizon_shader_api::manifest::{BiomeEntry, biome_key};
+    let entries = [
+        BiomeEntry {
+            key: 2,
+            biomes: vec!["*_peaks".into(), "minecraft:cherry_grove".into()],
+        },
+        BiomeEntry {
+            key: 1,
+            biomes: vec!["swamp".into(), "minecraft:*".into()],
+        },
+    ];
+    // The first matching entry wins whichever patterns it lists, and a pattern without a
+    // namespace is in `minecraft`.
+    assert_eq!(biome_key(&entries, "minecraft:jagged_peaks"), 2);
+    assert_eq!(biome_key(&entries, "minecraft:cherry_grove"), 2);
+    assert_eq!(biome_key(&entries, "minecraft:mangrove_swamp"), 1);
+    assert_eq!(biome_key(&entries, "mod:custom"), 0);
 }
 
 #[test]
@@ -783,7 +917,7 @@ fn a_pack_constructs_no_struct_horizon_hands_it() {
 
     // `surface_at`'s result: Horizon's helper builds it, the pack doesn't.
     let post = "fn post(input: PostInput) -> vec4<f32> {\n    \
-                let s = SurfaceData(true, vec3<f32>(0.0, 1.0, 0.0), 0.5, 0.0);\n    \
+                let s = SurfaceData(true, vec3<f32>(0.0, 1.0, 0.0), 0.5, 0.0, 0.0, 0.0, 0.0, 0u);\n    \
                 return input.color * s.smoothness * surface_at(vec2<i32>(input.pixel)).smoothness;\n}\n";
     let p = post_pack(post, TONEMAP, "").expect_err("should fail");
     assert_eq!(
@@ -2187,7 +2321,7 @@ fn a_stage_holds_twenty_four_thousand_expressions() {
     );
 }
 
-/// The limits through the whole check, not the manifest alone: 40 post passes and 128 options,
+/// The limits through the whole check, not the manifest alone: 40 post passes and 1024 options,
 /// each option an `override` one pass reads, translate for every backend; one more pass or one
 /// more option and the pack is refused.
 #[test]
@@ -2219,13 +2353,13 @@ fn a_pack_at_the_post_and_option_limits_passes_the_check() {
         files.insert(MANIFEST.into(), manifest.into_bytes());
         Pack::from_files(files)
     };
-    let report = check(&pack(40, 128).unwrap()).unwrap();
+    let report = check(&pack(40, 1024).unwrap()).unwrap();
     let post = (report.stages.iter()).filter(|s| s.kind == StageKind::Post);
     assert_eq!(post.count(), 40);
-    let e = pack(41, 128).unwrap_err();
+    let e = pack(41, 1024).unwrap_err();
     assert!(e.contains("41 post passes; a pack may chain 40"), "{e}");
-    let e = pack(40, 129).unwrap_err();
-    assert!(e.contains("129 options; a pack may declare 128"), "{e}");
+    let e = pack(40, 1025).unwrap_err();
+    assert!(e.contains("1025 options; a pack may declare 1024"), "{e}");
 }
 
 /// A 0.2 pack with `[ray_tracing]` and the entity stage `entity` (no post pass, no material),

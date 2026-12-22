@@ -7,38 +7,38 @@ fn strafe_fireball_uses_the_float_dot_at_the_edge_of_its_arc() {
     assert!(!within_strafe_angle(0.0, 0.1673427885018913, -1.0));
 }
 
-/// Vanilla 26.3's `EnderDragon.findClosestNode` builds 24 nodes by feeding a
+/// Vanilla's `EnderDragon.findClosestNode` builds 24 nodes by feeding a
 /// float angle to `Mth.cos`/`Mth.sin`, which index a 65,536-entry table of
 /// f32 sines rather than calling `cosf`. Each pair is the `x`/`z` vanilla
-/// floors out of that table; the comment on a line shows what
-/// `f32::cos`/`f32::sin` gives there instead, one block off along an axis.
+/// floors out of that table (computed on the 26.4 client jar, whose `Mth`
+/// rounds to the nearest table entry).
 #[test]
 fn dragon_path_nodes_match_the_vanilla_sine_table() {
     let expected = [
-        (60, 0),  // cosf: (60, -1)
-        (51, 30), // cosf: (51, 29)
+        (60, 0),
+        (51, 29),
         (29, 51),
         (0, 60),
-        (-31, 51), // cosf: (-30, 51)
-        (-52, 29), // cosf: (-52, 30)
+        (-30, 51),
+        (-52, 29),
         (-60, 0),
-        (-52, -31),
-        (-30, -52), // cosf: (-31, -52)
-        (0, -60),   // cosf: (-1, -60)
+        (-52, -30),
+        (-30, -52),
+        (0, -60),
         (29, -52),
         (51, -30),
-        (40, 0), // cosf: (40, -1)
+        (40, 0),
         (28, 28),
         (0, 40),
         (-29, 28),
         (-40, 0),
         (-29, -29),
-        (0, -40), // cosf: (-1, -40)
+        (0, -40),
         (28, -29),
-        (20, 0), // cosf: (20, -1)
+        (20, 0),
         (0, 20),
         (-20, 0),
-        (0, -20), // cosf: (-1, -20)
+        (0, -20),
     ];
     let got: Vec<(i32, i32)> = (0..24).map(dragon_node_column).collect();
     assert_eq!(got, expected);
@@ -1747,6 +1747,8 @@ fn the_server_sends_a_dragons_silence_and_never_its_flaps_or_growls() {
 #[ignore = "daily"]
 fn an_aborted_respawn_leaves_the_surviving_portal_crystals_beams_on() {
     super::super::native_entity_refs::tests::with_game(|game| {
+        // Only the End's level has a fight for its crystals to report to.
+        game.dim = super::super::Dim::End;
         game.crystals.clear();
         let portal = [
             Vec3::new(3.5, 65.0, 0.5),
@@ -1785,9 +1787,7 @@ fn a_crystal_destroyed_by_the_player_carries_them_into_its_blast() {
         game.creative = false;
         game.ui.difficulty = 2;
         game.build_registries();
-        game.player = Some(
-            PlayerMotion::new(game.motion, Vec3::new(10.5, 64.0, 8.5)).unwrap(),
-        );
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(10.5, 64.0, 8.5)).unwrap());
         game.crystals.clear();
         game.crystals
             .push(Crystal::new(9000, Vec3::new(8.5, 64.0, 8.5), false, 0));

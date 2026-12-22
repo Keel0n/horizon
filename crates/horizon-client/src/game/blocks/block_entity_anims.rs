@@ -80,6 +80,7 @@ impl Game<'_> {
                     // snapshot. Publish this status change before entity hooks,
                     // rather than waiting for tick_block_entities' full sync.
                     self.world.shulkers.insert(pos, shulker.clone());
+                    self.note_dynamic_collision_change(pos);
                 }
             }
             Some(Ticker::Bell) => {
@@ -328,7 +329,7 @@ impl Game<'_> {
                 != Some(Ticker::Bell)
             {
                 self.be_anims.bells.remove(&pos);
-            } else if self.block_ticking_area()(pos[0], pos[2]) {
+            } else if self.block_ticking_at(pos[0], pos[2]) {
                 self.tick_bell(pos, &raiders);
             }
         }
@@ -543,13 +544,16 @@ impl Game<'_> {
         if self.world.game_time % 40 == 0 {
             self.find_conduits();
         }
-        let ticking = self.block_ticking_area();
+        let levels = self.tickets.levels();
+        let pending = &self.world.entities_pending;
         let mut positions: Vec<[i32; 3]> = self
             .be_anims
             .conduit_servers
             .keys()
             .copied()
-            .filter(|p| ticking(p[0], p[2]))
+            .filter(|p| {
+                horizon_gameplay::block_entity_ticks::block_ticking_at(&levels, pending, p[0], p[2])
+            })
             .collect();
         positions.sort_unstable();
         for pos in positions {

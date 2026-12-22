@@ -1362,7 +1362,9 @@ pub struct MapState {
     pub tracking: bool,
     /// Whether it shows them however far away they are.
     pub unlimited: bool,
-    /// 128 by 128 map colour ids, row by row (`x + z * 128`).
+    /// 128 by 128 packed map pixels, row by row (`x + z * 128`): bits 2..7 index the
+    /// 62-entry base palette and bits 0..1 are the shade (0 to 3). Packed pixel 0 is
+    /// transparent; `BlockStates::map_color_rgba` decodes a pixel to shaded RGBA bytes.
     pub colors: Vec<u8>,
 }
 
@@ -1927,6 +1929,26 @@ pub trait LevelWriteHost: LevelTicksHost + LevelRandomHost {
     /// `LevelRef::level_event` takes the same `id` and `data`.
     fn level_event(&mut self, _id: i32, _pos: [i32; 3], _data: i32) -> bool {
         unimplemented!("LevelWriteHost::level_event")
+    }
+    /// Sets off a blast as `LevelRef::explode` does, for a hook that holds only this host
+    /// (a block behaviour inside a level write): the blast cannot run inside the write, so
+    /// it is queued like a level event and goes off as `Level.explode(source, ...)` when the
+    /// write is done and its queued level events play, in the order queued. `source` is the
+    /// exploding entity, or none; the causing entity comes from it, as for
+    /// `LevelRef::explode`. True means queued, not exploded: a blast whose source or
+    /// settings are refused when it runs explodes nothing and tells no hook. False, with
+    /// nothing queued, off an authoritative server, for a centre or radius that is not
+    /// finite or is over 64, or a centre in a chunk that is not loaded.
+    fn explode(
+        &mut self,
+        _source: Option<EntityRef>,
+        _center: [f64; 3],
+        _radius: f32,
+        _fire: bool,
+        _interaction: ExplosionInteraction,
+        _settings: ExplosionSettings,
+    ) -> bool {
+        unimplemented!("LevelWriteHost::explode")
     }
     /// Tell the neighbours of `pos` that a block changed there, as `LevelRef::update_neighbors`
     /// does from a server hook: `Neighbours` (`Level.updateNeighborsAt`),

@@ -13,9 +13,9 @@ use crate::kept::{
 use crate::manifest::{
     API, MAX_GPU_MS, MAX_OPTIONS, MAX_POST_PASSES, MAX_POST_TARGETS, POST_TARGET_BUDGET,
 };
-use crate::package::{MAX_TOTAL, MAX_WGSL};
+use crate::package::{MAX_DATA, MAX_TOTAL, MAX_WGSL};
 use crate::stages::{
-    GROUP, KEPT_BINDING, MOTION_BINDING, PBR_NORMALS_BINDING, PBR_SPECULAR_BINDING,
+    GROUP, KEPT_BINDING, MOTION_BINDING, POST_PBR_NORMALS_BINDING, POST_PBR_SPECULAR_BINDING,
     RAY_ENTITY_RETAINED_BINDING, RAY_ENTITY_STORE_BINDING, RAY_LIGHTS_BINDING, RAY_LOOKS_BINDING,
     RAY_SCENE_BINDING, RAY_SPRITE_ARRAYS, RAY_SPRITES_BINDING, StageKind,
 };
@@ -302,7 +302,8 @@ fn ray_tracing() -> String {
          its module, run in vertex shaders, and the check refuses a pack where either reaches a trace function.\n\
          A ray in `material` is paid for every terrain fragment drawn, overdraw included; a ray in a post pass once a\n\
          pixel. But a post pass knows only the solid terrain's surface (`surface_at` isn't `present` behind water or\n\
-         glass, nor on entities without `[entity] surface = true`) and has no albedo, so direct light that must be\n\
+         glass, nor on entities without `[entity] surface = true`; `[material] translucent_surface` adds the frontmost\n\
+         water or glass as `translucent_surface_at`) and has no albedo, so direct light that must be\n\
          right there is traced in `material`. With\n\
          `[material] reads`, a pack can also trace in a compute or `[[before_world]]` pass and apply the result in\n\
          `material`.\n\n\
@@ -315,7 +316,7 @@ fn ray_tracing() -> String {
         "Bindings {RAY_SCENE_BINDING} to {} of group {GROUP} hold the scene while the game traces ({RAY_ENTITY_STORE_BINDING} to\n\
          {RAY_ENTITY_RETAINED_BINDING} the entity layer, for a pack that names it, {RAY_LIGHTS_BINDING} the light sources, for a pass that\n\
          names them under `lights = true`), and in a post, compute or `[[before_world]]` pass bindings\n\
-         {PBR_NORMALS_BINDING} and {PBR_SPECULAR_BINDING} the LabPBR maps (the material and entity stages have them there already).\n\
+         {POST_PBR_NORMALS_BINDING} and {POST_PBR_SPECULAR_BINDING} the LabPBR maps (the material and entity stages have them at bindings 12 and 13).\n\
          Binding {RAY_LOOKS_BINDING} holds terrain hit looks for a stage that reads `RayHit.tint`, `shade` or `ao` from its entry point,\n\
          or calls `candidate_tint` from it.\n\
          These bindings are Horizon's, as their `horizon_` names say, and change with the renderer.\n\n",
@@ -338,7 +339,10 @@ fn kept() -> String {
          ({formats}) with `size = [w, h]` texels or `scale` (1, 0.5 or 0.25 of the render size); `keep`, `\"view\"`\n  \
          (screen history) or `\"world\"` (a cache, fixed `size` only, which needs `[kept] reach`: a teleport further, in\n  \
          blocks, clears it). A texture has this frame's version, `<name>`, and last frame's, `<name>_previous`; a buffer\n  \
-         has one. Both names are free WGSL names, as an `output`'s, and no word WGSL reserves.\n\
+         has one. Both names are free WGSL names, as an `output`'s, and no word WGSL reserves. A buffer's `file`, a\n  \
+         `.bin` path in the pack holding exactly `buffer` bytes (raw, little-endian as WGSL reads them), is what it\n  \
+         holds when it is made and again whenever `keep` clears it, in place of zeros: a noise volume, a star catalogue\n  \
+         or a lookup table shipped with the pack.\n\
          - `[[before_world]]`: a compute pass once a frame, before the world draws: `file`, `dispatch` (`[x, y, z]`\n  \
          cells, or `\"pixels\"`, one per texel of the render size), `workgroup = [x, y, z]`, `reads` and `writes`.\n\
          - `[[post]]` with `compute = true` and the same keys: a dispatch in the chain where it stands. It has no `output`\n  \
@@ -371,7 +375,8 @@ fn kept() -> String {
          the check refuses its `x` there: read `x_previous`. Its declarations are in the material's module at the same\n\
          bindings, for `material`'s fragments only: the check refuses `displacement` reaching one, and the `[vertex]`\n\
          file naming one, as both also draw the shadow map, which gets no kept resources. On a frame that clears a\n\
-         resource the terrain reads zeros, or what a `[[before_world]]` pass wrote since.\n\n\
+         resource the terrain reads zeros (a buffer's `file`, for one with a `file`), or what a `[[before_world]]` pass\n\
+         wrote since.\n\n\
          `[entity] reads` and `[sky] reads` follow the same rules: the entities and the sky draw after `[[before_world]]`\n\
          and before `[[post]]`, as the terrain does, and read the same versions. Their declarations are in the stage's\n\
          module, for its fragments only; the shadow map's entities are Horizon's own draw and read none.\n\n"
@@ -380,10 +385,17 @@ fn kept() -> String {
     out += &format!(
         "A pass's prelude declares the resources it lists, the pack's resource i at binding {KEPT_BINDING} + 2i of group\n\
          {GROUP} and its `_previous` at {} + 2i: a buffer `var<storage, read_write> x: array<element>` where written,\n\
-         `var<storage, read>` where only read (an `atomic<u32>` buffer then reads as `array<u32>`); a texture\n\
+         `var<storage, read>` where only read (an `atomic<u32>` buffer then reads as `array<u32>`, an\n\
+         `atomic<f32>` one as `array<f32>`); a texture\n\
          `texture_storage_2d<format, write>` where written, else `texture_2d<f32>` (`texture_2d<u32>` for\n\
          `rgba32uint` and `r32uint`, which only a compute pass writes). An `r32float`, `rgba32float`, `rgba32uint` or\n\
          `r32uint` texture is read with `textureLoad` only: the check refuses sampling or gathering one, also through a function's argument. Data is data: Horizon doesn't decode, clamp or force the alpha of a kept resource.\n\n\
+         A pass that writes an `atomic<f32>` buffer `x` has three functions instead of the array, since not every GPU\n\
+         has atomics on floats: `x_add(i: u32, value: f32)` adds to element i, however many invocations add to it at\n\
+         once, `x_load(i: u32) -> f32` reads it and `x_store(i: u32, value: f32)` sets it. An `i` past the end changes\n\
+         nothing and reads 0. `frame.has_float_atomics` is 1 where an add is one instruction of the GPU's; where it is\n\
+         0 (always on DirectX 12 and OpenGL) it is a compare-and-swap loop, which retries while other invocations\n\
+         change the element. The sum is the same but for the order of the adds, which floats round by.\n\n\
          `[[before_world]]` resources (bind group {GROUP}):\n\n\
          | Binding | Declaration | Meaning |\n| --- | --- | --- |\n",
         KEPT_BINDING + 1
@@ -391,7 +403,9 @@ fn kept() -> String {
     for r in StageKind::BeforeWorld.resources() {
         out += &format!("| {} | `{}` | {} |\n", r.binding, r.ty, r.doc);
     }
-    out += "\nA kept resource starts as zeros and is zeros again when cleared: a `keep = \"view\"` one when\n\
+    out += "\nA kept resource starts as zeros and is zeros again when cleared (a buffer with a `file` starts as the\n\
+            file and is the file again; it takes its size twice in video memory, the second for the copy it is\n\
+            cleared from): a `keep = \"view\"` one when\n\
             `frame.view_epoch` changes, every one when `frame.world_epoch` does (never 0, so a cleared value never\n\
             matches). Both change before the frame that sees them draws, and `frame.reset_reasons` has a bit for each\n\
             reason, a `const` of the prelude (`frame.reset_reasons & REASON_TELEPORT`); only a pack with `[[resource]]`\n\
@@ -403,7 +417,7 @@ fn kept() -> String {
                 both | Horizon restarted the pack's history (a screenshot sequence's first shot).\n\
                 both | Another world or dimension, or its meshes were rebuilt (a render setting).\n\
                 both | The camera moved further than `[kept] reach` since last frame.\n\
-                view | Over half a second since last frame, as `delta_time` 0.\n\
+                view | A gap since last frame of at least half a second and at least four recent frame times, as `delta_time` 0: a renderer slower than 8 fps keeps its own frames' real `delta_time`.\n\
                 view | The render size or the window's changed.\n\
                 view | The output turned HDR or SDR.\n\
                 its `resets` | The player changed an option marked `resets`.";
@@ -459,6 +473,54 @@ the moving block entities with its own pipeline too (the entity stage doesn't ru
 block entities at rest that the block entity cache keeps store a surface. Without the key (the default) nothing
 changes: `set_surface` isn't in the entity prelude and entities read as not `present`.
 
+## `[entity] hand`
+
+Where the first-person hand and what it holds are drawn: `\"overlay\"` (the default) draws them over the finished
+frame after the post stages, with their own depth, so post effects, `[tonemap]` and `scene_depth` don't see them.
+Under `hand = \"scene\"` Horizon draws them into the world picture before the post stages, with their own projection
+and a dedicated depth buffer so `scene_depth` stays the world's depth; post effects and `[tonemap]` run over them,
+including under HDR output and `[frame] blend = \"linear\"`. When Horizon's TAA or frame generation runs, the hand
+falls back to the overlay to keep it out of the world's history. A pack with `[[post]]` replaces Horizon's TAA,
+so it still gets the scene hand. Raster and compute `[[post]]` passes also get `hand_mask` (a `texture_2d<f32>`
+at binding 64, `R8Unorm`): `1.0` where the hand drew and `0.0` elsewhere, so temporal passes can leave it out of
+history while it has no motion vectors. Under `[entity] hand = \"scene\"` and `[entity] surface = true`, the hand
+still writes no surface target. Without the key nothing changes: `hand_mask` isn't in any prelude.
+
+## `[material] surface_material`
+
+`surface_material = true` packs the surface target's 128 bits: x the normal as two `snorm16` values, y `smoothness`,
+`reflectance`, `porosity` and `emission` as four `unorm8` values, z `data` as a bfloat16 style value and a 16 bit
+material id, and w the fragment depth. The material stage gets `set_surface_material`; `set_surface` preserves the
+other packed fields. `surface_at` exposes the packed fields through `SurfaceData`; without the key the existing full
+float layout remains and those fields are zero. Entity surfaces use the same packed layout when both surface features
+apply.
+
+## `[material] surface_albedo`
+
+`surface_albedo = true` adds an `Rg32Uint` target. Its x word stores albedo RGB and ambient occlusion, and its y word
+stores block light, sky light and a presence marker. The material stage gets `set_surface_albedo`; post and compute
+stages get `AlbedoData`, `albedo_at` and `scene_albedo` at binding 12. Traced post and compute LabPBR maps use bindings
+82 and 83. Terrain is single sampled while this feature is enabled because 4 times MSAA is not guaranteed for `Rg32Uint`.
+
+## `[material] translucent_surface`
+
+`translucent_surface = true` gives the frontmost translucent terrain (water, stained glass, ice) a surface layer of its
+own, in a second target the size of the world with the layout of `scene_surface` (and `surface_material`'s packed one
+under that key). Each translucent fragment the material stage draws stores what `set_surface` set there, or the
+normal its face points along and 0, 0 where it set none, and its own depth, as solid terrain does. Where translucent
+terrain overlaps, the frontmost fragment is the one stored, whatever order it is drawn in; a fragment that `discard`s
+stores nothing and hides nothing. Post and compute stages get `scene_translucent_surface` at binding 84 and
+`fn translucent_surface_at(texel: vec2<i32>) -> SurfaceData`, which decodes it exactly as `surface_at` does.
+
+Its `present` is true where translucent terrain is the frontmost thing in `scene_depth`: anything drawn nearer after
+it, an entity or a particle, hides it, and `surface_at` is not `present` there either. The layer has no depth of its
+own: where it is `present`, `scene_depth` holds its depth, and with `post_opaque = true` `opaque_depth` holds what
+lies behind it. Improved Transparency does not run while a pack runs, so translucent terrain is always drawn the
+classic way and the layer holds its nearest fragment. A device without independent blending (wgpu's
+`INDEPENDENT_BLEND`: the colour target blends and the surface target does not) refuses a pack that sets the key.
+Without the key (the default) nothing changes: no new name, no world-sized texture, and the translucent terrain
+draws into the world's colour alone.
+
 ";
 
 /// The entity stage's notes, after its input: what it returns, and vanilla's own.
@@ -481,11 +543,15 @@ burning entity, a guardian's beam, a lead's rope, name tags and text. Some draws
 beams, the beams of End crystals, End portals and gateways, breaking cracks, energy swirls, lightning and other
 additive glows (a resource pack's glowing particles, the dragon's death rays).
 
-The first-person hand is drawn where Horizon draws it, over the finished frame after the post stages, with its own
-projection and a depth of its own: `scene_depth` and the post stages don't see it, and temporal passes and upscaling
-leave it alone. What it holds has its item's `entity_material`, the arm 0. Where that frame isn't in the world's
-format and gamma (`[frame] blend = \"linear\"`), and with HDR output or frame generation, Horizon lights the hand
-itself, as without the stage.
+By default (`[entity] hand = \"overlay\"`), the first-person hand is drawn where Horizon draws it, over the finished
+frame after the post stages, with its own projection and a depth of its own: `scene_depth` and the post stages don't
+see it, and temporal passes and upscaling leave it alone. With `[entity] hand = \"scene\"`, it is drawn into the
+world picture before the post stages (with its own projection and dedicated depth, leaving `scene_depth` intact),
+and `hand_mask` marks its pixels for raster and compute `[[post]]` passes. When Horizon runs TAA or frame generation,
+it draws the hand over the finished frame instead.
+What it holds has its item's `entity_material`, the arm 0. Under `hand = \"overlay\"`, where the frame isn't in the
+world's format and gamma (`[frame] blend = \"linear\"`), and with HDR output or frame generation, Horizon lights the
+hand itself, as without the stage.
 
 An item an entity holds or wears as its model (a sword in a hand, a block on a head) reaches the stage with the
 entity, unless its texture has see-through pixels (stained glass, ice, a slime block): that one is drawn with the
@@ -744,7 +810,7 @@ pub fn markdown() -> String {
          - The device: each pass binds the earlier `output`s beside the frame's textures, so a device's sampled textures a\n  \
          stage can refuse a chain the check passes (sixteen `output`s and the final pass take 23 where a device may give\n  \
          16); the game then refuses the pack with the device's error.\n\
-         - {} KiB per WGSL file, {} MiB per pack.\n\
+         - {} KiB per WGSL file, {} MiB per pack, besides {} MiB of `[[resource]]` files.\n\
          - Per stage: {MAX_EXPRESSIONS} naga expressions over all its functions, {MAX_TEXTURE_READS} texture reads (samples,\n  \
          gathers and loads, the prelude's included).\n\n\
          ## The check\n\n\
@@ -752,9 +818,13 @@ pub fn markdown() -> String {
          installs one, the registry's CI): each stage is parsed and validated by naga, checked against its signature and\n\
          the rules above, and translated for Vulkan (SPIR-V), Metal and DirectX 12 (HLSL) with its options at their\n\
          defaults, minimums and maximums. Every option must be an `override` of its type in some stage unless it is read by\n\
-         `[shadow]`'s `resolution_option`, `distance_option` or `entities_option`, `[sky]`'s `moon_period_option` or\n\
-         `sun_path_rotation_option`, or the `option` of a `[[post]]`, `[[before_world]]` or `[[resource]]` entry.\n\
+         `[shadow]`'s `resolution_option`, `distance_option` or `entities_option`, `[reflection]`'s `scale_option`,\n\
+         `[sky]`'s `moon_period_option` or `sun_path_rotation_option`, or the `option` of a `[[post]]`, `[[before_world]]`\n\
+         or `[[resource]]` entry.\n\
          An `override` without a matching option needs a default.\n\n\
+         A compute pass that writes an `atomic<f32>` buffer is parsed and validated once more as built on the GPU's float\n\
+         atomics. The check doesn't translate that build: only `x_add`, `x_load` and `x_store`, which are Horizon's, differ\n\
+         from the one it translates.\n\n\
          ## Tables and constants\n\n\
          On Vulkan, a read of a module-level `const` array with an index known only at run time first stores the whole array\n\
          to a temporary, again on each turn of a loop, which can cost milliseconds a frame. Declare such a table\n\
@@ -773,7 +843,8 @@ pub fn markdown() -> String {
          and choose its arguments before it (the origin, the direction, the layers, the distance) instead of writing it\n\
          in each branch.\n",
         MAX_WGSL >> 10,
-        MAX_TOTAL >> 20
+        MAX_TOTAL >> 20,
+        MAX_DATA >> 20
     );
     out
 }

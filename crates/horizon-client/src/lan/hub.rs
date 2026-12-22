@@ -52,6 +52,7 @@ pub(super) mod ghost_blocks;
 mod heard_packet;
 mod item_particles;
 mod joined;
+pub(super) mod mob_flow;
 mod move_collision;
 mod moves;
 pub mod passage_cross;
@@ -82,6 +83,57 @@ pub mod game_event {
     pub const IMMEDIATE_RESPAWN: u8 = 11;
     pub const LIMITED_CRAFTING: u8 = 12;
     pub const LEVEL_CHUNKS_LOAD_START: u8 = 13;
+}
+
+/// User-space outbound backlog at which chunk batches pause completely.
+const CHUNK_BACKPRESSURE_BYTES: usize = 256 << 10;
+/// User-space outbound backlog at which chunk batches throttle to small single-batch steps.
+const CHUNK_THROTTLE_BYTES: usize = 64 << 10;
+/// Excess unanswered per-tick pings (above the connection's observed RTT floor) at which chunk
+/// batches pause so the end-to-end TCP/proxy buffer can drain.
+const CHUNK_BACKPRESSURE_PINGS: u64 = 12;
+/// Excess unanswered per-tick pings at which chunk batches throttle to one small batch in flight.
+const CHUNK_THROTTLE_PINGS: u64 = 6;
+/// Maximum chunks per batch while a network link shows moderate queue buildup.
+const CHUNK_THROTTLE_BATCH: usize = 4;
+/// Chebyshev chunk-distance jump treated as a teleport / view reset for chunk pacing.
+const CHUNK_TELEPORT_JUMP_DISTANCE: i32 = 4;
+/// Vanilla initial chunks-per-tick ceiling before ACK-driven slow-start ramps up.
+const CHUNK_INITIAL_PER_TICK: f32 = 9.0;
+/// Maximum multiplicative step per `ChunkBatchReceived` ACK on network links so a single small
+/// batch cannot jump immediately from 9 to 64 chunks in one tick.
+const CHUNK_MAX_RATE_GROWTH: f32 = 2.0;
+
+fn chunk_excess_pings(g: &Guest) -> u64 {
+    let unanswered = g.record.as_deref().map_or(0, |r| r.unanswered());
+    unanswered.saturating_sub(g.chunk_baseline_pings.unwrap_or(0))
+}
+
+fn chunk_is_throttled(g: &Guest) -> bool {
+    g.address != super::conn::MEMORY_ADDRESS
+        && (g.sender.pending.load(std::sync::atomic::Ordering::Relaxed) >= CHUNK_THROTTLE_BYTES
+            || chunk_excess_pings(g) >= CHUNK_THROTTLE_PINGS)
+}
+
+/// Maximum number of chunks the next batch may carry for `g`, or `None` when outbound congestion
+/// (user-space queue depth or end-to-end unanswered ping backlog above the link's RTT floor)
+/// should pause sending another batch. Memory connections are never throttled.
+pub(super) fn chunk_pacing_cap(g: &Guest) -> Option<usize> {
+    if g.address == super::conn::MEMORY_ADDRESS {
+        return Some(usize::MAX);
+    }
+    let pending = g.sender.pending.load(std::sync::atomic::Ordering::Relaxed);
+    let excess = chunk_excess_pings(g);
+    if pending >= CHUNK_BACKPRESSURE_BYTES || excess >= CHUNK_BACKPRESSURE_PINGS {
+        return None;
+    }
+    if pending >= CHUNK_THROTTLE_BYTES || excess >= CHUNK_THROTTLE_PINGS {
+        if g.unacknowledged >= 1 {
+            return None;
+        }
+        return Some(CHUNK_THROTTLE_BATCH);
+    }
+    Some(usize::MAX)
 }
 
 fn initial_recipe_book_packets(sync: &SyncData, book: &crate::recipe_book::Settings) -> [C; 2] {
@@ -299,12 +351,6 @@ pub enum HostEvent {
     Warn(String),
     /// A server log error (LOGGER.error).
     Error(String),
-    /// The anticheat bans this player (`banned-players.json`, then the ban's kick).
-    Ban {
-        uuid: u128,
-        name: String,
-        reason: String,
-    },
 }
 
 /// The criteria `CriteriaTriggers.TICK` granted one player.
@@ -604,6 +650,10 @@ pub struct Hub {
     /// tracking pass (arrows shot by players or dispensers): paired as they
     /// joined (IN_GROUND false), then updated in the next pass.
     fresh_joined: std::collections::HashMap<String, Vec<EntityState>>,
+    /// Each level's falling blocks and primed TNT that joined this tick,
+    /// as they were after their first (late-pass) tick: the next tracking
+    /// pass sends their first update from these states.
+    deferred_first: std::collections::HashMap<String, std::collections::HashMap<i32, EntityState>>,
     /// The ranges of entity ids taken this tick in the phases vanilla runs
     /// before the level's ChunkMap.tick (`Entities::synced`).
     pub synced: Vec<(i32, i32)>,
@@ -986,10 +1036,17 @@ impl AwayInbox {
             let Some(queue) = inbox.get_mut(conn) else {
                 continue;
             };
+            // An emptied queue stays: the connection's next event reuses its buffer instead of growing a new one
+            // every tick. `take_all` (the player leaving the regions) removes it, and so does the end of the
+            // connection here: nothing more comes for it.
+            let mut ended = false;
             while queue.front().is_some_and(|(e, _)| handles(e)) {
-                out.extend(queue.pop_front());
+                if let Some(held) = queue.pop_front() {
+                    ended |= matches!(held.0, NetEvent::Left(..) | NetEvent::Kicked { .. });
+                    out.push(held);
+                }
             }
-            if queue.is_empty() {
+            if ended && queue.is_empty() {
                 inbox.remove(conn);
             }
         }
@@ -1042,7 +1099,7 @@ impl Hub {
 
     /// What a region's hub reads of the server's each tick: the rules and settings the game set on it.
     pub fn copy_region_settings(&mut self, from: &Hub) {
-        self.ticks = from.ticks;
+        self.ticks = self.ticks.max(from.ticks);
         self.movement_checks = from.movement_checks;
         self.immediate_respawn = from.immediate_respawn;
         self.reduced_debug_info = from.reduced_debug_info;
@@ -1064,6 +1121,14 @@ impl Hub {
         self.last_rate = from.last_rate;
         self.mods_loaded = from.mods_loaded;
         self.encoder.mod_level = from.encoder.mod_level;
+        // The far ring (`max_view_distance`) reaches the players of every region: each region's hub sends
+        // its own players' chunks, so it needs a ring of its own.
+        match (&self.far, &from.far) {
+            (None, Some(ring)) => self.far = Some(ring.sibling()),
+            (Some(_), None) => self.far = None,
+            (Some(own), Some(ring)) if own.max != ring.max => self.far = Some(ring.sibling()),
+            _ => {}
+        }
         // A proxy's hand-overs: the server's settings and stop, and the same table of expected players, so a
         // region exports and releases the players it holds (`player-export`, `player-release`).
         match (&mut self.transfers, &from.transfers) {
@@ -1102,10 +1167,15 @@ impl Hub {
             self.anticheat = from.anticheat.as_ref().map(|a| Box::new(a.for_region()));
         } else if let (Some(own), Some(server)) =
             (self.anticheat.as_deref_mut(), from.anticheat.as_deref())
-            && own.config != server.config
         {
+            #[cfg(any(test, feature = "test-anticheat-clock"))]
+            {
+                own.test_now_ms = server.test_now_ms;
+            }
             // A live change of the settings reaches the players of every region.
-            own.config = server.config.clone();
+            if own.config != server.config {
+                own.config = server.config.clone();
+            }
         }
     }
 
@@ -1118,7 +1188,12 @@ impl Hub {
         let mut out: Vec<Vec<Guest>> = (0..regions).map(|_| Vec::new()).collect();
         let mut kept = Vec::with_capacity(self.guests.len());
         for g in self.guests.take_rows() {
-            match region_of(g.conn) {
+            // Virtual operators stay pinned to the server-thread hub so region splits never
+            // move or duplicate them across hubs.
+            match (!g.is_virtual_operator())
+                .then(|| region_of(g.conn))
+                .flatten()
+            {
                 Some(r) if r < regions => {
                     if g.placed && g.participates_online() && !self.lan.shared.roster_has(g.conn) {
                         self.publish_guest(&g);
@@ -1163,7 +1238,7 @@ impl Hub {
         let mut out = Vec::new();
         let mut kept = Vec::with_capacity(self.guests.len());
         for g in self.guests.take_rows() {
-            if conns.contains(&g.conn) {
+            if conns.contains(&g.conn) && !g.is_virtual_operator() {
                 out.push(g);
             } else {
                 kept.push(g);
@@ -1176,6 +1251,7 @@ impl Hub {
     /// A region's hub that is merged into this one: its guests and what its tick left. They were never home,
     /// so unlike [`Hub::take_guests_back`] nothing of the server's roster changes hands.
     pub fn take_peer_guests(&mut self, peer: &mut Hub) {
+        self.ticks = self.ticks.max(peer.ticks);
         for guest in peer.guests.iter() {
             guest.trace_handoff("merge");
         }
@@ -1200,6 +1276,7 @@ impl Hub {
 
     /// A region hub's guests back, with what its tick left for this hub.
     pub fn take_guests_back(&mut self, region: &mut Hub) {
+        self.ticks = self.ticks.max(region.ticks);
         // What the server sent their clients of the scoreboard meanwhile.
         let mut guests = region.guests.take_rows();
         for g in &mut guests {
@@ -1307,6 +1384,7 @@ impl Hub {
             entities: Default::default(),
             joined: Default::default(),
             fresh_joined: Default::default(),
+            deferred_first: Default::default(),
             synced: Vec::new(),
             entity_out: Vec::new(),
             entity_gone: Vec::new(),
@@ -1527,11 +1605,9 @@ impl Hub {
     }
     /// Whether players are in other hubs.
     pub fn has_roster_others(&self) -> bool {
-        !self
-            .lan
+        self.lan
             .shared
-            .roster_others(|c| self.guest(c).is_some())
-            .is_empty()
+            .has_roster_others(|c| self.guest(c).is_some())
     }
     /// Puts this hub's placed players in the shared roster (or refreshes their entries).
     pub fn publish_roster(&self) {
@@ -1775,6 +1851,22 @@ impl Hub {
             .simulation_iter()
             .filter(|g| g.placed && g.participates_online())
     }
+    /// The active dedicated-server virtual operator guest, if spawned.
+    pub fn virtual_operator(&self) -> Option<&Guest> {
+        self.guests
+            .iter()
+            .find(|g| g.placed && g.is_virtual_operator())
+    }
+    /// A placed guest eligible to receive direct packets (online network player or active virtual
+    /// operator), matched by UUID. Never falls back to a virtual operator while a real network
+    /// player with the same UUID is connecting or present.
+    pub fn packet_recipient(&self, uuid: u128) -> Option<&Guest> {
+        if let Some(online) = self.guests.find_by_uuid(uuid, |g| g.participates_online()) {
+            return online.placed.then_some(online);
+        }
+        self.guests
+            .find_by_uuid(uuid, |g| g.placed && g.is_virtual_operator())
+    }
     /// [`Self::online_players`] whose name is `name` in any ASCII case, in the same order, from the guests' name
     /// index: a lookup by name (`PlayerList.getPlayerByName`) no longer visits every player.
     pub fn online_players_named(&self, name: &str) -> impl Iterator<Item = &Guest> {
@@ -1918,7 +2010,11 @@ impl Hub {
     pub fn send_low_disk_space_warning(&self) {
         let body =
             super::Body::shared(C::LowDiskSpaceWarning(horizon_protocol::packets::Empty).encode());
-        for g in self.guests.iter().filter(|g| g.placed && g.permission >= 3) {
+        for g in self
+            .guests
+            .iter()
+            .filter(|g| g.placed && g.participates_online() && g.permission >= 3)
+        {
             g.sender.send_many([body.clone()]);
         }
     }
@@ -1942,7 +2038,7 @@ impl Hub {
     pub fn system_message_to(&self, content: Tag, hears: impl Fn(&str) -> bool) {
         self.send_system(
             content,
-            |g| hears(&g.name),
+            |g| g.participates_online() && hears(&g.name),
             |e| e.info.name.as_deref().is_some_and(&hears),
         );
     }
@@ -1963,7 +2059,11 @@ impl Hub {
         if self.hidden.contains_key(&actor) {
             self.system_message_to_guests(
                 content,
-                |g| (g.uuid == actor || self.sees_from(g, actor)) && hears(&g.name),
+                |g| {
+                    g.participates_online()
+                        && (g.uuid == actor || self.sees_from(g, actor))
+                        && hears(&g.name)
+                },
                 |e| {
                     (e.uuid == actor || self.sees(e.permission, actor))
                         && e.info.name.as_deref().is_some_and(&hears)
@@ -1975,7 +2075,11 @@ impl Hub {
     }
     /// `ServerPlayer.sendSystemMessage` to the guest with `uuid`, in any dimension.
     pub fn system_message_to_player(&self, uuid: u128, content: Tag) {
-        self.send_system(content, |g| g.uuid == uuid, |e| e.uuid == uuid);
+        self.send_system(
+            content,
+            |g| g.receives_packets() && g.uuid == uuid,
+            |e| e.uuid == uuid,
+        );
     }
     /// `ServerPlayer.sendSystemMessage(Component, false)` to the placed guests `to` picks: not to one whose
     /// chat is hidden (`acceptsSystemMessages`: HIDDEN, 2, takes only an overlay). The players of the other hubs
@@ -2438,14 +2542,17 @@ impl Hub {
     /// hidden from them from their lists and get back those they see again, with the entry the roster has. Their
     /// entities are never tracked here (regions whose views touch merge), so the lists are all there is.
     fn sync_hidden_far(&mut self) {
-        let far: Vec<u128> = self
-            .far_players()
-            .into_iter()
-            .map(|f| f.uuid)
-            .filter(|u| {
-                self.hidden.contains_key(u) || self.guests.iter().any(|g| g.tab_hidden.contains(u))
-            })
-            .collect();
+        if self.hidden.is_empty() && !self.guests.iter().any(|g| !g.tab_hidden.is_empty()) {
+            return;
+        }
+        let mut far = Vec::new();
+        self.for_each_far_player_id(|_, uuid| {
+            if self.hidden.contains_key(&uuid)
+                || self.guests.iter().any(|g| g.tab_hidden.contains(&uuid))
+            {
+                far.push(uuid);
+            }
+        });
         if far.is_empty() {
             return;
         }
@@ -2550,6 +2657,13 @@ impl Hub {
         let entity_id = *ctx.next_entity as i32;
         let conn = j.conn;
         let mut guest = Guest::new(j, entity_id, ctx.spawn, self.config.view_distance);
+        guest.restart_grace = self
+            .lan
+            .shared
+            .restart
+            .lock()
+            .unwrap()
+            .grant(guest.uuid, std::time::Instant::now());
         self.bind_raw_player(&guest, entity_id);
         guest.last_action_tick = self.ticks;
         guest.game_mode = self.config.default_game_mode;
@@ -2929,10 +3043,14 @@ impl Hub {
 
     /// Places the held player `uuid` whose record was imported without placing it
     /// (`player-confirm`). Returns whether the others were told it came, as the import asked.
+    /// Refuses placement once the server has begun to stop, leaving the arrival held.
     ///
     /// What the client did since the import was not acted on, so it is put back where the
     /// server has it: the position to confirm again and the inventory.
     pub fn confirm_arrival(&mut self, uuid: u128, id: u128) -> Result<bool, &'static str> {
+        if self.transfers.as_ref().is_some_and(|t| t.stopping) {
+            return Err(super::arrivals::STOPPING);
+        }
         let i = self.imported_arrival(uuid, id)?;
         let announce = self.guests[i].arrival_announce;
         self.resend_teleport(i, None);
@@ -3170,6 +3288,9 @@ impl Hub {
                         self.quarantine_enabled(),
                     );
                 }
+                if let Some(level) = self.anticheat_command_level() {
+                    super::commands::with_anticheat_tools(&mut extra, level);
+                }
                 tree.packet_with_features(
                     permission,
                     dedicated,
@@ -3198,6 +3319,7 @@ impl Hub {
     /// ServerGamePacketListenerImpl.teleport: move the client and wait for its confirmation.
     pub fn teleport(&mut self, i: usize, position: Option<[f64; 3]>) {
         self.reset_flying_ticks(i);
+        self.anticheat_grace(i, horizon_anticheat::GraceReason::Teleport);
         self.teleport_relative(i, position, 0);
     }
 
@@ -3224,6 +3346,7 @@ impl Hub {
     /// (`Relative.DELTA` and `Relative.ROTATION`: an End gateway's).
     pub fn teleport_keeping_motion(&mut self, i: usize, position: [f64; 3]) {
         self.reset_flying_ticks(i);
+        self.anticheat_grace(i, horizon_anticheat::GraceReason::Teleport);
         use play::relative::{DELTA_X, DELTA_Y, DELTA_Z, ROTATE_DELTA, X_ROT, Y_ROT};
         let relatives = Y_ROT | X_ROT | DELTA_X | DELTA_Y | DELTA_Z | ROTATE_DELTA;
         self.teleport_relative(i, Some(position), relatives);
@@ -3246,6 +3369,7 @@ impl Hub {
             relatives |= DELTA_Z;
         }
         self.reset_flying_ticks(i);
+        self.anticheat_grace(i, horizon_anticheat::GraceReason::Teleport);
         self.teleport_relative(i, Some(position), relatives);
     }
 
@@ -3256,6 +3380,7 @@ impl Hub {
     /// (`Relative.DELTA`).
     pub fn teleport_rider(&mut self, i: usize, position: [f64; 3]) {
         self.reset_flying_ticks(i);
+        self.anticheat_grace(i, horizon_anticheat::GraceReason::Teleport);
         use play::relative::{DELTA_X, DELTA_Y, DELTA_Z};
         self.teleport_relative(i, Some(position), DELTA_X | DELTA_Y | DELTA_Z);
     }
@@ -3455,16 +3580,18 @@ impl Hub {
         let items: Vec<Option<ItemStack>> = (0..46).map(|s| self.guests[i].menu_slot(s)).collect();
         let net: Vec<_> = items.iter().map(|s| self.stack(s)).collect();
         let carried = self.guests[i].carried.clone();
-        let carried = self.stack(&carried);
+        let carried_net = self.stack(&carried);
         self.guests.update(i, |g| {
             g.menu_state = (g.menu_state + 1) & 0x7FFF;
             g.send(&C::ContainerSetContent(play::ContainerSetContent {
                 container: 0,
                 state: g.menu_state,
                 items: net,
-                carried,
+                carried: carried_net,
             }));
             g.menu_sent = items;
+            // `broadcastFullState` also tells the carried stack.
+            g.sent_carried = Some(carried);
             g.sent_selected = g.selected;
         })
     }
@@ -3500,14 +3627,13 @@ impl Hub {
         self.finish_fake_kicks(&mut events);
         self.expire_arrivals(&mut events);
         let mut credits = Vec::new();
-        let mut polled = std::mem::take(&mut self.replay);
-        polled.extend(
-            self.lan
-                .poll()
-                .into_iter()
-                .map(|receipt| receipt.into_parts()),
-        );
-        for (event, credit) in polled {
+        // The events held over come first, then this tick's: read in turn, not gathered into one more Vec.
+        let held_over = std::mem::take(&mut self.replay);
+        let received = self.lan.poll();
+        for (event, credit) in held_over
+            .into_iter()
+            .chain(received.into_iter().map(|receipt| receipt.into_parts()))
+        {
             let for_away = match &event {
                 NetEvent::Packet(conn, ..)
                 | NetEvent::Left(conn, _)
@@ -3554,7 +3680,10 @@ impl Hub {
                 self.kick(conn, translatable("disconnect.timeout", &[]));
             }
         }
-        events.push(HostEvent::InputCredits(credits));
+        // The event only releases the credits: with none to release there is nothing to send.
+        if !credits.is_empty() {
+            events.push(HostEvent::InputCredits(credits));
+        }
         events
     }
 
@@ -3580,7 +3709,37 @@ impl Hub {
                     .guests
                     .find_index_by_uuid(j.uuid, |g| !g.participates_online())
                 {
-                    let guest = self.guests.remove(i);
+                    let reason = if self.guests[i].is_virtual_operator() {
+                        let reason = format!(
+                            "displaced by joining player {} ({})",
+                            j.name,
+                            horizon_protocol::crypto::uuid_string(j.uuid)
+                        );
+                        log::warn!("[vop] despawned: {reason}");
+                        reason
+                    } else {
+                        String::new()
+                    };
+                    let guest = self.remove_guest(i, &reason);
+                    events.push(self.leave_event(guest));
+                }
+                // A joining real player whose username matches an active virtual operator
+                // (case-insensitively) also displaces the virtual operator cleanly so the real
+                // player is never kicked, hijacked, or shadowed by a duplicate name.
+                loop {
+                    let Some(i) = self.guests.name_indexes(&j.name).find(|&i| {
+                        let g = &self.guests[i];
+                        g.is_virtual_operator() && g.name.eq_ignore_ascii_case(&j.name)
+                    }) else {
+                        break;
+                    };
+                    let reason = format!(
+                        "displaced by joining player {} ({})",
+                        j.name,
+                        horizon_protocol::crypto::uuid_string(j.uuid)
+                    );
+                    log::warn!("[vop] despawned: {reason}");
+                    let guest = self.remove_guest(i, &reason);
                     events.push(self.leave_event(guest));
                 }
                 // An older participating guest with this profile does not
@@ -3796,15 +3955,7 @@ impl Hub {
             self.broadcast_light_changes(ctx.world);
             self.broadcast_block_changes(ctx.world);
         });
-        // ServerGamePacketListenerImpl.tick: the actions handled since the last tick are
-        // acknowledged after the block changes they made were sent, so a client's predicted
-        // blocks settle on the server's states.
-        for g in self.guests.iter().filter(|g| self.here(g)) {
-            let sequence = g.ack_up_to.replace(-1);
-            if sequence >= 0 {
-                g.send(&C::BlockChangedAck(play::BlockChangedAck { sequence }));
-            }
-        }
+        self.send_acknowledgements(ctx.world);
         crate::spans::time("lan_containers", || self.sync_containers(ctx.world));
         self.node_sight_dirty |= self.sync_shared_names();
         self.sync_hidden();
@@ -3973,6 +4124,12 @@ impl Hub {
         }
         if std::env::var_os("HORIZON_NET_DEBUG").is_some() {
             log::info!("[lan] {} left: {reason}", g.name);
+        }
+        // Hidden virtual operators were never announced to real players, never entered the
+        // roster, and never had an entity or anticheat record: do not broadcast PlayerInfoRemove,
+        // RemoveEntities, or "left the game" chat when they are kicked or displaced.
+        if g.is_virtual_operator() {
+            return g;
         }
         if let Some(ac) = self.anticheat.as_deref_mut() {
             // The same player already in again (a second login took over): it goes on with the
@@ -4323,7 +4480,10 @@ impl Hub {
         for (event, credit) in std::mem::take(&mut self.replay) {
             self.handle_net_event(event, credit, ctx, &mut events, &mut credits);
         }
-        events.push(HostEvent::InputCredits(credits));
+        // The event only releases the credits: with none to release there is nothing to send.
+        if !credits.is_empty() {
+            events.push(HostEvent::InputCredits(credits));
+        }
         events
     }
 
@@ -4525,6 +4685,7 @@ impl Hub {
                     g.send(&C::ChunkBatchFinished(play::ChunkBatchFinished {
                         size: size as i32,
                     }));
+                    g.first_batch_sent = true;
                     g.unacknowledged += 1;
                 }
                 if !overlays.is_empty() {
@@ -4557,6 +4718,9 @@ impl Hub {
                         g.far_sent_chunks.extend(far_keys.clone());
                     }
                 }
+                if self.singleplayer_owner == Some(g.uuid) {
+                    super::handoff::sent(g.dimension, near_keys.clone().chain(far_keys.clone()));
+                }
                 g.sent_chunks.extend(near_keys.chain(far_keys));
                 g.far_cursor -= far.partition_point(|&idx| idx < g.far_cursor);
                 if let Some(index) = &mut g.far_retry {
@@ -4583,10 +4747,26 @@ impl Hub {
             );
         }
         self.guests.update(i, |g| {
-            if g.center == Some((cx, cz)) {
+            let old_center = g.center;
+            if old_center == Some((cx, cz)) {
                 return;
             }
             g.center = Some((cx, cz));
+            // A teleport or dimension change queues a fresh view of hundreds of chunks.
+            // Reset network guests back to ACK-paced slow-start instead of blasting
+            // `max_unacknowledged * chunks_per_tick` (up to 640 chunks) unacknowledged.
+            let jumped = match old_center {
+                Some((ox, oz)) => {
+                    (cx - ox).abs().max((cz - oz).abs()) > CHUNK_TELEPORT_JUMP_DISTANCE
+                }
+                None => g.first_batch_sent,
+            };
+            if jumped && g.address != super::conn::MEMORY_ADDRESS {
+                g.max_unacknowledged = g.max_unacknowledged.min(1);
+                g.chunks_per_tick = g.chunks_per_tick.min(CHUNK_INITIAL_PER_TICK);
+                g.batch_quota = g.batch_quota.min(CHUNK_INITIAL_PER_TICK);
+                g.stale_batches = g.unacknowledged;
+            }
             if g.center_sent.take() != Some((cx, cz)) {
                 g.send(&C::SetChunkCacheCenter(play::SetChunkCacheCenter {
                     x: cx,
@@ -4659,11 +4839,12 @@ impl Hub {
             if self.ticks <= g.placed_at + 1 || g.unacknowledged >= g.max_unacknowledged {
                 return None;
             }
+            let pace_cap = chunk_pacing_cap(g)?;
             g.batch_quota = (g.batch_quota + g.chunks_per_tick).min(g.chunks_per_tick.max(1.0));
             if g.batch_quota < 1.0 || (g.chunk_queue.is_empty() && g.far_queue.is_empty()) {
                 return None;
             }
-            Some(g.batch_quota.floor() as usize)
+            Some((g.batch_quota.floor() as usize).min(pace_cap))
         })?;
         let g = &self.guests[i];
         // The integrated server's own player, still on the loading screen.
@@ -4882,7 +5063,9 @@ impl Hub {
             T::EntityEffect | T::TintedLeaves | T::Flash => Some(ParticleData::Color(
                 (((c[3].clamp(0.0, 1.0) * 255.0).round() as i32) << 24) | rgb,
             )),
-            T::DragonBreath | T::SculkCharge => Some(ParticleData::Scalar(options.scale)),
+            T::DragonBreath | T::SculkCharge | T::BubbleColumnUp | T::CurrentDown => {
+                Some(ParticleData::Scalar(options.scale))
+            }
             T::Shriek => Some(ParticleData::Delay(options.scale as i32)),
             T::Geyser | T::GeyserPlume => Some(ParticleData::Geyser(options.geyser?.0)),
             T::GeyserBase | T::GeyserPoof => {
@@ -5295,6 +5478,36 @@ impl Hub {
             .is_some_and(|l| l.tracks(id))
     }
 
+    /// A hide takes effect at broadcast, even though the next sweep removes the pair.
+    /// Keep the usual allocation-free send for tracked entities nobody has hidden.
+    pub fn entity_event_viewers(
+        &self,
+        id: i32,
+        fresh_uuid: impl FnOnce() -> Option<u128>,
+    ) -> Option<crate::fast_hash::FxHashSet<u32>> {
+        let dimension = &self.config.dimension;
+        let tracked = self
+            .entities
+            .get(dimension)
+            .and_then(|level| level.tracked_uuid(id));
+        if let Some(uuid) = tracked
+            && !self.guests.iter().any(|g| g.tracker.entity_hidden(uuid))
+        {
+            return None;
+        }
+        let uuid = tracked
+            .or_else(|| self.guests.find_entity(id, |_| true).map(|g| g.uuid))
+            .or_else(fresh_uuid);
+        Some(
+            self.guests
+                .iter()
+                .filter(|g| self.here(g) || g.views_level(dimension))
+                .filter(|g| !uuid.is_some_and(|uuid| g.tracker.entity_hidden(uuid)))
+                .map(|g| g.conn)
+                .collect(),
+        )
+    }
+
     /// All entities as one client sees them: the world's and the other players.
     /// The level's entity states for the region trackers, by the chunk each was last seen in.
     pub fn lend_trackers(
@@ -5327,6 +5540,7 @@ impl Hub {
     /// held by a recycled region shell without touching shared terrain view definitions or player
     /// assignments.
     pub fn reset_region_shell(&mut self) {
+        self.ticks = 0;
         self.encoder.forget_cache();
         self.clear_terrain_cache();
         self.entities.clear();
@@ -5394,9 +5608,11 @@ impl Hub {
         }
         self.entity_placed_scratch = placed;
         // `entity_set_disguise`: the clients are told the entities as the type a mod chose.
-        let disguised = self.disguised_states(states[..state_len].iter().chain(ctx.entities));
-        let mut entities: Vec<&EntityState> = if disguised.is_empty() {
-            states[..state_len].iter().chain(ctx.entities).collect()
+        let base_entities: Vec<&EntityState> =
+            states[..state_len].iter().chain(ctx.entities).collect();
+        let disguised = self.disguised_states(base_entities.iter().copied());
+        let entities: Vec<&EntityState> = if disguised.is_empty() {
+            base_entities
         } else {
             let by_id: crate::fast_hash::FxHashMap<i32, &EntityState> =
                 disguised.iter().map(|d| (d.id, d)).collect();
@@ -5417,7 +5633,12 @@ impl Hub {
             joined.extend(fresh);
         }
         let joined = level.joined_states(&entities, joined);
-        Entities::starting_from(&mut entities, &joined);
+        level.joined = joined;
+        level.deferred_first = self
+            .deferred_first
+            .remove(&self.config.dimension)
+            .unwrap_or_default();
+
         level.synced.clone_from(&self.synced);
         let mut outs = std::mem::take(&mut self.entity_out);
         let dimension = &self.config.dimension;
@@ -5475,16 +5696,51 @@ impl Hub {
             }
         }
         drop(viewers);
+        const MOB_BACKPRESSURE_LOW_BYTES: usize = 64 << 10;
+        const MOB_BACKPRESSURE_HIGH_BYTES: usize = 256 << 10;
+        const MOB_BACKPRESSURE_LOW_PINGS: u64 = 15;
+        const MOB_BACKPRESSURE_HIGH_PINGS: u64 = 40;
+        let any_congested = self.guests.iter().filter(|g| here(g)).any(|g| {
+            g.address != super::conn::MEMORY_ADDRESS
+                && (g.sender.pending.load(std::sync::atomic::Ordering::Relaxed)
+                    >= MOB_BACKPRESSURE_LOW_BYTES
+                    || g.record
+                        .as_deref()
+                        .is_some_and(|r| r.unanswered() >= MOB_BACKPRESSURE_LOW_PINGS))
+        });
+        let throttlable_mobs: Option<crate::fast_hash::FxHashSet<i32>> = any_congested.then(|| {
+            entities
+                .iter()
+                .filter(|e| e.stepped && e.kind != "minecraft:player")
+                .map(|e| e.id)
+                .collect()
+        });
         for (g, out) in self.guests.iter().filter(|g| here(g)).zip(outs.iter_mut()) {
             self.hold_sound_removals(g.conn, out);
-            g.sender.send_many(out.drain(..));
         }
         let ticks = self.ticks;
+        let mut rows = outs.iter_mut();
         let mut gone_rows = gone.iter_mut();
         self.guests.update_all(|g| {
             if !here(g) {
                 return;
             }
+            let out = rows.next().expect("one output per visible guest");
+            let pressure = throttlable_mobs.as_ref().and_then(|mobs| {
+                let pending = g.sender.pending.load(Ordering::Relaxed);
+                let lag = g.record.as_deref().map_or(0, |r| r.unanswered());
+                let severe =
+                    pending >= MOB_BACKPRESSURE_HIGH_BYTES || lag >= MOB_BACKPRESSURE_HIGH_PINGS;
+                (g.address != super::conn::MEMORY_ADDRESS
+                    && (pending >= MOB_BACKPRESSURE_LOW_BYTES || lag >= MOB_BACKPRESSURE_LOW_PINGS))
+                    .then_some((mobs, severe))
+            });
+            if let Some((mobs, severe)) = pressure {
+                mob_flow::pace(&mut g.tracker, out, mobs, ticks, severe);
+            } else {
+                mob_flow::flush(&mut g.tracker, out);
+            }
+            g.sender.send_many(out.drain(..));
             let gone = gone_rows.next().expect("one output per visible guest");
             let slack = super::prediction::slack(std::array::from_fn(|i| {
                 g.position[i] - g.previous_position[i]
@@ -5564,15 +5820,12 @@ impl Hub {
                 }));
             }
         });
-        // ServerEntity.sendDirtyEntityData on the player's first tick: the
-        // health its creation set is still dirty, and goes to the player too.
+        // ServerPlayer.tick's CriteriaTriggers.TICK, then flushDirty, on the
+        // player's first tick; ChunkMap.sendEntityChanges (after the entity
+        // pass) then sends the dirty entity data, health first.
         let first_tick = self.guests[i].sent_health.is_none();
         if first_tick {
             let g = &self.guests[i];
-            g.send(&C::SetEntityData(play::SetEntityData {
-                id: g.entity_id,
-                values: vec![(9, serializer::FLOAT, Value::Float(g.health))],
-            }));
             // ServerPlayer.tick's CriteriaTriggers.TICK, then flushDirty. A
             // player who has been here has had the tick's criteria already.
             if !g.advancements_loaded {
@@ -5611,22 +5864,20 @@ impl Hub {
             } else {
                 self.flush_advancements(i, true);
             }
+            // ServerEntity.sendDirtyEntityData on the player's first tick: the
+            // health its creation set is still dirty, and goes to the player too.
+            let g = &self.guests[i];
+            g.send(&C::SetEntityData(play::SetEntityData {
+                id: g.entity_id,
+                values: vec![(9, serializer::FLOAT, Value::Float(g.health))],
+            }));
         }
         // ServerEntity.sendDirtyEntityData: the player's changed attribute
         // instances go to the player too (its trackers get them from
-        // track_entities). On the first tick vanilla's ran before
-        // ServerPlayer.tick, whose updatePlayerAttributes (and doTick's
-        // removeFrost) created the instances the guest's tick just made: they
-        // go out on the next tick, after the first chunk batch (#5560). This
-        // server's first batch waits for the player's chunks to be ready, so
-        // they wait for it too: a slow load must not put them before it.
+        // track_entities), in the same sendEntityChanges pass as the health,
+        // after the entity tick that created them.
         self.guests.update(i, |g| {
-            let after_first_batch = g.unacknowledged > 0 || g.max_unacknowledged > 1;
-            if let Some(m) = g
-                .motion
-                .as_mut()
-                .filter(|_| !first_tick && after_first_batch)
-            {
+            if let Some(m) = g.motion.as_mut() {
                 let values = super::attributes::take_dirty(&mut m.attributes);
                 if !values.is_empty() {
                     g.send(&C::UpdateAttributes(play::UpdateAttributes {
@@ -5740,6 +5991,8 @@ impl Hub {
                 g.sent_health = Some(health);
             }
         });
+        let conn = self.guests[i].conn;
+        self.record_guest_vitals(conn);
         let xp = {
             let g = &self.guests[i];
             (g.xp_progress, g.xp_level, g.xp_total)
@@ -5786,6 +6039,9 @@ impl Hub {
                 g.menu_sent[slot] = now;
             });
         }
+        // broadcastChanges syncs the carried stack right after the slots
+        // (the inventory menu has no data slots after it).
+        self.sync_carried(i);
     }
     /// `ServerRecipeBook.sendInitialRecipeBook`: each book's open and
     /// filtering flags, then every known recipe.
@@ -6069,6 +6325,9 @@ impl Hub {
                 g.known_moves = g.received_moves;
                 // ServerPlayer.tick: tickClientLoadTimeout.
                 g.load_timeout = g.load_timeout.saturating_sub(1);
+                if g.restart_grace.is_some() && !g.restart_protected() {
+                    g.restart_grace = None;
+                }
                 // The game has handled last tick's events: what it left (a use it dropped) is not this tick's.
                 g.use_on_waits.clear();
             });
@@ -6136,13 +6395,22 @@ impl Hub {
                 self.guests[i].vehicle_good,
                 |to| self.moved_far(i, to),
             );
-            if acted {
+            if acted || matches!(&packet, S::PickItemFromBlock(_) | S::PickItemFromEntity(_)) {
+                let guest = &self.guests[i];
+                if guest.restart_grace.is_some()
+                    && guest.client_loaded()
+                    && !matches!(&packet, S::PlayerInput(p) if p.flags == 0)
+                    && !matches!(&packet, S::SetCarriedItem(p) if p.slot as usize == guest.selected)
                 {
-                    let value = self.ticks;
-                    self.guests
-                        .update(i, |guest| guest.last_action_tick = value);
+                    guest.restart_action(std::time::Instant::now());
                 }
             }
+            if acted {
+                let value = self.ticks;
+                self.guests
+                    .update(i, |guest| guest.last_action_tick = value);
+            }
+            self.anticheat_packets_heard(i, &packet, events);
             match packet {
                 // hasClientLoaded: these handlers ignore the player's actions until
                 // the client says the level around it is loaded (or 60 ticks pass),
@@ -6196,6 +6464,7 @@ impl Hub {
                         self.guests.update(i, |g| {
                             g.position = at;
                             g.awaiting_teleport = None;
+                            g.teleport_barrier_ping = None;
                             // The prediction's replay starts again where the client now is.
                             if recording {
                                 let kept = g.awaiting_keeps_motion;
@@ -6271,21 +6540,78 @@ impl Hub {
                         // Worker decoding can put a batch's start and finish on different
                         // frames. Keep the in-process owner at the usual cap so waiting
                         // for a frame cannot throttle delivery to one column per tick.
-                        g.chunks_per_tick = if g.address == super::conn::MEMORY_ADDRESS {
-                            MAX_CHUNKS_PER_TICK
-                        } else if p.chunks_per_tick.is_nan() {
+                        if g.address == super::conn::MEMORY_ADDRESS {
+                            g.chunks_per_tick = MAX_CHUNKS_PER_TICK;
+                            if g.unacknowledged == 0 {
+                                g.batch_quota = 1.0;
+                            }
+                            g.max_unacknowledged = 10;
+                            return;
+                        }
+                        if g.stale_batches > 0 {
+                            g.stale_batches -= 1;
+                            if g.unacknowledged == 0 {
+                                g.batch_quota = 1.0;
+                            }
+                            return;
+                        }
+                        let requested = if p.chunks_per_tick.is_nan() {
                             0.01
                         } else {
                             p.chunks_per_tick.clamp(0.01, MAX_CHUNKS_PER_TICK)
                         };
+                        let congested = chunk_is_throttled(g);
+                        if congested {
+                            let damped = (g.chunks_per_tick * 0.5).max(CHUNK_THROTTLE_BATCH as f32);
+                            g.chunks_per_tick = requested.min(damped);
+                            g.max_unacknowledged = g.max_unacknowledged.saturating_sub(1).max(1);
+                        } else {
+                            let growth_cap = (g.chunks_per_tick * CHUNK_MAX_RATE_GROWTH)
+                                .max(CHUNK_INITIAL_PER_TICK);
+                            g.chunks_per_tick = requested.min(growth_cap);
+                            g.max_unacknowledged = (g.max_unacknowledged + 1).min(10);
+                        }
                         if g.unacknowledged == 0 {
                             g.batch_quota = 1.0;
                         }
-                        g.max_unacknowledged = 10;
                     });
                 }
                 S::Pong(p) => {
-                    self.anticheat_pong(i, p.id);
+                    let heard = self.anticheat_pong(i, p.id);
+                    let ticks = self.ticks;
+                    self.guests.update(i, |g| {
+                        // The pings still out when this one was answered, by tick
+                        // distance: the record's own count misses those sent before
+                        // the first pong made it, and would seed the baseline at 0.
+                        // A mod's ping has its own id, which says nothing of the queue.
+                        if let Some(last) = g
+                            .record
+                            .as_deref()
+                            .and_then(|r| r.last_pinged())
+                            .filter(|_| heard)
+                        {
+                            let unanswered = last.saturating_sub(u64::from(p.id as u32));
+                            match g.chunk_baseline_pings {
+                                None => {
+                                    g.chunk_baseline_pings = Some(unanswered);
+                                    g.chunk_baseline_tick = ticks;
+                                }
+                                Some(base) if unanswered < base => {
+                                    g.chunk_baseline_pings = Some(unanswered);
+                                    g.chunk_baseline_tick = ticks;
+                                }
+                                Some(base)
+                                    if unanswered > base
+                                        && g.unacknowledged == 0
+                                        && ticks.saturating_sub(g.chunk_baseline_tick) >= 100 =>
+                                {
+                                    g.chunk_baseline_pings = Some(base + 1);
+                                    g.chunk_baseline_tick = ticks;
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
                     // The event only tells the mods, and only of an answer to a ping the server
                     // sent (used up by it): nothing is queued for the rest, or with no listener.
                     // Without a listener the ledger is still kept, so one listening later is not
@@ -6309,6 +6635,8 @@ impl Hub {
                     if !self.anticheat_attack(i, p.id, events) {
                         events.push(HostEvent::Packet(conn, Box::new(S::Attack(p))));
                         *held = self.move_queued(i);
+                    } else {
+                        self.record_rejected_attack(i, p.id);
                     }
                 }
                 S::Punch(p) => {
@@ -6493,22 +6821,23 @@ impl Hub {
                 // bow's arrow, a trident, a spear) and a stab use the player's
                 // position and known movement now (#8423): shot after the move, an
                 // arrow left the position of the tick after the release, a tick
-                // ahead of the camera's instead of a tick behind it. A STAB (8) does
+                // ahead of the camera's instead of a tick behind it. A STAB (9) does
                 // not hold the move: held a tick, the jump the move carries
                 // (handlePlayerPositionChange's jumpFromGround) ran a tick after the
                 // Lunge's impulse, and the server took two moves in the next tick
                 // (lunge_motion, every jump phase).
                 S::PlayerAction(p) => {
-                    let stab = p.action == 8;
-                    // RELEASE_USE_ITEM, for the prediction's record: in the tick being heard.
-                    // SWAP_ITEM_WITH_OFFHAND gives the hand in use the other's item, and the client
-                    // goes on using only the same item (`LivingEntity.updatingUsingItem`).
+                    let stab = p.action == 9;
+                    // RELEASE_USE_ITEM and CANCEL_USE_ITEM, for the prediction's record: in the
+                    // tick being heard. SWAP_ITEM_WITH_OFFHAND gives the hand in use the other's
+                    // item, and the client goes on using only the same item
+                    // (`LivingEntity.updatingUsingItem`).
                     let swapped = |g: &Guest| {
                         let main = g.inventory.get(g.selected).and_then(Option::as_ref);
                         main.map(|s| &s.item) != g.offhand.as_ref().map(|s| &s.item)
                     };
                     self.guests.update(i, |g| {
-                        let stops = p.action == 6 || (p.action == 7 && swapped(g));
+                        let stops = p.action == 6 || p.action == 7 || (p.action == 8 && swapped(g));
                         if g.heard_use.is_some() && stops {
                             g.heard_use = None;
                             if let Some(record) = g.record.as_mut() {
@@ -6662,8 +6991,10 @@ impl Hub {
         }
         // updateAwaitingTeleport: moves wait for the client to accept the
         // teleport, which is sent again after 20 ticks without an answer.
+        // Never rotate `teleport_counter` while a causal post-teleport ping barrier
+        // or congestion/RTT fallback shows the prior teleport has not round-tripped yet.
         if let Some((_, at)) = g.awaiting_teleport {
-            if self.ticks.saturating_sub(g.teleport_tick) > 20 {
+            if self.teleport_resend_due(g) {
                 let claim = pos.unwrap_or(g.position);
                 self.note_pullback(i, Cause::Unanswered, at, claim, ctx);
                 self.resend_teleport(i, Some(at));
@@ -6673,6 +7004,50 @@ impl Hub {
         let to = pos.unwrap_or(g.position);
         let rot = rot.unwrap_or((g.yaw, g.pitch));
         self.position_change(i, to, rot, flags, shape, Hearing::Heard, ctx, events);
+    }
+
+    /// Whether an unanswered `awaiting_teleport` should be resent with a new id.
+    ///
+    /// Vanilla resends after 20 ticks, which assumes low latency. Over FIFO TCP, rotating
+    /// `teleport_counter` before the client has processed the prior `PlayerPosition` drops its
+    /// eventual `AcceptTeleportation` and livelocks the player frozen in place.
+    fn teleport_resend_due(&self, g: &Guest) -> bool {
+        let elapsed = self.ticks.saturating_sub(g.teleport_tick);
+        if elapsed <= 20 {
+            return false;
+        }
+        // Causal FIFO TCP barrier: when tick-end pings are active, `teleport_barrier_ping` is
+        // the first `Ping` queued strictly after the pending `PlayerPosition`. Both vanilla and
+        // Horizon clients answer `Ping` on the main thread in packet order after `PlayerPosition`:
+        // - If the client has not answered that ping yet, the teleport is still in transit/queued.
+        // - Once the client has answered at or past `barrier` without confirming the teleport,
+        //   vanilla's 20-tick resend fires normally.
+        if let Some(barrier) = g.teleport_barrier_ping
+            && let Some(record) = g.record.as_deref()
+            && record.last_pinged().is_some_and(|p| p >= barrier)
+        {
+            return record.seen().is_some_and(|seen| seen >= barrier);
+        }
+        // Fallback when no post-teleport ping barrier is active (anticheat/recording disabled,
+        // region clock handover, or tests driving `Record` directly): extend the 20-tick timer
+        // to cover observed unanswered-ping backlog, measured KeepAlive RTT, and queued outbound
+        // bytes without a low cap that would re-trigger livelock during multi-second stalls.
+        let unanswered = g.record.as_deref().map_or(0, |r| r.unanswered());
+        let pending = g.sender.pending.load(std::sync::atomic::Ordering::Relaxed);
+        let rtt_ms = g.latency.load(std::sync::atomic::Ordering::Relaxed).max(0) as u64;
+        let mut wait = 20u64;
+        if unanswered > 10 {
+            wait = wait.max(unanswered.saturating_add(15));
+        }
+        if rtt_ms > 500 {
+            let rtt_ticks = rtt_ms.saturating_add(49) / 50;
+            wait = wait.max(rtt_ticks.saturating_mul(2).saturating_add(20));
+        }
+        if pending >= 64 << 10 {
+            let drain_ticks = (pending as u64 / 800).max(60);
+            wait = wait.max(drain_ticks);
+        }
+        elapsed > wait
     }
 
     /// `handleMovePlayer` while a teleport awaits its accept (`updateAwaitingTeleport`): the move's
@@ -6831,7 +7206,12 @@ impl Hub {
                 return;
             }
         };
-        let (wrongly, refusal, stands) = self.collide(i, to, ctx);
+        let super::hub::move_collision::MoveCheck {
+            wrongly,
+            refusal,
+            stands,
+            vertical_collision,
+        } = self.collide_move(i, to, ctx);
         // Walking and a displacement may not commute at a wall. An old-frame
         // report that cannot be rebased legally must not move the server body,
         // but a teleport for it would discard the client's newer prediction.
@@ -6864,10 +7244,6 @@ impl Hub {
         if flags & 1 != 0 && self.anticheat.is_some() {
             use super::anticheat::GroundRefusal;
             match self.anticheat_ground(i, to, stands, ctx, events) {
-                Some(GroundRefusal::Kicked) => {
-                    self.guests.update(i, |g| (g.yaw, g.pitch) = (yaw, pitch));
-                    return;
-                }
                 Some(GroundRefusal::Dropped) => (flags, corrected) = (flags & !1, true),
                 Some(GroundRefusal::Again) => (flags, again) = (flags & !1, true),
                 None => {}
@@ -6928,6 +7304,7 @@ impl Hub {
             pitch,
             flags,
             stands,
+            vertical_collision,
             floating,
             hover_excused,
             glide_support,
@@ -7003,6 +7380,34 @@ impl Hub {
         self.send_support_cells(self.guests[i].conn, cells.as_slice(), ctx);
     }
 
+    /// ServerGamePacketListenerImpl.tick: the actions handled since the last tick are
+    /// acknowledged after the block changes they made were sent, so a client's predicted
+    /// blocks settle on the server's states.
+    ///
+    /// A client that predicted a break dropped the block's block entity with it, and ignores
+    /// block entity data until the acknowledgement puts the block back, with a new, empty one.
+    /// So a refused break's block entity goes out again here, after the acknowledgement, and its
+    /// synced attachments with the next `flush_attachment_sync`. NeoForge's
+    /// client asks `onDestroyedByPlayer` itself and never predicts such a break; ours can't.
+    pub(super) fn send_acknowledgements(&mut self, world: &World) {
+        let mut snapshots = Vec::new();
+        for g in self.guests.iter().filter(|g| self.here(g)) {
+            let sequence = g.ack_up_to.replace(-1);
+            if sequence >= 0 {
+                g.send(&C::BlockChangedAck(play::BlockChangedAck { sequence }));
+            }
+            for (level, pos) in g.corrected_blocks.take() {
+                if g.placed_in(&level)
+                    && let Some(data) = self.corrected_block_entity(g, world, pos)
+                {
+                    g.send(&data);
+                    queue_snapshots(&mut snapshots, g.uuid, [Holder::BlockEntity(pos)]);
+                }
+            }
+        }
+        self.attachment_snapshots.append(&mut snapshots);
+    }
+
     /// Acknowledge a block interaction (ClientboundBlockChangedAckPacket).
     /// ServerGamePacketListenerImpl.ackBlockChangesUpTo: sent with the next tick's block
     /// changes (`tick`).
@@ -7024,7 +7429,14 @@ impl Hub {
     ) {
         let Some(uuid) = self
             .update_guest(conn, |g| {
+                let was_spectator = g.spectator();
                 g.change_game_mode(mode);
+                // Leaving spectator (`ServerPlayer.setGameMode`): the worn
+                // armor's location-changed effects run on the next tick even
+                // in the same block on the ground.
+                if was_spectator && !g.spectator() {
+                    g.force_location_effects = true;
+                }
                 // GameType.updatePlayerAbilities: the mode's flags, on the abilities
                 // the fork keeps them in (spectator flies, creative keeps what it had).
                 g.abilities.update_for_mode(mode);
@@ -7332,6 +7744,13 @@ impl Hub {
     /// Every player the other hubs hold.
     pub fn far_players(&self) -> Vec<super::FarPlayer> {
         self.lan.shared.roster_far_all(|c| self.guest(c).is_some())
+    }
+
+    /// Visit `(entity_id, uuid)` of every player the other hubs hold without cloning [`super::FarPlayer`].
+    pub fn for_each_far_player_id(&self, visit: impl FnMut(u32, u128)) {
+        self.lan
+            .shared
+            .roster_far_ids(|c| self.guest(c).is_some(), visit);
     }
 
     /// Hides `uuid` from the players below `level` (None: shows them again), for every hub of the server: this
@@ -7742,6 +8161,7 @@ impl Hub {
     fn begin_landing(g: &mut Guest) {
         g.landing = true;
         g.awaiting_teleport = None;
+        g.teleport_barrier_ping = None;
         g.teleport_counter = g.teleport_counter.wrapping_add(1) & 0x7FFF_FFFF;
     }
 
@@ -7789,6 +8209,13 @@ impl Hub {
             g.client_is_floating = false;
             g.hover_excused = false;
             g.above_ground_ticks = 0;
+            // PlayerList.respawn builds a fresh ServerPlayer, whose collision flags start false.
+            g.horizontal_collision = false;
+            g.vertical_collision = false;
+            g.vertical_collision_below = false;
+            if let Some(m) = g.motion.as_deref_mut() {
+                m.collision = Default::default();
+            }
             // The client's new player uses nothing (ClientPacketListener.handleRespawn): a Riptide
             // charge, its launch and the use the hub heard were the dead one's.
             (g.riptide_charge, g.riptide_launch, g.heard_use) = (None, None, None);
@@ -7832,6 +8259,7 @@ impl Hub {
         send_tree: bool,
     ) {
         let info = self.spawn_info(i, 0, ctx.sea_level);
+        self.anticheat_grace(i, horizon_anticheat::GraceReason::Respawn);
         let credits = self.guests[i].credits_pending;
         if !credits {
             self.prepare_respawn(i);
@@ -7851,6 +8279,12 @@ impl Hub {
                 g.loading = true;
                 g.sent_health = None;
                 g.sent_effects.clear();
+                g.horizontal_collision = false;
+                g.vertical_collision = false;
+                g.vertical_collision_below = false;
+                if let Some(m) = g.motion.as_deref_mut() {
+                    m.collision = Default::default();
+                }
             }
             // The client's loading and chunk grace start with the Respawn,
             // not with a possibly long server-side spawn search.
@@ -9528,5 +9962,64 @@ mod guest_lookup_and_sync_hidden_tests {
             dt_sync_new.as_secs_f64() * 1e3,
             dt_sync_old.as_secs_f64() / dt_sync_new.as_secs_f64().max(1e-9),
         );
+    }
+
+    #[test]
+    fn for_each_far_player_id_and_sync_hidden_far_track_remote_players() {
+        let mut hub = test_hub();
+        let (mut local, _rx_local) = make_guest(1, 10_001, "Local");
+        local.placed = true;
+        hub.guests.push(local);
+
+        let (tx_far, _rx_far) = channel();
+        let far_sender =
+            crate::lan::PlayerSender::new(tx_far, Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        for (conn, uuid, entity_id, name) in [
+            (1u32, 10_001u128, 100u32, "Local"),
+            (2u32, 20_002u128, 200u32, "RemoteA"),
+            (3u32, 30_003u128, 300u32, "RemoteB"),
+        ] {
+            hub.lan.shared.roster_set(crate::lan::RosterEntry {
+                conn,
+                uuid,
+                name: name.into(),
+                entity_id,
+                sender: far_sender.clone(),
+                info: play::PlayerInfo {
+                    uuid,
+                    name: Some(name.into()),
+                    properties: Vec::new(),
+                    chat_session: None,
+                    game_mode: Some(0),
+                    listed: Some(true),
+                    latency: Some(10),
+                    display_name: None,
+                    list_order: Some(0),
+                    show_hat: Some(true),
+                },
+                latency: Arc::new(std::sync::atomic::AtomicI32::new(10)),
+                permission: 0,
+                chat_visibility: 0,
+                scoreboard: None,
+                place: None,
+            });
+        }
+
+        let mut ids = Vec::new();
+        hub.for_each_far_player_id(|entity_id, uuid| ids.push((entity_id, uuid)));
+        assert_eq!(ids, vec![(200, 20_002), (300, 30_003)]);
+
+        // With nothing hidden, sync_hidden_far takes the fast path without touching tab_hidden.
+        hub.sync_hidden_far();
+        assert!(hub.guests[0].tab_hidden.is_empty());
+
+        // Hiding a far player hides them from the local guest; clearing hidden still runs
+        // sync_hidden_far while tab_hidden is non-empty and restores them cleanly.
+        hub.hidden.insert(20_002, 2);
+        hub.sync_hidden_far();
+        assert!(hub.guests[0].tab_hidden.contains(&20_002));
+        hub.hidden.remove(&20_002);
+        hub.sync_hidden_far();
+        assert!(hub.guests[0].tab_hidden.is_empty());
     }
 }

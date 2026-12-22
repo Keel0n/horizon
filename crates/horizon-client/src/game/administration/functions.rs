@@ -748,9 +748,26 @@ impl Game<'_> {
             .extend(pack_tables.map(str::to_owned));
         registries.loot_tables.sort();
         registries.loot_tables.dedup();
+        // The candidate's recipes and advancements (`/recipe`, `/advancement`
+        // parse against them while their functions compile, as `ResourceArgument`
+        // resolves at parse in 26.4).
+        for (field, kind) in [
+            (&mut registries.recipes, "recipe/"),
+            (&mut registries.advancements, "advancement/"),
+        ] {
+            field.extend(
+                store
+                    .files
+                    .keys()
+                    .filter_map(|id| id.strip_prefix(kind).map(str::to_owned)),
+            );
+            field.sort();
+            field.dedup();
+        }
         for (id, ids) in [
             ("minecraft:predicate", &registries.predicates),
             ("minecraft:item_modifier", &registries.item_modifiers),
+            ("minecraft:loot_table", &registries.loot_tables),
         ] {
             if let Some(entry) = registries.by_registry.get_mut(id) {
                 entry.ids.clone_from(ids);
@@ -809,6 +826,20 @@ impl Game<'_> {
     pub(in crate::game) fn sync_pack_tag_ids(&mut self) {
         let item_tags = sorted_tag_ids(&self.items().item_tags);
         let block_tags = sorted_tag_ids(&self.items().block_tags);
+        // Mob effect tags join the export's vanilla ones: 26.4's
+        // `/effect give|clear` take a `ResourceOrTagArgument`, whose parse
+        // checks the tag against this registry.
+        let mut effect_tags = self.ui.registries.tags("minecraft:mob_effect").to_vec();
+        for id in self.fns.store.files.keys() {
+            if let Some(rest) = id.strip_prefix("tags/")
+                && let Some((ns, path)) = rest.split_once(':')
+                && let Some(path) = path.strip_prefix("mob_effect/")
+            {
+                effect_tags.push(format!("{ns}:{path}"));
+            }
+        }
+        effect_tags.sort();
+        effect_tags.dedup();
         if self.world_adopted
             && self.remote.is_none()
             && let Some(tables) = self.save.tables.get()
@@ -824,6 +855,7 @@ impl Game<'_> {
         for (registry, tags) in [
             ("minecraft:item", item_tags),
             ("minecraft:block", block_tags),
+            ("minecraft:mob_effect", effect_tags),
         ] {
             if let Some(entry) = reg.by_registry.get_mut(registry) {
                 entry.tags = tags;
@@ -882,9 +914,46 @@ impl Game<'_> {
             let _ = std::fs::remove_file(path);
         }
     }
+    /// `/recipe`'s ids: the built-in recipes under the resources root, the
+    /// packs' (`recipe/<ns>:<path>` in the store, the built-in pack aside),
+    /// and the loaded tables' (a native mod's, with no file). Recomputed
+    /// from those sources, so a pack a reload drops leaves again.
+    pub(in crate::game) fn sync_recipe_registries(&mut self) {
+        let mut ids = crate::game::chat::resource_recipe_ids(&self.options.resources);
+        ids.extend(
+            self.fns
+                .store
+                .files
+                .keys()
+                .filter_map(|id| id.strip_prefix("recipe/").map(str::to_owned)),
+        );
+        // The loaded tables' recipes, when they are loaded: a rebuild before
+        // the world resources join has none, and `recipes()` would refuse.
+        if self.world_tables.is_some() || self.res.rest.get().is_some() {
+            ids.extend(
+                self.recipes()
+                    .by_type
+                    .values()
+                    .flat_map(|recipes| recipes.iter().map(|r| r.id.clone())),
+            );
+        }
+        ids.sort();
+        ids.dedup();
+        self.ui.registries.recipes = ids;
+    }
     pub(super) fn sync_function_registries(&mut self, stack: &PackStack) {
         self.sync_schedule_registry();
         self.sync_enchantment_registries();
+        self.sync_recipe_registries();
+        // `/advancement` parses against the tree's ids, and parsing comes
+        // before execution could load it: take the tree now, while the
+        // packs it reads are the ones this load staged. A library-only
+        // load stages no pack tables, so it must not freeze a pack-less
+        // tree in place of the prefetched one.
+        if self.world_tables.is_some() && self.remote.is_none() {
+            self.advancement_tree();
+        }
+        self.sync_advancement_registries();
         let selected = self.selected_packs();
         let reg = &mut self.ui.registries;
         reg.functions = self.fns.store.functions.keys().cloned().collect();
@@ -976,12 +1045,11 @@ impl Game<'_> {
             return;
         };
         for e in events {
-            let (Some(Tag::Long(time)), Some(Tag::String(id)), Some(cb)) =
+            let (Some(Tag::Long(time)), Some(Tag::String(id)), Some(_)) =
                 (e.get("trigger_time"), e.get("id"), e.get("callback"))
             else {
                 continue;
             };
-            let _ = cb;
             self.fns.schedule.schedule(&id.to_string_lossy(), *time);
         }
     }
@@ -1018,7 +1086,7 @@ impl Game<'_> {
             &self.schedule_path(),
             Tag::compound([
                 ("data", Tag::compound([("events", Tag::List(list))])),
-                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                ("DataVersion", Tag::Int(horizon_world::WORLD_DATA_VERSION)),
             ]),
         );
     }
@@ -1231,10 +1299,15 @@ impl Game<'_> {
     /// The functions a `FunctionArgument` names: a function or a tag.
     pub(in crate::game) fn functions_named(&mut self, name: &str) -> R<Vec<Function>> {
         match name.strip_prefix('#') {
-            // ServerFunctionLibrary.getTag: an unknown tag is empty.
+            // `FunctionArgument`'s lookup: an unknown tag, or one
+            // `TagLoader.tryBuildTag` refused (a missing required member),
+            // is `arguments.function.tag.unknown`; a valid tag may still
+            // expand to no functions.
             Some(tag) => {
-                if !self.fns.store.function_tags.contains_key(tag) {
-                    return Ok(Vec::new());
+                if !self.fns.store.function_tags.contains_key(tag)
+                    || self.fns.store.function_tag_invalid(tag)
+                {
+                    return Err(err("arguments.function.tag.unknown", &[&tag]));
                 }
                 Ok(self
                     .fns
@@ -3233,38 +3306,13 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn function_pack_rejects_invalid_ordinary_lines_before_execution() {
-        use crate::game::{Audio, Options, Settings, load_resources};
-        use std::time::Instant;
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &crate::game::Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.build_registries();
         game.set_allow_commands(true);
         let dir =
@@ -3405,38 +3453,13 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn macro_lines_need_a_variable_and_parse_after_substitution() {
-        use crate::game::{Audio, Options, Settings, load_resources};
-        use std::time::Instant;
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &crate::game::Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.build_registries();
         game.set_allow_commands(true);
         let dir = std::env::temp_dir().join(format!("horizon-macro-{}", std::process::id()));
@@ -3511,39 +3534,14 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn unless_function_keeps_a_fallthrough_after_running_it_once() {
-        use crate::game::{Audio, Options, Settings, load_resources};
         use horizon_client::datapack::FunctionLine;
-        use std::time::Instant;
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &crate::game::Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.build_registries();
         game.set_allow_commands(true);
         game.fns.loaded = true;
@@ -3827,42 +3825,19 @@ mod tests {
 #[cfg(test)]
 mod entity_score_tests {
     use super::*;
-    use crate::game::{Audio, Options, Progress, Settings, commands::Target, load_resources};
+    use crate::game::commands::Target;
     use horizon_core::nbt::Tag;
 
     #[test]
     #[ignore = "daily"]
     fn named_scores_follow_the_registered_target_holder_and_mutations() {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.build_registries();
 
         game.set_allow_commands(true);
@@ -3934,38 +3909,13 @@ mod entity_score_tests {
     #[test]
     #[ignore = "daily"]
     fn folder_metadata_rejection_reaches_actual_function_commands() {
-        use crate::game::{Audio, Options, Settings, load_resources};
-        use std::time::Instant;
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &crate::game::Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.build_registries();
         game.set_allow_commands(true);
         let dir = std::env::temp_dir().join(format!(
@@ -4067,38 +4017,14 @@ mod required_tag_tests {
     #[test]
     #[ignore = "daily"]
     fn real_pack_required_tag_failures_execute_no_partial_functions() {
-        use crate::game::{Audio, Options, Settings, load_resources};
-        use std::time::{Instant, SystemTime, UNIX_EPOCH};
+        use std::time::{SystemTime, UNIX_EPOCH};
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &crate::game::Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         let dir = std::env::temp_dir().join(format!(
             "horizon-required-tags-{}-{}",
             std::process::id(),

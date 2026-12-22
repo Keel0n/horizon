@@ -777,22 +777,23 @@ impl Arena {
             .map(|(_, _, i)| i)
     }
     /// A page far larger than its ranges in use, and the capacity a page of them
-    /// gets (`grown`: twice theirs, or `PAGE_BYTES` more; at least the first
-    /// page's): one of `SHRINK_MIN_BYTES` or more, with ranges in use (an empty
-    /// one is `trim`'s), that this halves or makes `PAGE_BYTES` smaller. In
-    /// system memory too (`open_page` makes the new one in video memory). None
-    /// while a page is closing; the page it leads to is not oversized until its
-    /// ranges change.
+    /// gets (`1.5x`: half as much again as they use, or `PAGE_BYTES` more; at least
+    /// the first page's): one of `SHRINK_MIN_BYTES` or more, with ranges in use
+    /// (an empty one is `trim`'s), that this halves or makes `SHRINK_MIN_BYTES`
+    /// smaller. In system memory too (`open_page` makes the new one in video
+    /// memory). None while a page is closing; the page it leads to is not
+    /// oversized until its ranges change.
     pub fn oversized(&self) -> Option<(u32, u64)> {
         if self.closing.is_some() {
             return None;
         }
-        let saving = PAGE_BYTES / self.stride;
+        let step = PAGE_BYTES / self.stride;
+        let saving = SHRINK_MIN_BYTES / self.stride;
         self.pages.iter().enumerate().find_map(|(i, p)| {
             let p = p.as_ref()?;
             let used = p.capacity - p.free_vertices();
-            // Room for its ranges to double, bounded as growth is.
-            let capacity = (used + used.min(saving))
+            // Half as much again as its ranges use, bounded by `PAGE_BYTES` as growth is.
+            let capacity = (used + (used / 2).min(step))
                 .max(self.initial_capacity)
                 .next_multiple_of(GRAIN)
                 .min(self.page_limit);
@@ -1071,9 +1072,10 @@ pub(crate) fn expand_packed_sources(
 /// thread holds its last reference.
 const GRAVE_FRAMES: usize = 4;
 
-/// Buffers of released pages, freed [`GRAVE_FRAMES`] frames later on a thread of their own
-/// ([`free_later`]): giving a page of up to 256 MB back to the driver on the render thread took
-/// that frame 8-14 ms of CPU (Mesa's lavapipe), when flight or a teleport emptied a page.
+/// Buffers of released pages, freed [`GRAVE_FRAMES`] frames later on the background freeing
+/// worker ([`free_later`]): giving a page of up to 256 MB back to the driver on the render
+/// thread took that frame 8-14 ms of CPU (Mesa's lavapipe), when flight or a teleport emptied a
+/// page.
 pub struct Graveyard<T> {
     graves: VecDeque<Vec<T>>,
 }
@@ -1107,15 +1109,13 @@ impl<T> Graveyard<T> {
     }
 }
 
-/// Drops `items` on a short-lived thread of its own, as `chunk::free_columns` does for
-/// unloaded chunks; should the thread not start, they drop here.
+/// Drops `items` on the persistent background freeing worker, as `chunk::free_columns` does for
+/// unloaded chunks; if the worker could not start or its queue is full, they drop here.
 pub fn free_later<T: Send + 'static>(items: Vec<T>) {
     if items.is_empty() {
         return;
     }
-    let _ = std::thread::Builder::new()
-        .name("Buffer freeing".into())
-        .spawn(move || drop(items));
+    crate::background_free::defer(items);
 }
 
 /// `create_buffer` with an out-of-memory failure returned instead of raised
@@ -1157,6 +1157,75 @@ mod tests {
         expected[GRAVE_FRAMES - 1] = vec![1, 2];
         expected[GRAVE_FRAMES] = vec![3];
         assert_eq!(freed, expected);
+    }
+
+    #[test]
+    fn free_later_reuses_single_background_worker_thread() {
+        use std::collections::HashSet;
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::thread::ThreadId;
+        use std::time::{Duration, Instant};
+
+        struct DropProbe {
+            threads: Arc<Mutex<HashSet<ThreadId>>>,
+            done: Arc<(Mutex<usize>, Condvar)>,
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.threads
+                    .lock()
+                    .unwrap()
+                    .insert(std::thread::current().id());
+                let (lock, cvar) = &*self.done;
+                let mut n = lock.lock().unwrap();
+                *n += 1;
+                cvar.notify_all();
+            }
+        }
+
+        let threads = Arc::new(Mutex::new(HashSet::new()));
+        let done = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let caller = std::thread::current().id();
+        let rounds = 32usize;
+        for _ in 0..rounds {
+            free_later(vec![DropProbe {
+                threads: Arc::clone(&threads),
+                done: Arc::clone(&done),
+            }]);
+        }
+
+        let (lock, cvar) = &*done;
+        let mut n = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while *n < rounds {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for free_later drops");
+            n = cvar.wait_timeout(n, left).unwrap().0;
+        }
+        drop(n);
+        // The process-wide queue may have been full for every probe above (other tests share
+        // it): send more until the worker takes one.
+        while threads.lock().unwrap().iter().all(|&id| id == caller) {
+            assert!(Instant::now() < deadline, "the worker never took a probe");
+            free_later(vec![DropProbe {
+                threads: Arc::clone(&threads),
+                done: Arc::clone(&done),
+            }]);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let background: Vec<ThreadId> = threads
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|&id| id != caller)
+            .collect();
+        assert_eq!(
+            background.len(),
+            1,
+            "expected free_later to reuse 1 background worker thread, saw {:?}",
+            background
+        );
     }
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -1381,6 +1450,7 @@ mod tests {
             flat_id: None,
             gpu_id: None,
             gpu_fading: false,
+            uploaded: None,
             fading: None,
             leaving: None,
             animated_layers: Box::new([]),
@@ -1601,6 +1671,7 @@ mod tests {
             flat_id: Some(id),
             gpu_id: None,
             gpu_fading: false,
+            uploaded: None,
             fading: None,
             leaving: None,
             animated_layers: Box::new([]),
@@ -1841,6 +1912,7 @@ mod tests {
                 flat_id: None,
                 gpu_id: None,
                 gpu_fading: false,
+                uploaded: None,
                 fading: None,
                 leaving: None,
                 animated_layers: Box::new([]),
@@ -1888,8 +1960,9 @@ mod tests {
                 Some(true)
             );
             assert_eq!(arena.closing(), Some(0));
-            // Twice the five meshes' ranges.
-            assert_eq!(arena.pages[1].as_ref().unwrap().capacity, 10 * span);
+            // Half as much again as the five meshes' ranges, rounded up to `GRAIN`.
+            let target = (5 * span + (5 * span) / 2).next_multiple_of(GRAIN);
+            assert_eq!(arena.pages[1].as_ref().unwrap().capacity, target);
             // New ranges go to the new page meanwhile.
             let upload = arena.alloc(&device, &mut encoder, GRAIN).unwrap();
             assert_eq!(upload.0, 1);
@@ -1945,13 +2018,14 @@ mod tests {
             arena.trim();
             assert!(!arena.has_page(0));
             assert_eq!(arena.closing(), None);
-            assert_eq!(arena.bytes(), 10 * span * stride);
+            assert_eq!(arena.bytes(), target * stride);
         }
     }
 
-    /// Large pages shrink when a page of their ranges in use (what `grown` makes of
-    /// them, at least the first page's size) halves them or is `PAGE_BYTES`
-    /// smaller: at the smallest page that shrinks and at the largest.
+    /// Large pages shrink when a page of their ranges in use (`1.5x` up to
+    /// `PAGE_BYTES` more, at least the first page's size) halves them or is
+    /// `SHRINK_MIN_BYTES` smaller: at the smallest page that shrinks and at the
+    /// largest.
     #[test]
     fn large_pages_shrink_when_that_halves_them_or_saves_a_page() {
         let _gpu = crate::gfx::test_gpu::lock();
@@ -1961,7 +2035,7 @@ mod tests {
         };
         let mut arena = Arena::translucent(&device, 24, 1 << 18);
         arena.page_limit = LARGE_PAGE_BYTES / 24 / GRAIN * GRAIN;
-        let (limit, step) = (arena.page_limit, PAGE_BYTES / 24);
+        let (limit, step, saving) = (arena.page_limit, PAGE_BYTES / 24, SHRINK_MIN_BYTES / 24);
         // `oversized` looks at the counts only: a small buffer stands in.
         let buffer = try_create(&device, "Stand-in page", 4, wgpu::BufferUsages::VERTEX).unwrap();
         let mut shrinks = |capacity: u64, used: u64, host: bool| {
@@ -1978,10 +2052,11 @@ mod tests {
             arena.oversized().map(|(_, to)| to)
         };
         let least = (64u64 << 20).div_ceil(24).next_multiple_of(GRAIN);
-        let quarter = least / 4 / GRAIN * GRAIN;
-        assert_eq!(shrinks(least, quarter, false), Some(2 * quarter));
-        assert_eq!(shrinks(least, quarter + GRAIN, false), None);
-        let used = (limit - 2 * step) / GRAIN * GRAIN;
+        let third = least / 3 / GRAIN * GRAIN;
+        let third_target = (third + third / 2).next_multiple_of(GRAIN);
+        assert_eq!(shrinks(least, third, false), Some(third_target));
+        assert_eq!(shrinks(least, third + GRAIN, false), None);
+        let used = (limit - step - saving) / GRAIN * GRAIN;
         let target = (used + step).next_multiple_of(GRAIN);
         assert_eq!(shrinks(limit, used, false), Some(target));
         assert_eq!(shrinks(limit, used + GRAIN, false), None);
@@ -1992,7 +2067,7 @@ mod tests {
         assert_eq!(shrinks(least - GRAIN, GRAIN, false), None);
         assert_eq!(shrinks(least, 0, false), None);
         // One in system memory goes back to video memory; none while one closes.
-        assert_eq!(shrinks(least, quarter, true), Some(2 * quarter));
+        assert_eq!(shrinks(least, third, true), Some(third_target));
         arena.closing = Some(0);
         assert_eq!(arena.oversized(), None);
     }

@@ -188,6 +188,9 @@ pub struct Capabilities {
     pub entity_shadow: bool,
     /// It reads the water mirror, which needs the frame's `water_plane`.
     pub reflection: bool,
+    /// It draws the water mirror at full world resolution (`[reflection] scale = 1`); else half
+    /// resolution, its longer side at most 1920.
+    pub reflection_full: bool,
     /// It takes the near solid quads of the visibility walk's sections for a displaced grid.
     pub displacement: bool,
     /// Its terrain draws with layers of its own.
@@ -411,6 +414,13 @@ pub struct TerrainLayers<'a> {
     pub depth: Option<SolidDepth<'a>>,
     /// The solid layers' second target, which they write beside the world's colour.
     pub surface: Option<&'a wgpu::TextureView>,
+    /// `[material] surface_albedo = true`: the third target the solid layers write beside the
+    /// surface (their draws are single-sampled then).
+    pub albedo: Option<&'a wgpu::TextureView>,
+    /// `[material] translucent_surface = true`: the second target the translucent layer writes
+    /// beside the world's colour, as the solid layers' surface is laid out. The renderer clears
+    /// it every frame and draws the translucent terrain into it.
+    pub translucent_surface: Option<&'a wgpu::TextureView>,
     /// The layers read the world before translucent terrain: the renderer stops there for
     /// `ExternalPipeline::copy_opaque`.
     pub reads_opaque: bool,
@@ -464,6 +474,15 @@ pub struct DisplacementPrepare<'a, I> {
     pub view_proj: glam::Mat4,
 }
 
+/// `[entity] hand = "scene"`: the first-person hand's pipeline into the world target and
+/// `hand_mask`, with the mask and dedicated depth views for this frame.
+#[derive(Clone, Copy)]
+pub struct SceneHand<'a> {
+    pub pipeline: &'a wgpu::RenderPipeline,
+    pub mask: &'a wgpu::TextureView,
+    pub depth: &'a wgpu::TextureView,
+}
+
 /// The pipelines a pack's entity stage draws the entity stream's ordinary quads and the
 /// retained block entities with, and what they read beside the entities' groups
 /// (`ExternalPipeline::entity_layers`).
@@ -475,12 +494,17 @@ pub struct EntityLayers<'a> {
     pub colour: &'a wgpu::RenderPipeline,
     /// The first-person hand's colour-only pipeline, and the overlay format it was built in.
     pub hand: (&'a wgpu::RenderPipeline, wgpu::TextureFormat),
+    /// `[entity] hand = "scene"`: the hand's world-target pipeline and its mask/depth views.
+    pub hand_scene: Option<SceneHand<'a>>,
     /// Their group 3: the pack's frame, with this frame's version of the kept resources the
     /// stage reads where it reads any.
     pub frame: &'a wgpu::BindGroup,
     /// `[entity] surface = true`: the surface target both pipelines write beside the colour,
     /// the one the material stage's solid terrain writes.
     pub surface: Option<&'a wgpu::TextureView>,
+    /// `[entity] surface = true` with `[material] surface_albedo = true`: the albedo target both
+    /// pipelines write beside the surface.
+    pub albedo: Option<&'a wgpu::TextureView>,
     /// The stage names `EntityInput.entity_material`: both pipelines read the entity buffer's
     /// per-quad ids at `native_entity::QUADS_GROUP` (`EntityQuads`).
     pub materials: bool,
@@ -492,7 +516,9 @@ impl EntityLayers<'_> {
     pub fn colour_only(self) -> Self {
         Self {
             entities: self.colour,
+            hand_scene: None,
             surface: None,
+            albedo: None,
             ..self
         }
     }
@@ -502,6 +528,7 @@ impl EntityLayers<'_> {
     pub fn hand(self, overlay: wgpu::TextureFormat) -> Option<Self> {
         (self.hand.1 == overlay).then_some(Self {
             entities: self.hand.0,
+            hand_scene: None,
             surface: None,
             ..self
         })
@@ -636,7 +663,7 @@ pub(super) fn shadow_box(view: &ShadowView) -> Frustum {
         planes[4] = Vec4::W;
         planes[5] = Vec4::W;
     }
-    Frustum { planes, warp: None }
+    Frustum::new(planes)
 }
 
 /// Where a section comes in the shadow pass's draw order, nearest the light first: a key that

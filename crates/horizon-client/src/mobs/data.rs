@@ -236,13 +236,12 @@ impl MobData {
                 .unwrap_or_default();
         data.villager_hats =
             std::sync::RwLock::new(super::villager_hats::VillagerHats::load(source));
-        let random = horizon_optifine::random_textures::RandomTextures::scan(source);
-        let blinks = horizon_optifine::blink::Blinks::scan(source, &random);
-        let mut emissive = horizon_optifine::emissive::Emissive::scan(source, &random);
-        emissive.pair_beside(source, blinks.files());
-        data.emissive = std::sync::RwLock::new(std::sync::Arc::new(emissive));
-        data.blinks = std::sync::RwLock::new(blinks);
-        data.random_textures = std::sync::RwLock::new(random);
+        let packs = crate::pack_hooks::formats()
+            .mob_textures(source)
+            .unwrap_or_else(|| horizon_optifine::mob_textures::scan(source).into());
+        data.emissive = std::sync::RwLock::new(packs.emissive);
+        data.blinks = std::sync::RwLock::new(packs.blinks);
+        data.random_textures = std::sync::RwLock::new(packs.random);
         data
     }
     /// Only the keyframe animation definitions of `mob-data.json`.
@@ -624,6 +623,7 @@ mod adjacent_flags_tests {
             block_entity: false,
             render_shape: RenderShape::Model,
             destroy_overlay: true,
+            spawn_terrain_particles: true,
             full_collision: full,
             friction: 0.6,
             explosion_resistance: 1.0,
@@ -673,7 +673,9 @@ mod adjacent_flags_tests {
                 make_fact("mod:custom_fluid", false, 0, Fluid::Modded),
                 make_fact("minecraft:redstone_torch", false, 7, Fluid::None),
                 make_fact("minecraft:rail", false, 0, Fluid::None),
-            ],
+            ]
+            .into(),
+            contacts: Default::default(),
             air: BlockStateId(0),
             woods: Default::default(),
             sign_texts: Default::default(),
@@ -699,7 +701,7 @@ mod adjacent_flags_tests {
         ];
         // The redstone torch fact carries its vanilla class chain, as the
         // loader's facts do; the fallback reads signal sources from it.
-        facts.states[14].classes = ["RedstoneTorchBlock", "BaseTorchBlock", "Block"]
+        facts.states.make_mut(14).classes = ["RedstoneTorchBlock", "BaseTorchBlock", "Block"]
             .iter()
             .map(|c| Arc::from(*c))
             .collect();

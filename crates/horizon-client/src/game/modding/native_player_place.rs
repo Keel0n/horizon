@@ -16,9 +16,10 @@ fn placement_flags(update_neighbour_shapes: bool) -> BlockUpdateFlags {
 }
 
 impl Game<'_> {
+    /// Runs vanilla `Block.setPlacedBy`; the caller processes the level events it queued
+    /// after the `BlockPart::set_placed_by` hook, as the hand placement path does.
     fn run_set_placed_by(&mut self, at: BlockPos, state: BlockStateId) {
         self.with_level(|b, level, ticks| b.set_placed_by_state(level, ticks, at, state));
-        let _ = self.process_level_events();
     }
 
     /// Writes `state` at `pos` on the level in place with a placement's flags, then runs
@@ -37,6 +38,7 @@ impl Game<'_> {
         let at = BlockPos::new(pos[0], pos[1], pos[2]);
         self.run_set_placed_by(at, state);
         self.block_set_placed_by(level, at, None, None);
+        let _ = self.process_level_events();
         Ok(true)
     }
 
@@ -97,6 +99,7 @@ impl Game<'_> {
         let ran = self.native_as_player_handle(player, |game| {
             game.run_set_placed_by(at, state);
             game.block_set_placed_by_at(at, None, None);
+            let _ = game.process_level_events();
         });
         if ran { Ok(()) } else { Err(Refusal::Stale) }
     }
@@ -113,12 +116,26 @@ impl Game<'_> {
         if level.dimension() != self.dim.key() {
             return Err(mod_api::LevelReadError::Unavailable);
         }
-        if !context.hit.iter().all(|v| v.is_finite())
-            || !context.yaw.is_finite()
-            || !context.pitch.is_finite()
-        {
+        if !context.hit.iter().all(|v| v.is_finite()) {
             return Ok(None);
         }
+        let source = match context.source {
+            mod_api::PlacementSource::Player {
+                yaw,
+                pitch,
+                sneaking,
+            } if yaw.is_finite() && pitch.is_finite() => {
+                horizon_world::level::PlacementSource::Player {
+                    yaw,
+                    pitch,
+                    sneaking,
+                }
+            }
+            mod_api::PlacementSource::Directional { direction } => {
+                horizon_world::level::PlacementSource::Directional { direction }
+            }
+            _ => return Ok(None),
+        };
         let shape = self.world.shape;
         let min_y = shape.min_y;
         let logical_max_y = min_y
@@ -151,9 +168,7 @@ impl Game<'_> {
             face: context.face,
             hit: horizon_core::geometry::Vec3::new(context.hit[0], context.hit[1], context.hit[2]),
             inside: context.inside,
-            yaw: context.yaw,
-            pitch: context.pitch,
-            sneaking: context.sneaking,
+            source,
             item,
             replace_clicked: context.replace_clicked,
         };

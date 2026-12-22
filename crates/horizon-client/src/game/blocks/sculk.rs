@@ -10,7 +10,7 @@ use horizon_client::{
     containers::BlockEntity,
     effects::{EffectInstance, PlayerEffects},
     fast_hash::{FxHashMap, FxHashSet},
-    mobs::{Mob, Species, Who, allay, equine, warden},
+    mobs::{Mob, Species, Who, allay, equine, warden, warden_brain},
     particles::{ParticleOptions, ParticleType},
     sculk::{self, Context, Info, SculkEntity, SculkKind, WardenSpawnTracker},
     text::Text,
@@ -171,6 +171,22 @@ pub(super) struct SculkState {
     /// first active tick primes instead of replaying what happened while
     /// nothing could hear it.
     trackers_primed: bool,
+    /// Reusable per-tick scratch buffers to avoid reallocating every tick in
+    /// `sculk_step_on` and `tick_mob_sculk_events`.
+    standing_scratch: Vec<Standing>,
+    mob_snapshot_scratch: Vec<(
+        u32,
+        [f64; 3],
+        bool,
+        bool,
+        Species,
+        u64,
+        Option<u32>,
+        u32,
+        bool,
+    )>,
+    mob_slots_scratch: Option<MobSlots>,
+    alive_scratch: FxHashSet<u32>,
 }
 
 /// The player who set a shrieker off, as far as their warden spawn tracker
@@ -206,7 +222,7 @@ fn dist_sqr_f(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 /// The source of a blast's `minecraft:explode` (`ServerExplosion.source`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(in crate::game) struct BlastEventSource {
     /// The entity `level.explode` was given: a creeper, a primed TNT, a wind
     /// charge, a fireball; none for a bed or a respawn anchor.
@@ -219,6 +235,10 @@ pub(in crate::game) struct BlastEventSource {
     /// in vanilla's level while its blast goes off (`Creeper.explodeCreeper`
     /// discards it after), though it may have left the mob list already.
     pub exploding: bool,
+    /// The exploding source's bounds, captured while it was still in the mob
+    /// list: `Warden.canTargetEntity`'s border check reads them after the
+    /// source has gone (`None` keeps the captured verdict).
+    pub source_bounds: Option<Aabb>,
 }
 impl BlastEventSource {
     /// A blast set off by `source` itself.
@@ -236,6 +256,7 @@ impl BlastEventSource {
             owner,
             guest: guest.filter(|_| owner == Some(Who::Player)),
             exploding: false,
+            source_bounds: None,
         }
     }
 }
@@ -760,6 +781,36 @@ impl Game<'_> {
             player: true,
         }
     }
+    /// `GameEvent.Context.of(guest, state)`: a server player other than the
+    /// window's own, read from its guest record (while it acts, its own turn
+    /// swaps it into the player slot and [`Self::player_context`] reads it).
+    /// Its UUID is known here, so the context names it as vanilla's does.
+    pub(in crate::game) fn guest_player_context(
+        &self,
+        conn: u32,
+        state: Option<BlockStateId>,
+    ) -> Option<Context> {
+        let g = self.lan.as_ref()?.hub.guest(conn)?;
+        let dead = g.dead || g.health <= 0.0;
+        let hidden = self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.hidden.contains_key(&g.uuid));
+        Some(Context {
+            source: Some(Who::Player.into()),
+            owner: None,
+            affected_state: state,
+            source_uuid: Some(horizon_client::lan::playerdata::uuid_ints(g.uuid)),
+            owner_uuid: None,
+            dampening_state: self.state_dampens(state),
+            spectator: g.spectator(),
+            stepping_carefully: g.sneaking,
+            dampens: false,
+            targetable: !dead && !g.creative() && !g.spectator() && !hidden,
+            living: true,
+            player: true,
+        })
+    }
     /// `GameEvent.Context.of(mob, state)`.
     pub(super) fn mob_context(&mut self, id: u32, state: Option<BlockStateId>) -> Context {
         let mob = self.mob_slot(id).map(|i| &self.mobs[i]);
@@ -924,7 +975,16 @@ impl Game<'_> {
         }
         let ctx = if mod_api::__private::listened(mod_api::HookId::VanillaGameEvent) {
             let ctx = make_ctx(self);
-            let cause = event_cause(ctx.source, self.lan_acting_entity);
+            // A player source outside any guest's turn (a guest boat
+            // driver's splash on the common server tick) names its guest by
+            // UUID in the context: the hook's cause is that guest.
+            let named_player = match ctx.source {
+                Some(EventSource::Player) => ctx
+                    .source_uuid
+                    .and_then(|uuid| self.guest_entity_by_uuid(uuid)),
+                _ => None,
+            };
+            let cause = event_cause(ctx.source, self.lan_acting_entity, named_player);
             let mut cancel = false;
             self.native_vanilla_game_event(
                 self.dim.id(),
@@ -1268,14 +1328,46 @@ impl Game<'_> {
             return;
         }
         let now = self.world.game_time;
-        let ctx = warden::heard_by(*ctx, &self.mob_teams(), self.mobs[index].id);
+        // `Warden.canTargetEntity` on the source: its box within the border
+        // (an armor stand has no player or mob actor, so it is refused in
+        // `heard_by` itself).
+        let geometry = self.border.geometry();
+        let source_in_border = match ctx.source.and_then(|s| s.actor()) {
+            Some(Who::Player) => self
+                .player
+                .as_ref()
+                .is_some_and(|p| warden_brain::box_within_border(Some(geometry), p.bounds())),
+            // A mob out of the list (an exploding creeper) has no box to
+            // look up here: `explode_event` already applied this border
+            // half to the carried bounds, in the `targetable` it restored.
+            Some(Who::Mob(id)) => self
+                .mobs
+                .iter()
+                .find(|m| m.id == id)
+                .is_none_or(|m| warden_brain::box_within_border(Some(geometry), m.bounds())),
+            None => true,
+        };
+        let ctx = warden_brain::heard_by(
+            *ctx,
+            &self.mob_teams(),
+            self.mobs[index].id,
+            source_in_border,
+        );
         let (occludes, world) = (&self.sculk.tables.occludes, &self.world);
-        let avoided = warden::listen(&mut self.mobs[index], now, event, pos, &ctx, |a, b| {
-            sculk::is_occluded(a, b, |p| {
-                let state = world.block(p.x, p.y, p.z);
-                occludes.get(state.0 as usize).copied().unwrap_or(false)
-            })
-        });
+        let avoided = warden::listen(
+            &mut self.mobs[index],
+            now,
+            event,
+            pos,
+            &ctx,
+            Some(geometry),
+            |a, b| {
+                sculk::is_occluded(a, b, |p| {
+                    let state = world.block(p.x, p.y, p.z);
+                    occludes.get(state.0 as usize).copied().unwrap_or(false)
+                })
+            },
+        );
         if avoided {
             self.trigger_player("minecraft:avoid_vibration");
         }
@@ -1559,8 +1651,13 @@ impl Game<'_> {
             .iter()
             .filter_map(|&key| {
                 let (cx, cz) = (key.0 >> 4, key.2 >> 4);
-                // `LevelChunk.isTicking`: its own chunk's entities loaded too.
-                if !ticks(cx, cz)
+                // `LevelChunk.isTicking`: inside the world border first,
+                // then its own chunk's entities loaded too.
+                if !self
+                    .border
+                    .geometry()
+                    .is_within_bounds(f64::from(key.0), f64::from(key.2), 0.0)
+                    || !ticks(cx, cz)
                     || pending.contains(&(cx, cz))
                     || matches!(entities.get(&key), Some(BlockEntity::Sculk(e)) if e.idle())
                 {
@@ -1833,7 +1930,8 @@ impl Game<'_> {
             return;
         }
         self.sculk_step_on_player();
-        let mut standing: Vec<Standing> = Vec::new();
+        let mut standing = std::mem::take(&mut self.sculk.standing_scratch);
+        standing.clear();
         for m in &self.mobs {
             if m.alive() && m.on_ground {
                 standing.push(Standing::of(Who::Mob(m.id).into(), m.position));
@@ -1880,6 +1978,8 @@ impl Game<'_> {
             standing.push(Standing::of(EventSource::Entity(a.id), a.position));
         }
         self.sculk_stand_on(&standing);
+        standing.clear();
+        self.sculk.standing_scratch = standing;
     }
     /// `stepOn` for the player in place: the host, or a guest swapped in
     /// (`guest_server_tick`), as a server has no player of its own.
@@ -2163,6 +2263,16 @@ impl Game<'_> {
             let r = &mut self.world.random;
             let dx = r.next_int_bound(11).unwrap_or(0) - 5;
             let dz = r.next_int_bound(11).unwrap_or(0) - 5;
+            // `SpawnUtil.trySpawnMob` refuses a candidate outside the
+            // world border (the block position itself, margin 0) before
+            // it looks for ground or creates the mob, then retries.
+            if !self.border.geometry().is_within_bounds(
+                f64::from(key.0 + dx),
+                f64::from(key.2 + dz),
+                0.0,
+            ) {
+                continue;
+            }
             let Some(at) = self.spawn_position(key.0 + dx, key.1 + 6, key.2 + dz, 6) else {
                 continue;
             };
@@ -2682,12 +2792,16 @@ impl Game<'_> {
         let ctx = self.event_source_context(blast.source, None);
         let mut ctx = self.with_projectile_owner(ctx, blast.owner);
         // A creeper out of the list is still a living source a warden may
-        // target (`Warden.canTargetEntity` while it explodes).
+        // target (`Warden.canTargetEntity` while it explodes), with the
+        // source bounds it carried winning the border half of that check
+        // (`warden_listen` cannot look the mob up any more).
         if blast.exploding
             && let Some(EventSource::Mob(id)) = blast.source
             && self.mob_slot(id).is_none()
         {
-            ctx.targetable = true;
+            ctx.targetable = blast.source_bounds.is_none_or(|b| {
+                warden_brain::box_within_border(Some(self.border.geometry()), b)
+            });
         }
         self.post_game_event("minecraft:explode", at, ctx);
     }
@@ -2998,9 +3112,11 @@ impl Game<'_> {
             face,
             hit: Vec3::new(point[0], point[1], point[2]),
             inside,
-            yaw: self.yaw,
-            pitch: self.pitch,
-            sneaking,
+            source: horizon_world::level::PlacementSource::Player {
+                yaw: self.yaw,
+                pitch: self.pitch,
+                sneaking,
+            },
             item: held.item.to_string(),
             can_use_game_master_blocks: self.can_use_game_master_blocks(),
         };
@@ -3039,50 +3155,45 @@ impl Game<'_> {
     }
 
     pub(in crate::game) fn tick_mob_sculk_events(&mut self) {
-        let snapshot: Vec<(
-            u32,
-            [f64; 3],
-            bool,
-            bool,
-            Species,
-            u64,
-            Option<u32>,
-            u32,
-            bool,
-        )> = self
-            .mobs
-            .iter()
-            .filter(|m| m.alive())
-            .map(|m| {
-                (
-                    m.id,
-                    [m.position.x, m.position.y, m.position.z],
-                    m.on_ground,
-                    m.fluids.in_water,
-                    m.species(),
-                    m.combat.damage_count(),
-                    m.extra.mount,
-                    m.age,
-                    m.species() == Species::Bat && horizon_client::mobs::bat::resting(m),
-                )
-            })
-            .collect();
-        let mut by_id = FxHashMap::default();
+        let mut snapshot = std::mem::take(&mut self.sculk.mob_snapshot_scratch);
+        snapshot.clear();
+        snapshot.extend(self.mobs.iter().filter(|m| m.alive()).map(|m| {
+            (
+                m.id,
+                [m.position.x, m.position.y, m.position.z],
+                m.on_ground,
+                m.fluids.in_water,
+                m.species(),
+                m.combat.damage_count(),
+                m.extra.mount,
+                m.age,
+                m.species() == Species::Bat && horizon_client::mobs::bat::resting(m),
+            )
+        }));
+        let mut slots = self
+            .sculk
+            .mob_slots_scratch
+            .take()
+            .unwrap_or_else(|| MobSlots {
+                by_id: FxHashMap::default(),
+                listeners: Vec::new(),
+                next_entity: 0,
+            });
+        slots.by_id.clear();
+        slots.by_id.reserve(self.mobs.len());
         for (i, m) in self.mobs.iter().enumerate() {
-            by_id.entry(m.id).or_insert(i);
+            slots.by_id.entry(m.id).or_insert(i);
         }
-        let listeners = self
-            .mobs
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| matches!(m.species(), Species::Warden | Species::Allay))
-            .map(|(i, m)| (i, m.id))
-            .collect();
-        self.sculk.mob_slots = Some(MobSlots {
-            by_id,
-            listeners,
-            next_entity: self.next_entity,
-        });
+        slots.listeners.clear();
+        slots.listeners.extend(
+            self.mobs
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| matches!(m.species(), Species::Warden | Species::Allay))
+                .map(|(i, m)| (i, m.id)),
+        );
+        slots.next_entity = self.next_entity;
+        self.sculk.mob_slots = Some(slots);
         self.sculk.teleported.clear();
         // Steps, landings, splashes, flaps and stepping on redstone ore come
         // from the mob's own tick (Entity.move, LivingEntity.aiStep's
@@ -3092,8 +3203,17 @@ impl Game<'_> {
         // mobs tick). Damage and mounting are raised by `hurt` and
         // `startRiding`, ticking or not.
         let ticking = self.entity_ticking_area();
-        for (id, mut at, mut on_ground, mut in_water, species, mut damaged, mut vehicle, age, resting) in
-            snapshot
+        for &(
+            id,
+            mut at,
+            mut on_ground,
+            mut in_water,
+            species,
+            mut damaged,
+            mut vehicle,
+            age,
+            resting,
+        ) in &snapshot
         {
             // A mob a hook moved after the snapshot ticks from where it is
             // now: `last` was reset there, so no step is walked. Its mount
@@ -3168,8 +3288,12 @@ impl Game<'_> {
                 }
             }
         }
-        self.sculk.mob_slots = None;
-        let alive: FxHashSet<u32> = self.mobs.iter().map(|m| m.id).collect();
+        snapshot.clear();
+        self.sculk.mob_snapshot_scratch = snapshot;
+        self.sculk.mob_slots_scratch = self.sculk.mob_slots.take();
+        let mut alive = std::mem::take(&mut self.sculk.alive_scratch);
+        alive.clear();
+        alive.extend(self.mobs.iter().map(|m| m.id));
         self.sculk.damaged.retain(|id, _| alive.contains(id));
         self.sculk.steps.retain(|who, _| match who {
             Who::Player => true,
@@ -3179,6 +3303,8 @@ impl Game<'_> {
             Who::Player => true,
             Who::Mob(id) => alive.contains(id),
         });
+        alive.clear();
+        self.sculk.alive_scratch = alive;
     }
     /// Where the vehicle `id` stands: a mob, boat, minecart or cushion.
     fn vehicle_position(&mut self, id: u32) -> Option<[f64; 3]> {
@@ -3594,9 +3720,15 @@ fn flaps(species: Species, resting: bool, on_ground: bool, age: u32) -> bool {
     }
 }
 
-fn event_cause(source: Option<EventSource>, acting_player: Option<u32>) -> Option<u32> {
+fn event_cause(
+    source: Option<EventSource>,
+    acting_player: Option<u32>,
+    named_player: Option<u32>,
+) -> Option<u32> {
     match source {
-        Some(EventSource::Player) => acting_player,
+        // The acting player while a turn runs; else the player the context
+        // names by UUID (a guest outside any turn).
+        Some(EventSource::Player) => acting_player.or(named_player),
         Some(EventSource::Mob(id) | EventSource::Entity(id)) => Some(id),
         None => None,
     }
@@ -3608,14 +3740,19 @@ mod tests {
 
     #[test]
     fn game_event_cause_uses_acting_guest() {
-        assert_eq!(event_cause(Some(Who::Player.into()), Some(42)), Some(42));
-        assert_eq!(event_cause(Some(Who::Player.into()), None), None);
-        assert_eq!(event_cause(Some(Who::Mob(7).into()), Some(42)), Some(7));
+        assert_eq!(event_cause(Some(Who::Player.into()), Some(42), None), Some(42));
+        assert_eq!(event_cause(Some(Who::Player.into()), None, None), None);
+        // Nobody acting, but the context names the player by UUID (a guest
+        // boat driver's splash): that guest is the cause.
+        assert_eq!(event_cause(Some(Who::Player.into()), None, Some(42)), Some(42));
+        // An acting guest still wins over the named one.
+        assert_eq!(event_cause(Some(Who::Player.into()), Some(7), Some(42)), Some(7));
+        assert_eq!(event_cause(Some(Who::Mob(7).into()), Some(42), None), Some(7));
         assert_eq!(
-            event_cause(Some(EventSource::Entity(99)), Some(42)),
+            event_cause(Some(EventSource::Entity(99)), Some(42), None),
             Some(99)
         );
-        assert_eq!(event_cause(None, Some(42)), None);
+        assert_eq!(event_cause(None, Some(42), Some(42)), None);
     }
 
     /// `RedStoneOreBlock.useItemOn`: the interact runs unconditionally —
@@ -4383,6 +4520,47 @@ mod tests {
             dropped.thrower = Some(thrower);
             game.sculk_step_on();
             assert!(shrieking(game), "the thrower's item sets the shrieker off");
+        });
+    }
+
+    /// `SpawnUtil.trySpawnMob`: a candidate outside the world border is
+    /// refused before the mob is created, so a shrieker whose every
+    /// candidate is outside a far border summons nothing, while the
+    /// same ground inside a wide border summons the warden.
+    #[test]
+    #[ignore = "daily"]
+    fn a_warden_summon_stays_inside_the_world_border() {
+        use crate::game::native_entity_refs::tests::with_game;
+
+        with_game(|game| {
+            step_on_world(game);
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            for x in -6..=6 {
+                for z in -6..=6 {
+                    game.world.set(x, 64, z, stone).unwrap();
+                }
+            }
+            let wardens = |game: &Game<'_>| {
+                game.mobs
+                    .iter()
+                    .filter(|m| m.kind.id == "minecraft:warden")
+                    .count()
+            };
+            // A border far from the shrieker: every candidate is outside.
+            game.border.set_center([1000.0, 1000.0]);
+            game.border.set_size(10.0);
+            assert!(!game.try_summon_warden((0, 65, 0), 4));
+            assert_eq!(wardens(game), 0);
+            // The same ground inside a wide border summons.
+            game.border.set_center([0.0, 0.0]);
+            game.border.set_size(100.0);
+            assert!(game.try_summon_warden((0, 65, 0), 4));
+            assert_eq!(wardens(game), 1);
         });
     }
 

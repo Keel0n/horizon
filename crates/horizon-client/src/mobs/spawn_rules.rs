@@ -152,6 +152,7 @@ pub fn allowed_in_peaceful(s: Species) -> bool {
             | S::Creeper
             | S::Drowned
             | S::ElderGuardian
+            | S::Frostbite
             | S::Enderman
             | S::Endermite
             | S::Evoker
@@ -234,8 +235,11 @@ pub fn is_valid_spawn_on(
 }
 /// `BlockState.isValidSpawn(level, pos, type)` for the block at a position.
 pub fn is_valid_spawn<L: SpawnLevel>(s: Species, l: &L, x: i32, y: i32, z: i32) -> bool {
-    // One read of the block: its name and its flags come from the same state.
-    let state = l.state(x, y, z);
+    is_valid_spawn_state(s, l, l.state(x, y, z))
+}
+/// [`is_valid_spawn`] of a block state already read: its name and its flags
+/// come from the same state, read once.
+fn is_valid_spawn_state<L: SpawnLevel>(s: Species, l: &L, state: BlockStateId) -> bool {
     if &*l.facts().get(state).name == "minecraft:magma_block" {
         return fire_immune(s);
     }
@@ -248,9 +252,12 @@ pub fn is_valid_spawn<L: SpawnLevel>(s: Species, l: &L, x: i32, y: i32, z: i32) 
 }
 /// `NaturalSpawner.isValidEmptySpawnBlock` for an entity type.
 pub fn is_valid_empty_spawn<L: SpawnLevel>(s: Species, l: &L, x: i32, y: i32, z: i32) -> bool {
+    is_valid_empty_spawn_state(s, l, l.state(x, y, z))
+}
+/// [`is_valid_empty_spawn`] of a block state already read.
+fn is_valid_empty_spawn_state<L: SpawnLevel>(s: Species, l: &L, state: BlockStateId) -> bool {
     // The exported flag is the zombie's answer; only blocks a zombie finds
     // dangerous can answer differently for another type.
-    let state = l.state(x, y, z);
     let state_flags = l.mob_data().state(state).flags;
     if state_flags & data::VALID_EMPTY_SPAWN != 0 {
         return true;
@@ -312,16 +319,21 @@ pub fn is_dark_enough<L: SpawnLevel>(
     y: i32,
     z: i32,
 ) -> bool {
-    if l.sky_light(x, y, z) > random.next_int_bound(32).unwrap_or(0) {
+    // Sky and block light are each read once: the sky read serves the roll
+    // and the brightness below, the block read the limit check and the
+    // brightness; the reads are pure, so the draws keep vanilla's order.
+    let sky = l.sky_light(x, y, z);
+    if sky > random.next_int_bound(32).unwrap_or(0) {
         return false;
     }
+    let block = l.block_light(x, y, z);
     let dim = l.dimension_type();
     let limit = dim.monster_spawn_block_light_limit;
-    if limit < 15 && l.block_light(x, y, z) > limit {
+    if limit < 15 && block > limit {
         return false;
     }
     let darken = if l.thundering() { 10 } else { l.sky_darken() };
-    let brightness = raw_brightness(l, x, y, z, darken);
+    let brightness = block.max(sky - darken);
     brightness <= dim.monster_spawn_light_level.sample(random).unwrap_or(0)
 }
 /// `Animal.isBrightEnoughToSpawn`.
@@ -416,7 +428,6 @@ fn placement_predicate<L: SpawnLevel>(
     z: i32,
 ) -> bool {
     use Species as S;
-    let below = |l: &L| name(l, x, y - 1, z).to_owned();
     match s {
         S::Axolotl => tag(l, "minecraft:axolotls_spawnable_on", x, y - 1, z),
         S::Cod | S::Pufferfish | S::Salmon | S::Dolphin | S::Squid => surface_water(l, x, y, z),
@@ -448,14 +459,17 @@ fn placement_predicate<L: SpawnLevel>(
                 && fluid(l, x, y - 1, z) == Fluid::Water
         }
         S::TropicalFish => {
-            fluid(l, x, y - 1, z) == Fluid::Water
-                && name(l, x, y + 1, z) == "minecraft:water"
-                && (l.biome_tag(
-                    "minecraft:allows_tropical_fish_spawns_at_any_height",
-                    x,
-                    y,
-                    z,
-                ) || surface_water(l, x, y, z))
+            // Below and above read once: reaching the height test, both
+            // surface-water conjuncts on them already hold.
+            if fluid(l, x, y - 1, z) != Fluid::Water || name(l, x, y + 1, z) != "minecraft:water" {
+                return false;
+            }
+            l.biome_tag(
+                "minecraft:allows_tropical_fish_spawns_at_any_height",
+                x,
+                y,
+                z,
+            ) || (y >= l.sea_level() - 13 && y <= l.sea_level())
         }
         S::Armadillo => {
             tag(l, "minecraft:armadillo_spawnable_on", x, y - 1, z) && bright(l, x, y, z)
@@ -467,7 +481,11 @@ fn placement_predicate<L: SpawnLevel>(
             if raw_brightness(l, x, y, z, l.sky_darken()) > random.next_int_bound(4).unwrap_or(0) {
                 return false;
             }
-            tag(l, "minecraft:bats_spawnable_on", x, y - 1, z) && mob_rules(s, l, reason, x, y, z)
+            // The block below read once for its tag and its spawn validity
+            // (`mob_rules`' check, with the spawner shortcut kept).
+            let below = l.state(x, y - 1, z);
+            l.block_tag("minecraft:bats_spawnable_on", &l.facts().get(below).name)
+                && (is_spawner(reason) || is_valid_spawn_state(s, l, below))
         }
         S::Blaze | S::Breeze | S::Zoglin => mob_rules(s, l, reason, x, y, z),
         S::Camel => tag(l, "minecraft:camels_spawnable_on", x, y - 1, z) && bright(l, x, y, z),
@@ -531,7 +549,7 @@ fn placement_predicate<L: SpawnLevel>(
         }
         S::Ocelot => random.next_int_bound(3).unwrap_or(0) != 0,
         S::Parrot => tag(l, "minecraft:parrots_spawnable_on", x, y - 1, z) && bright(l, x, y, z),
-        S::Hoglin | S::Piglin => below(l) != "minecraft:nether_wart_block",
+        S::Hoglin | S::Piglin => name(l, x, y - 1, z) != "minecraft:nether_wart_block",
         S::Pillager => l.block_light(x, y, z) <= 8 && mob_rules(s, l, reason, x, y, z),
         S::PolarBear => {
             if l.biome_tag("minecraft:polar_bears_spawn_on_alternate_blocks", x, y, z) {
@@ -564,18 +582,40 @@ fn placement_predicate<L: SpawnLevel>(
             monster_rules(s, l, reason, random, x, y, z)
                 && (is_spawner(reason) || can_see_sky(l, x, sky - 1, z))
         }
+        S::Frostbite => {
+            // Monster.checkColdVariantSpawnRules: no sky test in the biomes
+            // tagged `spawns_cold_variants_underground`; otherwise the powder
+            // snow a surface mob may stand under must still see the sky.
+            let spawn = monster_rules(s, l, reason, random, x, y, z);
+            if l.biome_tag("minecraft:spawns_cold_variants_underground", x, y, z) {
+                spawn
+            } else {
+                let mut sky = y + 1;
+                while name(l, x, sky, z) == "minecraft:powder_snow" {
+                    sky += 1;
+                }
+                spawn && (is_spawner(reason) || can_see_sky(l, x, sky - 1, z))
+            }
+        }
         S::Strider => {
+            // Each cell read once: the climb stops at the first non-lava
+            // cell, whose state is the air test's.
             let mut up = y + 1;
-            while fluid(l, x, up, z) == Fluid::Lava {
+            loop {
+                let state = l.state(x, up, z);
+                if l.facts().get(state).fluid != Fluid::Lava {
+                    return l.facts().is_air(state);
+                }
                 up += 1;
             }
-            l.facts().is_air(l.state(x, up, z))
         }
         S::Turtle => {
             y < l.sea_level() + 4 && tag(l, "minecraft:sand", x, y - 1, z) && bright(l, x, y, z)
         }
         S::Wolf => tag(l, "minecraft:wolves_spawnable_on", x, y - 1, z) && bright(l, x, y, z),
-        S::ZombifiedPiglin => !l.peaceful() && below(l) != "minecraft:nether_wart_block",
+        S::ZombifiedPiglin => {
+            !l.peaceful() && name(l, x, y - 1, z) != "minecraft:nether_wart_block"
+        }
         S::Fox => tag(l, "minecraft:foxes_spawnable_on", x, y - 1, z) && bright(l, x, y, z),
         S::Bogged
         | S::CaveSpider
@@ -936,6 +976,7 @@ mod mod_spawn_rule_tests {
             block_entity: false,
             render_shape: RenderShape::Model,
             destroy_overlay: true,
+            spawn_terrain_particles: true,
             full_collision: full,
             friction: 0.6,
             explosion_resistance: 1.0,
@@ -988,7 +1029,9 @@ mod mod_spawn_rule_tests {
                     state("minecraft:grass_block", true),
                     state("minecraft:stone", true),
                     state("minecraft:redstone_torch", false),
-                ],
+                ]
+                .into(),
+                contacts: Default::default(),
                 air: AIR,
                 woods: Default::default(),
                 sign_texts: Default::default(),
