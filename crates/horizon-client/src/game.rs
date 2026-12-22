@@ -2759,7 +2759,7 @@ impl Game<'_> {
             return (player_context && self.held().is_some_and(|s| *s.item == **name))
                 .then_some([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
         }
-        if !name.ends_with("shulker_box") {
+        if !self.res.behaviours().is_shulker_box(state) {
             return None;
         }
         let progress = anims.shulkers.get(&pos).map_or(0.0, |s| s.progress);
@@ -4658,7 +4658,10 @@ impl Game<'_> {
         }
         // `ShulkerBoxBlock.useWithoutItem` asks for the lid's room before
         // `openMenu`, so a box that cannot open never reaches the lock.
-        if storage::is_shulker_box(&name) && !self.shulker_can_open(pos) {
+        let shulker_block = self.world.block(pos[0], pos[1], pos[2]);
+        if storage::is_shulker_box(self.res.behaviours(), shulker_block)
+            && !self.shulker_can_open(pos)
+        {
             return;
         }
         // `BaseContainerBlockEntity.createMenu`: a lock the opener cannot
@@ -4894,7 +4897,7 @@ impl Game<'_> {
         // breaking player (`RandomizableContainer.unpackLootTable`): luck,
         // this-entity and the generate-loot trigger. Other containers
         // unpack playerless on break, and a creative break never drops.
-        let loot_player = (!self.creative && storage::is_shulker_box(&facts.name))
+        let loot_player = (!self.creative && storage::is_shulker_box_name(&facts.name))
             .then(|| self.breaking_player())
             .flatten();
         self.unpack_loot(container_loot::LootTarget::Block(key), loot_player);

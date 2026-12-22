@@ -1654,6 +1654,11 @@ impl Behaviours {
     pub fn data(&self, state: BlockStateId) -> &BlockData {
         self.block_data(self.table.block(state))
     }
+    /// Java's `instanceof ShulkerBoxBlock` (`ShulkerBoxBlockEntity`'s slots,
+    /// the dropped box's contents).
+    pub fn is_shulker_box(&self, state: BlockStateId) -> bool {
+        self.data(state).is(classes::Class::ShulkerBox)
+    }
     pub fn block(&self, state: BlockStateId) -> BlockId {
         self.table.block(state)
     }

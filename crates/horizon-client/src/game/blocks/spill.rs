@@ -4,7 +4,7 @@
 //! moment vanilla draws them. The item entities they make are added to the
 //! world as soon as the behaviour returns, within the same tick.
 use super::api_values::TryIntoApi;
-use super::{Game, GameLevel, storage::is_shulker_box};
+use super::{Game, GameLevel};
 use horizon_client::{
     block_entity_item, block_entity_nbt,
     containers::{Banner, BlockEntity},
@@ -54,7 +54,7 @@ impl Pending {
         let key = (pos[0], pos[1], pos[2]);
         let name = world.block_name(key).cloned();
         self.record(pos, entity, block, name, world.block_lock(key));
-        if is_shulker_box(block) {
+        if horizon_client::containers::is_shulker_box_block(block) {
             let id = world.block_stack_id(key);
             if id.is_tracked() {
                 self.shulker_ids.insert(pos, id);
@@ -89,7 +89,9 @@ impl Pending {
         // the bees, and shulker tables the actual external lock. This is the
         // supported vanilla class policy, not a selected-table include filter.
         let include: &[&str] = match entity {
-            BlockEntity::Chest(_) if is_shulker_box(block) => &["minecraft:lock"],
+            BlockEntity::Chest(_) if horizon_client::containers::is_shulker_box_block(block) => {
+                &["minecraft:lock"]
+            }
             BlockEntity::Skull(_) if block.starts_with("minecraft:player_") => &[
                 "minecraft:profile",
                 "minecraft:note_block_sound",
@@ -103,7 +105,7 @@ impl Pending {
         if !include.is_empty() {
             let mut saved =
                 save::block_entity_encode::encode((pos[0], pos[1], pos[2]), entity, block);
-            if is_shulker_box(block)
+            if horizon_client::containers::is_shulker_box_block(block)
                 && let (Some(lock), Tag::Compound(tag)) = (lock, &mut saved)
             {
                 tag.insert("lock".into(), lock.clone());
@@ -118,7 +120,7 @@ impl Pending {
                 self.copied.insert(pos, (item, patch));
             }
         }
-        if is_shulker_box(block)
+        if horizon_client::containers::is_shulker_box_block(block)
             && let BlockEntity::Chest(items) = entity
         {
             let kept = items
@@ -131,12 +133,12 @@ impl Pending {
     }
     /// Copy what was remembered for `pos` into a drop of the block.
     pub(super) fn attach(&mut self, pos: [i32; 3], stack: &mut ItemStack) {
-        if is_shulker_box(&stack.item)
+        if !horizon_client::menu::container_items::vanilla_fits_inside_container_items(stack)
             && let Some(id) = self.shulker_ids.remove(&pos)
         {
             stack.stack_id = id;
         }
-        if is_shulker_box(&stack.item)
+        if !horizon_client::menu::container_items::vanilla_fits_inside_container_items(stack)
             && let Some(contents) = self.shulker.remove(&pos)
             && !contents.is_empty()
         {
@@ -1008,7 +1010,7 @@ impl GameLevel<'_> {
                     furnace: false,
                 }
             }
-            _ => removal::pre_remove(&name),
+            _ => removal::pre_remove(&name, self.behaviours.is_shulker_box(old)),
         };
         let mut neighbour_updates = 0;
         if side_effects {
@@ -1178,7 +1180,7 @@ impl GameLevel<'_> {
             return true;
         }
         let name = self.facts.get(old).name.clone();
-        let items = match removal::pre_remove(&name) {
+        let items = match removal::pre_remove(&name, self.behaviours.is_shulker_box(old)) {
             PreRemove::Contents { slots, .. } if &*name == "minecraft:decorated_pot" => {
                 // Containers.dropContents reads getTheItem, which unpacks the loot table.
                 let mut tag = tag;
