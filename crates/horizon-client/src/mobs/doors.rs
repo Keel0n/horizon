@@ -40,10 +40,16 @@ pub fn is_zombie(s: Species) -> bool {
             | Species::ZombifiedPiglin
     )
 }
-/// `DoorBlock.isWoodenDoor`: a door a hand opens, which is any but iron.
+/// Whether the block at `p` is a `DoorBlock` (`instanceof DoorBlock`).
+fn is_door(w: &MobWorld, p: [i32; 3]) -> bool {
+    w.facts
+        .get(w.world.block(p[0], p[1], p[2]))
+        .has_class("DoorBlock")
+}
+/// `DoorBlock.isWoodenDoor`: a `DoorBlock` a hand opens (excluding iron;
+/// `MobWorld` does not carry `BlockSetType.canOpenByHand` yet).
 pub fn wooden_door(w: &MobWorld, p: [i32; 3]) -> bool {
-    let name = w.block_name(p[0], p[1], p[2]);
-    name.ends_with("_door") && name != "minecraft:iron_door"
+    is_door(w, p) && w.block_name(p[0], p[1], p[2]) != "minecraft:iron_door"
 }
 /// `DoorInteractGoal`'s door: where it is and whether one is there.
 #[derive(Clone, Debug, Default)]
@@ -91,7 +97,7 @@ impl Interact {
             return false;
         }
         let d = self.door;
-        if !w.block_name(d[0], d[1], d[2]).ends_with("_door") {
+        if !is_door(w, d) {
             self.has_door = false;
             return false;
         }
@@ -100,7 +106,7 @@ impl Interact {
     /// `DoorInteractGoal.setOpen`.
     fn set_open(&self, cx: &mut Cx, open: bool) {
         let d = self.door;
-        if self.has_door && cx.w.block_name(d[0], d[1], d[2]).ends_with("_door") {
+        if self.has_door && is_door(cx.w, d) {
             cx.events.push(MobEvent::SetDoorOpen { pos: d, open });
         }
     }
@@ -275,10 +281,10 @@ pub struct InteractWithDoor {
     doors: Vec<[i32; 3]>,
 }
 impl InteractWithDoor {
-    /// A door mobs open (`MOB_INTERACTABLE_DOORS`) at `p`, and whether it is open.
+    /// A door mobs open (`MOB_INTERACTABLE_DOORS` with `DoorBlock` class) at `p`, and whether it is open.
     fn door_open(w: &MobWorld, p: [i32; 3]) -> Option<bool> {
         let name = w.block_name(p[0], p[1], p[2]);
-        (name.ends_with("_door") && w.has_tag("minecraft:mob_interactable_doors", name))
+        (is_door(w, p) && w.has_tag("minecraft:mob_interactable_doors", name))
             .then(|| w.prop(p[0], p[1], p[2], "open") == Some("true"))
     }
     /// `closeDoorsThatIHaveOpenedOrPassedThrough`.
