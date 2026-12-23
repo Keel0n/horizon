@@ -394,7 +394,8 @@ def command_nodes(tree):
     def walk(node, path):
         for name, child in node.get("children", {}).items():
             at = f"{path} {name}".strip()
-            nodes[at] = {k: child[k] for k in ("type", "parser", "properties", "executable", "redirect", "permissions")
+            nodes[at] = {k: child[k] for k in ("type", "parser", "properties", "argument", "executable", "redirect",
+                                                "permissions")
                          if k in child}
             walk(child, at)
 

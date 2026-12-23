@@ -251,3 +251,19 @@ fn the_binary_refuses_an_unfinished_file_with_the_message_and_exit_code_1() {
         .unwrap();
     assert_eq!(result.status.code(), Some(2));
 }
+
+#[test]
+fn json_summary_keeps_live_spikes_and_distinguishes_missing_samples() {
+    use common::hand::{NAMES, Names, capture};
+    let dir = TempDir::new("agent-summary");
+    let file = common::save(&dir, "run.hzperf", &capture(&Names::new(&NAMES)));
+    let stdout = output(&["summary", "--json", &file], &env(None)).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let server = &report["sides"][0];
+    assert_eq!(server["side"], "server");
+    assert_eq!(server["workload_mean"]["players"], 2.0);
+    assert_eq!(server["worst"]["rows"].as_array().unwrap().len(), 4);
+    assert_eq!(server["worst"]["rows"][0]["wall_ms"], 312.4);
+    assert_eq!(server["cpu"]["ok"], false);
+    assert_eq!(server["warnings"]["rows"][0]["t"], 8.0);
+}

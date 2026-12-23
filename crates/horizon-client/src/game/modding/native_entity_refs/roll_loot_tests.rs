@@ -208,7 +208,11 @@ fn a_roll_is_the_engines_own_roll_for_the_same_seed_and_tool() {
                 "seed {seed}: the same draws"
             );
             // The command fills a slot per stack, split as the roll splits them.
-            assert_eq!(lines(&rolled), by_command, "seed {seed}, tool {command_tool}");
+            assert_eq!(
+                lines(&rolled),
+                by_command,
+                "seed {seed}, tool {command_tool}"
+            );
         }
     }
 }

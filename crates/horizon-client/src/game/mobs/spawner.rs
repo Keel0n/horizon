@@ -1130,6 +1130,14 @@ mod tests {
             s
         };
 
+        // The client's tick of the spawner at `key`, watched from beside it: a particle further from
+        // the camera than 32 blocks is not made, and one made joins the live ones with the
+        // engine's next tick.
+        let client_tick = |game: &mut Game<'_>, key: Pos| {
+            game.particles.camera = [key.0, key.1, key.2].map(f64::from);
+            game.client_tick_spawners(&[key]);
+            game.tick_particles();
+        };
         let setup = |game: &mut Game<'_>| {
             game.options.dedicated = Some(Vec::new());
             for (cx, cz) in [(0, 0), (0, 6)] {
@@ -1163,7 +1171,7 @@ mod tests {
             assert_eq!(state(game, far_key).0, 1, "far spawner stays idle");
 
             let particles_before = game.particles.len();
-            game.client_tick_spawners(&[far_key]);
+            client_tick(game, far_key);
             assert_eq!(state(game, far_key).2, 0.0, "far spawner does not spin");
             assert_eq!(
                 game.particles.len(),
@@ -1171,7 +1179,7 @@ mod tests {
                 "far spawner emits no particles"
             );
 
-            game.client_tick_spawners(&[near_key]);
+            client_tick(game, near_key);
             assert!(state(game, near_key).2 > 0.0, "near spawner spins");
             assert!(
                 game.particles.len() > particles_before,
@@ -1270,8 +1278,9 @@ mod tests {
                 );
 
                 // Client tick: near spawner stays still with no particles; far spawner spins and emits.
+                game.particles.clear();
                 let near_particles_before = game.particles.len();
-                game.client_tick_spawners(&[near_key]);
+                client_tick(game, near_key);
                 assert_eq!(
                     state(game, near_key).2,
                     0.0,
@@ -1284,7 +1293,7 @@ mod tests {
                 );
 
                 let far_particles_before = game.particles.len();
-                game.client_tick_spawners(&[far_key]);
+                client_tick(game, far_key);
                 assert!(
                     state(game, far_key).2 > 0.0,
                     "mod-activated far spawner spins on client"

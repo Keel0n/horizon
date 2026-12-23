@@ -326,7 +326,10 @@ fn a_save_leaves_out_what_a_mod_discards_while_it_prepares() {
         let at = [4.5, 70.0, 5.5].map(|v: f64| Tag::Double(v.to_bits()));
         pig.insert("Pos".into(), Tag::List(at.to_vec()));
         (game.world).queue_entity_nbt((0, 0), vec![Tag::Compound(pig)]);
-        assert_eq!(saved(game, "a loaded pig joined"), ["minecraft:item", "minecraft:pig"]);
+        assert_eq!(
+            saved(game, "a loaded pig joined"),
+            ["minecraft:item", "minecraft:pig"]
+        );
     });
 }
 

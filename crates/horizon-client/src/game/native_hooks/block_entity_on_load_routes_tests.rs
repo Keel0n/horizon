@@ -253,11 +253,12 @@ mod tests {
                 )
                 .unwrap();
             assert!(left.is_none());
-            assert!(matches!(
-                game.world.block_entities.get(&(1, 64, 1)),
-                Some(BlockEntity::Mod(_))
-            ));
-            assert_first_two_ticks(game, &log, 7);
+            // Only vanilla's shulker boxes have `ShulkerBoxDispenseBehavior`: another item is thrown.
+            assert!(game.world.block_entities.get(&(1, 64, 1)).is_none());
+            assert_eq!(game.world.block_entities.pending_on_load_len(), 0);
+            assert!(log.lock().unwrap().is_empty());
+            let thrown: Vec<_> = game.dropped.iter().map(|d| &*d.stack.item).collect();
+            assert_eq!(thrown, ["test:box_shulker_box"]);
         });
     }
     #[test]

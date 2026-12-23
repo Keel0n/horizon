@@ -191,10 +191,15 @@ impl Renderer {
             ("block_entities", lists(&self.block_entities)),
             (
                 "light_sources",
-                per_section(
-                    self.light_blocks.capacity(),
-                    self.light_blocks.values().map(|l| l.len()).sum::<usize>(),
-                ),
+                self.light_blocks.capacity()
+                    * (size_of::<SectionKey>()
+                        + size_of::<super::block_light::SectionSources>()
+                        + 1)
+                    + self
+                        .light_blocks
+                        .values()
+                        .map(|l| l.len() * 4)
+                        .sum::<usize>(),
             ),
         ]
     }

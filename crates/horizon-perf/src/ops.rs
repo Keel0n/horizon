@@ -112,6 +112,76 @@ pub fn summary(path: &Path, options: &SummaryOptions) -> Result<String, String> 
     summarize(&capture, &file_name(path), options).map_err(|e| e.to_string())
 }
 
+/// Keep each query's units, coverage and warnings. An unavailable sampler or
+/// GPU must not suppress the rest of the report, or look like zero cost.
+pub fn summary_json(path: &Path, options: &SummaryOptions) -> Result<serde_json::Value, String> {
+    use crate::health::{live, mean};
+    use crate::query::Bound;
+    use crate::wire::{Op, SampleBy, Select, SideName};
+    use horizon_perf_format::v1::Side;
+    use serde_json::json;
+
+    let file = file_name(path);
+    let capture = read_any(path)?;
+    let text = summary_capture(&capture, &file, options)?;
+    let loaded = [Loaded {
+        file,
+        capture: capture.into(),
+    }];
+    let capture = &loaded[0].capture;
+    let mut sides = Vec::new();
+    for side in crate::view::View::new(capture).sides() {
+        if options.side.is_some_and(|only| only != side) {
+            continue;
+        }
+        let section = |op, select| {
+            let mut q = Query::new(op);
+            q.filters.side = Some(side);
+            q.filters.select = select;
+            q.filters.limit = 10;
+            match op {
+                Op::Hot | Op::Spans => {
+                    q.filters.thread.clone_from(&options.thread);
+                    q.filters.slow = options.slow;
+                }
+                Op::Group => {
+                    q.by_sample = Some(SampleBy::Thread);
+                    q.filters.slow = options.slow;
+                }
+                Op::Ticks => {
+                    q.filters.thread.clone_from(&options.thread);
+                    q.filters.from = Some(Bound::Seconds(0.0));
+                    q.worst = Some(5);
+                }
+                _ => {}
+            }
+            query_loaded(&q, &loaded).envelope
+        };
+        let health = live(capture, side);
+        sides.push(json!({
+            "side": SideName::from(side),
+            "meta": section(Op::Meta, Select::Cpu),
+            "warnings": section(Op::Warnings, Select::Cpu),
+            "workload_mean": {
+                "samples": health.len(),
+                "players": mean(health.iter().map(|h| f64::from(h.players))),
+                "chunks": mean(health.iter().map(|h| f64::from(h.chunks))),
+                "entities": mean(health.iter().map(|h| f64::from(h.entities))),
+                "rss_mb": mean(health.iter().map(|h| f64::from(h.rss_mb))),
+                "alloc_mib_per_s": mean(health.iter().filter_map(|h| h.alloc_mib_per_s.map(f64::from))),
+            },
+            "phases": section(Op::Spans, Select::Wall),
+            "worst": section(Op::Ticks, Select::Wall),
+            "cpu": section(Op::Hot, Select::Cpu),
+            "waiting": section(Op::Hot, Select::Waiting),
+            "allocations": section(Op::Hot, Select::Alloc),
+            "threads": section(Op::Group, Select::Cpu),
+            "gpu": (side == Side::Client).then(|| section(Op::Gpu, Select::Wall)),
+        }));
+    }
+    Ok(json!({"summary": text, "sides": sides}))
+}
+
 /// `summary` for a capture already decoded, as the wasm boundary and the tests hold it.
 pub fn summary_capture(
     capture: &Capture,

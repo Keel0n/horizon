@@ -1101,7 +1101,6 @@ impl Game<'_> {
                 #[cfg(test)]
                 if flags.fail_tick.swap(false, Ordering::Relaxed) {
                     self.level.name = "saved after integrated tick panic".into();
-                    self.experience.total = 37;
                     panic!("integrated tick fixture");
                 }
                 if paused && !was_paused && !export_clock {
@@ -2417,8 +2416,8 @@ pub(super) mod tests {
                 "the server thread panicked: integrated tick fixture"
             );
             let saved = horizon_client::save::Level::read(&root).unwrap();
+            // The world's own data; the players are the hub's guests, and this world has none.
             assert_eq!(saved.name, "saved after integrated tick panic");
-            assert_eq!(saved.xp_total, 37);
             assert_eq!(flags.published.load(Ordering::Relaxed), 0);
             assert!(game.session_lock.is_none());
             std::fs::remove_dir_all(&root).ok();

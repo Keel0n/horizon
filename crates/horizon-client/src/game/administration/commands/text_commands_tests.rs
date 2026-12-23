@@ -142,7 +142,7 @@ fn a_loaded_text_display_resolves_its_saved_text_once() {
         assert!(game.run_command(line), "{line}");
     }
     assert!(game.run_command(
-        r#"summon minecraft:text_display 0.5 200.0 0.5 {text:'{"text":"","extra":[{"score":{"name":"Holder","objective":"pts"}},"|",{"selector":"@e[type=minecraft:pig]"}," | ",{"nbt":"answer","storage":"test:displaytest"}]}'}"#
+        r#"summon minecraft:text_display 0.5 200.0 0.5 {text:{"text":"","extra":[{"score":{"name":"Holder","objective":"pts"}},"|",{"selector":"@e[type=minecraft:pig]"}," | ",{"nbt":"answer","storage":"test:displaytest"}]}}"#
     ));
     let id = game
         .others
@@ -182,9 +182,9 @@ fn a_loaded_text_display_resolves_its_saved_text_once() {
     };
     for line in [
         "data merge storage test:displaytest {pair:[1,2],picked:{selector:\"@e[type=minecraft:pig]\"}}",
-        r#"summon minecraft:text_display 0.5 200.0 0.5 {text:'{"nbt":"pair[]","storage":"test:displaytest","separator":{"text":"|"}}'}"#,
-        r#"summon minecraft:text_display 0.5 200.0 0.5 {text:'{"nbt":"picked","storage":"test:displaytest","interpret":true}'}"#,
-        r#"summon minecraft:text_display 0.5 200.0 0.5 {text:'{"nbt":"answer","storage":"test:displaytest","extra":[{"text":"!"}]}'}"#,
+        r#"summon minecraft:text_display 0.5 200.0 0.5 {text:{"nbt":"pair[]","storage":"test:displaytest","separator":{"text":"|"}}}"#,
+        r#"summon minecraft:text_display 0.5 200.0 0.5 {text:{"nbt":"picked","storage":"test:displaytest","interpret":true}}"#,
+        r#"summon minecraft:text_display 0.5 200.0 0.5 {text:{"nbt":"answer","storage":"test:displaytest","extra":[{"text":"!"}]}}"#,
     ] {
         assert!(game.run_command(line), "{line}");
     }
@@ -218,7 +218,7 @@ fn a_loaded_text_display_resolves_its_saved_text_once() {
     let known = known_ids(&game);
     for line in [
         r#"data merge storage test:displaytest {styled:{text:"42",color:"red"}}"#,
-        r#"summon minecraft:text_display 6.5 200.0 0.5 {text:'{"nbt":"styled","storage":"test:displaytest","interpret":true,"color":"blue"}'}"#,
+        r#"summon minecraft:text_display 6.5 200.0 0.5 {text:{"nbt":"styled","storage":"test:displaytest","interpret":true,"color":"blue"}}"#,
     ] {
         assert!(game.run_command(line), "{line}");
     }
@@ -238,7 +238,7 @@ fn a_loaded_text_display_resolves_its_saved_text_once() {
     // at its empty default, with no unresolved score left in the compound.
     let known = known_ids(&game);
     assert!(game.run_command(
-        r#"summon minecraft:text_display 0.5 200.0 0.5 {text:'{"score":{"name":"@e[type=minecraft:pig]","objective":"pts"}}'}"#
+        r#"summon minecraft:text_display 0.5 200.0 0.5 {text:{"score":{"name":"@e[type=minecraft:pig]","objective":"pts"}}}"#
     ));
     let failed = kept_text(&game, newest_display(&game, &known));
     assert_eq!(
@@ -251,11 +251,11 @@ fn a_loaded_text_display_resolves_its_saved_text_once() {
     // display's new text resolves against itself like a loaded one's.
     assert!(
         game.run_command(
-            r#"summon minecraft:text_display 100.5 200.0 0.5 {text:'{"text":"plain"}'}"#
+            r#"summon minecraft:text_display 100.5 200.0 0.5 {text:{"text":"plain"}}"#
         )
     );
     assert!(game.run_command(
-        r#"data merge entity @e[type=minecraft:text_display,sort=furthest,limit=1] {text:'{"score":{"name":"Holder","objective":"pts"}}'}"#
+        r#"data merge entity @e[type=minecraft:text_display,sort=furthest,limit=1] {text:{"score":{"name":"Holder","objective":"pts"}}}"#
     ));
     let merged = game
         .others
@@ -276,7 +276,7 @@ fn a_loaded_text_display_resolves_its_saved_text_once() {
     let known = known_ids(&game);
     for line in [
         "summon minecraft:pig 8.5 200.0 0.5 {NoAI:1b}",
-        r#"summon minecraft:text_display 8.5 200.0 0.5 {text:'{"text":"hi","separator":{"score":{"name":"@e[type=minecraft:pig]","objective":"pts"}}}'}"#,
+        r#"summon minecraft:text_display 8.5 200.0 0.5 {text:{"text":"hi","separator":{"score":{"name":"@e[type=minecraft:pig]","objective":"pts"}}}}"#,
     ] {
         assert!(game.run_command(line), "{line}");
     }
@@ -290,8 +290,8 @@ fn a_loaded_text_display_resolves_its_saved_text_once() {
     // 42) is dropped, separator-less, like a failed parse element.
     let known = known_ids(&game);
     for line in [
-        r#"data merge storage test:displaytest {answerlist:[42,{text:\"x\"}]}"#,
-        r#"summon minecraft:text_display 9.5 200.0 0.5 {text:'{"nbt":"answerlist[]","storage":"test:displaytest","interpret":true}'}"#,
+        r#"data merge storage test:displaytest {answerlist:[42,{text:"x"}]}"#,
+        r#"summon minecraft:text_display 9.5 200.0 0.5 {text:{"nbt":"answerlist[]","storage":"test:displaytest","interpret":true}}"#,
     ] {
         assert!(game.run_command(line), "{line}");
     }
@@ -300,6 +300,17 @@ fn a_loaded_text_display_resolves_its_saved_text_once() {
         horizon_client::scoreboard::comp_text(&dropped).plain(),
         "x",
         "{dropped}"
+    );
+    // A plain string is literal text, even one that looks like a component
+    // (`ComponentSerialization`'s string branch): nothing in it resolves.
+    let known = known_ids(&game);
+    let literal = r#"{"score":{"name":"Holder","objective":"pts"}}"#;
+    assert!(game.run_command(&format!(
+        "summon minecraft:text_display 10.5 200.0 0.5 {{text:'{literal}'}}"
+    )));
+    assert_eq!(
+        kept_text(&game, newest_display(&game, &known)),
+        serde_json::json!(literal)
     );
 }
 

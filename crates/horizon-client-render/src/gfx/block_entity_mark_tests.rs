@@ -30,6 +30,7 @@ fn camera_and_cache_keep_distinct_block_entity_reach() {
     for warm in [false, true] {
         let selected = select_block_entity_sections(
             sections.iter().map(|(key, blocks)| (key, blocks)),
+            |_| true,
             -64,
             camera,
             Some(view),

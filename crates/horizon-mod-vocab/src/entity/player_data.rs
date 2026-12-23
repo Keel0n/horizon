@@ -25,6 +25,11 @@ pub enum PlayerDataRefusal {
     /// The game's item conversion boundary refused the supplied stack: an item the world
     /// lacks, a count or damage the item does not allow, malformed components.
     Stack(crate::StackWriteError),
+    /// The slot holds a stack the inventory reads leave out because it does not convert for mods
+    /// (an item the world lacks, as a removed mod leaves in a save). Empty the slot with None to
+    /// give that stack up.
+    #[wire(since = 4, absent = Self::Stack(crate::StackWriteError::UnknownItem))]
+    Unreadable,
 }
 
 impl From<crate::StackWriteError> for PlayerDataRefusal {

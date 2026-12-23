@@ -128,10 +128,16 @@ class PublishedModsTests(unittest.TestCase):
             return 0, "", ""
 
         self.assertEqual(self.run_main(check)[0], 0)
-        api = {"path": f"{self.work}/root/crates/horizon-mod-api"}
-        self.assertEqual(seen["library"]["dependencies"], {"horizon-mod-api": api})
-        self.assertEqual(seen["user"]["dependencies"],
-                         {"horizon-mod-api": api, "library": {"path": "../library", "package": "mod-library"}})
+        api_path = self.work / "root" / "crates" / "horizon-mod-api"
+        for mod, other_dependencies in (
+            ("library", {}),
+            ("user", {"library": {"path": "../library", "package": "mod-library"}}),
+        ):
+            dependencies = dict(seen[mod]["dependencies"])
+            api = dependencies.pop("horizon-mod-api")
+            self.assertEqual(set(api), {"path"})
+            self.assertEqual(Path(api["path"]), api_path)
+            self.assertEqual(dependencies, other_dependencies)
         self.assertNotIn("workspace", seen["user"])
 
     def test_a_changed_package_is_refused(self):

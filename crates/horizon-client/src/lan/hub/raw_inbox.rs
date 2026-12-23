@@ -17,6 +17,9 @@ impl Hub {
     /// changed.
     pub fn drain_packets(&mut self, ctx: &mut TickCtx) -> Vec<HostEvent> {
         let mut events = Vec::new();
+        self.solids
+            .note(&self.config.dimension, &self.entity_colliders, self.ticks);
+        self.lids.forget(self.ticks);
         let mut pass = self.packet_drain.take().unwrap_or_else(|| PacketDrain {
             conns: self
                 .guests

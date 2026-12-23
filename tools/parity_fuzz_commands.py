@@ -16,10 +16,12 @@ from pathlib import Path
 
 try:
     from . import lab, parity_fuzz_data as data
+    from .command_parse_corpus import argument_info
     from .parity_fuzz import stack_text
 except ImportError:
     import lab
     import parity_fuzz_data as data
+    from command_parse_corpus import argument_info
     from parity_fuzz import stack_text
 
 TREE = {}  # commands.json
@@ -91,10 +93,10 @@ def number(rng, properties, values):
     return rng.choice(inside + edges)
 
 
-def argument(rng, node, seed):
+def argument(rng, parser, properties, seed):
     """Text for one argument node, or None when its parser has no generator (or names a player)."""
-    parser = node['parser'].split(':', 1)[1]
-    properties = node.get('properties') or {}
+    parser = parser.rpartition(':')[2]
+    properties = properties or {}
     if parser in FIXED:
         return rng.choice(FIXED[parser])
     if parser in ('integer', 'long'):
@@ -103,13 +105,15 @@ def argument(rng, node, seed):
         return str(number(rng, properties, [0.0, 0.5, 1.0, 2.5, -1.0]))
     if parser == 'string':
         return {'word': 'fz', 'phrase': '"f z"'}.get(properties.get('type'), 'fz text')
+    if parser in ('word', 'quoted_string', 'greedy_string'):
+        return {'word': 'fz', 'quoted_string': '"f z"', 'greedy_string': 'fz text'}[parser]
     if parser in ('block_pos', 'vec3'):
         return '{%d}' % rng.randrange(len(PLACES))
     if parser == 'entity':
-        if properties.get('type') == 'players':
+        if properties.get('players_only') or properties.get('type') == 'players':
             return None
         own = ['{u0}', '{u1}', '{u2}']
-        if properties.get('amount') == 'single':
+        if properties.get('single_result') or properties.get('amount') == 'single':
             return rng.choice(own + [f'@e[tag=fz{seed},limit=1,sort=nearest]'])
         return rng.choice(own + [f'@e[tag=fz{seed}]', f'@e[tag=fz{seed},type=minecraft:pig]',
                                  f'@e[tag=fz{seed},type=!minecraft:item]'])
@@ -164,10 +168,13 @@ def command(rng, seed):
                 words.append(name)
                 literals.append(name)
                 continue
-            text = argument(rng, node, seed)
+            parser, properties = argument_info(node)
+            if parser is None:
+                break
+            text = argument(rng, parser, properties, seed)
             if text is None:
                 break
-            own = own or node['parser'] in ('minecraft:entity', 'minecraft:block_pos', 'minecraft:vec3')
+            own = own or parser in ('minecraft:entity', 'minecraft:block_pos', 'minecraft:vec3')
             words.append(text)
     return None
 

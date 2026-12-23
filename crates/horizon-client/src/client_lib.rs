@@ -71,6 +71,8 @@ pub mod breathing;
 pub mod build_mismatch;
 pub mod cauldron;
 pub mod chunk_io;
+pub mod chunk_ref_net;
+pub mod chunk_store;
 pub mod client_perf;
 pub mod clock;
 pub mod command_storage;

@@ -36,6 +36,16 @@ class FormatScanTest(unittest.TestCase):
                  "crates/horizon-mod-wasm/wire-loopback/tests/wire_loopback/d.rs"],
             ])
 
+    def test_windows_checks_each_workspace_package_in_its_own_cargo_invocation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            metadata = '{"packages": [{"name": "first"}, {"name": "second"}]}'
+            with mock.patch.object(format_scan.subprocess, "check_output", return_value=metadata):
+                self.assertEqual(format_scan.commands(root, windows=True), [
+                    ["cargo", "fmt", "-p", "first", "--", "--check"],
+                    ["cargo", "fmt", "-p", "second", "--", "--check"],
+                ])
+
     def test_long_file_lists_are_split_and_every_check_runs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -49,6 +59,7 @@ class FormatScanTest(unittest.TestCase):
             ran = []
             # The first rustfmt chunk fails; the second still runs, and the scan fails.
             with mock.patch.object(format_scan, "ROOT", root), \
+                    mock.patch.object(format_scan.sys, "platform", "linux"), \
                     mock.patch.object(format_scan.subprocess, "run",
                                       side_effect=lambda command, cwd: ran.append(command) or mock.Mock(
                                           returncode=1 if command == commands[1] else 0)):

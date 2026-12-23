@@ -261,10 +261,7 @@ impl Game<'_> {
                 .find(|c| c.id == id)
                 .map_or([0.0; 2], |c| c.rotation),
             // The dragon model keeps no pitch: its save writes 0.0.
-            Target::Dragon(id) => self
-                .dragon
-                .get(id)
-                .map_or([0.0; 2], |d| [d.yaw, 0.0]),
+            Target::Dragon(id) => self.dragon.get(id).map_or([0.0; 2], |d| [d.yaw, 0.0]),
             // A cushion's yaw is its own; its pitch stays in its saved
             // compound, as `cushion_to_nbt` reads it.
             Target::Cushion(id) => {
@@ -346,10 +343,7 @@ impl Game<'_> {
                 .iter()
                 .find(|c| c.id == id)
                 .map(|c| [c.previous_yaw, c.previous_pitch]),
-            Target::Dragon(id) => self
-                .dragon
-                .get(id)
-                .map(|d| [d.previous_yaw, 0.0]),
+            Target::Dragon(id) => self.dragon.get(id).map(|d| [d.previous_yaw, 0.0]),
             _ => None,
         }
     }
@@ -1522,9 +1516,9 @@ impl Game<'_> {
     /// column) at an entity-ticking loading level, with its entities loaded.
     /// Render light is no part of it: a far forceloaded column reads loaded
     /// before its light job, as vanilla's FULL chunk does.
-    fn command_chunk_loaded(&self, x: i32, z: i32) -> bool {
-        self.tickets.propagated_entity_ticking(x, z)
-            && self.world.chunks.contains_key(&(x, z))
+    fn command_chunk_loaded(&mut self, x: i32, z: i32) -> bool {
+        self.streaming.probe_full_column(&self.world, (x, z))
+            && self.tickets.propagated_entity_ticking(x, z)
             // Streaming queues the saved tags before making the column resident;
             // spawn_loaded_entities applies them before this chunk's entities run.
             && !self.world.loaded_entities.iter().any(|(key, _)| *key == (x, z))

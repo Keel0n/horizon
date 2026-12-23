@@ -1,3 +1,4 @@
 # A guest's move collides with entity boxes and the world border on the server, using prepared vanilla resources (#20683).
+horizon-client-lib lan::hub::tests::move_obstacle_tests::a_guest_in_a_late_lid_never_enters_the_box lib daily resources
 horizon-client-lib lan::hub::tests::move_obstacle_tests::a_guest_walking_into_a_shulker_is_sent_back lib daily resources
 horizon-client-lib lan::hub::tests::move_obstacle_tests::a_guest_walking_through_the_world_border_is_sent_back lib daily resources

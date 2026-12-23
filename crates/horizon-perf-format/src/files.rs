@@ -96,7 +96,15 @@ pub fn create_at(path: &Path) -> io::Result<File> {
     File::create(path)
 }
 
-/// Deletes the oldest captures beyond `max_files` or `max_bytes` together, never `keep` or a file that isn't named like a capture.
+fn remove_summary(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Deletes the oldest captures beyond the limits and their summaries. Also
+/// reconcile orphaned summaries from interrupted cleanup or manual deletion.
 pub fn retain(
     dir: &Path,
     keep: &Path,
@@ -110,6 +118,12 @@ pub fn retain(
         let meta = entry.metadata()?;
         if meta.is_file() && is_capture_name(&name) {
             files.push((name, entry.path(), meta.len()));
+        } else if meta.is_file()
+            && let Some(capture) = name.strip_suffix(".summary.json")
+            && is_capture_name(capture)
+            && !dir.join(capture).try_exists()?
+        {
+            remove_summary(&entry.path())?;
         }
     }
     files.sort();
@@ -123,6 +137,8 @@ pub fn retain(
         if path == keep {
             continue;
         }
+        // If cleanup fails the pair stays eligible for the next retention pass.
+        remove_summary(&path.with_extension("hzperf.summary.json"))?;
         fs::remove_file(&path)?;
         count -= 1;
         bytes -= len;

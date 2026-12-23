@@ -7,6 +7,7 @@ pub use horizon_core::level_key::LevelKey;
 pub use horizon_core::nbt::Compound;
 pub use horizon_core::nbt::Tag;
 pub use horizon_core::use_animation::UseAnimation;
+pub use horizon_mod_runtime::attachments::OwnerAttachmentType;
 pub use {
     horizon_core::{
         connection_kind::ConnectionKind, dimension::Dimension as LevelDimension,
@@ -17,7 +18,6 @@ pub use {
         AttachmentType, AttachmentValue, AttachmentWrite, Holder,
     },
 };
-pub use horizon_mod_runtime::attachments::OwnerAttachmentType;
 // hidden: the game's maps behind the store, not part of the mod surface
 #[doc(hidden)]
 pub use horizon_mod_runtime::attachments::{AttachmentAccess, AttachmentHost, Attachments};

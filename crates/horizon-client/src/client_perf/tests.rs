@@ -613,6 +613,8 @@ fn finishing_applies_the_retention_of_thirty_files() {
     for path in &old {
         fs::write(path, b"x").unwrap();
     }
+    let summary = old[0].with_extension("hzperf.summary.json");
+    fs::write(&summary, b"{}").unwrap();
     let renamed = scratch.0.join("profile-19700101-000000Z-mine.hzperf");
     fs::write(&renamed, b"x").unwrap();
     let mut perf = ClientPerf::new(SLOW_FRAME_MS);
@@ -621,6 +623,8 @@ fn finishing_applies_the_retention_of_thirty_files() {
     let saved = perf.take_saved(true).pop().unwrap().unwrap();
     assert_eq!(saved.deleted, [old[0].clone()]);
     assert!(renamed.exists() && saved.path.exists());
+    assert!(!summary.exists());
+    assert!(!saved.path.with_extension("hzperf.summary.json").exists());
 }
 
 #[test]
@@ -893,22 +897,14 @@ mod sampled {
         use horizon_perf::wire::{Op, SideName};
         let scratch = Scratch::new("sides");
         let mut client = ClientPerf::new(SLOW_FRAME_MS);
-        let on = StartOptions {
-            hz: Some(500),
-            ..StartOptions::default()
-        };
-        let path = client
-            .start(
-                0.0,
-                &scratch.0,
-                Trigger::Env,
-                &on,
-                Start::default(),
-                Vec::new(),
-            )
-            .unwrap();
-        let join = client.join().unwrap();
+        // In a running world the tick thread is already registered when the
+        // window asks for all threads. It must still get its own tick samples.
+        let (ready, registered) = std::sync::mpsc::channel();
+        let (send, receive) = std::sync::mpsc::channel::<Join>();
         let server = std::thread::spawn(move || {
+            assert!(sampler::sampled_thread("tick"));
+            ready.send(()).unwrap();
+            let join = receive.recv().unwrap();
             let mut perf = ServerPerf::with_role(Role::INTEGRATED, 0.0, 250.0);
             let options = CaptureOptions {
                 samples: true,
@@ -937,6 +933,25 @@ mod sampled {
             perf.begin_stop(0.7, R::Normal, CaptureEnd::default());
             perf.take_saved(true).pop().unwrap().unwrap();
         });
+        registered.recv().unwrap();
+        let on = StartOptions {
+            hz: Some(500),
+            threads: Threads::All,
+            wall: true,
+            ..StartOptions::default()
+        };
+        let path = client
+            .start(
+                0.0,
+                &scratch.0,
+                Trigger::Env,
+                &on,
+                Start::default(),
+                Vec::new(),
+            )
+            .unwrap();
+        let join = client.join().unwrap();
+        send.send(join).unwrap();
         for frame in 0..7u32 {
             work::tick_start();
             let started = sampler::thread_cpu_ns();
@@ -956,13 +971,15 @@ mod sampled {
         let threads: Vec<_> = c
             .samples
             .iter()
-            .map(|s| {
-                let name = c
-                    .strings
-                    .iter()
-                    .find(|e| e.side() == s.side() && e.id == s.threads[0].name)
-                    .unwrap();
-                (s.side(), name.text.as_str(), s.threads[0].units)
+            .flat_map(|s| {
+                let strings = &c.strings;
+                s.threads.iter().map(move |thread| {
+                    let name = strings
+                        .iter()
+                        .find(|e| e.side() == s.side() && e.id == thread.name)
+                        .unwrap();
+                    (s.side(), name.text.as_str(), thread.units)
+                })
             })
             .collect();
         assert!(
@@ -1071,4 +1088,67 @@ fn client_settings_omit_unrecognized_preset_text() {
         ..Default::default()
     };
     assert_eq!(client_settings(&settings).graphics_preset, None);
+}
+
+#[test]
+fn detailed_chat_capture_saves_frame_costs_and_spikes_beside_the_capture() {
+    let _timeline = crate::server_perf::timeline::test_lock();
+    let scratch = Scratch::new("detailed");
+    let mut perf = ClientPerf::new(SLOW_FRAME_MS);
+    let options = StartOptions {
+        timeline: true,
+        ..no_samples()
+    };
+    perf.start(
+        0.0,
+        &scratch.0,
+        Trigger::Command,
+        &options,
+        Start::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    run(&mut perf, 0, 1, 3, 100.0);
+    assert!(perf.stop(1.0, R::Normal));
+    let saved = perf.take_saved(true).pop().unwrap().unwrap();
+    assert_eq!(saved.summary_saved, Some(true));
+    let report: serde_json::Value = serde_json::from_slice(
+        &fs::read(saved.path.with_extension("hzperf.summary.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["timing"]["count"], 3);
+    assert_eq!(report["timing"]["mean_ms"], 44.0);
+    assert_eq!(report["timing"]["slowest_1pct_ms"], 100.0);
+    assert_eq!(report["worst"][0]["largest_span"], "terrain");
+    assert_eq!(report["worst"][0]["largest_span_ms"], 80.0);
+    assert_eq!(report["phases"][0]["seen"], 1);
+    assert!(report["worst"][1]["cpu_ms"].is_null());
+}
+
+#[test]
+fn detailed_summary_collision_preserves_the_capture_and_reports_partial_success() {
+    let _timeline = crate::server_perf::timeline::test_lock();
+    let scratch = Scratch::new("summary-collision");
+    let mut perf = ClientPerf::new(SLOW_FRAME_MS);
+    let options = StartOptions {
+        timeline: true,
+        ..no_samples()
+    };
+    let path = perf
+        .start(
+            0.0,
+            &scratch.0,
+            Trigger::Command,
+            &options,
+            Start::default(),
+            Vec::new(),
+        )
+        .unwrap();
+    let summary = path.with_extension("hzperf.summary.json");
+    fs::write(&summary, b"existing").unwrap();
+    assert!(perf.stop(1.0, R::Normal));
+    let saved = perf.take_saved(true).pop().unwrap().unwrap();
+    assert_eq!(saved.summary_saved, Some(false));
+    assert_eq!(read(&saved.path).stop[0].t, 1.0);
+    assert_eq!(fs::read(summary).unwrap(), b"existing");
 }

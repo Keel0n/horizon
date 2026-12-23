@@ -7280,7 +7280,7 @@ pub(super) mod particle_count_tests {
 id = "particle_frame"
 name = "Particle Frame"
 version = "1.0.0"
-api = "0.1"
+api = "0.2"
 [material]
 file = "material.wgsl"
 [[particle_lights]]

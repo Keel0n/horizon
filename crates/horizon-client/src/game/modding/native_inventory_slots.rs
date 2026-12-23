@@ -400,7 +400,9 @@ impl Game<'_> {
                     right,
                 );
             }
-            ExtraClick::QuickMove => quick_move_to_inventory(host, uuid, &at, backing.as_ref(), max),
+            ExtraClick::QuickMove => {
+                quick_move_to_inventory(host, uuid, &at, backing.as_ref(), max)
+            }
         };
         let done = if observation.is_some() {
             let place = backing.as_ref().expect("validated provenance backing");
@@ -510,7 +512,11 @@ impl Game<'_> {
     /// leaves the click to `InventoryMenu.quickMoveStack`: for a stack vanilla would equip in an
     /// empty armour or off-hand slot, and when no registered slot takes it. Worn armour and the
     /// off hand always stay with vanilla, whose slots decide whether their stack may leave.
-    pub(in crate::game) fn quick_move_into_inventory_extra(&mut self, conn: u32, slot: i16) -> bool {
+    pub(in crate::game) fn quick_move_into_inventory_extra(
+        &mut self,
+        conn: u32,
+        slot: i16,
+    ) -> bool {
         let Some(bindings) = self
             .lan
             .as_ref()
@@ -556,16 +562,15 @@ impl Game<'_> {
             if !gives_up {
                 return None;
             }
-            let equips = match horizon_client::item_sync::equippable_slot(&stack, self.items())
-                .as_deref()
-            {
-                Some("head") => g.armor[0].is_none(),
-                Some("chest") => g.armor[1].is_none(),
-                Some("legs") => g.armor[2].is_none(),
-                Some("feet") => g.armor[3].is_none(),
-                Some("offhand") => g.offhand.is_none(),
-                _ => false,
-            };
+            let equips =
+                match horizon_client::item_sync::equippable_slot(&stack, self.items()).as_deref() {
+                    Some("head") => g.armor[0].is_none(),
+                    Some("chest") => g.armor[1].is_none(),
+                    Some("legs") => g.armor[2].is_none(),
+                    Some("feet") => g.armor[3].is_none(),
+                    Some("offhand") => g.offhand.is_none(),
+                    _ => false,
+                };
             (!equips).then_some((g.uuid, stack))
         }) else {
             return false;

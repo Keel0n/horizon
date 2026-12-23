@@ -548,20 +548,12 @@ impl Game<'_> {
         let Some(text_tag) = raw.get("text").cloned() else {
             return;
         };
-        let value = match &text_tag {
-            Tag::Compound(_) | Tag::List(_) => horizon_client::scoreboard::tag_to_json(&text_tag),
-            Tag::String(s) => {
-                let Ok(value) = serde_json::from_str::<serde_json::Value>(&s.to_string_lossy())
-                else {
-                    return;
-                };
-                match value {
-                    serde_json::Value::Object(_) | serde_json::Value::Array(_) => value,
-                    _ => return,
-                }
-            }
-            _ => return,
-        };
+        // A plain string is a literal (`ComponentSerialization`'s string branch), even one
+        // that holds JSON: nothing in it resolves.
+        if !matches!(text_tag, Tag::Compound(_) | Tag::List(_)) {
+            return;
+        }
+        let value = horizon_client::scoreboard::tag_to_json(&text_tag);
         let position = horizon_client::entity_nbt::position(&raw).unwrap_or_default();
         let source = super::execute::Source {
             entity: Some(Target::Other(id)),

@@ -14,6 +14,7 @@ pub mod meshlet;
 mod mod_geometry;
 mod mod_sprites;
 mod mod_tint;
+pub mod narrow;
 pub mod packed;
 mod pane;
 pub mod part_tables;
@@ -502,6 +503,7 @@ mod section_mesh_tests {
             translucent: expected.translucent.clone(),
             packed: vec![[1; 6]],
             packed_far: true,
+            narrow: true,
             solid_tints: vec![0xFF_FFFF; 3],
             meshlets: meshlet::build_section_meshlets(&expected.sides, &expected.solid, &[]),
             ..Default::default()
@@ -510,7 +512,7 @@ mod section_mesh_tests {
         recycled.sort_solid_for_lod();
         assert!(recycled.meshlets.is_empty());
         assert!(recycled.packed.is_empty());
-        assert!(!recycled.packed_far);
+        assert!(!recycled.packed_far && !recycled.narrow);
         assert!(recycled.solid_tints.is_empty());
         assert_eq!(recycled.sides, expected.sides);
         assert_eq!(recycled.bounds, expected.bounds);
@@ -625,6 +627,8 @@ pub struct SectionMesh {
     /// `solid` in the compact layout (`packed`), when the renderer reads it and it is
     /// smaller; empty otherwise. Made by `sort_solid`.
     pub packed: Vec<[u32; 6]>,
+    /// `packed` is in the narrow form (`narrow`).
+    pub narrow: bool,
     /// Pre-built sub-section meshlets (`meshlet`) when hardware mesh shaders are enabled
     /// (`meshlet::packing_meshlets()`), built on the meshing worker thread in `sort_solid`.
     pub meshlets: Vec<meshlet::MeshletDesc>,
@@ -669,6 +673,7 @@ impl Default for SectionMesh {
             packed: Vec::new(),
             meshlets: Vec::new(),
             packed_far: false,
+            narrow: false,
             solid_tints: Vec::new(),
             solid_greedy: Vec::new(),
             visibility: ALL_VISIBLE,
@@ -714,6 +719,7 @@ impl SectionMesh {
         self.packed.clear();
         self.meshlets.clear();
         self.packed_far = false;
+        self.narrow = false;
         self.solid_tints.clear();
         self.solid_greedy.clear();
         self.block_entities.clear();
@@ -761,6 +767,7 @@ impl SectionMesh {
         );
         self.packed.clear();
         self.packed_far = false;
+        self.narrow = false;
         if packed::packing() && quads > 0 && self.solid_tints.len() == quads {
             packed::layout_into_with_greedy(
                 &self.solid,
@@ -786,6 +793,10 @@ impl SectionMesh {
             Some((min, max)) => Some(self.finish_bounds(min, max)),
             None => self.compute_bounds(),
         };
+        // After the meshlets, which read the 24-byte records.
+        if narrow::narrowing() && !self.packed.is_empty() {
+            self.narrow = narrow::narrow(&mut self.packed, quads);
+        }
     }
 
     /// Finishes section bounds by folding `translucent` vertices and `BOUNDS_PAD`
@@ -821,6 +832,7 @@ impl SectionMesh {
         self.packed.clear();
         self.meshlets.clear();
         self.packed_far = false;
+        self.narrow = false;
     }
 
     /// Merges coplanar opaque unit-cube faces into maximal rectangles within each

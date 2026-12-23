@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tools.ci import check_game_boot_tests, move_to_daily
+from tools.ci import check_game_boot_tests, check_ignored_test_rows, ignored_tests, move_to_daily
 
 SOURCE = textwrap.dedent("""\
     fn helper() {}
@@ -57,6 +57,26 @@ class MoveToDaily(unittest.TestCase):
 
     def apply(self, rows):
         return move_to_daily.apply(rows, root=self.root, folder=self.policy)
+
+    def test_utf8_name_survives_moving_and_restoring_a_test(self):
+        original = '#[test]\nfn café() {}\n'
+        self.source.write_text(original, encoding="utf-8")
+        measurement = self.root / "measure.tsv"
+        measurement.write_text("package\ttarget_kind\ttarget\ttest\tsource\tmax_seconds\n"
+                               "pkg\tlib\tpkg\ttests::café\tcrates/pkg/src/lib.rs:2\t3\n", encoding="utf-8")
+        rows, skipped = move_to_daily.select(measurement, root=self.root)
+        self.assertEqual((rows, skipped), ([self.row("café", line=2)], []))
+        listing = self.root / "selected.tsv"
+        listing.write_text("\t".join(rows[0]) + "\n", encoding="utf-8")
+        self.assertEqual(self.apply(move_to_daily.read_list(listing)), (rows, [], []))
+        with patch.object(ignored_tests, "POLICY", self.policy):
+            self.assertEqual([row.test for row in ignored_tests.daily_rows()], ["tests::café"])
+        with patch.object(check_ignored_test_rows, "source_packages", return_value={"crates/pkg": {"pkg"}}), \
+                patch.object(check_ignored_test_rows.subprocess, "run") as git:
+            git.return_value.stdout = "crates/pkg/src/lib.rs\0"
+            self.assertEqual(check_ignored_test_rows.daily_functions(self.root), [("crates/pkg/src/lib.rs", 3, "café", {"pkg"})])
+        self.assertEqual(move_to_daily.restore(rows, root=self.root, folder=self.policy), (rows, []))
+        self.assertEqual(self.source.read_text(encoding="utf-8"), original)
 
     def test_marks_after_the_test_attribute_and_lists_sorted_rows(self):
         moved, already, skipped = self.apply([self.row("slow_one"), self.row("async_one", reason="game-boot")])
@@ -152,6 +172,9 @@ class MoveToDaily(unittest.TestCase):
             #[test]
             fn plain() {}
             """))
+        launcher = self.root / "launcher/src/sdk.rs"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text(source.read_text())
         measurement = self.root / "verify-tests.tsv"
         header = "package\ttarget_kind\ttarget\ttest\tsource\tmin_seconds\tmax_seconds\n"
         measurement.write_text(header + "".join(f"{package}\t{kind}\t{target}\t{test}\t{where}\t0\t{seconds}\n" for (
@@ -161,10 +184,13 @@ class MoveToDaily(unittest.TestCase):
             ("pkg", "test", "integration", "slow", "crates/pkg/tests/integration.rs:4", "2.01"),
             ("pkg", "bin", "pkg-tool", "slow_bin", "crates/pkg/src/main.rs:4", "9"),
             ("pkg", "doctest", "pkg", "src/lib.rs - f (line 3)", "crates/pkg/src/lib.rs:3", "4"),
+            ("horizon-launcher", "lib", "horizon_launcher", "boots", "launcher/src/sdk.rs:3", "0.01"),
+            ("horizon-launcher", "lib", "horizon_launcher", "plain", "launcher/src/sdk.rs:5", "3"),
         ]))
         with patch.object(check_game_boot_tests, "fixtures", return_value=["Game::new"]):
             rows, skipped = move_to_daily.select(measurement, root=self.root)
         self.assertEqual(rows, [
+            ("horizon-launcher", "lib", "plain", "launcher/src/sdk.rs:5", "slow"),
             ("pkg", "bin:pkg-tool", "slow_bin", "crates/pkg/src/main.rs:4", "slow"),
             ("pkg", "lib", "boots", "crates/pkg/src/game.rs:3", "game-boot"),
             ("pkg", "test:integration", "slow", "crates/pkg/tests/integration.rs:4", "slow"),

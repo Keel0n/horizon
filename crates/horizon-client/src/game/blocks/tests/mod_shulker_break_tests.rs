@@ -60,7 +60,10 @@ fn place(game: &mut Game<'_>, stack: ItemStack) {
         game.held().is_none_or(|s| s.count == 0),
         "the box was placed out of the hand: {:?}, at {}",
         game.held().map(|s| (s.item.to_string(), s.count)),
-        game.res.facts().get(game.world.block(POS[0], POS[1], POS[2])).name
+        game.res
+            .facts()
+            .get(game.world.block(POS[0], POS[1], POS[2]))
+            .name
     );
 }
 

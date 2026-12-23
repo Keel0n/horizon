@@ -78,10 +78,7 @@ impl Game<'_> {
                 .iter()
                 .find(|a| a.id == id)
                 .is_some_and(|a| a.health > 0.0),
-            Target::Dragon(id) => self
-                .dragon
-                .get(id)
-                .is_some_and(|d| d.alive()),
+            Target::Dragon(id) => self.dragon.get(id).is_some_and(|d| d.alive()),
             Target::Item(_)
             | Target::Orb(_)
             | Target::Projectile(_)

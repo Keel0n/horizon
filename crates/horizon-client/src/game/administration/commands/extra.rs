@@ -19,7 +19,7 @@ use horizon_protocol::packets::{
     play::{self, Clientbound as C, DialogHolder},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::Write,
     time::{Duration, Instant},
 };
@@ -163,7 +163,7 @@ pub(in crate::game) struct CommandExtras {
     /// `debugCommandProfilerDelayStart`: the profiler starts with the next tick.
     pub profiler_delay: bool,
     /// `/fetchprofile name|id` lookups still running.
-    pub profile_fetches: Vec<ProfileFetch>,
+    pub profile_fetches: VecDeque<ProfileFetch>,
     /// The `/jfr start` recording: when it started and the tick count then.
     pub jfr: Option<(Instant, u64, String)>,
     /// `/perf start` (`MinecraftServer.willStartRecordingMetrics`): the
@@ -894,7 +894,7 @@ impl Game<'_> {
                 Some(Arg::Str(s)) => s.clone(),
                 _ => String::new(),
             };
-            self.cmds.profile_fetches.push(ProfileFetch {
+            self.cmds.profile_fetches.push_back(ProfileFetch {
                 key: NameOrId::Name(name.clone()),
                 kind: "name",
                 argument: Text::literal(name),
@@ -909,7 +909,7 @@ impl Game<'_> {
             }
             .unwrap_or_default();
             // `Component.translationArg(id)`: the UUID's string form.
-            self.cmds.profile_fetches.push(ProfileFetch {
+            self.cmds.profile_fetches.push_back(ProfileFetch {
                 key: NameOrId::Id(id),
                 kind: "id",
                 argument: Text::literal(horizon_protocol::crypto::uuid_string(id)),
@@ -1004,11 +1004,12 @@ impl Game<'_> {
             .any(|f| matches!(resolver.state_for_game(&f.key), Resolve::Pending))
     }
     fn tick_profile_fetches(&mut self) {
-        let fetches = std::mem::take(&mut self.cmds.profile_fetches);
-        for fetch in fetches {
+        // Check each lookup once per tick. Unfinished lookups go back into the same allocation.
+        for _ in 0..self.cmds.profile_fetches.len() {
+            let fetch = self.cmds.profile_fetches.pop_front().unwrap();
             let state = self.skin_profiles.borrow_mut().state_for_game(&fetch.key);
             match state {
-                Resolve::Pending => self.cmds.profile_fetches.push(fetch),
+                Resolve::Pending => self.cmds.profile_fetches.push_back(fetch),
                 Resolve::Done(result) => {
                     let outer = std::mem::replace(&mut self.command_source, fetch.source);
                     match result {

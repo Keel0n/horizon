@@ -18,7 +18,9 @@ impl Behaviours {
         level: &L,
         pos: BlockPos,
     ) -> Option<BiomeTemperatureSettings> {
-        let features = self.live_features()?;
+        let Some(features) = self.live_features() else {
+            return level.biome_temperature(pos);
+        };
         let biome = features.biome_id(level.biome_name(pos)?)?;
         features.biome_temperature(biome)
     }

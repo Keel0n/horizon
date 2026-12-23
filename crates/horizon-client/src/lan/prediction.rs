@@ -454,6 +454,10 @@ pub struct Replay {
     paid: Option<u64>,
     /// Client ticks left in which a push from the server still moves the player ([`SHOVED`]).
     shoved: u8,
+    /// The server ticks a lid near the client moved in lately ([`Record::lids`]), and the one of
+    /// the lids it met last.
+    lids: Option<(u64, u64)>,
+    lid_met: u64,
     /// The last ticks played, oldest first, at most [`KEPT`].
     pub ticks: VecDeque<Played>,
 }
@@ -522,6 +526,8 @@ impl Replay {
             launch: None,
             held: None,
             seen_use: None,
+            lids: None,
+            lid_met: 0,
             ticks: VecDeque::new(),
         }
     }
@@ -693,6 +699,7 @@ impl Replay {
     ) -> Option<Over> {
         let mut over = Over::default();
         self.boundaries.reported = None;
+        self.lids = record.lids;
         // A tick of this catch-up already counted: the client has been displaced by its lie, so a
         // tick that agrees from there must not replace the setback point (#5132).
         let mut counted = false;
@@ -1198,6 +1205,7 @@ impl Replay {
         let rejoin = (self.steady == STEADY && keys.jump && tolerance.is_finite())
             .then(|| self.body.clone());
         let landing = offset;
+        let before_lids = self.lids.map(|span| (span, self.body.clone()));
         let jump_unsure = self.jump_unsure > 0 && keys.jump;
         self.jump_unsure = self.jump_unsure.saturating_sub(1);
         let unknown = |candidate: u8| {
@@ -1273,6 +1281,28 @@ impl Replay {
                 }
             }
         };
+        // The client met the lids of its own boxes, which are behind the server's: an older place of
+        // theirs, and the push they gave on their way there. Never one before the last it met, and
+        // each push once.
+        let mut met = None;
+        if offset > AGREED
+            && let Some(((first, newest), before)) = before_lids
+        {
+            let heard = tick
+                .seen
+                .map_or(first, |seen| seen.saturating_sub(super::lids::EARLY));
+            for at in first.max(heard).max(self.lid_met)..=newest {
+                let mut body = before.clone();
+                body.lids = Some((at, at > self.lid_met));
+                if run(&mut body, keys, sprinting).is_ok() && landing(&body) <= AGREED {
+                    met = Some(landing(&body));
+                    self.lid_met = at;
+                    self.body = body;
+                    break;
+                }
+            }
+        }
+        let (offset, candidate) = met.map_or((offset, candidate), |off| (off, 0));
         let body = &mut self.body;
         let end = said.unwrap_or(last);
         // The replay's own velocity, before an excuse brings it to the client's.

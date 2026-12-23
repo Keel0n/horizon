@@ -1575,16 +1575,19 @@ impl Game<'_> {
                 .filter(|g| u32::try_from(g.entity_id).map_or(true, |id| combat.visits(id)))
                 .map(|g| g.conn)
                 .collect();
+            let attack = self.attack_made_by(attacker.as_ref().map_or(0, |(id, _)| *id as i32));
             for conn in guests {
                 let push = self.as_guest(conn, |g| {
-                    g.explosion_hurt_player(
-                        &context,
-                        radius,
-                        damage_type,
-                        exploding,
-                        attacker.as_ref(),
-                        blast_source.as_ref(),
-                    )
+                    g.with_attack(attack.clone(), |g| {
+                        g.explosion_hurt_player(
+                            &context,
+                            radius,
+                            damage_type,
+                            exploding,
+                            attacker.as_ref(),
+                            blast_source.as_ref(),
+                        )
+                    })
                 });
                 if let Some(Some(push)) = push {
                     pushed.push((conn, push));

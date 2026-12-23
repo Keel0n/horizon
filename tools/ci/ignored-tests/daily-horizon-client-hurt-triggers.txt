@@ -7,3 +7,4 @@ horizon-client game::combat::criterion_trigger_tests::an_immune_sulfur_cube_spea
 horizon-client game::combat::criterion_trigger_tests::entity_hurt_player_reads_effects_at_the_hurt_not_the_drain lib daily resources
 horizon-client game::combat::criterion_trigger_tests::entity_hurt_player_takes_the_stashed_view_after_difficulty_scaling lib daily resources
 horizon-client game::combat::criterion_trigger_tests::entity_hurt_player_fallback_view_is_indirect_for_indirect_magic lib daily resources
+horizon-client game::combat::criterion_trigger_tests::a_hit_on_the_dragon_fires_player_hurt_entity_with_the_parts_damage lib daily resources

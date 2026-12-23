@@ -17,6 +17,7 @@ use super::{
     minecarts::CartHit,
     move_gate::MoveWho,
 };
+use horizon_client::block_entity_anim::Shulker;
 use horizon_client::collisions::{
     EntityCollisions, SceneCollisions, no_collision_empty, with_piston_noclip,
 };
@@ -1794,6 +1795,27 @@ fn shulker_lid(facing: u8, lid: [f64; 6]) -> (Vec3, Aabb) {
             Vec3::new(lid[3], lid[4], lid[5]),
         ),
     )
+}
+
+/// The lid of the box at `pos` moved from `before` to `after` in this tick: a guest's client moves
+/// its own, and pushes itself by it, once it hears of it.
+pub(in crate::game) fn note_lid(
+    hub: &mut horizon_client::lan::hub::Hub,
+    pos: [i32; 3],
+    facing: u8,
+    before: Shulker,
+    after: &Shulker,
+    push: Option<[f64; 6]>,
+) {
+    use horizon_client::lan::lids::{Push, at_rest};
+    let push = push.map(|lid| {
+        let (step, area) = shulker_lid(facing, lid);
+        Push { area, step }
+    });
+    let way = Direction::ALL[usize::from(facing) % Direction::ALL.len()].normal();
+    let lids = (at_rest(before), after);
+    hub.lids
+        .moved(&hub.config.dimension, (pos, way), lids, push, hub.ticks);
 }
 
 /// `Entity.move(MoverType.PISTON, movement)` for a pushed body: the movement

@@ -1,0 +1,8 @@
+# A vanilla-like client is pushed by a closed shulker box, soft blocks, a lid and a piston it hears late; needs prepared client resources.
+horizon-client game::prediction_push_out_tests::a_client_a_lid_pushes_is_never_flagged lib daily resources
+horizon-client game::prediction_push_out_tests::a_client_a_piston_pushes_late_is_never_flagged lib daily resources
+horizon-client game::prediction_push_out_tests::a_client_pushed_out_of_a_block_is_never_flagged lib daily resources
+horizon-client game::prediction_push_out_tests::a_push_of_a_lid_that_stays_shut_is_still_found lib daily resources
+horizon-client game::prediction_push_out_tests::a_push_of_no_piston_is_still_found lib daily resources
+horizon-client game::prediction_push_out_tests::a_run_after_a_lids_push_is_found_at_once lib daily resources
+horizon-client game::prediction_push_out_tests::a_slide_no_block_pushes_is_still_found lib daily resources

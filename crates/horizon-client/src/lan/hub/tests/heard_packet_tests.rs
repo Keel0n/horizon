@@ -114,6 +114,36 @@ fn an_acknowledgement_kept_through_a_freeze_is_not_asked_of_the_listeners() {
 }
 
 #[test]
+fn a_chunk_miss_from_a_frozen_player_queues_the_column_again() {
+    use horizon_protocol::chunk_ref::{self, Chunk, Message};
+    let miss = Message::Miss(Chunk {
+        x: 3,
+        z: -2,
+        hash: 7,
+    });
+    let mut capability = crate::lan::chunk_ref::Capability::default();
+    capability.query(1);
+    capability.receive(&chunk_ref::answer(&[7])).unwrap();
+    let mut hub = standing(
+        false,
+        vec![S::CustomPayload(
+            horizon_protocol::packets::configuration::CustomPayload {
+                channel: chunk_ref::CHANNEL.into(),
+                data: chunk_ref::encode(&miss),
+            },
+        )],
+    );
+    hub.guests.update(0, |g| {
+        g.sender.chunk_holds = capability.holds();
+        g.sent_chunks.insert((3, -2));
+        g.referenced.insert((3, -2), 7);
+    });
+    hub.keep_acknowledgements(0, &mut Vec::new());
+    assert!(!hub.guests[0].sent_chunks.contains(&(3, -2)));
+    assert_eq!(hub.guests[0].chunk_queue.first(), Some(&(3, -2)));
+}
+
+#[test]
 fn a_rewritten_packet_takes_the_place_of_the_held_one() {
     let mut hub = listening(vec![walking(1.0)]);
     let conn = hub.guests[0].conn;

@@ -465,7 +465,7 @@ impl Game<'_> {
                     let [x, z] =
                         std::array::from_fn(|i| op["chunk"][i].as_i64().unwrap_or(0) as i32);
                     let state = self.harness_owner(|g| {
-                        let resident = g.world.chunks.contains_key(&(x, z));
+                        let resident = g.streaming.probe_full_column(&g.world, (x, z));
                         Ok([
                             resident,
                             g.streaming.is_lit(x, z),
@@ -501,7 +501,7 @@ impl Game<'_> {
                             g.update_world();
                             g.spawn_loaded_entities();
                             if targets.iter().all(|&(x, z)| {
-                                g.world.chunks.contains_key(&(x, z))
+                                g.streaming.probe_full_column(&g.world, (x, z))
                                     && g.streaming.is_lit(x, z)
                                     && !g
                                         .world

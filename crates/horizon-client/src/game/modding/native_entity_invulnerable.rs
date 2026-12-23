@@ -197,12 +197,10 @@ impl Game<'_> {
                     true
                 })
             }
-            Some(Target::Dragon(id)) => {
-                self.dragon.get_mut(id).is_some_and(|d| {
-                    d.hurt_time = ticks;
-                    true
-                })
-            }
+            Some(Target::Dragon(id)) => self.dragon.get_mut(id).is_some_and(|d| {
+                d.hurt_time = ticks;
+                true
+            }),
             Some(Target::Stand(id)) => match self.armor_stands.iter_mut().find(|s| s.id == id) {
                 Some(s) => {
                     s.hurt_time = ticks;

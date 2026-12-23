@@ -98,6 +98,11 @@ pub trait ChunkGenerator: Send + Sync + 'static {
     fn load(&self, _x: i32, _z: i32) -> Option<Chunk> {
         None
     }
+    /// The entities saved for a chunk apart from its terrain, for one that is generated: `load`
+    /// returns a saved chunk's with it.
+    fn stored_entities(&self, _x: i32, _z: i32) -> Vec<horizon_core::nbt::Tag> {
+        Vec::new()
+    }
     /// What a loaded chunk needs from the generator before the game uses it,
     /// on the worker that loaded it.
     fn prepare_loaded(&self, _worker: &mut Self::Worker, _chunk: &Chunk) {}
@@ -2018,15 +2023,22 @@ impl<G: ChunkGenerator> Jobs<G> {
                 } else {
                     let mut chunk = generator.finish(proto);
                     chunk.generated = true;
+                    chunk.generated_entities = chunk.entities.len();
+                    add_stored_entities(generator.as_ref(), &mut chunk);
                     chunk
                 };
                 Done::Generated(chunk, read)
             }
-            Job::Recheck(chunk, read) => {
-                let saved = generator.load(chunk.x, chunk.z).inspect(|saved| {
-                    generator.prepare_loaded(&mut *worker, saved);
-                });
-                Done::Generated(saved.unwrap_or(chunk), read)
+            Job::Recheck(mut chunk, read) => {
+                let chunk = if let Some(saved) = generator.load(chunk.x, chunk.z) {
+                    generator.prepare_loaded(&mut *worker, &saved);
+                    saved
+                } else {
+                    // Another holder may have saved entities here without the terrain.
+                    add_stored_entities(generator.as_ref(), &mut chunk);
+                    chunk
+                };
+                Done::Generated(chunk, read)
             }
             Job::Save(protos) => {
                 let refs: Vec<&Proto> = protos.iter().map(|p| &p.proto).collect();
@@ -2075,6 +2087,15 @@ impl<G: ChunkGenerator> Jobs<G> {
         Some(done)
     }
 }
+/// Give a generated chunk the entities saved for it, after the ones its generation placed, in
+/// place of any an earlier read gave it. `PersistentEntitySectionManager.updateChunkStatus` asks
+/// for the stored entities of every chunk that becomes accessible, whether its terrain was read
+/// or generated: an entity can be saved in a chunk that has never been generated.
+fn add_stored_entities<G: ChunkGenerator>(generator: &G, chunk: &mut Chunk) {
+    chunk.entities.truncate(chunk.generated_entities);
+    let stored = generator.stored_entities(chunk.x, chunk.z);
+    chunk.entities.extend(stored);
+}
 pub struct WorkerContext {
     pub assets: Arc<crate::assets::Assets>,
     pub render: Arc<crate::assets::RenderAssets>,
@@ -2088,6 +2109,7 @@ pub struct WorkerContext {
     pub part_tables: Arc<crate::mesher::part_tables::PartTables>,
 }
 mod alias_lod;
+mod band_ranks;
 mod bounded;
 mod distant_detail;
 mod dynamic_emission;
@@ -4408,6 +4430,31 @@ impl Streaming {
     pub fn purge_unknown_tickets(&mut self) {
         self.unknown_tickets.purge();
     }
+
+    /// `ServerChunkCache.getChunkNow`: a resident lookup warms the FULL cache without a ticket.
+    pub fn probe_full_column(&mut self, world: &World, key: (i32, i32)) -> bool {
+        let key = world.chunks.canonical(key);
+        let resident = world.chunks.contains_key(&key);
+        if resident && !self.unknown_tickets.is_recent(key) {
+            self.unknown_tickets.touch_recent(key);
+        }
+        resident
+    }
+
+    pub fn clear_full_column_cache(&mut self) {
+        self.unknown_tickets.clear_recent();
+    }
+
+    /// Record `ServerChunkCache.getChunk(FULL, true)` for an already resident column.
+    /// A recent lookup returns the same chunk without refreshing its `UNKNOWN` ticket.
+    pub fn record_full_column_access(&mut self, world: &World, key: (i32, i32)) {
+        let key = world.chunks.canonical(key);
+        if !self.unknown_tickets.is_recent(key) {
+            self.unknown_tickets.add(key);
+            self.unknown_tickets.touch_recent(key);
+        }
+    }
+
     fn aborted_or_emergency(&self) -> bool {
         self.shared
             .aborted
@@ -4424,12 +4471,8 @@ impl Streaming {
     /// and lit, clears the recent cache and pushes a temporary 3x3 wait area so its light job
     /// can complete; pair every `Loading` return with [`Self::end_full_column`].
     pub fn begin_full_column(&mut self, world: &mut World, key: (i32, i32)) -> FullColumnStart {
-        if self.unknown_tickets.is_recent(key) && self.full_column_ready(world, key) {
-            return FullColumnStart::Ready;
-        }
         if self.full_column_ready(world, key) {
-            self.unknown_tickets.add(key);
-            self.unknown_tickets.touch_recent(key);
+            self.record_full_column_access(world, key);
             return FullColumnStart::Ready;
         }
         if self.paused || self.aborted_or_emergency() {
@@ -4857,23 +4900,10 @@ impl Streaming {
         }
         self.band = band;
         self.generation_scan.exhausted = false;
-        let Some(band) = band else {
-            return;
-        };
-        // Decoration reaches two chunks past the band and generation three.
-        const REACH: i32 = 4;
-        let (x0, x1) = (band.x0 - REACH, band.x1 + REACH);
-        let first = match self.band_ranked {
-            Some((rx0, rx1, next)) if (rx0, rx1) == (x0, x1) => next,
-            _ => band.z0 - REACH,
-        };
-        let end = band.z1 + REACH;
-        for z in first..=end {
-            for x in x0..=x1 {
-                self.decoration_order.rank_or_append(x, z);
-            }
+        match band {
+            Some(band) => self.rank_band(band),
+            None => self.band_ranked = None,
         }
-        self.band_ranked = Some((x0, x1, end.max(first - 1) + 1));
     }
     /// What holds up the columns `keys`, for a task that stopped advancing:
     /// how many are not loaded, loaded but unlit with a light job in flight,
@@ -9998,6 +10028,8 @@ mod reload_tests {
     struct SharedLevel {
         /// The block chunk (1, 0) was saved with last.
         saved: std::sync::Mutex<Option<u32>>,
+        /// The entities saved for it, apart from its terrain.
+        entities: std::sync::Mutex<Vec<horizon_core::nbt::Tag>>,
         hold: std::sync::Mutex<Option<Tenure>>,
         /// Reads of (1, 0) that found what was saved, and wait to hand it over while `closed`.
         read: std::sync::atomic::AtomicUsize,
@@ -10012,6 +10044,7 @@ mod reload_tests {
         fn new(saved: Option<u32>, hold: Option<Tenure>, closed: bool) -> Self {
             Self {
                 saved: std::sync::Mutex::new(saved),
+                entities: Default::default(),
                 hold: std::sync::Mutex::new(hold),
                 read: Default::default(),
                 closed: std::sync::atomic::AtomicBool::new(closed),
@@ -10029,6 +10062,9 @@ mod reload_tests {
             }
         }
     }
+    fn entity(id: &str) -> horizon_core::nbt::Tag {
+        horizon_core::nbt::Tag::compound([("id", horizon_core::nbt::Tag::String(id.into()))])
+    }
     impl ChunkGenerator for SharedLevel {
         type Worker = ();
         fn worker(&self) {}
@@ -10037,12 +10073,21 @@ mod reload_tests {
         }
         fn finish(&self, proto: Proto) -> Chunk {
             let (x, z) = *proto.downcast::<(i32, i32)>().unwrap();
+            let mut chunk = Chunk::empty(x, z);
             if (x, z) == (1, 0) {
                 self.finished
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Self::wait_while(&self.finish_closed);
+                chunk.entities.push(entity("placed"));
             }
-            Chunk::empty(x, z)
+            chunk
+        }
+        fn stored_entities(&self, x: i32, z: i32) -> Vec<horizon_core::nbt::Tag> {
+            if (x, z) == (1, 0) {
+                self.entities.lock().unwrap().clone()
+            } else {
+                Vec::new()
+            }
         }
         fn load(&self, x: i32, z: i32) -> Option<Chunk> {
             use std::sync::atomic::Ordering;
@@ -10185,7 +10230,8 @@ mod reload_tests {
     }
 
     /// A chunk that changed hands while it was generated is looked for in the save by a worker, and once for each
-    /// change: what nobody saved is kept as it was generated, and what somebody did is taken instead.
+    /// change: what nobody saved is kept as it was generated, and what somebody did is taken instead. The
+    /// entities saved for it alone join the ones it was generated with, as the last holder left them.
     #[test]
     fn a_chunk_generated_across_a_hand_over_is_checked_off_the_tick_and_not_generated_again() {
         use horizon_world::registry::BlockStateId;
@@ -10195,6 +10241,7 @@ mod reload_tests {
         for (name, saved, reads) in [("nobody saved it", None, 1), ("somebody did", Some(42), 2)] {
             let level = Arc::new(SharedLevel::new(None, held(2), false));
             level.finish_closed.store(true, Ordering::SeqCst);
+            *level.entities.lock().unwrap() = vec![entity("left"), entity("stays")];
             let mut streaming = streamer_of(&level);
             let mut world = World::new(BlockStateId(0), 0);
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -10212,6 +10259,7 @@ mod reload_tests {
             level.closed.store(true, Ordering::SeqCst);
             level.finish_closed.store(false, Ordering::SeqCst);
             run(&|_| level.read.load(Ordering::SeqCst) == before + 1);
+            *level.entities.lock().unwrap() = vec![entity("stays"), entity("came")];
             // It changes hands once more under that look at the save.
             if saved.is_some() {
                 *level.saved.lock().unwrap() = saved;
@@ -10222,6 +10270,18 @@ mod reload_tests {
             assert_eq!(got, saved.unwrap_or(0), "{name}");
             assert_eq!(level.read.load(Ordering::SeqCst) - before, reads, "{name}");
             assert_eq!(level.finished.load(Ordering::SeqCst), 1, "{name}");
+            // `load` above brings no entities with the terrain somebody saved.
+            let expected = match saved {
+                None => vec![entity("placed"), entity("stays"), entity("came")],
+                Some(_) => Vec::new(),
+            };
+            let got: Vec<_> = std::mem::take(&mut world.loaded_entities)
+                .into_iter()
+                .filter(|(key, _)| *key == (1, 0))
+                .flat_map(|(_, entities)| entities)
+                .map(|e| e.into_parts().0)
+                .collect();
+            assert_eq!(got, expected, "{name}");
         }
     }
 

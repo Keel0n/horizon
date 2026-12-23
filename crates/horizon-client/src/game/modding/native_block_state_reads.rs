@@ -613,6 +613,10 @@ mod tests {
         use mod_api::{BlockMetadata, LevelHost};
 
         super::super::native_entity_refs::tests::with_game(|game| {
+            // A game has the server's tags once a world is open.
+            let world = tempfile::tempdir().unwrap();
+            game.session_lock =
+                Some(horizon_client::save::SessionLock::acquire(world.path()).unwrap());
             let registry = game.pack.assets.registry;
             let state = |name: &str| -> BlockState {
                 registry

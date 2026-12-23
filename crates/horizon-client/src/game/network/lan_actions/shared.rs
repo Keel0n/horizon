@@ -149,14 +149,26 @@ pub(super) enum TurnRefused {
     Nested,
 }
 
+/// The body of the player a guest's turn took the place of. Their inventory, off hand and
+/// effects are in that guest's record meanwhile.
+pub(in crate::game) struct OuterPlayer {
+    /// The guest whose turn it is.
+    pub(in crate::game) conn: u32,
+    /// None for the host.
+    pub(in crate::game) uuid: Option<u128>,
+    pub(in crate::game) player: Option<PlayerMotion>,
+    pub(in crate::game) selected: usize,
+    pub(in crate::game) attachments: horizon_mod_runtime::attachments::ResidentAttachments,
+}
+
 /// The game's own state while a guest's is swapped in (`enter_guest`), and
 /// the guest's records that live outside `Guest`.
 pub(super) struct GuestSwap {
-    attachments: horizon_mod_runtime::attachments::ResidentAttachments,
+    /// Where this turn's [`OuterPlayer`] is in `lan_outer_players`.
+    outer: usize,
     conn: u32,
     i: usize,
     play: GuestPlay,
-    player: Option<PlayerMotion>,
     player_save_projection: (
         Option<horizon_world::living_fall::ImpulseContext>,
         Option<bool>,
@@ -167,7 +179,6 @@ pub(super) struct GuestSwap {
     eye: (f32, f32),
     yaw: f32,
     pitch: f32,
-    selected: usize,
     mode: horizon_client::command::args::GameMode,
     creative: bool,
     /// The previous game mode of the turn this one nests in: each player's

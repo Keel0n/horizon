@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -98,6 +99,22 @@ class DailyRowsMatchTheSource(unittest.TestCase):
         functions = check.daily_functions()
         self.assertTrue(functions)
         self.assertEqual(check.source_problems(ignored_tests.daily_rows(), functions), [])
+
+    def test_scanning_tracked_sources_accepts_an_empty_result_and_spaced_attributes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            crate = root / "example"
+            crate.mkdir()
+            source = crate / "lib.rs"
+            source.write_text("#[test]\nfn regular() {}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "example/lib.rs"], cwd=root, check=True)
+            marked = '#[test]\n#[ /* note */ ignore = "daily"]\nfn daily() {}\n'
+            (crate / "untracked.rs").write_text(marked, encoding="utf-8")
+            with unittest.mock.patch.object(check, "source_packages", return_value={"example": {"example"}}):
+                self.assertEqual(check.daily_functions(root), [])
+                source.write_text(marked, encoding="utf-8")
+                self.assertEqual(check.daily_functions(root), [("example/lib.rs", 3, "daily", {"example"})])
 
     def test_an_attribute_without_a_row_fails_with_what_to_do(self):
         problems = check.source_problems([], [("crates/horizon-relay/tests/tunnel.rs", 9, "slow", {"horizon-relay"})])

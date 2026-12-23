@@ -52,15 +52,16 @@ class TableTests(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("xx_yy", problems[0])
 
-    def test_en_pt_is_exact_and_en_gb_is_not_portuguese(self):
-        table = crowdin_import.index()
-        self.assertEqual(crowdin_import.language("en_PT", table), "pt_pt")
-        self.assertIsNone(crowdin_import.language("en_GB", table))
-        self.assertIsNone(crowdin_import.language("en", table))
+    def test_english_variants_are_not_portuguese_and_traditional_chinese_is_not_simplified(self):
+        for locales in (crowdin_import.LOCALES, crowdin_import.LAUNCHER_LOCALES):
+            table = crowdin_import.index(locales)
+            for locale in ("en_PT", "en_GB", "en", "zh_TW", "zh_HK", "zh_Hant"):
+                with self.subTest(locale=locale, catalog=locales is crowdin_import.LOCALES):
+                    self.assertIsNone(crowdin_import.language(locale, table))
 
     def test_crowdin_writes_a_locale_with_underscores(self):
         table = crowdin_import.index()
-        for locale, code in [("sv_SE", "sv_se"), ("pt_BR", "pt_br"), ("zh_CN", "zh_cn"), ("en_PT", "pt_pt")]:
+        for locale, code in [("sv_SE", "sv_se"), ("pt_BR", "pt_br"), ("zh_CN", "zh_cn"), ("pt_PT", "pt_pt")]:
             with self.subTest(locale=locale):
                 self.assertEqual(crowdin_import.language(locale, table), code)
 
@@ -246,6 +247,40 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             entries = json.loads((lang / "es_es.json").read_text(encoding="utf-8"))
             self.assertEqual(entries["horizon.a"], "Manzana [1]")
+
+    def test_project_only_exports_do_not_collide_or_contaminate_supported_catalogs(self):
+        # The real nightly export contains all four locale files, in both
+        # translation and approval downloads. Unsupported variants stay in Crowdin.
+        for launcher in (False, True):
+            with self.subTest(launcher=launcher), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                lang, review = root / "lang", root / "review"
+                export, approved = root / "export", root / "approved"
+                source, field = ("en.json", "Settings") if launcher else ("en_us.json", "horizon.a")
+                english = "Settings" if launcher else "Apple"
+                pt, zh = ("pt", "zh") if launcher else ("pt_pt", "zh_cn")
+                write(lang, source, {field: english})
+                write(lang, f"{pt}.json", {field: "Anterior"})
+                write(lang, f"{zh}.json", {field: "以前"})
+                for folder in (export, approved):
+                    for locale, translated in (("pt_PT", "Maçã"), ("en_PT", "Arrr matey"),
+                                               ("zh_CN", "苹果"), ("zh_TW", "蘋果")):
+                        write(folder, f"{locale}.json", {field: translated})
+                code, _, err = run("--scope", "launcher" if launcher else "game",
+                                   "--translations", export, "--approved", approved,
+                                   "--lang", lang, "--review", review)
+                self.assertEqual(code, 0, err)
+                for folder in ("export", "approved"):
+                    for locale in ("en_PT", "zh_TW"):
+                        self.assertIn(f"{folder}/{locale}.json: no local catalog", err)
+                for language_code, wanted in ((pt, "Maçã"), (zh, "苹果")):
+                    for folder in (lang, review):
+                        self.assertEqual(json.loads((folder / f"{language_code}.json").read_text(
+                            encoding="utf-8")), {field: wanted})
+                self.assertEqual({p.stem for p in review.glob("*.json")}, {pt, zh})
+                self.assertEqual({p.stem for p in lang.glob("*.json")}, {Path(source).stem, pt, zh})
+                self.assertTrue((export / "en_PT.json").exists())
+                self.assertTrue((approved / "zh_TW.json").exists())
 
     def test_an_unknown_or_doubled_language_in_either_folder_fails_before_anything_is_written(self):
         cases = {  # file name, folder, what the message says
@@ -498,7 +533,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_the_project_names_for_the_launcher_resolve(self):
         table = crowdin_import.index(crowdin_import.LAUNCHER_LOCALES)
-        for locale, code in [("en_PT", "pt"), ("pt_BR", "pt-br"), ("fr_FR", "fr"), ("zu_ZA", "zu")]:
+        for locale, code in [("pt_PT", "pt"), ("pt_BR", "pt-br"), ("fr_FR", "fr"), ("zu_ZA", "zu")]:
             with self.subTest(locale=locale):
                 self.assertEqual(crowdin_import.language(locale, table), code)
     def test_a_launcher_translation_with_an_extra_hyphen_hole_is_not_written(self):

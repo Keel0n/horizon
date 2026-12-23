@@ -112,10 +112,7 @@ macro_rules! entity_count_view {
                 ("minecraft:lightning_bolt", $level.bolts.len()),
                 ("minecraft:evoker_fangs", $level.fangs.perf_count()),
                 // Multipart hitboxes are not independently admitted world entities.
-                (
-                    "minecraft:ender_dragon",
-                    $level.dragon.iter().count(),
-                ),
+                ("minecraft:ender_dragon", $level.dragon.iter().count()),
             ],
             mobs: &$level.mobs,
             projectiles: $projectiles,
@@ -1772,6 +1769,10 @@ impl Game<'_> {
                 self.streaming.purge_unknown_tickets();
             }
             horizon_client::spans::time("update_world", || self.update_world());
+            if running == Some(false) {
+                // ServerChunkCache clears its lookup cache even when ticket expiry is frozen.
+                self.streaming.clear_full_column_cache();
+            }
             self.regions
                 .prof
                 .add(super::region_profile::Step::Stream, entering);

@@ -33,6 +33,11 @@ fn added_issuer_actor_missing_guest_and_restoration_controls() {
     let mut resources = None;
     let mut game = tests::server_game(&mut resources);
     game.build_registries();
+    // The run needs the packs' test instances and their structures.
+    let world = tempfile::tempdir().unwrap();
+    game.world_root = world.path().to_path_buf();
+    game.ensure_datapacks();
+    game.snapshot_test_defs().unwrap();
     game.set_allow_commands(true);
     game.level.health = 20.0;
     game.block_ticks

@@ -374,6 +374,9 @@ impl Game<'_> {
             .as_ref()
             .map_or_else(winit::window::WindowId::dummy, |w| w.id());
         self.pointer_moved_by_game(position);
+        // Without the pad's place, this move is not taken for the window telling again where the
+        // mouse already was (`key_focus_mouse`): the screen hears of it.
+        let pad_pointer = self.pad.menu.pos.take().is_some();
         self.handle_window_event(
             event_loop,
             id,
@@ -384,7 +387,7 @@ impl Game<'_> {
             super::input_trace::InputOrigin::Game,
         );
         // A controller's pointer goes on from there.
-        if self.pad.menu.pos.is_some() {
+        if pad_pointer {
             self.pad.menu.pos = Some(self.cursor.input());
         }
     }

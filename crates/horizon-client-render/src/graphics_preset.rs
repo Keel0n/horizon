@@ -2,17 +2,16 @@
 //! Horizon's own, so that picking one gives the same settings whatever was set before.
 //! Every preset turns on the optimizations that leave the picture as it is; Full
 //! Performance adds the ones that change it. What no table names keeps the player's
-//! choice: the display preferences (`graphics_ui`'s `touched`), Far Detail and Leaf
+//! choice: the display preferences (`graphics_ui`'s `touched`), the anti-aliasing and the resolution, Far Detail and Leaf
 //! Culling, which follow the machine and the look the player picked, and Translucent
 //! Batching, on unless the player turned it off.
-use super::{EntityCullingMode, GpuCullingMode, ParticleCullingMode, Preset, Upscaling};
+use super::{EntityCullingMode, GpuCullingMode, ParticleCullingMode, Preset};
 use crate::settings::Settings;
 
 /// What differs between the presets. Every one of them also turns on entity and particle
 /// culling on a worker, the block-entity caches and GPU Culling's Auto (which tries it only
 /// where it makes frames faster), keeps cave culling, the sky, the fog, the weather and the
-/// animated textures on, uploads meshes unthrottled and draws at a fixed resolution without
-/// TAA.
+/// animated textures on and uploads meshes unthrottled.
 struct Table {
     render_distance: i32,
     simulation_distance: i32,
@@ -29,8 +28,6 @@ struct Table {
     /// Far terrain's range in chunks; 0 is off.
     lod_distance: u32,
     opaque_ice: bool,
-    resolution_scale: u32,
-    fxaa: bool,
     dither_cutout_mips: bool,
 }
 
@@ -49,8 +46,6 @@ fn table(preset: Preset) -> Option<Table> {
             weather_radius: 3,
             lod_distance: 0,
             opaque_ice: true,
-            resolution_scale: 75,
-            fxaa: false,
             dither_cutout_mips: false,
         },
         Preset::Performance => Table {
@@ -66,8 +61,6 @@ fn table(preset: Preset) -> Option<Table> {
             weather_radius: 3,
             lod_distance: 0,
             opaque_ice: false,
-            resolution_scale: 100,
-            fxaa: false,
             dither_cutout_mips: false,
         },
         Preset::Balanced => Table {
@@ -83,8 +76,6 @@ fn table(preset: Preset) -> Option<Table> {
             weather_radius: 5,
             lod_distance: 0,
             opaque_ice: false,
-            resolution_scale: 100,
-            fxaa: false,
             dither_cutout_mips: false,
         },
         Preset::Quality => Table {
@@ -100,8 +91,6 @@ fn table(preset: Preset) -> Option<Table> {
             weather_radius: 10,
             lod_distance: 64,
             opaque_ice: false,
-            resolution_scale: 100,
-            fxaa: true,
             dither_cutout_mips: false,
         },
         Preset::Ultra => Table {
@@ -117,8 +106,6 @@ fn table(preset: Preset) -> Option<Table> {
             weather_radius: 10,
             lod_distance: 128,
             opaque_ice: false,
-            resolution_scale: 100,
-            fxaa: true,
             dither_cutout_mips: true,
         },
         Preset::Custom => return None,
@@ -161,12 +148,6 @@ pub fn apply_preset(preset: Preset, s: &mut Settings) {
     g.weather = true;
     g.animated_textures = true;
     g.dither_cutout_mips = t.dither_cutout_mips;
-    g.resolution_scale = t.resolution_scale;
-    g.dynamic_resolution = false;
-    g.fxaa = t.fxaa;
-    g.taa = false;
-    g.msaa4x = false;
-    g.upscaling = Upscaling::Native;
 }
 
 /// Machine hardware tier used only on first launch (`options.txt` absent) to pick
@@ -231,6 +212,7 @@ pub fn apply_first_launch_tier(tier: HardwareTier, s: &mut Settings) {
     match tier {
         HardwareTier::UltraLowLegacyGl => {
             apply_preset(Preset::FullPerformance, s);
+            s.horizon.resolution_scale = 75;
             s.render_distance = 6;
             s.simulation_distance = 5;
         }

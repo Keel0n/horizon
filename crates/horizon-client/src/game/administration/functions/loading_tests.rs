@@ -223,7 +223,11 @@ mod recipes {
         let inputs = Arc::new(LoadInputs::new(Default::default(), Default::default()));
         let context = LoadContext::new(DataLoadOrigin::ServerDataLoad, inputs, [] as [&str; 0]);
         let recipes = Recipes::load(root, &items, &overlay, &context);
-        (errors, files.into_iter().map(|(key, _)| key).collect(), recipes)
+        (
+            errors,
+            files.into_iter().map(|(key, _)| key).collect(),
+            recipes,
+        )
     }
 
     /// A content mod's invalid recipe is skipped and its others load. The same file in a world's
@@ -249,8 +253,7 @@ mod recipes {
         assert!(recipes.is_err());
 
         for text in [GOOD, UNUSED_KEY] {
-            let (errors, _, recipes) =
-                load(&[], &[("gear", text)], &[("gear", UNUSED_KEY)], false);
+            let (errors, _, recipes) = load(&[], &[("gear", text)], &[("gear", UNUSED_KEY)], false);
             assert_eq!(errors.len(), 1, "{errors:?}");
             assert!(errors[0].contains("data/voltz/recipe/gear.json"));
             assert!(recipes.is_err());

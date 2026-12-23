@@ -185,6 +185,13 @@ fn datapack_sync_decision_precedes_join_recipe_packets() {
                 let scratch = tempfile::tempdir().unwrap();
                 game.world_root = scratch.path().to_path_buf();
                 game.native_lifecycle.world_open_ready().unwrap();
+                // A new player's join waits for the lit chunks around its spawn.
+                for x in -4..=4 {
+                    for z in -4..=4 {
+                        let chunk = horizon_client::chunk::Chunk::empty(x, z);
+                        game.streaming.insert_remote(&mut game.world, chunk);
+                    }
+                }
                 let mut receivers = Vec::new();
                 for conn in [12, 13] {
                     let (tx, rx) = std::sync::mpsc::channel();

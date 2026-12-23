@@ -319,6 +319,7 @@ impl Game<'_> {
                         continue;
                     }
                     let target = Target::Own {
+                        on_finish: None,
                         options: wanted.options(),
                         trigger: Trigger::Remote,
                         dir: reports_dir(),

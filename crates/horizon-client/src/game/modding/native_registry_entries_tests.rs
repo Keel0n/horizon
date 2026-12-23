@@ -557,10 +557,7 @@ fn generic_worldgen_entries_use_published_decoded_owner_without_terrain_locator(
         const PROVIDERS: &str = "minecraft:worldgen/block_state_provider";
         let world_providers = |game: &super::Game<'_>| {
             let entries = host(game).registry_entries(PROVIDERS).unwrap();
-            for name in [
-                "registry_entry_test:world",
-                "minecraft:soil_beneath_tree",
-            ] {
+            for name in ["registry_entry_test:world", "minecraft:soil_beneath_tree"] {
                 let entry = host(game)
                     .registry_entry(PROVIDERS, name)
                     .unwrap_or_else(|| panic!("{name}: the world loaded it"));
@@ -570,7 +567,10 @@ fn generic_worldgen_entries_use_published_decoded_owner_without_terrain_locator(
                     Some(false)
                 );
             }
-            for name in ["registry_entry_test:accepted", "registry_entry_test:rejected"] {
+            for name in [
+                "registry_entry_test:accepted",
+                "registry_entry_test:rejected",
+            ] {
                 assert_eq!(host(game).registry_entry(PROVIDERS, name), None);
                 assert!(!entries.contains(&id(name)), "{name}");
             }

@@ -111,6 +111,8 @@ fn lan_game<'a>(
     guest.placed = true;
     guest.loaded = true;
     guest.permission = 2;
+    // An operator is who `ops.json` lists (`PlayerList.isOp`).
+    game.lan.as_mut().unwrap().hub.ops.insert(7, 2);
     game.lan.as_mut().unwrap().hub.guests.push(guest);
     (game, rx)
 }

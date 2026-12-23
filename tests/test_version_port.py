@@ -105,6 +105,17 @@ class ReportDiffTests(unittest.TestCase):
         self.assertEqual(result["added"], ["compute", "data get block pos"])
         self.assertEqual(result["removed"], ["data get block targetPos"])
 
+    def test_command_paths_report_nested_argument_changes(self):
+        def commands(maximum):
+            count = {"type": "argument", "argument": {"type": "minecraft:integer", "min": 1, "max": maximum},
+                     "executable": True}
+            example = {"type": "literal", "children": {"count": count}}
+            return {"type": "root", "children": {"example": example}}
+
+        result = port.diff_commands(commands(8), commands(12))
+        self.assertEqual(result, {"added": [], "removed": [],
+                                  "changed": {"example count": [("/argument/max", 8, 12)]}})
+
 
 class JarDiffTests(unittest.TestCase):
     def test_contents_lang_and_facts(self):

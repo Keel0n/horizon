@@ -34,10 +34,7 @@ impl Game<'_> {
     /// (a dragon part included), or outside a client world. Each field is
     /// filled only from client-held state; unknown or not applicable reads
     /// `None` in the snapshot, never a seeded default.
-    pub(super) fn client_living_snapshot(
-        &self,
-        entity: EntityRef,
-    ) -> Option<ClientLivingSnapshot> {
+    pub(super) fn client_living_snapshot(&self, entity: EntityRef) -> Option<ClientLivingSnapshot> {
         if !self.native_window() {
             return None;
         }
@@ -126,12 +123,7 @@ impl Game<'_> {
             Target::Dragon(id) => {
                 let dragon = self.dragon.get(id)?;
                 // The client keeps no equipment for the dragon.
-                self.snapshot_health(
-                    &mut snapshot,
-                    id,
-                    dragon.health,
-                    super::dragon::MAX_HEALTH,
-                );
+                self.snapshot_health(&mut snapshot, id, dragon.health, super::dragon::MAX_HEALTH);
             }
             _ => return None,
         }
@@ -311,7 +303,10 @@ mod tests {
             assert_eq!(snapshot.sitting, Some(true));
             let equipment = snapshot.equipment.unwrap();
             assert!(equipment[0].is_some(), "the held bone is read");
-            assert!(equipment[1].is_none(), "a known empty slot stays None inside Some");
+            assert!(
+                equipment[1].is_none(),
+                "a known empty slot stays None inside Some"
+            );
             assert_eq!(snapshot.effects, None, "never sent is unknown, not none");
 
             // Once the server sends effect state, the held list is reported.

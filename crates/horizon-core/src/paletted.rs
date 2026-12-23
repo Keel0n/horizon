@@ -515,6 +515,25 @@ impl PalettedContainer {
     pub fn stamp(&self) -> (u64, u32) {
         (self.identity.uid, self.identity.edits)
     }
+    /// Feed the stored form (width, palette, words) to `state`: the same for two containers read
+    /// from the same data, without reading an entry.
+    pub fn hash_storage<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
+        self.bits.hash(state);
+        match &self.palette {
+            Palette::Single(value) => (0u8, value).hash(state),
+            Palette::List(list) => (1u8, list).hash(state),
+            Palette::Global => 2u8.hash(state),
+        }
+        if self.words.is_empty() {
+            let words: Vec<u64> = (0..storage_len(self.bits, self.strategy.entries()))
+                .map(|at| self.word(at))
+                .collect();
+            words.hash(state);
+        } else {
+            self.words.hash(state);
+        }
+    }
     /// `new PalettedContainer(initialValue, strategy)`.
     pub fn new(strategy: Strategy, value: u32) -> Self {
         Self {

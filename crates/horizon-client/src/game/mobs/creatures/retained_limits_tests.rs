@@ -37,6 +37,8 @@ fn prepare(game: &mut Game<'_>) {
     game.load_server_loot();
     game.world.health_rules.difficulty = horizon_world::food::Difficulty::Normal;
     game.world.game_time = 1000;
+    // The fixtures name their mobs themselves, up to 9000: what the game adds comes after them.
+    game.next_entity = 10_000;
     game.world
         .chunks
         .insert((0, 0), Arc::new(Chunk::empty(0, 0)));

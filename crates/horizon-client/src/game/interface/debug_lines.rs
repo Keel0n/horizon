@@ -594,8 +594,9 @@ impl Game<'_> {
         block.map(|h| h.pos)
     }
 
-    /// `FluidState`'s registered name and properties at `pos`: a source is
-    /// `water`/`lava` with `falling`, a flowing one `flowing_*` with `level`.
+    /// `FluidState`'s registered name and properties at `pos`: vanilla water
+    /// and lava share one holder with `source` and `level`; modded fluids keep
+    /// their kind name and `falling`.
     fn fluid_state(&self, pos: [i32; 3]) -> (String, Vec<(&'static str, String)>) {
         use horizon_client::blocks::Fluid;
         let f = self
@@ -615,15 +616,7 @@ impl Game<'_> {
                 );
             }
         };
-        let falling = ("falling", f.fluid_falling.to_string());
-        if f.fluid_level == 8 && !f.fluid_falling {
-            (format!("minecraft:{kind}"), vec![falling])
-        } else {
-            (
-                format!("minecraft:flowing_{kind}"),
-                vec![falling, ("level", f.fluid_level.to_string())],
-            )
-        }
+        vanilla_fluid_state(kind, f.fluid_level, f.fluid_falling)
     }
 
     /// `DebugEntryLookingAt.FluidStateInfo` or `FluidTagInfo`.
@@ -750,5 +743,41 @@ impl Game<'_> {
             chunks,
             old_noise,
         }
+    }
+}
+
+fn vanilla_fluid_state(
+    kind: &str,
+    level: u8,
+    falling: bool,
+) -> (String, Vec<(&'static str, String)>) {
+    let source = level == 8 && !falling;
+    (
+        format!("minecraft:{kind}"),
+        vec![("source", source.to_string()), ("level", level.to_string())],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vanilla_fluid_state;
+
+    #[test]
+    fn vanilla_fluid_state_uses_source_and_level_properties() {
+        let props = |source: &str, level: &str| {
+            vec![("source", source.to_owned()), ("level", level.to_owned())]
+        };
+        assert_eq!(
+            vanilla_fluid_state("water", 8, false),
+            ("minecraft:water".to_owned(), props("true", "8"))
+        );
+        assert_eq!(
+            vanilla_fluid_state("water", 5, false),
+            ("minecraft:water".to_owned(), props("false", "5"))
+        );
+        assert_eq!(
+            vanilla_fluid_state("lava", 8, true),
+            ("minecraft:lava".to_owned(), props("false", "8"))
+        );
     }
 }

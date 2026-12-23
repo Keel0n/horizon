@@ -1,7 +1,10 @@
 //! `/version`.
 use super::host::{CommandHost, R};
 use horizon_client::text::Text;
-use horizon_core::version::{BUILD_TIME, DATA_VERSION, STABLE, VANILLA_VERSION, VERSION_ID};
+use horizon_core::version::{
+    BUILD_TIME, DATA_PACK_FORMAT, DATA_VERSION, RESOURCE_PACK_FORMAT, STABLE, VANILLA_VERSION,
+    VERSION_ID,
+};
 
 /// What `/version` needs from the game: whether its source is silent, and the chat.
 pub trait VersionHost: CommandHost {
@@ -20,6 +23,7 @@ fn num(n: impl std::fmt::Display) -> Text {
 /// `VersionCommand.dumpVersion`'s lines: Horizon reports the version it
 /// implements. `protocol` is the network protocol version.
 pub fn version_lines(protocol: i32) -> Vec<Text> {
+    let pack_format = |(major, minor)| Text::literal(format!("{major}.{minor}"));
     let mut lines: Vec<Text> = [
         ("commands.version.id", vec![Text::literal(VERSION_ID)]),
         (
@@ -38,9 +42,12 @@ pub fn version_lines(protocol: i32) -> Vec<Text> {
         ),
         (
             "commands.version.pack.resource",
-            vec![Text::literal("97.1")],
+            vec![pack_format(RESOURCE_PACK_FORMAT)],
         ),
-        ("commands.version.pack.data", vec![Text::literal("121.0")]),
+        (
+            "commands.version.pack.data",
+            vec![pack_format(DATA_PACK_FORMAT)],
+        ),
     ]
     .into_iter()
     .map(|(key, args)| Text::translate(key, &args))

@@ -26,6 +26,7 @@ pub use other::{Sampling, Stopped};
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use crate::server_perf::Role;
     use horizon_client_render::perf_capture;
     use horizon_threads::heap_sample::{self, HeapProfile};
     use horizon_threads::profile::{self, Profile, SymbolQuality};
@@ -66,7 +67,14 @@ mod linux {
                 block_s: block_s(window_s),
                 ..profile::Config::default()
             };
-            match profile::start(config) {
+            // Each thread can be armed once. Keep the other side's main thread
+            // available when the integrated server and window share a process.
+            let other = if thread == Role::CLIENT.thread {
+                Role::INTEGRATED.thread
+            } else {
+                Role::CLIENT.thread
+            };
+            match profile::start_filtered(config, |name| name != other) {
                 Ok(session) => Some(Self(
                     session,
                     heap_sample::start(heap_sample::Config::from_env(block_s(window_s))),

@@ -158,6 +158,7 @@ pub(super) fn pick_adapter(adapters: &[AdapterChoice], allow_cpu: bool) -> Optio
 /// Why an adapter gave no device: it can't present to the window, so another adapter of
 /// the backend may, or another failure.
 pub(super) enum AdapterFailure {
+    NoFormat,
     CannotPresent(String),
     Failed(String),
 }
@@ -215,9 +216,7 @@ pub(super) async fn open_adapter(
 ) -> std::result::Result<Adapted, AdapterFailure> {
     let caps = surface.map(|surface| surface.get_capabilities(adapter));
     if caps.as_ref().is_some_and(|caps| caps.formats.is_empty()) {
-        return Err(AdapterFailure::CannotPresent(
-            "the window surface offers it no format".into(),
-        ));
+        return Err(AdapterFailure::NoFormat);
     }
     describe_adapter(adapter);
     let info = adapter.get_info();

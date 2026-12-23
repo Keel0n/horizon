@@ -95,7 +95,10 @@ impl OptionsUi {
         } else if page == Page::ControllerRadialName && self.radial.screen.naming.is_some() {
             ui::menu_background(batch, atlas, 0.0, 0.0, w.ceil(), h.ceil(), in_world);
             FrameDraw::RadialName
-        } else if let Some(shell) = self.shell_mut() {
+        } else if let Some(shell) = {
+            self.graphics.screen.framebuffer = [w, h].map(|v| (v * batch.scale).round() as i32);
+            self.shell_mut()
+        } {
             shell.draw_background(s, batch, atlas, in_world, waiting);
             self.size = (w, h);
             FrameDraw::Shell(page)

@@ -420,6 +420,14 @@ A recording is one folder, a bundle is that folder plus the logs in one zip:
   the page also has the two buttons and a live recording/replay line.
 - `/profiler start` and `/profiler stop` in chat start and save a capture and print its file name; add `client` or `server` for one side. `/profiler status` shows whether one is running. In the official build the saved line has `[Open]` and `[Share]` (`/profiler open [id]`, `/profiler share [id]`): Open shows the capture in the viewer from your own computer, Share uploads it and prints the link, the only upload. The local `.hzperf` and private `.hzperf.share.json` owner receipt stay in reports/. Nothing uploads unless you share, and none of this depends on the telemetry switches.
   See [graphics.md](graphics.md) for what the capture holds.
+- Use `/profiler start detailed 30` for a 30-second recording. Add `client` or `server` before `detailed` for one side.
+  The default and maximum are 60 seconds. Stop early with `/profiler stop`. In the same session, `/profiler compare`
+  shows mean frame time and the mean of the slowest 1% for the last two saved client captures with frames.
+  Keep the scene, settings, capture mode and duration alike when comparing.
+- Read the local `.hzperf.summary.json` for a quick look at the recording owner's phases and worst frames or ticks.
+  Run `horizon-perf summary latest --json` for both sides, including sampled functions, waits, allocations, GPU passes,
+  workload and warnings. Follow a client function with `horizon-perf query callers ID latest --side client` or use `--side server` for a server ID. Compare saved profiles with
+  `horizon-perf diff BEFORE.hzperf AFTER.hzperf --calls --json`. See [capture coverage](perf-platform.md#5-the-agent-report-horizon-perf-summary).
 - `record-replay NAME [--stop] [--in-place] [--keep-world] [--timeout S]` is the best effort
   replay: it copies the recording's world into `saves/`, opens it, restores the recorded player
   position, rotation and velocity, and feeds the recorded keys, mouse, wheel, look, pad events

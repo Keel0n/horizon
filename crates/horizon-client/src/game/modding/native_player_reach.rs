@@ -69,6 +69,13 @@ mod tests {
     #[ignore = "daily"]
     fn reach_runs_from_the_eyes_to_the_closest_point_and_flight_follows_the_ability() {
         with_guests(|game| {
+            // The guest's attributes are its body's.
+            let body =
+                horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(3.0, 64.0, 5.0))
+                    .unwrap();
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(12, |guest| guest.motion = Some(Box::new(body)))
+                .unwrap();
             let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
             let eye_y = 64.0 + 1.62;
             let half = 0.44999998807907104;

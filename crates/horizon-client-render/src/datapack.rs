@@ -66,6 +66,13 @@ impl DataPack {
     pub fn list_folder(&self, folder: &str) -> Vec<String> {
         self.list_kinds(&[folder])
     }
+    /// The ids of the pack's `data/<namespace>/<kind>/<path>.json` files, unread.
+    pub fn ids(&self, kind: &str) -> Vec<String> {
+        self.list_folder(kind)
+            .iter()
+            .filter_map(|file| resource_id(file, kind, ".json"))
+            .collect()
+    }
     pub fn read(&self, path: &str) -> Option<Vec<u8>> {
         self.source.read(path).ok()
     }

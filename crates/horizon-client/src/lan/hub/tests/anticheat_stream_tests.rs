@@ -495,7 +495,7 @@ impl<'a> Bench<'a> {
         };
         for event in self.hub.drain_packets(&mut ctx) {
             match event {
-                HostEvent::TickEnd(conn) => self.hub.client_tick_end(conn),
+                HostEvent::TickEnd(conn, known) => self.hub.client_tick_end(conn, known),
                 HostEvent::Warn(line) => self.warns.push(line),
                 _ => {}
             }
@@ -1272,7 +1272,7 @@ fn drain_attacks(bench: &mut Bench) -> u32 {
     let mut attacks = 0;
     for event in bench.hub.drain_packets(&mut ctx) {
         match event {
-            HostEvent::TickEnd(conn) => bench.hub.client_tick_end(conn),
+            HostEvent::TickEnd(conn, known) => bench.hub.client_tick_end(conn, known),
             HostEvent::Packet(_, packet) if matches!(*packet, S::Attack(_)) => attacks += 1,
             _ => {}
         }

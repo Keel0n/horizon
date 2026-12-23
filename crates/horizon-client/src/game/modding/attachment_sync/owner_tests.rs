@@ -158,16 +158,12 @@ fn an_owner_only_value_is_sent_to_its_player_alone() {
             let mut watched = Vec::new();
             with_server(game, |server, uuid| {
                 assert!(server.native_run_command("tp SecretWatcher SecretOwner"));
-                VALUE
-                    .set(store(server), Holder::Player(uuid), 1)
-                    .unwrap();
+                VALUE.set(store(server), Holder::Player(uuid), 1).unwrap();
             });
             watched.extend(changes_until(&mut watcher, &public(1)));
             with_server(game, |server, uuid| {
                 SECRET.set(store(server), uuid, 32).unwrap();
-                VALUE
-                    .set(store(server), Holder::Player(uuid), 2)
-                    .unwrap();
+                VALUE.set(store(server), Holder::Player(uuid), 2).unwrap();
             });
             watched.extend(changes_until(&mut watcher, &public(2)));
             changes_until(&mut owner, &secret(Some(32)));

@@ -304,8 +304,7 @@ impl Hub {
                 rests_on_ground: stands,
                 boundary,
             });
-            g.known_movement = moved;
-            g.movement_this_tick = true;
+            g.set_known_movement(moved, true);
             g.yaw = yaw;
             g.pitch = pitch.clamp(-90.0, 90.0);
             g.head_yaw = g.yaw;

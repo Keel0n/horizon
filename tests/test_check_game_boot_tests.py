@@ -124,11 +124,20 @@ class GameBootCheck(unittest.TestCase):
             root = Path(directory)
             (root / "a.rs").write_text("#[test]\nfn boots() { with_game(|g| {}); }\n")
             (root / "b.rs").write_text("#[test]\nfn fine() {}\n")
-            with patch.object(check, "ROOT", root), patch.object(check, "fixtures", return_value=self.NAMES), \
+            launcher = root / "launcher/src"
+            launcher.mkdir(parents=True)
+            (launcher / "sdk.rs").write_text("#[test]\nfn mocked_sdk() { with_game(|g| {}); }\n")
+            (launcher / "integration.rs").write_text("#[test]\nfn loads_client() { with_game_at(|g| {}); }\n")
+            with patch.object(check, "ROOT", root), \
+                    patch.object(check, "fixtures", return_value=[*self.NAMES, "with_game_at"]), \
                     contextlib.redirect_stdout(io.StringIO()) as log:
                 self.assertEqual(check.main(["a.rs", "b.rs"]), 1)
-                self.assertEqual(check.main(["b.rs"]), 0)
+                self.assertEqual(check.main(["launcher/../a.rs"]), 1)
+                self.assertEqual(check.main(["b.rs", "launcher/src/sdk.rs"]), 0)
+                self.assertEqual(check.main(["launcher/src/integration.rs"]), 1)
         self.assertIn("::error::a.rs:2: test `boots` boots the game (with_game)", log.getvalue())
+        self.assertIn("test `loads_client` boots the game (with_game_at)", log.getvalue())
+        self.assertNotIn("mocked_sdk", log.getvalue())
 
 
 if __name__ == "__main__":

@@ -2379,11 +2379,14 @@ fn profiler_commands_parse_and_complete_for_a_player_without_operator_permission
         .into_iter()
         .map(|s| s.text)
         .collect();
-    assert_eq!(sides, ["client", "gpu", "gpu_detail", "server"]);
+    assert_eq!(sides, ["client", "detailed", "gpu", "gpu_detail", "server"]);
     for line in [
         "profiler start --gpu",
         "profiler stop gpu",
         "profiler start gpu client",
+        "profiler start detailed 0",
+        "profiler start detailed 61",
+        "profiler compare server",
     ] {
         assert!(tree.parse(line, &reg).executable().is_err(), "{line}");
     }

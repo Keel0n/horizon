@@ -219,21 +219,18 @@ fn ms_terrain(
         let p_out = lane * 2u;
         var clips: array<vec4<f32>, 4>;
 
-        if q_base >= PACKED_BASE && q_base < FAR_BASE {
-            let slot = (q_base - PACKED_BASE) >> 2u;
-            let a = arena_page[slot * 3u];
-            let b = arena_page[slot * 3u + 1u];
-            let c = arena_page[slot * 3u + 2u];
-            if (c.y & 0x80000000u) == 0u {
+        if q_base >= PACKED_BASE && (q_base < FAR_BASE || q_base >= NARROW_BASE) {
+            let q = vertex_record(q_base);
+            if (q.hi.z & 0x80000000u) == 0u {
                 clips = emit_packed_terrain_quad(
-                    vec3<u32>(a.x, a.y, b.x),
-                    vec3<u32>(b.y, c.x, c.y),
+                    q.lo,
+                    q.hi,
                     origin,
                     v_out,
                 );
             } else {
                 for (var k = 0u; k < 4u; k++) {
-                    let ac = full_corner(slot, vec3<u32>(a.x, a.y, b.x), vec3<u32>(b.y, c.x, c.y), k);
+                    let ac = full_corner(q.slot, q.lo, q.hi, k);
                     let wire = to_wire(corner_vertex(ac, origin));
                     terrain_mesh_out.vertices[v_out + k] = wire;
                     clips[k] = wire.clip;

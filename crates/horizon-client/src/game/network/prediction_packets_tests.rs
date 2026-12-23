@@ -12,6 +12,7 @@ use super::Game;
 use crate::game::native_entity_refs::tests::with_game;
 use crate::game::native_item_places::tests::{guest, open_to_lan};
 use horizon_client::{
+    block_entity_anim::Shulker,
     chunk::Chunk,
     first_person::Hand,
     items::ItemStack,
@@ -20,8 +21,9 @@ use horizon_client::{
     sprint::Keys,
     world::World,
 };
-use horizon_core::geometry::Vec3;
+use horizon_core::geometry::{Aabb, Vec3};
 use horizon_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
+use horizon_world::entity_move::MoverType;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, mpsc};
 
@@ -309,14 +311,33 @@ pub(super) enum Lie {
     /// In the air on every tick that is a multiple of this: up as a jump is, and the move says
     /// it stands on the ground.
     GroundClaim(u64),
+    /// Held here, on nothing, saying it stands on the ground.
+    Stand(Vec3),
 }
 
 /// When a client's Riptide trident launches it: wet only, after this many ticks of charge, with
 /// the level's strength this many times. A vanilla client's is `(true, 10, 1.0)`.
 pub(super) type LaunchRule = (bool, u32, f64);
 
+/// The client's copy of an entity it can stand on.
+pub(super) struct Copy {
+    /// Where the server last said it is (`VecDeltaCodec`'s base).
+    base: [f64; 3],
+    pub(super) at: Vec3,
+    /// `InterpolationHandler`: the ticks left to reach `base`.
+    steps: u32,
+}
+
+/// The box a lid sweeps in a tick and how far it moves who is in it.
+pub(super) type LidPush = (Aabb, Vec3);
+
+/// The client's speed along x and z where a block pushes it out.
+pub(super) type Push = fn(&World, Vec3) -> [Option<f64>; 2];
+
 /// One client and the server it plays on.
 pub(super) struct Bench {
+    /// The boats the server sent the client, by id.
+    pub(super) boats: BTreeMap<i32, Copy>,
     pub(super) client: PlayerMotion,
     /// The client's own copy of the world: what the server sent it.
     world: World,
@@ -347,6 +368,8 @@ pub(super) struct Bench {
     pub(super) heard_blocks: Vec<u64>,
     pub(super) wet: bool,
     pub(super) rule: LaunchRule,
+    /// `LocalPlayer.moveTowardsClosestSpace` as the test has it, from the client's own blocks.
+    pub(super) push: Option<Push>,
     /// Counts for the report.
     pub(super) teleports: u32,
     pub(super) launches: u32,
@@ -426,6 +449,7 @@ impl Bench {
         client.server_owns_glide = true;
         client.invulnerable = true;
         let mut bench = Self {
+            boats: BTreeMap::new(),
             client,
             world,
             rx,
@@ -449,6 +473,7 @@ impl Bench {
             heard_blocks: Vec::new(),
             wet: false,
             rule: (true, 10, 1.0),
+            push: None,
             teleports: 0,
             launches: 0,
             excused: 0,
@@ -681,6 +706,27 @@ impl Bench {
                 C::EntityEvent(p) if p.id == self.client.entity_id && p.event == 9 => {
                     self.using = None;
                 }
+                C::AddEntity(p) if p.id != self.client.entity_id => {
+                    let [x, y, z] = p.position;
+                    let copy = Copy {
+                        base: p.position,
+                        at: Vec3::new(x, y, z),
+                        steps: 0,
+                    };
+                    self.boats.insert(p.id, copy);
+                }
+                C::MoveEntityPos(play::MoveEntityPos(m))
+                | C::MoveEntityPosRot(play::MoveEntityPosRot(m)) => {
+                    if let (Some(copy), Some(delta)) = (self.boats.get_mut(&m.id), &m.delta) {
+                        (copy.base, copy.steps) = (delta.end(copy.base), 3);
+                    }
+                }
+                C::EntityPositionSync(p) => {
+                    if let Some(copy) = self.boats.get_mut(&p.id) {
+                        (copy.base, copy.steps) = (p.path.end(), 3);
+                    }
+                }
+                C::RemoveEntities(p) => self.boats.retain(|id, _| !p.ids.contains(id)),
                 C::BlockUpdate(p) => self.heard_block(p.pos, p.state),
                 C::SectionBlocksUpdate(p) => {
                     for change in p.changes {
@@ -846,8 +892,16 @@ impl Bench {
             Self::send(game, S::PlayerInput(play::PlayerInput { flags: input }));
         }
         let before = self.client.position;
+        if let Some(push) = self.push {
+            self.client.nudge = push(&self.world, before);
+        }
+        let boats: Vec<_> = self
+            .boats
+            .values()
+            .map(|copy| crate::game::boats::Boat::bounds_at(copy.at))
+            .collect();
         MotionWorld {
-            entities: &[],
+            entities: &boats,
             player: &mut self.client,
             scene: &mut self.world,
             assets: &game.pack.assets,
@@ -861,6 +915,16 @@ impl Bench {
         }
         .controlled_simulation_tick(keys(input))
         .unwrap();
+        for copy in self.boats.values_mut().filter(|copy| copy.steps > 0) {
+            let to = Vec3::new(copy.base[0], copy.base[1], copy.base[2]);
+            let step = to.subtract(copy.at).scale(1.0 / f64::from(copy.steps));
+            copy.steps -= 1;
+            copy.at = if copy.steps == 0 {
+                to
+            } else {
+                copy.at.add_vector(step)
+            };
+        }
         if let Some(ticks) = self.using.as_mut() {
             *ticks += 1;
         }
@@ -880,6 +944,10 @@ impl Bench {
         {
             self.client.position.y = before.y + 0.42;
             self.client.velocity.y = 0.333;
+            claim = true;
+        }
+        if let Some(Lie::Stand(at)) = lie {
+            (self.client.position, self.client.velocity) = (at, Vec3::ZERO);
             claim = true;
         }
         let c = &self.client;
@@ -963,8 +1031,53 @@ impl Bench {
         self.launches += 1;
     }
 
+    /// `ShulkerBoxBlockEntity.tick` on the client: the box at `at` has its lid at `lid`, and pushed
+    /// the player by `push` if it is in the way (after its move was sent, as block entities tick).
+    pub(super) fn lid(
+        &mut self,
+        game: &Game<'_>,
+        at: [i32; 3],
+        lid: Shulker,
+        push: Option<LidPush>,
+    ) {
+        self.world.shulkers.insert(at, lid);
+        let Some((area, step)) = push else { return };
+        let c = self.client.position;
+        let body = Aabb::new(
+            Vec3::new(c.x - 0.3, c.y, c.z - 0.3),
+            Vec3::new(c.x + 0.3, c.y + 1.8, c.z + 0.3),
+        );
+        if body.intersects(area) {
+            self.moved_by(game, MoverType::ShulkerBox, step);
+        }
+    }
+
+    /// A block of the client's own moves the player by `step`.
+    pub(super) fn moved_by(&mut self, game: &Game<'_>, mover: MoverType, step: Vec3) {
+        // A piston's limit is by the tick.
+        self.world.game_time = self.ticks as i64;
+        let mut motion = MotionWorld {
+            entities: &[],
+            player: &mut self.client,
+            scene: &mut self.world,
+            assets: &game.pack.assets,
+            collision_binding: game.collision,
+            resources: game.motion,
+            health: &game.health_resources,
+            loop_context: &game.loop_context,
+            damage_hooks: &game.damage_hooks,
+            tag_items: None,
+            block_registries: None,
+        };
+        match mover {
+            MoverType::Piston => motion.piston_push(step),
+            _ => motion.lid_push(mover, step),
+        }
+        .unwrap();
+    }
+
     /// A block the server changed, in the client's copy from now.
-    fn heard_block(&mut self, [x, y, z]: [i32; 3], state: i32) {
+    pub(super) fn heard_block(&mut self, [x, y, z]: [i32; 3], state: i32) {
         let state = horizon_world::registry::BlockStateId(state as u32);
         self.world.set(x, y, z, state).unwrap();
         if self.heard_blocks.last() != Some(&self.ticks) {

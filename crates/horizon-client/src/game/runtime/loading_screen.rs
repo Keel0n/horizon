@@ -128,45 +128,67 @@ impl Loading {
         );
         // `--offscreen` renders into a texture: its window would only show white.
         let window_step = startup::step("window.create");
-        let window = match event_loop.create_window(
-            attributes
-                .with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]))
-                .with_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)))
-                .with_visible(!self.options.as_ref().is_some_and(|o| o.offscreen)),
-        ) {
-            Ok(w) => Arc::new(w),
+        let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
+        let attributes = attributes
+            .with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]))
+            .with_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)))
+            .with_visible(!offscreen);
+        let create = || -> Result<Arc<Window>> {
+            let window = Arc::new(event_loop.create_window(attributes.clone())?);
+            horizon_client::window::settle_created_fullscreen(&window, fullscreen);
+            #[cfg(windows)]
+            if let Some(hwnd) = hwnd(&window) {
+                horizon_threads::system_menu::suppress(hwnd);
+            }
+            Ok(window)
+        };
+        let window = match create() {
+            Ok(w) => w,
             Err(e) => {
-                self.error = Some(e.into());
+                self.error = Some(e);
                 event_loop.exit();
                 return;
             }
         };
-        horizon_client::window::settle_created_fullscreen(&window, fullscreen);
-        #[cfg(target_os = "windows")]
-        if let Some(hwnd) = hwnd(&window) {
-            horizon_threads::system_menu::suppress(hwnd);
-        }
         drop(window_step);
         // The renderer takes seconds to build and winit's window sits white
         // until the first frame presents, so keep the window pure black until
         // the wgpu frames start the boot animation. GDI is unsafe:
         // horizon-threads holds it (this crate forbids unsafe code).
-        #[cfg(target_os = "windows")]
-        let boot_paint_stop = hwnd(&window).map(|hwnd| {
-            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let repaint_stop = stop.clone();
+        #[cfg(windows)]
+        let paint_target =
+            |window: &Arc<Window>| hwnd(window).map(|handle| (handle, window.clone()));
+        #[cfg(windows)]
+        let paint = Arc::new(std::sync::Mutex::new(paint_target(&window)));
+        #[cfg(windows)]
+        let mut recreate = || {
+            let window = create()?;
+            // Wait for any paint on the old HWND before letting it go.
+            *paint.lock().unwrap() = paint_target(&window);
+            Ok(window)
+        };
+        #[cfg(windows)]
+        let window = {
+            let repaint = paint.clone();
             std::thread::spawn(move || {
-                while !repaint_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    horizon_threads::boot_paint::paint(hwnd);
+                loop {
+                    {
+                        let target = repaint.lock().unwrap();
+                        let Some((hwnd, _window)) = target.as_ref() else {
+                            break;
+                        };
+                        horizon_threads::boot_paint::paint(*hwnd);
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(300));
                 }
             });
-            stop
-        });
-        let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
+            horizon_client::gfx::RendererWindow::startup(window, &mut recreate)
+        };
+        #[cfg(not(windows))]
+        let window = window.into();
         let boot_step = startup::step("renderer.boot");
-        match loading_renderer(
-            window.clone(),
+        let renderer = loading_renderer(
+            window,
             offscreen,
             Some(&self.boot),
             None,
@@ -174,27 +196,22 @@ impl Loading {
             self.settings.horizon.effective_api(),
             shader_packs::picked_pack_shape(&self.settings).ray_tracing,
             self.settings.horizon.ray_tracing,
-        ) {
-            Ok(r) => self.renderer = Some(r),
+        );
+        #[cfg(windows)]
+        {
+            *paint.lock().unwrap() = None;
+        }
+        match renderer {
+            Ok(r) => {
+                self.window = Some(r.surface_window().clone());
+                self.renderer = Some(r);
+            }
             Err(e) => {
-                #[cfg(target_os = "windows")]
-                if let Some(stop) = &boot_paint_stop {
-                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
                 self.error = Some(e);
                 event_loop.exit();
-                return;
             }
         }
         drop(boot_step);
-        // The wgpu frames take the window over: stop the boot paint thread
-        // before the first one presents.
-        #[cfg(target_os = "windows")]
-        if let Some(stop) = &boot_paint_stop {
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        self.window = Some(window);
     }
     pub(super) fn window_event(
         &mut self,
@@ -249,7 +266,7 @@ impl Loading {
         let bundle = self.gui.as_ref().expect("the menu bundle was just set");
         let _step = startup::step("renderer.title_artwork");
         match loading_renderer(
-            window,
+            window.into(),
             offscreen,
             Some(&bundle.atlas),
             Some(&bundle.panorama),

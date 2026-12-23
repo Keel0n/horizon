@@ -295,7 +295,9 @@ fn a_pearl_refreshes_its_ticket_when_it_crosses_a_chunk() {
         Some([7, 7, 7, 1]),
         None,
     );
-    game.creatures.projectiles.for_each_mut(|p| p.velocity.x = 0.5);
+    game.creatures
+        .projectiles
+        .for_each_mut(|p| p.velocity.x = 0.5);
     game.tickets.add_ender_pearl(old_chunk);
     for _ in 0..2 {
         game.tickets.tick_portal(|_| true);

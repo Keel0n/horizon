@@ -398,6 +398,21 @@ in configuration:
 | `far-terrain` | the server sends LOD tiles beyond view distance from the saved world, at low priority under the send budget. The client's `lod.rs` draws them today from its own generator | the client generating far terrain itself. Players see the server's real world, builds included |
 | `entity-batch` | one packet per tick with every tracked entity's change, quantized as vanilla's deltas are | per-packet overhead: dozens of small moves per tick per player |
 | `server-stats` | TPS, MSPT and the player's own ping, for the client's debug overlay | none (a feature) |
+| `horizon:chunk_cache` | the client keeps the chunks it was sent; one it still holds comes as a short reference | about 3.6 KB a chunk on every rejoin, portal and walk home |
+
+**Chunk cache** (#26733, `lan/chunk_ref.rs`, `chunk_ref_net.rs`). In configuration the server names its
+world to each player by an id made of a random secret kept in the world folder (`horizon_chunk_cache.id`)
+and their UUID, which says nothing about the seed and which another server cannot work out, and the client answers with the low 32 bits of up to 4 000 hashes of chunks it holds of it. A hash is over a chunk
+packet without its block entity list, which each reference carries again. The server keeps it in memory
+while the column's sections and neighbour mask are the same, or, after the column was unloaded and read
+back, while a fingerprint of its blocks, biomes and light is, so it is computed once per version and
+shared. It is not saved with the chunk: after a restart the server encodes a chunk once to learn its hash, and
+still neither compresses nor sends it. A client that lost an entry asks for the chunk again, once for each reference,
+as does one whose entry does not have the digest the reference gives. Each configuration closes the client's
+store until the server asks again, so that the next server behind a proxy cannot write to it. The cache is
+`chunk-cache/<version>/<server>/<world>/<dimension>/` in the game folder, at most 256 MiB and 32 768 files, least recently
+used first out; chunks that come faster than the disk takes them are not kept. No references for a player under terrain (anti-xray) rules, with a mod that rewrites or
+rules on chunk packets, on an older release, or for the integrated host; nor for the far ring.
 
 Each capability has its own harness. A Horizon client with the capability, and one without, must end up with
 identical client state (`horizon-ctl state` digests). The client half lands in horizon behind the same

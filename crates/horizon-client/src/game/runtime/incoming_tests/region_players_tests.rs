@@ -568,7 +568,11 @@ fn a_new_player_joins_a_frozen_world_that_was_in_regions() {
         assert!(game.run_command("tick freeze"));
         assert!(game.run_command("tick step 1"));
         ticks(&mut game, "the step", 1);
-        assert_eq!(regions_of(&game, Dim::Overworld), 0, "the step ticks the whole level");
+        assert_eq!(
+            regions_of(&game, Dim::Overworld),
+            0,
+            "the step ticks the whole level"
+        );
         ticks(&mut game, "the freeze taken", 2);
         let ages = |g: &Game<'_>| g.dropped.iter().map(|i| i.age).collect::<Vec<_>>();
         let (time, age) = (game.world.game_time, ages(&game));

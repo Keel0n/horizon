@@ -28,7 +28,11 @@ pub(crate) fn instance_descriptor(
     dx12_compiler: wgpu::Dx12Compiler,
 ) -> wgpu::InstanceDescriptor {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    if let Some(window) = window {
+    // A Windows display has no borrowed data. Keeping the window in the
+    // instance would keep a failed HWND alive after switching adapters.
+    if let Some(window) = window
+        && !cfg!(windows)
+    {
         descriptor = descriptor.with_display_handle(Box::new(WindowDisplay(window.clone())));
     }
     descriptor.backends = backends.with_env();
@@ -287,11 +291,62 @@ pub(super) fn parse_device_open_timeout(seconds: Option<&str>) -> Duration {
         .map_or(DEVICE_OPEN_TIMEOUT, Duration::from_secs)
 }
 
+/// During Windows startup a failed swapchain can leave the HWND unusable by
+/// the next adapter (#25592). Only the event loop can supply a new window.
+/// Existing windows (including resource reloads) keep their identity.
+pub struct RendererWindow<'a> {
+    pub(super) current: Arc<Window>,
+    recreate: Option<&'a mut dyn FnMut() -> Result<Arc<Window>>>,
+    replace: bool,
+}
+
+impl From<Arc<Window>> for RendererWindow<'_> {
+    fn from(current: Arc<Window>) -> Self {
+        Self {
+            current,
+            recreate: None,
+            replace: false,
+        }
+    }
+}
+
+impl<'a> RendererWindow<'a> {
+    /// The loading screen adopts `Renderer::surface_window` once a device opens.
+    #[cfg(windows)]
+    pub fn startup(
+        current: Arc<Window>,
+        recreate: &'a mut dyn FnMut() -> Result<Arc<Window>>,
+    ) -> Self {
+        Self {
+            recreate: Some(recreate),
+            ..current.into()
+        }
+    }
+
+    fn failed(&mut self, failure: &AdapterFailure) {
+        self.replace =
+            self.recreate.is_some() && matches!(failure, AdapterFailure::CannotPresent(_));
+    }
+
+    /// Wait for another attempt so exhausting the search opens no extra window.
+    fn for_attempt(&mut self) -> std::result::Result<&Arc<Window>, NoDevice> {
+        if self.replace
+            && let Some(recreate) = &mut self.recreate
+        {
+            log::warn!("Horizon renderer: retrying surface setup on a fresh window");
+            self.current =
+                recreate().map_err(|e| NoDevice::Failed(format!("creating a new window: {e}")))?;
+            self.replace = false;
+        }
+        Ok(&self.current)
+    }
+}
+
 /// Opens a device on the first of `backend_order`'s backends that gives one.
 /// Offscreen rendering needs no surface, so it can use a GPU the window's
 /// display cannot present from (a headless compositor).
 pub(super) async fn open_device(
-    window: &Arc<Window>,
+    window: &mut RendererWindow<'_>,
     offscreen: bool,
     api: GraphicsApi,
     needs: surface_setup::DeviceNeeds,
@@ -324,15 +379,7 @@ pub(super) async fn open_device(
             panic!("{message}");
         },
     );
-    let opened = open_device_search(
-        window.clone(),
-        offscreen,
-        wgpu_backend,
-        api,
-        needs,
-        &active_api,
-    )
-    .await;
+    let opened = open_device_search(window, offscreen, wgpu_backend, api, needs, &active_api).await;
     searched.store(true, std::sync::atomic::Ordering::Release);
     if opened.is_ok() {
         super::safe_start::clear_watchdog_hang();
@@ -343,7 +390,7 @@ pub(super) async fn open_device(
 /// `open_device`'s tries in turn, each a set of backends and whether a software adapter
 /// (WARP, llvmpipe) is allowed.
 async fn open_device_search(
-    window: Arc<Window>,
+    window: &mut RendererWindow<'_>,
     offscreen: bool,
     wgpu_backend: bool,
     api: GraphicsApi,
@@ -367,7 +414,7 @@ async fn open_device_search(
     let mut first = None;
     for (order, allow_cpu) in tries {
         match open_device_with(
-            &window, offscreen, &order, needs, allow_cpu, active_api, policy_api,
+            window, offscreen, &order, needs, allow_cpu, active_api, policy_api,
         )
         .await
         {
@@ -480,7 +527,7 @@ fn api_for_backends(backends: wgpu::Backends, fallback: GraphicsApi) -> Graphics
 /// `open_device` on `order`'s backends in turn, taking an adapter of the CPU type
 /// (software rendering) only when `allow_cpu`.
 async fn open_device_with(
-    window: &Arc<Window>,
+    window: &mut RendererWindow<'_>,
     offscreen: bool,
     order: &[wgpu::Backends],
     needs: surface_setup::DeviceNeeds,
@@ -511,6 +558,7 @@ async fn open_device_with(
 }
 /// Why a backend gave no device: no adapter at all, which a second try with the
 /// adapters wgpu hides can still find, or a failure after an adapter.
+#[derive(Debug)]
 enum NoDevice {
     NoAdapter(String),
     Failed(String),
@@ -523,7 +571,7 @@ enum NoDevice {
 /// all they get). Returns why the backend gave no device.
 async fn open_with_retry(
     backends: wgpu::Backends,
-    window: &Arc<Window>,
+    window: &mut RendererWindow<'_>,
     offscreen: bool,
     needs: surface_setup::DeviceNeeds,
     allow_cpu: bool,
@@ -622,13 +670,14 @@ pub(crate) fn skip_vulkan_for_old_nvidia(
 /// explicit API with `WGPU_BACKEND` disabled) for the old NVIDIA Vulkan guard.
 async fn open_backend(
     backends: wgpu::Backends,
-    window: &Arc<Window>,
+    target: &mut RendererWindow<'_>,
     offscreen: bool,
     allow_nonconformant: bool,
     needs: surface_setup::DeviceNeeds,
     allow_cpu: bool,
     policy_api: GraphicsApi,
 ) -> std::result::Result<Opened, NoDevice> {
+    let window = target.for_attempt()?;
     let name = backends_name(backends);
     let vulkan_req = (cfg!(not(target_os = "macos"))
         && backends.with_env().contains(wgpu::Backends::VULKAN))
@@ -703,7 +752,7 @@ async fn open_backend(
         sm_6_5,
         dx12_compiler::bundled_dll().is_some(),
     ));
-    let (instance, surface, adapter) = dxc.unwrap_or((instance, surface, adapter));
+    let (instance, mut surface, adapter) = dxc.unwrap_or((instance, surface, adapter));
     if adapter.get_info().backend == wgpu::Backend::Dx12 {
         crate::crash::set_detail(
             "DirectX 12 shader compiler",
@@ -719,23 +768,29 @@ async fn open_backend(
     let mut tried = Vec::new();
     let mut adapter = adapter;
     loop {
-        let failure = match open_adapter(name, window, surface.as_ref(), &adapter, needs).await {
-            Ok(adapted) => {
-                return Ok(Opened {
-                    instance,
-                    surface,
-                    adapter,
-                    device: adapted.device,
-                    queue: adapted.queue,
-                    device_lost: adapted.device_lost,
-                    configured: adapted.configured,
-                });
-            }
-            Err(failure) => failure,
-        };
+        let failure =
+            match open_adapter(name, &target.current, surface.as_ref(), &adapter, needs).await {
+                Ok(adapted) => {
+                    return Ok(Opened {
+                        instance,
+                        surface,
+                        adapter,
+                        device: adapted.device,
+                        queue: adapted.queue,
+                        device_lost: adapted.device_lost,
+                        configured: adapted.configured,
+                    });
+                }
+                Err(failure) => failure,
+            };
+        target.failed(&failure);
         let gives_way = gives_way(&failure, allow_cpu);
         let failed_to_open = matches!(failure, AdapterFailure::Failed(_));
         let (what, why) = match failure {
+            AdapterFailure::NoFormat => (
+                "it can't present to the window",
+                "the window surface offers it no format".into(),
+            ),
             AdapterFailure::CannotPresent(why) => ("it can't present to the window", why),
             AdapterFailure::Failed(e) if !gives_way => return Err(NoDevice::Failed(e)),
             AdapterFailure::Failed(e) => ("its device failed to open", e),
@@ -743,6 +798,21 @@ async fn open_backend(
         let info = adapter.get_info();
         tried.push(info.clone());
         let others = instance.enumerate_adapters(wgpu::Backends::all()).await;
+        // A second GPU (or WARP) on this backend also needs a clean HWND.
+        // Check its capabilities on the surface it would actually use.
+        if target.replace {
+            drop(surface.take());
+            if others.iter().any(|other| {
+                let info = other.get_info();
+                !tried.contains(&info) && (allow_cpu || !is_software(info.device_type))
+            }) {
+                surface = Some(
+                    instance
+                        .create_surface(target.for_attempt()?.clone())
+                        .map_err(|e| NoDevice::Failed(format!("{name} surface: {e}")))?,
+                );
+            }
+        }
         let choices: Vec<_> = others
             .iter()
             .map(|other| {
@@ -785,7 +855,9 @@ async fn open_backend(
 /// without looping (`tried` tracks failed adapters).
 fn gives_way(failure: &AdapterFailure, _allow_cpu: bool) -> bool {
     match failure {
-        AdapterFailure::CannotPresent(_) | AdapterFailure::Failed(_) => true,
+        AdapterFailure::NoFormat | AdapterFailure::CannotPresent(_) | AdapterFailure::Failed(_) => {
+            true
+        }
     }
 }
 /// A surface for `window` (none `offscreen`) and the adapter `open_backend`
@@ -951,6 +1023,65 @@ mod tests {
         AdapterChoice, AdapterFailure, gives_way, gpu_diag_json, pick_adapter,
         skip_vulkan_for_old_nvidia,
     };
+
+    /// #25592: keep the same window through adapter discovery, replace it
+    /// after a failed swapchain, and keep the replacement for the next try.
+    #[cfg(windows)]
+    #[test]
+    fn only_a_failed_surface_setup_replaces_the_startup_hwnd() {
+        use std::sync::Arc;
+        use winit::{
+            application::ApplicationHandler,
+            event::WindowEvent,
+            event_loop::{ActiveEventLoop, EventLoop},
+            platform::windows::EventLoopBuilderExtWindows,
+            window::{Window, WindowId},
+        };
+
+        struct Startup;
+        impl ApplicationHandler for Startup {
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                let mut create = || -> crate::Result<Arc<Window>> {
+                    Ok(Arc::new(event_loop.create_window(
+                        Window::default_attributes().with_visible(false),
+                    )?))
+                };
+                let first = create().unwrap();
+                let old = Arc::downgrade(&first);
+                let original = first.id();
+                // The instance can outlive its first surface on a hybrid GPU.
+                let _descriptor = super::instance_descriptor(
+                    wgpu::Backends::DX12,
+                    Some(&first),
+                    false,
+                    wgpu::Dx12Compiler::Fxc,
+                );
+                let mut target = super::RendererWindow::startup(first, &mut create);
+                for failure in [
+                    AdapterFailure::NoFormat,
+                    AdapterFailure::Failed("device".into()),
+                ] {
+                    target.failed(&failure);
+                    assert_eq!(target.for_attempt().unwrap().id(), original);
+                }
+                target.failed(&AdapterFailure::CannotPresent("device lost".into()));
+                let next = target.for_attempt().unwrap().id();
+                assert_ne!(next, original);
+                assert!(old.upgrade().is_none());
+                assert_eq!(target.for_attempt().unwrap().id(), next);
+                event_loop.exit();
+            }
+
+            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        }
+
+        EventLoop::builder()
+            .with_any_thread(true)
+            .build()
+            .unwrap()
+            .run_app(&mut Startup)
+            .unwrap();
+    }
     /// On a hybrid system, a GPU whose device fails to open (or can't present) gives way to an
     /// untried hardware adapter (iGPU) on the same backend, or to WARP when `allow_cpu` is true.
     /// Already-tried adapters are skipped so the search cannot loop.

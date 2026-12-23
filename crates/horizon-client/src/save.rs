@@ -4964,6 +4964,13 @@ impl SaveDir {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert((x, z));
     }
+    /// Whether an entity save leaves the chunk's record as it is, because it could not be read.
+    pub fn keeps_unread_entities(&self, x: i32, z: i32) -> bool {
+        self.failed_entity_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&(x, z))
+    }
     fn forget_entity_read_failure(&self, x: i32, z: i32) {
         self.failed_entity_reads
             .lock()
@@ -8382,6 +8389,9 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
         }
         chunk.entities.extend(self.save.load_entities(x, z));
         Some(chunk)
+    }
+    fn stored_entities(&self, x: i32, z: i32) -> Vec<Tag> {
+        self.save.load_entities(x, z)
     }
     fn lod_surface(&self, worker: &mut G::Worker, x: i32, z: i32) -> Option<crate::lod::Surface> {
         // Resident/visited summaries override this procedural fallback in the LOD cache.

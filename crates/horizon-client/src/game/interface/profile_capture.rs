@@ -15,7 +15,7 @@ use horizon_client::client_perf::{
         Started, Status, Stopped, Traced,
     },
 };
-use horizon_client::command::{Arg, Dispatcher, PROFILER_GPU, Registries};
+use horizon_client::command::{Arg, Context, Dispatcher, PROFILER_GPU, Registries};
 use horizon_client::perf_net::Link;
 use horizon_client::server_perf::{self, TickDetail, WorldCounts};
 use horizon_client::spans::{self, Span};
@@ -138,6 +138,7 @@ pub(super) struct Profile {
     jobs: VecDeque<(PathBuf, Job)>,
     job: Option<(PathBuf, Job, Receiver<std::result::Result<String, String>>)>,
     last_capture: Option<PathBuf>,
+    recent: [Option<server_perf::FrameStats>; 2],
     /// How long the capture had run when its stop was asked, for the saved line.
     stopped_after: Option<f64>,
     /// The action bar notice that stays up until the work it names is done.
@@ -180,6 +181,7 @@ impl Profile {
             jobs: VecDeque::new(),
             job: None,
             last_capture: None,
+            recent: [None; 2],
             stopped_after: None,
             progress: None,
             reply: None,
@@ -284,6 +286,15 @@ impl Profile {
         (client, server)
     }
 
+    /// A short server capture may finish before chat polls the start
+    /// acknowledgement. Queue both replies on the same channel from the outset.
+    pub(super) fn remote_started(&mut self, waiting: Sender<String>, started: Started) {
+        if started.seconds.is_some() && self.chat_answer.is_some() {
+            self.server_reply = Some(waiting.clone());
+        }
+        let _ = waiting.send(reply_text(&started));
+    }
+
     /// The sides a capture is writing, server first.
     fn sides(&self) -> Vec<ProfileSide> {
         let server = self.server_live() || self.server_only_live() || self.server_link.running();
@@ -348,6 +359,8 @@ struct ChatAnswer {
     error: Option<String>,
     path: Option<String>,
     removed: Option<Vec<String>>,
+    summary_saved: Option<bool>,
+    seconds: Option<u32>,
 }
 
 /// The words after `/profiler` when `command`, without its slash, is that command.
@@ -404,8 +417,9 @@ fn run_job(job: Job, file: &Path) -> std::result::Result<String, String> {
     }
 }
 
-/// A `/profiler` line the tree parsed, as the words `request::parse` reads: `[SIDE] ACTION [--gpu=MODE] [NAME]`.
-fn profiler_words(literals: &[String], name: Option<&str>) -> Vec<String> {
+/// A `/profiler` line the tree parsed, as the words `request::parse` reads.
+fn profiler_words(context: &Context) -> Vec<String> {
+    let literals = &context.literals;
     let mut words: Vec<String> = literals
         .iter()
         .skip(1)
@@ -419,7 +433,20 @@ fn profiler_words(literals: &[String], name: Option<&str>) -> Vec<String> {
             .then(|| "--gpu=passes".to_owned())
             .or_else(|| (w == detail).then(|| "--gpu=detail".to_owned()))
     }));
-    words.extend(name.map(str::to_owned));
+    if literals.iter().any(|w| w == "detailed") {
+        let seconds = match context.get("seconds") {
+            Some(Arg::Int(n)) => *n,
+            _ => 60,
+        };
+        words.extend(["--threads", "all", "--wall", "--timeline", "--seconds"].map(str::to_owned));
+        words.push(seconds.to_string());
+        if !literals.iter().any(|w| w == "server") {
+            words.push("--gpu=detail".into());
+        }
+    }
+    if let Some(Arg::Str(name)) = context.get("name") {
+        words.push(name.clone());
+    }
     words
 }
 
@@ -621,7 +648,10 @@ impl Game<'_> {
             .ok_or("profile server: no single-player world is open")?;
         let began = self.profile.perf.now();
         let live = Live::new();
+        let timed = trigger == Trigger::Command && options.seconds.is_some();
+        let (reply, answer) = std::sync::mpsc::channel();
         let target = Target::Own {
+            on_finish: timed.then_some(reply),
             options: options.clone(),
             trigger,
             dir: reports_dir(),
@@ -638,6 +668,10 @@ impl Game<'_> {
             samples: options.samples,
             gpu: GpuSwitch::Off,
         };
+        if timed {
+            self.profile.chat_answer = Some(answer);
+            self.profile.stopped_after = options.seconds.map(f64::from);
+        }
         self.profile.server_only = Some(ServerOnly {
             live,
             path,
@@ -737,29 +771,30 @@ impl Game<'_> {
         let line = format!("profiler{args}");
         let tree = Dispatcher::profiler();
         let parse = tree.parse(&line, &Registries::default());
-        let (literals, name, id) = match parse.executable() {
-            Ok((context, _)) => (
-                context.literals.clone(),
-                match context.get("name") {
-                    Some(Arg::Str(name)) => Some(name.clone()),
-                    _ => None,
-                },
-                match context.get("id") {
-                    Some(Arg::Str(id)) => Some(id.clone()),
-                    _ => None,
-                },
-            ),
+        let context = match parse.executable() {
+            Ok((context, _)) => context,
             Err(e) => return self.syntax_failure(&e, &line),
         };
-        if let Some(job) = match literals.get(1).map(String::as_str) {
+        if context
+            .literals
+            .get(1)
+            .is_some_and(|action| action == "compare")
+        {
+            return self.notify(lines::compare(&self.profile.recent));
+        }
+        if let Some(job) = match context.literals.get(1).map(String::as_str) {
             Some("open") => Some(Job::Open),
             Some("share") => Some(Job::Share),
             _ => None,
         } {
-            self.profiler_job(job, id.as_deref());
+            let id = match context.get("id") {
+                Some(Arg::Str(id)) => Some(id.as_str()),
+                _ => None,
+            };
+            self.profiler_job(job, id);
             return;
         }
-        let owned = profiler_words(&literals, name.as_deref());
+        let owned = profiler_words(context);
         let words: Vec<&str> = owned.iter().map(String::as_str).collect();
         let parsed = match request::parse(&words) {
             Ok(parsed) => parsed,
@@ -859,12 +894,15 @@ impl Game<'_> {
         }
     }
 
-    fn profiler_saved(&mut self, path: &str) {
+    fn profiler_saved(&mut self, path: &str, summary_saved: Option<bool>) {
         let full = horizon_client::logging::game_home().join(path);
         self.profile.last_capture = Some(full.clone());
         let secs = self.profile.stopped_after.take().unwrap_or_default();
         let can_open_and_share = horizon_hooks::engine::captures().is_some();
         self.notify(lines::saved(secs, &full, path, can_open_and_share));
+        if summary_saved == Some(false) {
+            self.notify(lines::summary_failed());
+        }
     }
 
     fn capture_named(&self, id: Option<&str>) -> std::result::Result<PathBuf, Notice> {
@@ -964,15 +1002,24 @@ impl Game<'_> {
                 return;
             }
         };
-        self.profile.chat_answer = None;
+        let pending = self.profile.chat_answer.take();
         self.profiler_done(Working::Saving);
         match serde_json::from_str::<ChatAnswer>(&text) {
             Ok(ChatAnswer { error: Some(e), .. }) => self.notify(lines::error(&e)),
             Ok(ChatAnswer {
                 removed: Some(_),
                 path: Some(path),
+                summary_saved,
                 ..
-            }) => self.profiler_saved(&path),
+            }) => self.profiler_saved(&path, summary_saved),
+            Ok(ChatAnswer {
+                seconds: Some(seconds),
+                ..
+            }) => {
+                self.profile.chat_answer = pending;
+                self.profile.stopped_after = Some(f64::from(seconds));
+                self.notify(lines::started(Some(ProfileSide::Server)));
+            }
             _ => self.notify(lines::started(Some(ProfileSide::Server))),
         }
     }
@@ -1100,6 +1147,9 @@ impl Game<'_> {
         let in_chat = self.profile.started_by == Trigger::Command && reply.is_none();
         match saved {
             Ok(saved) => {
+                if let Some(stats) = saved.frames {
+                    self.profile.recent = [self.profile.recent[1], Some(stats)];
+                }
                 for path in &saved.deleted {
                     log::info!("Horizon: removed the oldest capture {}", path.display());
                 }
@@ -1117,13 +1167,15 @@ impl Game<'_> {
                         .flatten()
                         .collect(),
                         path: shown(&saved.path),
+                        summary_saved: saved.summary_saved,
                         open_at: horizon_client::client_perf::request::viewer(),
                         removed: saved.deleted.iter().map(|p| shown(p)).collect(),
                     }));
                 }
                 if in_chat {
+                    self.profile.stopped_after.get_or_insert(saved.elapsed_s);
                     self.profiler_done(Working::Saving);
-                    self.profiler_saved(&shown(&saved.path));
+                    self.profiler_saved(&shown(&saved.path), saved.summary_saved);
                 }
             }
             Err(e) => {
@@ -1162,13 +1214,42 @@ mod tests {
         let tree = Dispatcher::profiler();
         let parse = tree.parse(line, &Registries::default());
         let (context, _) = parse.executable().map_err(|e| e.message.plain())?;
-        let name = match context.get("name") {
-            Some(Arg::Str(name)) => Some(name.as_str()),
-            _ => None,
-        };
-        let owned = profiler_words(&context.literals, name);
+        let owned = profiler_words(context);
         let words: Vec<&str> = owned.iter().map(String::as_str).collect();
         request::parse(&words).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn timed_remote_completion_can_arrive_before_chat_reads_the_start() {
+        let mut profile = Profile::new(50.0);
+        let (send, receive) = std::sync::mpsc::channel();
+        profile.chat_answer = Some(receive);
+        profile.remote_started(
+            send,
+            Started {
+                ok: true,
+                sides: vec![ProfileSide::Server],
+                path: "server.hzperf".into(),
+                seconds: Some(1),
+                samples: true,
+                gpu: GpuSwitch::Off,
+            },
+        );
+        let transfer = profile.server_reply.take().unwrap();
+        transfer
+            .send(reply_text(&Stopped {
+                ok: true,
+                sides: vec![ProfileSide::Server],
+                path: "local.hzperf".into(),
+                summary_saved: None,
+                open_at: None,
+                removed: vec![],
+            }))
+            .unwrap();
+        let messages = profile.chat_answer.unwrap();
+        let next = || serde_json::from_str::<ChatAnswer>(&messages.try_recv().unwrap()).unwrap();
+        assert_eq!(next().seconds, Some(1));
+        assert_eq!(next().path.as_deref(), Some("local.hzperf"));
     }
 
     #[test]
@@ -1200,6 +1281,39 @@ mod tests {
             "profiler stop gpu",
         ] {
             assert!(chat_request(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn detailed_profiles_are_timed_and_only_request_gpu_data_for_the_window() {
+        for (line, side, seconds, gpu) in [
+            ("profiler start detailed", None, 60, GpuSwitch::Detail),
+            (
+                "profiler start client detailed 12",
+                Some(ProfileSide::Client),
+                12,
+                GpuSwitch::Detail,
+            ),
+            (
+                "profiler start server detailed 1",
+                Some(ProfileSide::Server),
+                1,
+                GpuSwitch::Off,
+            ),
+        ] {
+            let parsed = chat_request(line).unwrap();
+            assert_eq!(parsed.side, side);
+            assert_eq!(
+                parsed.request,
+                Request::Start(StartOptions {
+                    seconds: Some(seconds),
+                    threads: request::Threads::All,
+                    wall: true,
+                    timeline: true,
+                    gpu,
+                    ..Default::default()
+                })
+            );
         }
     }
 

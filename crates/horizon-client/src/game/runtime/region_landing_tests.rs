@@ -565,10 +565,7 @@ fn a_held_command_runs_after_its_region_merges_into_another() {
                 "the merge keeps the held command"
             );
             a.run_guest_commands();
-            assert!(
-                a.lan.as_ref().unwrap().deferred_commands.is_empty(),
-                "ran"
-            );
+            assert!(a.lan.as_ref().unwrap().deferred_commands.is_empty(), "ran");
             assert_eq!(level_of(a, 13), before + 5);
         });
     });

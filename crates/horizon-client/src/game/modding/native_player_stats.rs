@@ -340,7 +340,10 @@ mod tests {
             assert_eq!(game.offline_player_statistics(8), None, "another UUID");
             // The current version: an older file's broken `stats` is dropped by the upgrade.
             let current = |rest: &str| {
-                format!(r#"{{"DataVersion":{}{rest}}}"#, horizon_world::WORLD_DATA_VERSION)
+                format!(
+                    r#"{{"DataVersion":{}{rest}}}"#,
+                    horizon_world::WORLD_DATA_VERSION
+                )
             };
             for bad in [
                 "not json",

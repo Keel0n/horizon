@@ -505,6 +505,7 @@ pub(super) fn section(
         solid,
         solid_slots: u64::from(solid) * 4,
         packed_far: false,
+        narrow: false,
         packed: false,
         sides: crate::mesher::Sides::unsorted(solid),
         translucent,

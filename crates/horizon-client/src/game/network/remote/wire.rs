@@ -23,7 +23,7 @@ impl Game<'_> {
             if let S::Attack(_) | S::Interact(_) | S::UseItem(_) | S::UseItemOn(_) = &packet {
                 self.remote_send_carried();
             } else if let S::PlayerAction(a) = &packet
-                && matches!(a.action, 4 | 5 | 6 | 8)
+                && matches!(a.action, 4 | 5 | 6 | 9)
             {
                 self.remote_send_carried();
             }

@@ -138,10 +138,8 @@ fn convention_members_follow_material_overrides_without_a_content_marker() {
         ["minecraft:lapis_lazuli"]
     );
     let fluids = load_tag_lists(root, "fluid", &PackOverlay::NONE).unwrap();
-    assert_eq!(
-        fluids[&fluid::WATER.to_string()],
-        ["minecraft:water", "minecraft:flowing_water"]
-    );
+    assert_eq!(fluids[&fluid::WATER.to_string()], ["minecraft:water"]);
+    assert_eq!(fluids[&fluid::LAVA.to_string()], ["minecraft:lava"]);
     let files = [tag(
         "block",
         "c:ores/iron",

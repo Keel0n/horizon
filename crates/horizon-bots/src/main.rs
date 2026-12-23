@@ -53,6 +53,7 @@ use horizon_protocol::{
 };
 use serde_json::json;
 mod build;
+mod chunks;
 mod far;
 mod pulls;
 mod survive;
@@ -140,6 +141,8 @@ horizon-bots: load-test bots for a Minecraft Java Edition 26.4.1 server (offline
   --name PREFIX          bot names: PREFIX0, PREFIX1...; default Bot
   --first-index N        number the bots from N (PREFIXN, PREFIXN+1...); default 0: a second run of bots
                          beside the first, with names of their own
+  --chunk-cache DIR      with --brand horizon, keep the chunks a Horizon server sends in DIR, one folder
+                         per bot, and take its references for them on a later run
   --brand B              the client brand sent in configuration (minecraft:brand); default none. horizon
                          also paces chunk batches as the game does, not by their download time as vanilla
   --far D                ask the server for far terrain out to D chunks, 1024 at most (horizon:lod, needs
@@ -277,6 +280,8 @@ struct Options {
     first_index: usize,
     /// The `minecraft:brand` to send, if any.
     brand: Option<String>,
+    /// --chunk-cache: where each bot keeps its chunks.
+    chunk_cache: Option<PathBuf>,
     report: Option<String>,
     /// --capture: where the first bot's play packets go.
     capture: Option<String>,
@@ -332,6 +337,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         capture: None,
         sealed_capture: None,
         brand: None,
+        chunk_cache: None,
         timer: 1.0,
         far: 0,
         far_after: 3.0,
@@ -459,6 +465,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--capture" => o.capture = Some(value),
             "--sealed-capture" => o.sealed_capture = Some(value.into()),
             "--brand" => o.brand = Some(value),
+            "--chunk-cache" => o.chunk_cache = Some(value.into()),
             "--far" => {
                 o.far = value.parse().map_err(|_| number("chunks"))?;
                 // A server offers at most this far (`lod_net::MAX_DISTANCE`), and the plan's
@@ -645,6 +652,10 @@ struct Bot {
     survival: Option<Mutex<survive::State>>,
     /// --far: the far terrain it asks for.
     far: far::Far,
+    /// --chunk-cache: the chunks it keeps.
+    chunk_cache: Option<chunks::Cache>,
+    /// Chunks a reference stood for.
+    referenced: AtomicU64,
     /// What a build bot did, and what the server told it of it.
     build: build::Seen,
 }
@@ -652,6 +663,9 @@ struct Bot {
 impl Bot {
     /// Forgets what the last connection told, as a client does at a new login.
     fn forget_level(&self) {
+        if let Some(cache) = &self.chunk_cache {
+            cache.reset();
+        }
         *lock(&self.cache_center) = None;
         lock(&self.held).clear();
         *lock(&self.teleport) = None;
@@ -1047,7 +1061,12 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 /// Handshake, offline login and configuration; returns the connection in the play state.
-fn join(o: &Options, name: &str, far: &far::Far) -> Result<Connection, String> {
+fn join(
+    o: &Options,
+    name: &str,
+    far: &far::Far,
+    cache: Option<&chunks::Cache>,
+) -> Result<Connection, String> {
     // Under `--reconnect` a server still loading is waited for as vanilla's client waits (30 s), not left
     // with a half-made login behind.
     let wait = Duration::from_secs(if o.reconnect { 30 } else { 10 });
@@ -1140,7 +1159,7 @@ fn join(o: &Options, name: &str, far: &far::Far) -> Result<Connection, String> {
         )
         .map_err(err)?;
     }
-    configure(o.brand.as_deref(), far, &mut c)?;
+    configure(o.brand.as_deref(), far, cache, &mut c)?;
     Ok(c)
 }
 
@@ -1173,8 +1192,16 @@ impl Phase for Reconfiguring<'_> {
 
 /// Answers the server's configuration, up to its FinishConfiguration: at a join, and again when a
 /// proxy's next server configures the connection a second time.
-fn configure(brand: Option<&str>, far: &far::Far, phase: &mut impl Phase) -> Result<(), String> {
+fn configure(
+    brand: Option<&str>,
+    far: &far::Far,
+    cache: Option<&chunks::Cache>,
+    phase: &mut impl Phase,
+) -> Result<(), String> {
     use ids::configuration::clientbound as cb;
+    if let Some(cache) = cache {
+        cache.close();
+    }
     loop {
         let (id, body) = phase.recv()?;
         let reply = match id {
@@ -1193,7 +1220,13 @@ fn configure(brand: Option<&str>, far: &far::Far, phase: &mut impl Phase) -> Res
                             far.offered(&p.data);
                             continue;
                         }
-                        let Some(answer) = raw_protocol_answer(brand, &p)? else {
+                        let answer = match cache {
+                            Some(cache) if p.channel == horizon_protocol::chunk_ref::CHANNEL => {
+                                cache.answer(&p.data)?
+                            }
+                            _ => raw_protocol_answer(brand, &p)?,
+                        };
+                        let Some(answer) = answer else {
                             continue;
                         };
                         configuration::Serverbound::CustomPayload(answer)
@@ -1325,7 +1358,7 @@ fn read(
             }
             return;
         }
-        let (id, body) = match reader.recv() {
+        let (mut id, mut body) = match reader.recv() {
             Ok(packet) => packet,
             Err(e) => {
                 if bot.online.swap(false, Ordering::SeqCst) {
@@ -1345,6 +1378,28 @@ fn read(
                 return;
             }
         };
+        // A reference is taken as the chunk it stands for.
+        if let Some(cache) = &bot.chunk_cache {
+            if id == cb::CUSTOM_PAYLOAD {
+                let mut r = Reader::new(&body);
+                if r.string(32767)
+                    .is_ok_and(|channel| channel == horizon_protocol::chunk_ref::CHANNEL)
+                {
+                    match cache.message(&body[body.len() - r.remaining()..]) {
+                        chunks::Play::Nothing => {}
+                        chunks::Play::Chunk(chunk) => {
+                            bot.referenced.fetch_add(1, Ordering::Relaxed);
+                            (id, body) = (cb::LEVEL_CHUNK_WITH_LIGHT, chunk);
+                        }
+                        chunks::Play::Miss(miss) => {
+                            let _ = send(play::Serverbound::CustomPayload(miss).encode());
+                        }
+                    }
+                }
+            } else if id == cb::LEVEL_CHUNK_WITH_LIGHT {
+                cache.keep(&body);
+            }
+        }
         match &mut capture {
             Some(Recording::Replay(c)) => c.record(id, &body),
             Some(Recording::Fixture(log)) => {
@@ -1567,6 +1622,7 @@ fn read(
                     configure(
                         brand.as_deref(),
                         &bot.far,
+                        bot.chunk_cache.as_ref(),
                         &mut Reconfiguring(&mut reader, &writer),
                     )
                 });
@@ -1683,7 +1739,7 @@ fn run_session(
 ) {
     let name = format!("{}{}", o.name, index + o.first_index);
     let asked = Instant::now();
-    let connection = match join(&o, &name, &bot.far) {
+    let connection = match join(&o, &name, &bot.far, bot.chunk_cache.as_ref()) {
         Ok(c) => c,
         Err(e) => {
             *lock(&bot.error) = Some(e);
@@ -2202,9 +2258,14 @@ fn main() {
     let start = Instant::now();
     let until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let bots: Vec<Arc<Bot>> = (0..o.bots)
-        .map(|_| {
+        .map(|i| {
             Arc::new(Bot {
                 survival: (o.behaviour == "survive").then(Default::default),
+                chunk_cache: o.chunk_cache.as_ref().and_then(|dir| {
+                    chunks::Cache::new(dir.join(i.to_string()))
+                        .map_err(|e| eprintln!("--chunk-cache: {e}"))
+                        .ok()
+                }),
                 ..Bot::default()
             })
         })
@@ -2345,6 +2406,7 @@ fn main() {
             "bytes_in": b.bytes_in(),
             "bytes_out": b.bytes_out(),
             "chunks": b.chunks.load(Ordering::Relaxed),
+            "referenced": b.referenced.load(Ordering::Relaxed),
             "unique_chunks": b.unique.load(Ordering::Relaxed),
             "resent": b.resent.load(Ordering::Relaxed),
             "forgotten": b.forgotten.load(Ordering::Relaxed),
@@ -2361,6 +2423,9 @@ fn main() {
             "far": (o.far > 0).then(|| b.far.report()),
         })).collect::<Vec<_>>(),
     });
+    bots.iter()
+        .filter_map(|b| b.chunk_cache.as_ref())
+        .for_each(chunks::Cache::flush);
     if let Some(survival) = survival {
         summary["survival"] = survival;
     }

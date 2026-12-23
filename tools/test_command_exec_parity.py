@@ -615,7 +615,8 @@ def main():
                     any(re.fullmatch(r'[0-9a-f]{1,16}', b) is None for b in r['bits']) for r in direct)):
             sys.exit('Java direct underwater reference prerequisite failed')
     if args.reference_only:
-        reference = [json.loads(line) for line in (build / 'vanilla.jsonl').read_text().splitlines()]
+        with (build / 'vanilla.jsonl').open(encoding='utf-8') as output:
+            reference = [json.loads(line) for line in output]
         recorded = [op for op in script if records(op)]
         if len(recorded) != len(reference):
             sys.exit('reference-only record count differs')

@@ -72,6 +72,9 @@ impl<'r> SuffocationRegistry<'r> {
                 SuffocationDefinition::TaggedFullCollision => {
                     if !causes_suffocation.contains(&state.name) {
                         Rule::Constant(false)
+                    } else if collisions.has_block_entity_shapes(id) {
+                        // The block entity's shapes: which ones, only a position tells.
+                        Rule::DynamicFull
                     } else if let Some(shape) = collisions.cached_shapes().cached_shape(id)? {
                         let identity = std::ptr::from_ref(shape);
                         let full = if let Some(full) = full_shapes.get(&identity) {

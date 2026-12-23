@@ -3071,6 +3071,9 @@ impl Game<'_> {
         if self.world_debug {
             return Err(err("commands.setblock.failed", &[]));
         }
+        // Level.getBlockState reaches ServerChunkCache.getChunk(FULL, true).
+        self.streaming
+            .record_full_column_access(&self.world, (pos[0] >> 4, pos[2] >> 4));
         let current = self.world.block(pos[0], pos[1], pos[2]);
         if ctx.has("keep") && !self.res.facts().is_air(current) {
             return Err(err("commands.setblock.failed", &[]));
@@ -3232,9 +3235,18 @@ impl Game<'_> {
             std::collections::HashMap::new();
         // A tag can change a block entity whose block is already in place.
         let plain = !(destroy || hollow || outline) && block.nbt.is_none();
+        let mut last_column = None;
         for y in min[1]..=max[1] {
             for z in min[2]..=max[2] {
                 for x in min[0]..=max[0] {
+                    // Adjacent reads in one column hit the FULL cache. Revisit its ticket
+                    // when the walk crosses into it again after other columns.
+                    let column = (x >> 4, z >> 4);
+                    if last_column != Some(column) && self.world.chunks.contains_key(&column) {
+                        self.streaming
+                            .record_full_column_access(&self.world, column);
+                        last_column = Some(column);
+                    }
                     let current = self.world.block(x, y, z);
                     if keep && !self.res.facts().is_air(current) {
                         continue;

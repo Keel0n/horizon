@@ -6575,6 +6575,24 @@ def item_count_predicate_cases():
     return cases(cmd)
 
 
+def item_override_empty_source():
+    """An override with no source slots clears the target; replace and fill require source slots."""
+    target, stone = '7207 200 6251', '7208 200 6251'
+    source = '@e[type=pig,tag=empty_override_source,limit=1]'
+    return [*setup('/forceload add 7207 6251'),
+            {'op': 'wait_chunks', 'chunks': [[450, 390]]},
+            *setup(f'/setblock {target} chest{{Items:[{{Slot:0b,id:"minecraft:stone",count:2}}]}}',
+                   f'/setblock {stone} stone',
+                   '/summon pig 7209.5 200 6251.5 {NoAI:1b,NoGravity:1b,Tags:["empty_override_source"]}'),
+            cmd(f'/item replace block {target} container.0 from entity {source} container.0'),
+            cmd(f'/item fill block {target} container.0 from entity {source} container.0'),
+            cmd(f'/item override block {target} container.0 from block {stone} container.0'),
+            cmd(f'/execute if items block {target} container.0 minecraft:stone', expect_result=2),
+            cmd(f'/item override block {stone} container.0 from entity {source} container.0'),
+            cmd(f'/item override block {target} container.0 from entity {source} container.0', expect_result=1),
+            cmd(f'/execute unless items block {target} container.0 *', expect_result=1)]
+
+
 def structured_item_slots():
     range3 = '{type:"minecraft:slot_range",slots:"container.3"}'
     range5 = '{type:"minecraft:slot_range",slots:"container.5"}'
@@ -7903,6 +7921,45 @@ def loaded_wolf_taming():
     return ops + setup(f'/kill @e[type=!player,x={x0},y={y0 - 8},z={z0},dx=16,dy=32,dz=16]',
                        f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} air',
                        f'/forceload remove {x0} {z0}')
+
+
+def frozen_command_chunk_tickets():
+    """#16772: a block command's FULL lookup holds entities while ticket expiry is frozen."""
+    ops = setup('/tick unfreeze')
+    for index, touch in enumerate(('setblock', 'fill', 'cached fill', 'wide fill'), start=1):
+        x, y, z = 6336 + 160 * index, 200, 5504
+        block = f'{x} {y - 1} {z}'
+        wide = touch == 'wide fill'
+        end = f'{x + 64} {y - 1} {z + 1}' if wide else f'{x + 1} {y - 1} {z}'
+        forced = f'{x} {z} {x + 64} {z}' if wide else f'{x} {z}'
+        uuid = f'00004184-0000-0000-0000-{index:012x}'
+        ops += [*setup(f'/forceload add {forced}'),
+                {'op': 'wait_chunks', 'chunks': [[(x >> 4) + offset, z >> 4] for offset in range(5 if wide else 1)]},
+                *setup(f'/fill {block} {end} air'),
+                cmd(f'/summon wolf {x}.5 {y} {z}.5 '
+                    f'{{UUID:[I;16772,0,0,{index}],NoAI:1b,NoGravity:1b,PersistenceRequired:1b}}',
+                    expect_result=1),
+                {'op': 'tick', 'n': 30},
+                cmd(f'/execute if entity {uuid}', expect_result=1),
+                *setup('/tick freeze'),
+                {'op': 'tick', 'n': 2, 'allow_chunk_io': True}]
+        if touch in ('cached fill', 'wide fill'):
+            # The no-load status query primes the same lookup cache with no UNKNOWN ticket.
+            ops.append(cmd(f'/execute if loaded {x} {y} {z}', expect_result=1))
+        if touch == 'setblock':
+            ops.append(cmd(f'/setblock {block} stone', expect_result=1))
+        else:
+            ops.append(cmd(f'/fill {block} {end} stone', expect_result=130 if wide else 2))
+        # Let the chunk tracker see the FULL lookup before withdrawing the forced ticket.
+        ops += [{'op': 'tick', 'n': 2, 'allow_chunk_io': True},
+                *setup(f'/forceload remove {forced}'),
+                {'op': 'tick', 'n': 60, 'allow_chunk_io': True},
+                cmd(f'/execute unless loaded {x} {y} {z}', expect_result=1),
+                gone(uuid) if touch == 'cached fill' else cmd(f'/execute if entity {uuid}', expect_result=1),
+                *setup('/tick unfreeze'),
+                {'op': 'tick', 'n': 60, 'allow_chunk_io': True},
+                gone(uuid)]
+    return ops
 
 
 def loaded_dragon_health_above_max():
@@ -9388,6 +9445,7 @@ def groups():
         ('loaded dead mob', loaded_dead_mob()),
         ('loaded health above max', loaded_health_above_max()),
         ('loaded wolf taming', loaded_wolf_taming()),
+        ('frozen command chunk tickets', frozen_command_chunk_tickets()),
         ('loaded dragon health above max', loaded_dragon_health_above_max()),
         ('loaded minecart fire', loaded_minecart_fire()),
         ('falling block fall float', falling_block_fall_float()),
@@ -9453,6 +9511,7 @@ def groups():
         ('loot give full inventory', loot_give_full_inventory()),
         ('item NBT count bounds', item_nbt_count_bounds()),
         ('item block containers', item_block_containers()),
+        ('item override empty source', item_override_empty_source()),
         ('world', world_misc()),
         ('recipe special arguments', recipe_special_arguments()),
         ('progression', progression()),

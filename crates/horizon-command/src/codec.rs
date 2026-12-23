@@ -809,8 +809,18 @@ mod predicate_tests {
             ),
             (
                 r#"{"minecraft:container":[{slot:999,item:{id:"compass"}}]}"#,
-                "Value must be within range [0;255]: 999 missed input: \
+                "Value 999 outside of range [0:255] missed input: \
                  {\"minecraft:container\":[{item:{id:\"compass\"},slot:999}]}",
+            ),
+            (
+                r#"{"minecraft:container":[{slot:-1,item:{id:"compass"}}]}"#,
+                "Value -1 outside of range [0:255] missed input: \
+                 {\"minecraft:container\":[{item:{id:\"compass\"},slot:-1}]}",
+            ),
+            (
+                r#"{"minecraft:container":[{slot:256,item:{id:"compass"}}]}"#,
+                "Value 256 outside of range [0:255] missed input: \
+                 {\"minecraft:container\":[{item:{id:\"compass\"},slot:256}]}",
             ),
             (
                 r#"{"minecraft:container":[{slot:"x",item:{id:"compass"}}]}"#,
@@ -820,6 +830,13 @@ mod predicate_tests {
         ] {
             let modifier = format!(r#"{{type:"minecraft:set_components",components:{patch}}}"#);
             assert_eq!(decode_modifier(&modifier), Err(error.into()), "{patch}");
+        }
+        // Both interval endpoints remain valid (vanilla 26.4.1).
+        for slot in [0, 255] {
+            let modifier = format!(
+                r#"{{type:"minecraft:set_components",components:{{"minecraft:container":[{{slot:{slot},item:{{id:"compass"}}}}]}}}}"#
+            );
+            assert!(decode_modifier(&modifier).is_ok(), "{modifier}");
         }
     }
 

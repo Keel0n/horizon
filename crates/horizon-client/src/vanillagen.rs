@@ -1016,7 +1016,7 @@ impl VanillaTerrain {
                     let last = terrain
                         .last_proto
                         .load(std::sync::atomic::Ordering::Relaxed);
-                    if now >= LATEST || (last > 0 && now - last >= QUIET) {
+                    if now >= LATEST || (last > 0 && now.saturating_sub(last) >= QUIET) {
                         let mut worker = terrain.generator.worker();
                         drop(terrain);
                         let _ = worker.ring_positions_while("minecraft:strongholds", &|| {

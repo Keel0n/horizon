@@ -39,18 +39,18 @@ fn glint_vertices(batch: &HudBatch, x: f32, y: f32) -> usize {
         .count()
 }
 
-fn assert_icon(batch: &HudBatch, x: f32, y: f32, foil: bool, damaged: bool) {
+fn assert_icon(batch: &HudBatch, x: f32, y: f32, foil: bool) {
     assert_eq!(glint_vertices(batch, x, y) > 0, foil, "glint at ({x}, {y})");
-    // Count 3 is drawn in the icon's lower-right corner, not a default count 1.
+    // Count 3 would be drawn in the icon's lower-right corner.
     assert!(
-        batch.vertices.iter().any(|v| {
+        !batch.vertices.iter().any(|v| {
             v.text == 1
                 && (x + 9.0..=x + 17.0).contains(&v.pos[0])
                 && (y + 9.0..=y + 18.0).contains(&v.pos[1])
         }),
-        "count decoration at ({x}, {y})"
+        "no count decoration at ({x}, {y})"
     );
-    // A wooden pickaxe has 59 durability: damage 7 leaves an 11-pixel bar.
+    // A wooden pickaxe has 59 durability: damage 7 would leave an 11-pixel bar.
     let bar = batch.vertices.windows(6).any(|vertices| {
         let min_x = vertices
             .iter()
@@ -70,7 +70,7 @@ fn assert_icon(batch: &HudBatch, x: f32, y: f32, foil: bool, damaged: bool) {
             .fold(f32::NEG_INFINITY, f32::max);
         [min_x, min_y, max_x, max_y] == [x + 2.0, y + 13.0, x + 13.0, y + 14.0]
     });
-    assert_eq!(bar, damaged, "damage decoration at ({x}, {y})");
+    assert!(!bar, "no damage decoration at ({x}, {y})");
 }
 
 #[test]
@@ -201,20 +201,20 @@ fn advancement_icons_reach_local_and_remote_ui_surfaces() {
         };
         let mut toast_batch = batch();
         game.draw_toast(&mut toast_batch, 0, 0.0, 1.0);
-        assert_icon(&toast_batch, 488.0, 8.0, !refused, !refused);
+        assert_icon(&toast_batch, 488.0, 8.0, !refused);
 
         game.open_advancements(false);
         game.cursor = (0.0, 0.0).into();
         let mut screen = batch();
         game.draw_advancements(&mut screen);
-        assert_icon(&screen, 314.0, 236.0, !refused, !refused); // widget
-        assert_icon(&screen, 200.0, 151.0, !refused, !refused); // glint tab
-        assert_icon(&screen, 232.0, 151.0, false, !refused); // plain control tab
+        assert_icon(&screen, 314.0, 236.0, !refused); // widget
+        assert_icon(&screen, 200.0, 151.0, !refused); // glint tab
+        assert_icon(&screen, 232.0, 151.0, false); // plain control tab
         let widget_glint = glint_vertices(&screen, 314.0, 236.0);
         game.cursor = (320.0, 240.0).into();
         let mut hover = batch();
         game.draw_advancements(&mut hover);
-        assert_icon(&hover, 314.0, 236.0, !refused, !refused);
+        assert_icon(&hover, 314.0, 236.0, !refused);
         assert_eq!(
             glint_vertices(&hover, 314.0, 236.0),
             widget_glint * 2,

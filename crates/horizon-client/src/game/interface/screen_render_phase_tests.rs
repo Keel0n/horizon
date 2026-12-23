@@ -215,8 +215,11 @@ fn chest_render_phases_cover_panel_but_preserve_items_tooltips_and_carried_stack
             crate::game::native_entity_refs::tests::with_client_game(|game| {
                 let (x, y) = chest(game);
                 let baseline = frame(game);
-                assert_eq!(
-                    baseline, no_subscriber,
+                // Two games pack their atlases on their own, which moves a sampled colour by one.
+                assert!(
+                    baseline.len() == no_subscriber.len()
+                        && std::iter::zip(&baseline, &no_subscriber)
+                            .all(|(a, b)| a.abs_diff(*b) <= 1),
                     "an idle listener leaves the default picture unchanged"
                 );
                 mode.store(1, Ordering::Relaxed);

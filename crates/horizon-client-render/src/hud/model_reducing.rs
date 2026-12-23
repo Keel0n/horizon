@@ -548,7 +548,9 @@ mod tests {
 
     #[test]
     fn the_atlas_limit_is_the_gpus_up_to_the_largest_atlas_side() {
-        assert_eq!(clamp_atlas_limit(32768), MAX_ATLAS_SIZE);
+        assert_eq!(clamp_atlas_limit(32768), 32768);
+        assert_eq!(clamp_atlas_limit(65536), 32768);
+        assert_eq!(clamp_atlas_limit(16384), 16384);
         assert_eq!(clamp_atlas_limit(8192), 8192);
         assert_eq!(clamp_atlas_limit(4096), 4096);
         assert_eq!(clamp_atlas_limit(1), 1);

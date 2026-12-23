@@ -93,6 +93,22 @@ impl Game<'_> {
         }
     }
 
+    /// The acting player's ender chest. An open ender chest menu holds the live copy until it
+    /// closes. A replaced block entity is not that copy: its items belong to the replacement, so
+    /// the player's own inventory stands.
+    fn live_ender_items(&self) -> &[Option<ItemStack>] {
+        if let Some((key, expected)) = self.ender_open
+            && expected.is_none_or(|generation| {
+                self.world.block_entities.generation(&key) == Some(generation)
+            })
+            && let Some(horizon_client::containers::BlockEntity::Chest(items)) =
+                self.world.block_entities.get(&key)
+        {
+            return items;
+        }
+        &self.ender_items
+    }
+
     /// `PlayerEnderChestContainer.getItem` for every slot that holds a stack mods can be handed
     /// (`native_player_inventory::convertible_stacks`).
     pub(super) fn player_ender_chest(&self, player: PlayerRef) -> Option<Vec<(u32, ItemStack)>> {
@@ -100,24 +116,7 @@ impl Game<'_> {
             return None;
         }
         let slots = match self.player_handle_read(player)? {
-            // An open ender chest menu holds the live copy until it closes. A
-            // replaced block entity is not that copy: its items belong to the
-            // replacement, so the player's own inventory stands.
-            PlayerRead::Acting { .. } => match self.ender_open {
-                Some((key, expected))
-                    if expected.is_none_or(|generation| {
-                        self.world.block_entities.generation(&key) == Some(generation)
-                    }) =>
-                {
-                    match self.world.block_entities.get(&key) {
-                        Some(horizon_client::containers::BlockEntity::Chest(items)) => {
-                            numbered(items)
-                        }
-                        _ => numbered(&self.ender_items),
-                    }
-                }
-                _ => numbered(&self.ender_items),
-            },
+            PlayerRead::Acting { .. } => numbered(self.live_ender_items()),
             PlayerRead::Guest(g) => numbered(&g.ender_items),
         };
         Some(super::native_player_inventory::convertible_stacks(
@@ -140,8 +139,17 @@ impl Game<'_> {
                 last: SLOTS as u32 - 1,
             });
         }
-        let mut set = false;
+        let stack = stack.filter(|s| s.count > 0);
+        let (mut set, mut hidden) = (false, false);
         let ran = self.native_as_player_handle(player, |game| {
+            let held = game.live_ender_items().get(slot as usize);
+            hidden = super::native_player_inventory::hides_a_stack(
+                held.and_then(Option::as_ref),
+                stack.as_ref(),
+            );
+            if hidden {
+                return;
+            }
             game.journal_player(player.uuid());
             if let Some((key, expected)) = game.ender_open
                 && expected.is_none_or(|generation| {
@@ -153,14 +161,16 @@ impl Game<'_> {
             if game.ender_items.len() < SLOTS {
                 game.ender_items.resize(SLOTS, None);
             }
-            set = game.slot_set(&Slot::Ender(slot as usize), stack.filter(|s| s.count > 0));
+            set = game.slot_set(&Slot::Ender(slot as usize), stack);
             if set {
                 game.after_commit(super::transactions::After::ProvenanceModWrite(
                     player.uuid(),
                 ));
             }
         });
-        if ran && set {
+        if hidden {
+            Err(PlayerDataRefusal::Unreadable)
+        } else if ran && set {
             Ok(())
         } else {
             Err(PlayerDataRefusal::Stale)

@@ -698,21 +698,26 @@ class HostedParityTests(unittest.TestCase):
                          ("${{ inputs.full }}", "${{ steps.gate.outputs.saves }}"))
         # Which commit is tested, with git and the summary answered by stubs: a full run of main never merges a newer
         # main in, since its verdict and a Nightly name the commit alone.
+        fake_main = "b" * 40
+        # A shell function also takes precedence over Git for Windows' executable.
+        merge_script = f"""git() {{
+            if [ "$1" = rev-parse ]; then
+                printf '%s\\n' '{fake_main}'
+            fi
+        }}
+{merge["run"]}"""
         with tempfile.TemporaryDirectory() as folder:
-            stub = Path(folder) / "git"
-            stub.write_text(f'#!/bin/sh\n[ "$1" = rev-parse ] && echo {"b" * 40}\nexit 0\n')
-            stub.chmod(0o755)
             for event, full, saves, alone in (("push", "", "true", True), ("workflow_dispatch", "true", "true", True),
                                               ("workflow_dispatch", "true", "false", False),
                                               ("workflow_dispatch", "", "true", False)):
                 with self.subTest(event=event, full=full, saves=saves):
                     output = Path(folder) / "output"
                     output.write_text("")
-                    env = {**os.environ, "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}", "BASE_SHA": "",
+                    env = {**os.environ, "BASE_SHA": "",
                            "HEAD_SHA": "a" * 40, "EVENT": event, "FULL": full, "SAVES": saves,
                            "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": f"{folder}/summary"}
-                    subprocess.run([BASH, "-c", merge["run"]], env=env, check=True, capture_output=True)
-                    main = "" if alone else "b" * 40
+                    subprocess.run([BASH, "-c", merge_script], env=env, check=True, capture_output=True)
+                    main = "" if alone else fake_main
                     self.assertEqual(output.read_text(), f"base={main}\nmain={main}\n")
 
     def test_a_full_run_reruns_its_failures_by_parity_mains_rule_and_any_other_run_does_not(self):

@@ -86,18 +86,8 @@ impl Game<'_> {
             None => None,
         };
         let uuid = player.uuid();
-        if !here {
-            // A player another region holds: their region shows it at its next tick, where their team and the
-            // sidebar shown before are known.
-            return Ok(self.forward_to_far_player(uuid, move |game| {
-                let sidebar = sidebar.as_ref();
-                if track_display {
-                    game.native_sidebar(uuid, sidebar);
-                } else {
-                    game.native_send_sidebar(uuid, sidebar);
-                }
-            }));
-        }
+        // For a player another region holds, their region shows it at its next tick, where their team
+        // and the sidebar shown before are known.
         let sidebar = sidebar.as_ref();
         Ok(if track_display {
             self.native_sidebar(uuid, sidebar)
@@ -111,7 +101,7 @@ impl Game<'_> {
 mod tests {
     use super::super::{
         native_guest_turn_tests::with_guests,
-        native_server::{SENT_SIDEBAR_OBJECTIVE, SIDEBAR_OBJECTIVE},
+        native_server::{NativeSidebar, SENT_SIDEBAR_OBJECTIVE, SIDEBAR_OBJECTIVE, SidebarSend},
     };
     use horizon_client::lan::{Out, PlayerSender};
     use horizon_protocol::packets::play::{self, Clientbound as C};
@@ -185,6 +175,84 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Both kinds of sidebar, `send` its send (None: a new one).
+    fn show(
+        game: &mut super::Game<'_>,
+        personal: bool,
+        line: Option<&str>,
+        send: Option<SidebarSend>,
+    ) -> bool {
+        let uuid = game.lan.as_ref().unwrap().hub.guests[0].uuid;
+        let board = line.map(|line| NativeSidebar {
+            title: horizon_client::text::Text::literal("SMP"),
+            lines: vec![(horizon_client::text::Text::literal(line), None)],
+        });
+        let send = send.unwrap_or_else(|| game.sidebar_send(uuid));
+        if personal {
+            game.native_sidebar_as(uuid, board.as_ref(), send)
+        } else {
+            game.native_send_sidebar_as(uuid, board.as_ref(), send)
+        }
+    }
+
+    /// A sidebar that followed its player to another region and gets there after a later one, or
+    /// after the later removal, is dropped.
+    #[test]
+    #[ignore = "daily"]
+    fn a_sidebar_that_comes_after_a_later_one_is_dropped() {
+        with_guests(|game| {
+            let rx = listen(game);
+            let uuid = game.lan.as_ref().unwrap().hub.guests[0].uuid;
+            for personal in [true, false] {
+                for later in [Some("later"), None] {
+                    assert!(show(game, personal, Some("before"), None));
+                    let late = game.sidebar_send(uuid);
+                    assert!(show(game, personal, later, None));
+                    let _ = sent(&rx);
+                    assert!(!show(game, personal, Some("late"), Some(late)));
+                    assert!(!show(game, personal, None, Some(late)));
+                    assert!(sent(&rx).is_empty(), "{personal} {later:?}");
+                    // One sent after both goes out.
+                    assert!(show(game, personal, Some("after"), None));
+                    assert!(!sent(&rx).is_empty(), "{personal} {later:?}");
+                }
+            }
+        });
+    }
+
+    /// A sidebar sent to a player who has left and come back since is not for their new
+    /// connection.
+    #[test]
+    #[ignore = "daily"]
+    fn a_sidebar_for_an_earlier_connection_is_dropped() {
+        with_guests(|game| {
+            let rx = listen(game);
+            let uuid = game.lan.as_ref().unwrap().hub.guests[0].uuid;
+            let sends = [true, false].map(|personal| (personal, game.sidebar_send(uuid)));
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            let mut back = hub.guests.remove(0);
+            assert_eq!(back.conn, 12);
+            back.conn = 40;
+            hub.guests.push(back);
+            for (personal, send) in sends {
+                let board = NativeSidebar::default();
+                let board = Some(&board);
+                assert!(!if personal {
+                    game.native_sidebar_as(uuid, board, send)
+                } else {
+                    game.native_send_sidebar_as(uuid, board, send)
+                });
+                assert!(sent(&rx).is_empty(), "{personal}");
+                assert!(if personal {
+                    game.native_sidebar(uuid, board)
+                } else {
+                    game.native_send_sidebar(uuid, board)
+                });
+                assert!(!sent(&rx).is_empty(), "{personal}");
+            }
+        });
     }
 
     /// A one-shot sidebar has an objective of its own; clearing it gives slot 1 back to the

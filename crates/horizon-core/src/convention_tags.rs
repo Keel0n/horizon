@@ -182,11 +182,11 @@ pub mod item {
     }
 }
 
-/// Names for fluids, including both source and flowing states.
+/// Names for fluids: in 26.4 each registered fluid includes its flowing levels.
 pub mod fluid {
     group! {
-        WATER: "c:water" => ["water", "flowing_water"],
-        LAVA: "c:lava" => ["lava", "flowing_lava"],
+        WATER: "c:water" => ["water"],
+        LAVA: "c:lava" => ["lava"],
     }
 }
 

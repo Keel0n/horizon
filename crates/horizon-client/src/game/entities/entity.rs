@@ -1517,13 +1517,50 @@ macro_rules! guest_body_of {
     };
 }
 pub(super) use guest_body_of;
-/// Borrow the live body of the player with entity id `$id`: the acting one, else a guest.
+/// Borrow the live body of the player with entity id `$id` whose place a guest's turn took: the
+/// host's or an outer guest's, who is not in the hub's records meanwhile.
+macro_rules! outer_body_of {
+    ($game:ident, $id:expr) => {
+        $game.lan_outer_players.iter().find_map(|outer| {
+            let player = outer.player.as_ref().filter(|p| p.entity_id == $id)?;
+            // `enter_guest` swapped the rest of them into the record of the turn's guest.
+            let record = $game.lan.as_ref()?.hub.guest(outer.conn)?;
+            Some(horizon_client::health::LivingBody::Player(
+                horizon_client::health::PlayerBody {
+                    entity_id: player.entity_id,
+                    uuid: outer.uuid,
+                    health: player.health.health(),
+                    absorption: player.health.absorption(),
+                    attributes: Some(&player.attributes),
+                    effects: Some(&record.effects),
+                    main_hand: record
+                        .inventory
+                        .get(outer.selected)
+                        .and_then(Option::as_ref),
+                    off_hand: record.offhand.as_ref(),
+                    attachments: Some(&outer.attachments),
+                },
+            ))
+        })
+    };
+}
+pub(super) use outer_body_of;
+/// Borrow the live body of the player with entity id `$id`, unless they are the one acting: a
+/// guest, or a player whose place a guest's turn took.
+macro_rules! other_player_body_of {
+    ($game:ident, $id:expr) => {
+        crate::game::entity::guest_body_of!($game, $id)
+            .or_else(|| crate::game::entity::outer_body_of!($game, $id))
+    };
+}
+pub(super) use other_player_body_of;
+/// Borrow the live body of the player with entity id `$id`: the acting one, else another.
 /// None for 0 (no attacker) and for a mob's id.
 macro_rules! player_body_of {
     ($game:ident, $id:expr) => {
         crate::game::entity::acting_player_body_of!($game)
             .filter(|body| $id != 0 && body.entity_id() == $id)
-            .or_else(|| crate::game::entity::guest_body_of!($game, $id))
+            .or_else(|| crate::game::entity::other_player_body_of!($game, $id))
     };
 }
 pub(super) use player_body_of;
@@ -1537,7 +1574,7 @@ macro_rules! damage_level_of {
     ($game:ident, scoped) => {
         crate::game::entity::damage_level_of!($game, $game.combat.attack())
     };
-    // The acting player takes the hit, so their body is not free to lend: only a guest's is.
+    // The acting player takes the hit, so their body is not free to lend: only another's is.
     ($game:ident, scoped on player) => {
         crate::game::entity::damage_level_of!($game, $game.combat.attack(), on player)
     };
@@ -1547,7 +1584,7 @@ macro_rules! damage_level_of {
     };
     ($game:ident, $attack:expr, on player) => {
         &mut crate::game::entity::damage_level_of!(@attack $game, $attack)
-            .with_causing(crate::game::entity::guest_body_of!($game, $attack.attacker))
+            .with_causing(crate::game::entity::other_player_body_of!($game, $attack.attacker))
     };
     (@attack $game:ident, $attack:expr) => {
         horizon_client::health::DamageLevel::of(
@@ -1806,10 +1843,13 @@ impl Game<'_> {
             .chain(self.crystals.iter().map(|e| e.id))
             .chain(self.dragon.iter().map(|e| e.id))
             .chain(
-                self.dragon.iter().filter(|dragon| dragon.id != 0).flat_map(|dragon| {
-                    (0..dragon.parts.len())
-                        .filter_map(move |offset| dragon.id.checked_add(offset as u32 + 1))
-                }),
+                self.dragon
+                    .iter()
+                    .filter(|dragon| dragon.id != 0)
+                    .flat_map(|dragon| {
+                        (0..dragon.parts.len())
+                            .filter_map(move |offset| dragon.id.checked_add(offset as u32 + 1))
+                    }),
             )
             .chain(self.ominous_spawners.iter().map(|e| e.id))
             .chain(self.resident_entities.knots.iter().map(|e| e.id))

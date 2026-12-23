@@ -2692,31 +2692,30 @@ mod empty_ingredient_placement_tests {
                         r#"{"enabled":["file/empty"],"disabled":[]}"#,
                     )
                     .unwrap();
-                    for (id, ingredient) in [
-                        ("direct", serde_json::json!([])),
-                        ("missing", serde_json::json!("#empty_fixture:missing")),
-                        ("tag", serde_json::json!("#empty_fixture:empty")),
-                        (
-                            "custom",
-                            serde_json::json!({"type":"empty_fixture:predicate"}),
-                        ),
-                    ] {
-                        std::fs::write(
-                            pack.join(format!("data/empty_fixture/recipe/{id}.json")),
-                            serde_json::json!({"type":"minecraft:crafting_shaped","pattern":["A"],
+                    let shaped = |ingredient: serde_json::Value| {
+                        serde_json::json!({"type":"minecraft:crafting_shaped","pattern":["A"],
                         "key":{"A":ingredient},"result":{"id":"minecraft:stick"}})
-                            .to_string(),
-                        )
-                        .unwrap();
-                    }
-                    std::fs::write(
-                        pack.join("data/empty_fixture/recipe/a_invalid.json"),
+                    };
+                    let write = |id: &str, recipe: serde_json::Value| {
+                        let file = pack.join(format!("data/empty_fixture/recipe/{id}.json"));
+                        std::fs::write(&file, recipe.to_string()).unwrap();
+                        file
+                    };
+                    write(
+                        "missing",
+                        shaped(serde_json::json!("#empty_fixture:missing")),
+                    );
+                    write("tag", shaped(serde_json::json!("#empty_fixture:empty")));
+                    write(
+                        "a_invalid",
                         serde_json::json!({"type":"minecraft:crafting_transmute",
-                    "input":"minecraft:stone","material":"#empty_fixture:missing",
-                    "result":{"id":"minecraft:stick"}})
-                        .to_string(),
-                    )
-                    .unwrap();
+                        "input":"minecraft:stone","material":"#empty_fixture:missing",
+                        "result":{"id":"minecraft:stick"}}),
+                    );
+                    write(
+                        "custom",
+                        shaped(serde_json::json!({"type":"empty_fixture:predicate"})),
+                    );
                     std::fs::write(
                         pack.join("data/empty_fixture/recipe/b_neighbor.json"),
                         serde_json::json!({"type":"minecraft:crafting_shaped","pattern":["A"],
@@ -2737,6 +2736,12 @@ mod empty_ingredient_placement_tests {
                         &[],
                         &[],
                     );
+                    // Recipes are a registry: one that does not parse refuses the whole load.
+                    let direct = write("direct", shaped(serde_json::json!([])));
+                    let refused = game.stage_world_tables(&stack, false, &resources).err();
+                    let refused = refused.map(|e| e.to_string()).unwrap_or_default();
+                    assert!(refused.contains("direct.json"), "{refused:?}");
+                    std::fs::remove_file(direct).unwrap();
                     game.world_tables = game
                         .stage_world_tables(&stack, false, &resources)
                         .unwrap()
@@ -2796,7 +2801,6 @@ mod empty_ingredient_placement_tests {
                     let ids = ["empty_fixture:tag", "empty_fixture:custom"].map(str::to_owned);
                     let index = &world_stations!(game).recipe_index;
                     for id in [
-                        "empty_fixture:direct",
                         "empty_fixture:missing",
                         "empty_fixture:a_invalid",
                         "empty_fixture:tag",

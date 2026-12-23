@@ -553,6 +553,14 @@ horizon-ctl profile mark NAME
   time and bytes written.
 - **`/profiler start|stop [client|server]`** in chat runs `profile start` / `profile stop`. **`HORIZON_PROFILE=DIR`** captures the whole run and
   writes it into DIR at exit.
+- **`/profiler start [client|server] detailed [SECONDS]`** requests CPU and wall samples on registered threads,
+  a span timeline and, for the window, detailed GPU timings. The window lasts 1–60 seconds (default 60).
+  Extra instrumentation can affect timings. In single player each side keeps its own main thread and the first
+  sampler gets the other available workers. The timeline and heap recorder are process-wide.
+  A local writer also saves `profile-….hzperf.summary.json` with its main thread's timing, up to ten root phases
+  and five worst frames or ticks. Phase means include units where the phase was absent. Largest spans can
+  include child work. The companion stays local and expires with the capture.
+  Local detailed completion reports `summary_saved`. If publication fails, chat warns and the capture is still usable. A remote server sends only the capture.
 - **As built:** in single player a bare `profile` writes both sides into the window's file. The server thread
   (`game/world/integrated/capture.rs`) is handed the file's writer, a clone of its sender, and the capture's start as an
   instant, so both sides' `t` count from the same zero; it writes `Start` (kind `INTEGRATED`), its ticks, spans,
@@ -561,7 +569,8 @@ horizon-ctl profile mark NAME
   capture). `profile server start` makes a file of the server thread alone (on a server joined over the network, see §4.2).
   `stop` ends the capture with every side it holds (a `--side` it does not hold is an error), `status` lists
   the sides that run, and `mark` goes to every running side or the one `--side` names. Replies list `sides`, server first; on `start` they are the sides asked for, and `status` and `stop` confirm which wrote. A `mark` reply's `t` is the window's game clock for every side, while the file stores it from the capture's start. With `--threads all`
-  the window's sampler claims every opted-in thread, the server thread included, so the server side has no samples of its own.
+  the window leaves the tick thread available for the integrated server sampler and the server leaves the render thread
+  available for the window. Each side can still record spans if its sampler fails to start.
 - **As built:** `crates/horizon-client/src/perf_net.rs` is the wire (a `Request` of `Start` or `Stop`, a `Reply` of
   `Started`, `Finished` or `Refused`, and the client's `Link` state) and `game/interface/perf_remote.rs` the server's half. A request
   is checked where it arrives: the guest must be a Horizon client (brand `horizon`) and at operator level 4, else
@@ -700,6 +709,15 @@ the upload server stores the bytes as sent, keeps no account data, logs no captu
 logs after the rate-limit window.
 
 ## 5. The agent report: `horizon-perf summary`
+
+`horizon-perf summary FILE --json` returns the text summary and a `sides` array. Each side includes the live
+workload means, metadata, warnings, phase costs, five worst recorded units inside the capture, CPU, waiting
+and allocation hotspots, CPU by thread and client GPU data. Query sections retain their units, selection,
+warnings and errors. Missing samples can mean the platform or build lacks a sampler. Source files and lines
+depend on debug symbols. Waiting includes idle time and does not by itself identify a lock.
+`--slow` selects slow phases and samples. The worst units and workload still cover the recording.
+`--budget` and `--baseline` apply to the text. Use `diff --calls --json` for machine-readable deltas.
+
 
 ### 5.1 Rules
 

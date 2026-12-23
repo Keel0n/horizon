@@ -203,6 +203,7 @@ pub fn deliver<L: AllayLevel + ?Sized>(l: &mut L, i: usize) {
     let Some(item) = allay::inventory(m).cloned() else {
         return;
     };
+    let split = item.count > 1;
     let from = [
         m.position.x,
         m.position.y + m.eye_height() - 0.2,
@@ -224,7 +225,10 @@ pub fn deliver<L: AllayLevel + ?Sized>(l: &mut L, i: usize) {
     ];
     let uuid = l.allay_liked_uuid(i);
     // AllayAi.throwItem: one item of the pocket stack, its components and all.
-    let stack = ItemStack { count: 1, ..item };
+    let mut stack = ItemStack { count: 1, ..item };
+    if split {
+        l.rekey_copied_stack(&mut stack);
+    }
     l.trigger_block_for(uuid, "minecraft:allay_drop_item_on_block", below, &stack);
     let m = &mut l.parts().mobs[i];
     m.extra.allay.as_mut().unwrap().take(1);

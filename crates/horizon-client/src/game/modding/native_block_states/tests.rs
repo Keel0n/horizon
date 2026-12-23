@@ -63,7 +63,8 @@ fn block_states_round_trip_through_nbt() {
         assert_eq!(game.block_state_from_nbt(&modern), Some(stair));
         // A name without a namespace is `minecraft:`'s, as `Identifier.parse` reads it.
         let (unnamespaced, _) =
-            parse_snbt("{Name: \"oak_stairs\", Properties: {facing: \"east\", half: \"top\"}}").unwrap();
+            parse_snbt("{Name: \"oak_stairs\", Properties: {facing: \"east\", half: \"top\"}}")
+                .unwrap();
         let Tag::Compound(unnamespaced) = unnamespaced else {
             panic!("expected a compound")
         };

@@ -11,6 +11,15 @@ pub struct Interner {
 }
 
 impl Interner {
+    /// Borrow the names by capture id, with the empty string at the reserved id zero.
+    pub fn names_by_id(&self) -> Vec<&str> {
+        let mut names = vec![""; self.ids.len() + 1];
+        for (name, &id) in &self.ids {
+            names[id as usize] = name;
+        }
+        names
+    }
+
     pub fn intern(&mut self, text: &str) -> u32 {
         if let Some(&id) = self.ids.get(text) {
             return id;

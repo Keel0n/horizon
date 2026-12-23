@@ -20,6 +20,7 @@ pub mod box_memo;
 pub mod brake;
 pub mod carried_sync;
 pub mod chunk_cache;
+pub mod chunk_ref;
 pub mod chunk_watch;
 pub mod chunks;
 pub mod clientbound_rewriter;
@@ -46,6 +47,7 @@ pub mod handshake_gate;
 pub mod hub;
 pub mod import;
 mod io_pool;
+pub mod lids;
 pub mod menu;
 pub mod menu_extra_rev;
 pub mod outgoing_watch;
@@ -65,6 +67,7 @@ mod recording;
 mod registry_names;
 mod restart;
 pub mod scoreboard;
+mod solids;
 mod sound_order;
 mod terrain_view;
 pub mod tracking;
@@ -524,6 +527,8 @@ pub struct Shared {
     /// serves it.
     pub far: Option<crate::lod_net::Front>,
     motd: Mutex<String>,
+    /// The hashes of the chunks sent, for clients that keep them (`chunk_ref`).
+    pub chunk_refs: chunk_ref::Server,
     max_players: AtomicUsize,
     hide_online_players: AtomicBool,
     enable_status: AtomicBool,
@@ -1517,6 +1522,7 @@ impl Lan {
         let shared = Arc::new(Shared {
             payload_local: crate::raw_payloads::Local::capture(crate::raw_payloads::Side::Server)
                 .map_err(io::Error::other)?,
+            chunk_refs: Default::default(),
             sync: Mutex::new(sync),
             events: tx,
             motd: Mutex::new(config.motd.clone()),

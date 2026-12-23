@@ -117,15 +117,16 @@ class VocabularyStateGate(unittest.TestCase):
         files['other.rs'] = '#[path = "fixture.rs"] pub(crate) mod live;'
         self.assertEqual(len(violations(files, {})), 1)
 
-    def test_unsafe_exception_cannot_spread_to_other_source(self):
-        files = {'lib.rs': '#![deny(unsafe_code)]',
+    def test_unsafe_and_suppression_are_refused_in_every_source_file(self):
+        files = {'lib.rs': '#![forbid(unsafe_code)]',
                  '__private/points.rs': '#[expect(unsafe_code)] unsafe impl Send for Raw {}'}
-        self.assertEqual(unsafe_violations(files), [])
+        self.assertEqual(len(unsafe_violations(files)), 2)
+        del files['__private/points.rs']
         files['value.rs'] = '#[allow(unsafe_code)] unsafe fn added() {}'
         self.assertEqual(len(unsafe_violations(files)), 2)
         files['value.rs'] = '// unsafe fn text() {}\nconst HELP: &str = "unsafe";'
         self.assertEqual(unsafe_violations(files), [])
-        files['lib.rs'] = ''
+        files['lib.rs'] = '#![deny(unsafe_code)]'
         self.assertIn('must retain', unsafe_violations(files)[0])
 
     def test_changed_cache_type_and_stale_permission_are_rejected(self):

@@ -1277,11 +1277,7 @@ mod tests {
                     )]),
                 )])),
             );
-            for item in [
-                large_string,
-                stack("minecraft:stone", 100),
-                firework,
-            ] {
+            for item in [large_string, stack("minecraft:stone", 100), firework] {
                 let expected_live = {
                     let hub = &mut game.lan.as_mut().unwrap().hub;
                     hub.update_guest(12, |g| g.inventory[0] = Some(item.clone()));

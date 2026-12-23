@@ -173,7 +173,7 @@ impl Game<'_> {
     /// `AttackRange.defaultFor` (0 to the entity interaction range, no margin).
     /// The mobs, the other players, the redirectable projectiles and the Ender
     /// Dragon's parts along the view (`PiercingWeapon.canHitEntity` over every
-    /// entity), in that order: `Level.getEntities` adds the parts last, too.
+    /// entity). The parts come after all other targets, as in `Level.getEntities`.
     fn stab_targets(
         &self,
         stack: &ItemStack,
