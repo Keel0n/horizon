@@ -2113,6 +2113,13 @@ pub(crate) mod tests {
                 ..Default::default()
             },
         );
+        Arc::make_mut(&mut items.items).insert(
+            "minecraft:diamond".into(),
+            crate::items::ItemInfo {
+                max_stack: 64,
+                ..Default::default()
+            },
+        );
         let rules = ItemRules(items);
         let mut g = guest();
         let mut chest = vec![None];
