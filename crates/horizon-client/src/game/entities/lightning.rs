@@ -246,7 +246,7 @@ impl Game<'_> {
         self.items()
             .block_tags
             .get("minecraft:lightning_rods")
-            .is_some_and(|rods| rods.contains(&self.res.facts().get(state).name))
+            .is_some_and(|rods| rods.contains(&*self.res.facts().get(state).name))
     }
     /// `ServerLevel.findLightningRod`: `PoiManager.findClosest` over the
     /// lightning rod points of interest (`saved_poi`, covering vanilla rods and mod POI
