@@ -1,9 +1,10 @@
 //! Item stacks on the wire (ItemStack.OPTIONAL_STREAM_CODEC): a count, the
 //! item's registry id and a data component patch, plus the hashed form the
 //! client sends back in container clicks (HashedStack).
+use crate::adapter::stand_in;
 use crate::{
     Result,
-    adapter::ids,
+    adapter::{ids, pinned_ids::item::BARRIER},
     buf::{Codec, Reader, Writer, pack_block_pos, unpack_block_pos, varint_size},
 };
 use horizon_core::nbt::Tag;
@@ -773,11 +774,15 @@ impl Component {
                 kept().for_each(|h| w.varint(h));
             }
             Self::Stacks(stacks) => {
-                w.varint(stacks.iter().filter(|s| sendable_template(s)).count() as i32);
-                stacks
-                    .iter()
-                    .filter(|s| sendable_template(s))
-                    .for_each(|s| Template::write(s, w));
+                // A client names a bundle's item by its place in the list, so there one it lacks keeps its
+                // place as a barrier. Loaded projectiles have no such places.
+                let kept = || {
+                    stacks
+                        .iter()
+                        .filter(|s| kind != component::CHARGED_PROJECTILES || sendable_template(s))
+                };
+                w.varint(kept().count() as i32);
+                kept().for_each(|s| Template::write(s, w));
             }
             Self::Fireworks { flight, explosions } => {
                 w.varint(*flight);
@@ -1723,15 +1728,15 @@ impl Codec<Option<Stack>> for Slot {
 }
 fn write_slot(v: Option<&Stack>, w: &mut Writer) {
     if v1_20_3::writing() {
-        v1_20_3::write_stack(v, w);
+        v1_20_3::write_stack(v.map(stand_in::mark).as_deref(), w);
         return;
     }
     if v1_21_1::writing() {
-        v1_21_1::write_stack(v, w);
+        v1_21_1::write_stack(v.map(stand_in::mark).as_deref(), w);
         return;
     }
     if v1_21_4::writing() {
-        v1_21_4::write_stack(v, w);
+        v1_21_4::write_stack(v.map(stand_in::mark).as_deref(), w);
         return;
     }
     // An item an older client has no stand-in for reaches it as nothing.
@@ -1742,7 +1747,7 @@ fn write_slot(v: Option<&Stack>, w: &mut Writer) {
     };
     w.varint(s.count);
     w.varint(item);
-    write_patch(s, w);
+    write_patch(&stand_in::mark(s), w);
 }
 
 /// A component value as the version being written for reads it. Values kept as their pinned bytes that hold
@@ -1903,11 +1908,13 @@ fn value_down(kind: i32, quirks: ids::Quirks, pinned: &[u8]) -> Result<Vec<u8>> 
         POT_DECORATIONS => {
             let mut sides = Vec::with_capacity(4);
             for _ in 0..4 {
-                sides.push(if r.bool()? {
+                let side = if r.bool()? {
                     Some(read_pinned(&mut r)?)
                 } else {
                     None
-                });
+                };
+                // A sherd the older side lacks leaves its side bare.
+                sides.push(side.filter(sendable_template));
             }
             if quirks.pot_decorations_are_items {
                 // ByteBufCodecs.registry(ITEM).apply(list(4)): a brick for an undecorated side.
@@ -1952,7 +1959,7 @@ fn value_down(kind: i32, quirks: ids::Quirks, pinned: &[u8]) -> Result<Vec<u8>> 
         _ => {
             let stack = read_pinned(&mut r)?;
             if quirks.stacks_in_components {
-                Slot::write(&Some(stack), &mut w);
+                Slot::write(&Some(never_empty(&stack).into_owned()), &mut w);
             } else {
                 Template::write(&stack, &mut w);
             }
@@ -2068,6 +2075,14 @@ fn write_patch(s: &Stack, w: &mut Writer) {
 /// has a length in front (DataComponentPatch.DELIMITED_STREAM_CODEC). The
 /// patch is also kept, in the delimited form, for [`Stack::wire`].
 fn read_stack(r: &mut Reader, delimited: bool) -> Result<Option<Stack>> {
+    let mut stack = read_stack_as_sent(r, delimited)?;
+    if let Some(stack) = &mut stack {
+        stand_in::restore(stack);
+    }
+    Ok(stack)
+}
+
+fn read_stack_as_sent(r: &mut Reader, delimited: bool) -> Result<Option<Stack>> {
     if v1_20_3::reading() {
         return v1_20_3::read_stack(r);
     }
@@ -2160,15 +2175,15 @@ impl Codec<Option<Stack>> for DelimitedSlot {
     }
     fn write(v: &Option<Stack>, w: &mut Writer) {
         if v1_20_3::writing() {
-            v1_20_3::write_stack(v.as_ref(), w);
+            v1_20_3::write_stack(v.as_ref().map(stand_in::mark).as_deref(), w);
             return;
         }
         if v1_21_1::writing() {
-            v1_21_1::write_stack(v.as_ref(), w);
+            v1_21_1::write_stack(v.as_ref().map(stand_in::mark).as_deref(), w);
             return;
         }
         if v1_21_4::writing() {
-            v1_21_4::write_stack(v.as_ref(), w);
+            v1_21_4::write_stack(v.as_ref().map(stand_in::mark).as_deref(), w);
             return;
         }
         // What the other side lacks (-1) is left out, as `write_slot` does: an item as an empty slot,
@@ -2180,6 +2195,7 @@ impl Codec<Option<Stack>> for DelimitedSlot {
         };
         w.varint(s.count);
         w.varint(item);
+        let s = &*stand_in::mark(s);
         // The patch as read holds the pinned version's component ids: written again from the values when
         // they are being renumbered.
         if let Some(patch) = &s.wire.0
@@ -2225,33 +2241,43 @@ impl Codec<Stack> for Template {
             }
         }
         let removed = read_removed(r, negative)?;
-        Ok(Stack {
+        let mut stack = Stack {
             item,
             count,
             added,
             removed,
             wire: WirePatch::default(),
-        })
+        };
+        stand_in::restore(&mut stack);
+        Ok(stack)
     }
     fn write(s: &Stack, w: &mut Writer) {
+        let s = &*never_empty(s);
         if matches!(ids::active(),Some((ids,ids::Way::Down)) if ids.quirks.count_first_templates) {
             write_slot(Some(s), w);
             return;
         }
         w.varint(ids::item(s.item));
         w.varint(s.count);
-        write_patch(s, w);
+        write_patch(&stand_in::mark(s), w);
     }
 }
 
-/// Whether a template is written for the side it is written for: an item that side lacks has no empty
-/// form (a slot has one), so the list or slot holding it leaves the stack out. Where a count comes first
-/// (`write_slot`) the empty stack is written as before.
-fn sendable_template(s: &Stack) -> bool {
+/// The stack to write where an older client takes no empty one and refuses an unknown item: a barrier of the
+/// same count for an item it lacks.
+pub(crate) fn never_empty(s: &Stack) -> Cow<'_, Stack> {
     match ids::active() {
-        Some((old, ids::Way::Down)) => old.quirks.count_first_templates || ids::item(s.item) >= 0,
-        _ => true,
+        Some((_, ids::Way::Down)) if ids::item(s.item) < 0 => {
+            Cow::Owned(Stack::new(BARRIER, s.count))
+        }
+        _ => Cow::Borrowed(s),
     }
+}
+
+/// Whether the side a template is written for has its item: the list, slot or pot side holding one it lacks
+/// leaves it out.
+fn sendable_template(s: &Stack) -> bool {
+    ids::item(s.item) >= 0 || !matches!(ids::active(), Some((_, ids::Way::Down)))
 }
 
 /// HashedStack: what the client believes a slot holds. Component values are
@@ -2586,12 +2612,9 @@ mod tests {
         use crate::adapter::{ServerVersion, ids::Way};
         let old = ServerVersion::V1_21_5.ids().unwrap();
         // An item whose id moved since 1.21.5.
-        let moved = {
-            let _down = ids::renumbering(old, Way::Down);
-            (1..2000)
-                .find(|&id| ids::item(id) >= 0 && ids::item(id) != id)
-                .unwrap()
-        };
+        let moved = (1..2000)
+            .find(|&id| old.item.down(id).is_some_and(|there| there != id))
+            .unwrap();
         let hashed = Some(Hashed {
             item: moved,
             count: 3,
@@ -3332,13 +3355,13 @@ mod tests {
     }
 
     #[test]
-    fn stacks_the_older_side_lacks_are_left_out_of_a_bundle() {
+    fn stacks_the_older_side_lacks_are_left_out_of_a_crossbow() {
         use crate::adapter::{ServerVersion, ids::Way};
         let _down = ids::renumbering(ServerVersion::V26_1.ids().unwrap(), Way::Down);
         // Pinned 38 is sulfur, which 26.1 has no id for; pinned 1 is stone, which it has as 1.
         let stacks = Component::Stacks(vec![Stack::new(38, 1), Stack::new(1, 2)]);
         let mut w = Writer::new();
-        stacks.write(component::BUNDLE_CONTENTS, &mut w);
+        stacks.write(component::CHARGED_PROJECTILES, &mut w);
         // The count of the stacks left, then stone as an ItemStackTemplate: item, count, no components.
         assert_eq!(w.data, [1, 1, 2, 0, 0]);
     }

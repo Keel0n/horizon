@@ -3,7 +3,7 @@ use crate::{
     Error, Result,
     adapter::{ids, pinned_ids::item::BARRIER},
     buf::{Bool, Codec, Reader, VarInt, Writer},
-    item::{Component, Slot, Stack},
+    item::{Component, Slot, Stack, never_empty},
     packet,
 };
 
@@ -100,9 +100,12 @@ impl Codec<Vec<NetOffer>> for Offers {
             // Written for an older client, the item and the component types are its own ids, as a slot's are;
             // a component type it lacks is left out, as a stack's patch leaves it out.
             let older = matches!(ids::active(), Some((_, ids::Way::Down)));
+            let name = crate::adapter::stand_in::cost_name(c.item)
+                .filter(|(name, _)| c.components.iter().all(|(kind, _)| kind != name));
             let components: Vec<_> = c
                 .components
                 .iter()
+                .chain(&name)
                 .filter(|(kind, value)| !older || crate::item::sendable_added(*kind, value))
                 .collect();
             w.varint(if older { older_item(c.item) } else { c.item });
@@ -119,7 +122,8 @@ impl Codec<Vec<NetOffer>> for Offers {
         w.varint(v.len() as i32);
         for o in v {
             cost(&o.cost_a, w);
-            Slot::write(&Some(older_result(&o.result)), w);
+            // An empty result is refused ("Empty ItemStack not allowed").
+            Slot::write(&Some(never_empty(&o.result).into_owned()), w);
             w.bool(o.cost_b.is_some());
             if let Some(b) = &o.cost_b {
                 cost(b, w);
@@ -140,16 +144,6 @@ fn older_item(item: i32) -> i32 {
     match ids::item(item) {
         id if id >= 0 => id,
         _ => ids::item(BARRIER),
-    }
-}
-/// A trade's result as an older client is sent it: the stack, or a barrier of the same count when that client
-/// has no id for the item. An empty result is refused ("Empty ItemStack not allowed"), see [`older_item`].
-fn older_result(result: &Stack) -> Stack {
-    let lacks = matches!(ids::active(), Some((_, ids::Way::Down))) && ids::item(result.item) < 0;
-    if lacks {
-        Stack::new(BARRIER, result.count)
-    } else {
-        result.clone()
     }
 }
 packet!(
@@ -258,7 +252,7 @@ mod tests {
     /// no 1.21.11 counterpart falls back to barrier (502 there).
     #[test]
     fn trade_costs_and_results_are_renumbered_for_an_older_client() {
-        let pinned_without_1_21_11_id = 12;
+        let pinned_without_1_21_11_id = 52; // cinnabar: no stand-in
         let offers = vec![
             NetOffer {
                 cost_a: NetCost {
