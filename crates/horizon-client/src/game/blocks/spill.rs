@@ -1546,6 +1546,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn contents_no_drop_took_spill_from_a_mods_box_only() {
+        let pos = [0, 64, 0];
+        let diamond = ItemStack::new("minecraft:diamond", 5);
+        for (block, spilled) in [
+            ("test:box", vec![diamond.clone()]),
+            // A vanilla box loses them with its drop, as vanilla does.
+            ("minecraft:shulker_box", Vec::new()),
+        ] {
+            let mut pending = Pending::default();
+            pending.shulker.insert(pos, vec![(3, diamond.clone())]);
+            assert_eq!(pending.take_leftover(pos, block), spilled, "{block}");
+        }
+    }
+
+    #[test]
     fn provenance_clearing_pending_drops_discards_the_shulker_shell_identity() {
         use horizon_core::provenance::StackId;
         let pos = [0, 64, 0];
@@ -2034,7 +2049,7 @@ mod tests {
             let mut pending = Pending::default();
             pending.record([pos.0, pos.1, pos.2], &loaded, block, None, None);
             let mut dropped = ItemStack::new("minecraft:white_banner", 1);
-            pending.attach([pos.0, pos.1, pos.2], &mut dropped);
+            pending.attach(&Items::empty(), [pos.0, pos.1, pos.2], &mut dropped);
             assert!(dropped.data().unwrap().ominous_banner);
             assert!(horizon_client::banner::tooltip_layers(&dropped).is_empty());
             assert_eq!(
@@ -2346,7 +2361,7 @@ mod saved_sherd_tests {
         );
         assert!(tag == saved, "the saved template is left as written");
         let mut pot = ItemStack::new("minecraft:decorated_pot", 1);
-        pending.attach([0, 0, 0], &mut pot);
+        pending.attach(game.items(), [0, 0, 0], &mut pot);
         let sides = pot
             .extra
             .and_then(|d| std::sync::Arc::unwrap_or_clone(d).pot_decorations)

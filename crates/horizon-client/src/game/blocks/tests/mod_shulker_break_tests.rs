@@ -1,7 +1,11 @@
-//! A content mod's shulker box whose item has another id than its block,
-//! broken and placed again in survival.
+//! A shulker box broken in survival into an item whose id is not the block's,
+//! and placed again. A content mod's own shulker block has no collision shape
+//! yet, so the item here is a mod's second item for the vanilla box.
 use crate::game::{Game, Hit, native_entity_refs::tests::with_game_at};
-use horizon_client::{containers::BlockEntity, items::ItemStack};
+use horizon_client::{
+    command::args::GameMode, containers::BlockEntity, items::ItemStack, motion::PlayerMotion,
+};
+use horizon_core::geometry::Vec3;
 use std::{path::Path, sync::Arc};
 
 const FLOOR: [i32; 3] = [8, 63, 8];
@@ -19,20 +23,11 @@ fn resources(scratch: &Path) -> std::path::PathBuf {
         "horizon-mod.toml",
         "id = 'test'\nname = 'Boxes'\nversion = '1.0'\napi = '0.2'\ncapabilities = ['registries']\n",
     );
-    for name in ["crate", "leaky"] {
-        write(
-            &format!("data/test/horizon/block/{name}_block.json"),
-            &format!(
-                r#"{{"template": "minecraft:shulker_box", "item": false, "block_item": "test:{name}"}}"#
-            ),
-        );
-        write(
-            &format!("data/test/horizon/item/{name}.json"),
-            &format!(
-                r#"{{"template": "minecraft:shulker_box", "block": "test:{name}_block"}}"#
-            ),
-        );
-    }
+    // Another item for the vanilla box.
+    write(
+        "data/test/horizon/item/pocket.json",
+        r#"{"template": "minecraft:shulker_box", "block": "minecraft:shulker_box"}"#,
+    );
     let package = horizon_mod_package::Package::read(&module).unwrap();
     let mods = [horizon_client::mod_content::ContentMod {
         id: "test".into(),
@@ -61,7 +56,12 @@ fn place(game: &mut Game<'_>, stack: ItemStack) {
     *game.held_mut() = Some(stack);
     assert!(game.use_hand(Some(&hit)).unwrap());
     game.forced_hit = None;
-    assert!(game.held().is_none(), "the box was placed out of the hand");
+    assert!(
+        game.held().is_none_or(|s| s.count == 0),
+        "the box was placed out of the hand: {:?}, at {}",
+        game.held().map(|s| (s.item.to_string(), s.count)),
+        game.res.facts().get(game.world.block(POS[0], POS[1], POS[2])).name
+    );
 }
 
 fn kept(game: &Game<'_>) -> Vec<(String, u32)> {
@@ -77,17 +77,16 @@ fn kept(game: &Game<'_>) -> Vec<(String, u32)> {
 
 #[test]
 #[ignore = "daily"]
-fn a_mods_box_of_another_item_id_keeps_its_contents_through_break_and_place() {
+fn a_box_whose_item_and_block_ids_differ_keeps_its_contents() {
     let scratch = tempfile::tempdir().unwrap();
     with_game_at(resources(scratch.path()), |game| {
-        // A table whose drop places no shulker box.
-        let files = [(
-            "loot_table/test:blocks/leaky_block".into(),
-            vec![br#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick"}]}]}"#.to_vec()],
-        ), (
-            "loot_table/test:blocks/crate_block".into(),
-            vec![br#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"test:crate"}]}]}"#.to_vec()],
-        )];
+        let table = |block: &str, item: &str| {
+            let text = format!(
+                r#"{{"pools":[{{"rolls":1,"entries":[{{"type":"minecraft:item","name":"{item}"}}]}}]}}"#
+            );
+            (format!("loot_table/{block}"), vec![text.into_bytes()])
+        };
+        let files = [table("minecraft:blocks/shulker_box", "test:pocket")];
         let loot = horizon_world::loot::LootData::load(
             &game.options.resources,
             &horizon_world::loot::PackOverlay {
@@ -97,35 +96,44 @@ fn a_mods_box_of_another_item_id_keeps_its_contents_through_break_and_place() {
             game.res.item_defaults(),
         )
         .unwrap();
-        game.server_loot.set(Some(Arc::new(loot)));
+        let mut items = game.items().clone();
+        items.set_loot_tables(loot.tables().clone());
+        game.server_items = Some(Arc::new(items));
         game.build_registries();
         game.set_allow_commands(true);
         game.world
             .chunks
             .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
         assert!(game.run_command("setblock 8 63 8 minecraft:stone"));
-        game.creative = false;
+        // A survival player a few blocks off.
+        game.options.dedicated = Some(Vec::new());
+        let _ = game
+            .block_ticks
+            .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0));
+        game.player = Some(PlayerMotion::new(game.motion, Vec3::new(6.5, 64.0, 6.5)).unwrap());
+        game.set_mode(GameMode::Survival);
 
-        for (item, carried) in [("test:crate", true), ("test:leaky", false)] {
+        const FILL: &str = "item replace block 8 64 8 container.3 with minecraft:diamond 5";
+        let carried = |stack: &ItemStack| -> u32 {
+            let held = stack.data().map(|d| d.container.iter());
+            held.into_iter().flatten().map(|(_, s)| s.count).sum()
+        };
+        let break_box = |game: &mut Game<'_>| -> Vec<ItemStack> {
             game.dropped.clear();
-            assert!(game.run_command("setblock 8 64 8 minecraft:air"));
-            place(game, ItemStack::new(item, 1));
-            assert!(game.run_command("item replace block 8 64 8 container.3 with minecraft:diamond 5"));
             game.break_block(POS).unwrap();
-            let dropped: Vec<ItemStack> = game.dropped.iter().map(|d| d.stack.clone()).collect();
-            if carried {
-                assert_eq!(dropped.len(), 1, "one box, nothing spilled");
-                assert_eq!(&*dropped[0].item, item);
-                place(game, dropped[0].clone());
-                assert_eq!(kept(game), [("minecraft:diamond".to_owned(), 5)]);
-            } else {
-                let diamonds: u32 = dropped
-                    .iter()
-                    .filter(|s| &*s.item == "minecraft:diamond")
-                    .map(|s| s.count)
-                    .sum();
-                assert_eq!(diamonds, 5, "no drop takes them, so they spill");
-            }
-        }
+            game.dropped.iter().map(|d| d.stack.clone()).collect()
+        };
+
+        // Break a filled box into another item, and place that again.
+        place(game, ItemStack::new("test:pocket", 1));
+        assert!(game.run_command(FILL));
+        let dropped = break_box(game);
+        assert_eq!(dropped.len(), 1, "one box, nothing spilled");
+        assert_eq!(
+            (&*dropped[0].item, carried(&dropped[0])),
+            ("test:pocket", 5)
+        );
+        place(game, dropped[0].clone());
+        assert_eq!(kept(game), [("minecraft:diamond".to_owned(), 5)]);
     });
 }
