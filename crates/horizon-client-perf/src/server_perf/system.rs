@@ -1,4 +1,4 @@
-use crate::gamerules::{GameRules as Rules, vanilla};
+use horizon_client_core::gamerules::{GameRules as Rules, vanilla};
 use horizon_perf_format::Gauges;
 use horizon_perf_format::v1::{Build, GameRules, HorizonOptions, Machine, Settings};
 
@@ -184,7 +184,7 @@ pub fn machine(hardware: Option<&horizon_bench::Hardware>) -> Machine {
 /// The build this server runs, for `Start.build`.
 pub fn build() -> Build {
     Build {
-        version: crate::crash::version(),
+        version: horizon_client_render::crash::version(),
         profile: if cfg!(debug_assertions) {
             "debug"
         } else {

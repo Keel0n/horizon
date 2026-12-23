@@ -1346,7 +1346,7 @@ fn horizon_perf_queries_read_back_the_spans_the_network_and_the_world() {
 
 fn start_of(
     scratch: &Scratch,
-    rules: &crate::gamerules::GameRules,
+    rules: &horizon_client_core::gamerules::GameRules,
     far: u32,
     lod: u32,
     anticheat: bool,
@@ -1362,7 +1362,7 @@ fn start_of(
 
 #[test]
 fn the_game_rules_read_back_as_set_and_a_default_world_reads_its_defaults() {
-    use crate::gamerules::{GameRules as Rules, Value};
+    use horizon_client_core::gamerules::{GameRules as Rules, Value};
     use horizon_perf_format::v1::GameRules;
     let scratch = Scratch::new("rules");
     let rules = |sets: &[(&str, Value)]| {
@@ -1431,7 +1431,7 @@ fn the_game_rules_read_back_as_set_and_a_default_world_reads_its_defaults() {
 fn the_horizon_options_read_back_as_given() {
     use horizon_perf_format::v1::HorizonOptions;
     let scratch = Scratch::new("horizon-options");
-    let rules = crate::gamerules::GameRules::default();
+    let rules = horizon_client_core::gamerules::GameRules::default();
     let on = start_of(&scratch, &rules, 24, 12, true).horizon_options;
     assert_eq!(
         on,

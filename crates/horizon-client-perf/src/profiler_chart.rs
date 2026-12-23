@@ -6,14 +6,14 @@
 //! (`profilerPieChartKeyPress`).
 //!
 //! Horizon's frame is not built like Java's, so the sections are the render
-//! thread's named spans ([`crate::spans`]): `tick` with its `tick_*` steps,
+//! thread's named spans ([`horizon_client_render::spans`]): `tick` with its `tick_*` steps,
 //! `prepare`, `renderer`, `update_world` and so on. They are recorded only
 //! while the chart collects, so it costs nothing while it is closed.
-use crate::{
+use horizon_client_core::text::Text;
+use horizon_client_render::{
     font::Font,
     hud_layout::{GuiDraw, GuiVertex, fill},
     spans::{self, Span},
-    text::Text,
 };
 use std::{borrow::Cow, time::Duration};
 
@@ -654,6 +654,8 @@ mod tests {
 
     #[test]
     fn spans_are_recorded_only_while_the_chart_collects() {
+        // timeline::on() is process-wide and feeds spans::recording_here().
+        let _timeline = crate::server_perf::timeline::test_lock();
         std::thread::spawn(|| {
             let mut chart = open_chart();
             assert!(!spans::recording_here());

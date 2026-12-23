@@ -41,6 +41,7 @@ members = [
     "crates/horizon-client-gameplay",
     "crates/horizon-client-core",
     "crates/horizon-client-input",
+    "crates/horizon-client-perf",
     "crates/horizon-client-render",
     "crates/horizon-controllers",
     "crates/horizon-splitscreen",

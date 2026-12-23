@@ -1,6 +1,6 @@
 //! The tick thread's spans as the capture's `span_blocks` (live) and `spans` (at the end).
-use crate::fast_hash::FxHashMap;
-use crate::spans::Span;
+use horizon_client_render::fast_hash::FxHashMap;
+use horizon_client_render::spans::Span;
 use horizon_perf_format::Interner;
 use horizon_perf_format::v1::{
     Histogram, Side, SpanBlock, SpanCost, SpanSummary, SpanTotal, Unit, WorstUnit,
@@ -163,14 +163,14 @@ impl Stretch {
     pub fn start() -> Self {
         Self {
             started: std::time::Instant::now(),
-            cpu: crate::spans::thread_cpu(),
+            cpu: horizon_client_render::spans::thread_cpu(),
         }
     }
 
     /// The time since [`Stretch::start`] as a top-level span named `name`.
     pub fn span(&self, name: &'static str) -> Span {
         let ms = self.started.elapsed().as_secs_f32() * 1000.0;
-        let cpu_ms = crate::spans::thread_cpu()
+        let cpu_ms = horizon_client_render::spans::thread_cpu()
             .zip(self.cpu)
             .map(|(end, start)| end.saturating_sub(start).as_secs_f32() * 1000.0);
         Span {

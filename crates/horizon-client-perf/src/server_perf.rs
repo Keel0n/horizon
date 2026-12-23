@@ -1,7 +1,7 @@
 //! A side's .hzperf capture (docs/perf-platform.md §3, §4.1), the dedicated server's or the client's, and the always-on health history and slow ring behind it.
-use crate::gfx::pack_timing::{GpuReadout, TimedFrames};
-use crate::spans::Span;
+use horizon_client_render::gfx::pack_timing::{GpuReadout, TimedFrames};
 use horizon_client_render::perf_gpu;
+use horizon_client_render::spans::Span;
 use horizon_perf_format::files;
 use horizon_perf_format::v1::{
     BenchResult, GpuMode, Kind, Mark, MemorySnapshot, Options, Overhead, Side, Start, Stop,
@@ -334,7 +334,7 @@ impl ServerPerf {
                 cpu_ms: detail.as_ref().and_then(|d| d.cpu_ms),
                 top: detail
                     .iter()
-                    .flat_map(|d| crate::spans::merge(&d.spans))
+                    .flat_map(|d| horizon_client_render::spans::merge(&d.spans))
                     .map(|s| SlowSpan {
                         name: s.name.to_owned(),
                         wall_ms: s.ms,

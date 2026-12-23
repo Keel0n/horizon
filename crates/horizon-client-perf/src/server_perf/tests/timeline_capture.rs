@@ -1,5 +1,5 @@
 use super::*;
-use crate::spans;
+use horizon_client_render::spans;
 use horizon_perf_format::v1::{TimelineChunk, WarningCode};
 use timeline::Caps;
 

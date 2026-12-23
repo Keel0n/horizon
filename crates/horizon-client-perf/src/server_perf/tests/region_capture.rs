@@ -11,7 +11,7 @@ fn resident_ticks_have_their_own_counts_and_trees_even_at_stop() {
     perf.record_regions(&feed);
     let worker = || {
         let tick = feed.begin().unwrap();
-        crate::spans::time("region_topology", || {});
+        horizon_client_render::spans::time("region_topology", || {});
         tick.finish(true);
     };
     std::thread::scope(|scope| {
@@ -33,7 +33,7 @@ fn resident_ticks_have_their_own_counts_and_trees_even_at_stop() {
     assert_eq!(view.summary(S::Server, main).unwrap().count, 1);
     let summary = view.summary(S::Server, workers).unwrap();
     assert_eq!(summary.count, 2);
-    if crate::spans::thread_cpu().is_some() {
+    if horizon_client_render::spans::thread_cpu().is_some() {
         assert!(!summary.cpu_unmeasured);
     }
     assert!(

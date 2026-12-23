@@ -29,6 +29,7 @@
     "horizon-controllers": "engine",
     "horizon-client-lib": "engine",
     "horizon-client-gameplay": "engine",
+    "horizon-client-perf": "engine",
     "horizon-client-render": "engine",
     "horizon-command": "engine",
     "horizon-core": "engine",

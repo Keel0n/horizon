@@ -1,10 +1,10 @@
 //! The client's .hzperf captures (docs/perf-platform.md §4.1): the window's frames feed the always-on health history, and a capture writes it with the samples of the render thread.
-use crate::gfx::pack_timing::{GpuReadout, TimedFrames};
 use crate::server_perf::traffic::{Conn, Wire};
 use crate::server_perf::{
     self, CaptureEnd, CaptureOptions, CaptureStatus, MAX_WINDOW_S, Role, SamplerOptions, Saved,
     ServerPerf, TickDetail, WorldCounts,
 };
+use horizon_client_render::gfx::pack_timing::{GpuReadout, TimedFrames};
 use horizon_perf_format::FieldSender;
 use horizon_perf_format::v1::{
     BenchResult, ClientSettings, Machine, Side, Start, StopReason, Trigger, WarningCode,
@@ -308,7 +308,7 @@ fn median(values: &mut Vec<f32>) -> Option<f32> {
     m
 }
 
-fn client_settings(settings: &crate::settings::Settings) -> ClientSettings {
+fn client_settings(settings: &horizon_client_render::settings::Settings) -> ClientSettings {
     // Unlike the Horizon choices, the vanilla preset is stored as a free-form String.
     let graphics_preset = match settings.graphics_preset.as_str() {
         name @ ("fast" | "fancy" | "fabulous" | "custom") => Some(name.to_owned()),
@@ -328,7 +328,7 @@ fn client_settings(settings: &crate::settings::Settings) -> ClientSettings {
 pub fn start_message(
     same_process: bool,
     gpu: Option<&str>,
-    settings: &crate::settings::Settings,
+    settings: &horizon_client_render::settings::Settings,
 ) -> Start {
     let mut machine: Machine = server_perf::machine(Some(
         server_perf::hardware().unwrap_or_else(server_perf::hardware_now),

@@ -1,5 +1,5 @@
 use super::*;
-use crate::spans::Span;
+use horizon_client_render::spans::Span;
 use horizon_perf_format::files;
 use horizon_perf_format::v1::{Capture, GpuMode, Kind, Side, StopReason as R, Unit, WarningCode};
 use std::fs;
@@ -276,7 +276,11 @@ fn a_trace_of_two_seconds_writes_a_timeline_capture_at_its_file() {
     let render = || {
         std::thread::Builder::new()
             .name("render".into())
-            .spawn(|| crate::spans::time("draw", || crate::spans::time("terrain", || ())))
+            .spawn(|| {
+                horizon_client_render::spans::time("draw", || {
+                    horizon_client_render::spans::time("terrain", || ())
+                })
+            })
             .unwrap()
             .join()
             .unwrap();
@@ -391,7 +395,7 @@ fn adapter() -> wgpu::AdapterInfo {
 
 /// The World pass of a 1920 x 1080 frame that shaded 6,300,000 pixels, and a HUD pass.
 fn readout() -> GpuReadout {
-    use crate::gfx::pack_timing::{
+    use horizon_client_render::gfx::pack_timing::{
         Counters, DetailSupport, FragmentUnit, PartsMode, PassCounters, Readings,
     };
     GpuReadout {
@@ -480,7 +484,7 @@ fn a_gpu_capture_reads_back_its_pass_times_and_fragments_per_pixel() {
 
 #[test]
 fn timed_frames_go_out_in_blocks_and_the_end_section_takes_their_median() {
-    use crate::gfx::pack_timing::{TimedFrame, TimedFrames};
+    use horizon_client_render::gfx::pack_timing::{TimedFrame, TimedFrames};
     use horizon_perf::query::Row;
     let scratch = Scratch::new("gpu-frames");
     let mut perf = ClientPerf::new(SLOW_FRAME_MS);
@@ -648,8 +652,10 @@ fn the_median_of_a_second_is_the_nearest_rank_and_the_buffer_empties() {
 
 #[test]
 fn the_messages_the_game_shows_are_translation_keys_with_the_arguments_the_code_fills() {
-    let en: std::collections::HashMap<String, String> =
-        serde_json::from_str(include_str!("../../assets/horizon/lang/en_us.json")).unwrap();
+    let en: std::collections::HashMap<String, String> = serde_json::from_str(include_str!(
+        "../../../horizon-client/assets/horizon/lang/en_us.json"
+    ))
+    .unwrap();
     for (key, holes) in [
         ("horizon.perf.saved", 2),
         ("horizon.perf.open_failed", 2),
@@ -1022,14 +1028,14 @@ fn a_refused_server_request_is_a_warning_at_its_time_in_the_client_side() {
 #[test]
 fn start_message_records_client_view_and_graphics_settings() {
     let scratch = Scratch::new("client-settings");
-    let settings = crate::settings::Settings {
+    let settings = horizon_client_render::settings::Settings {
         render_distance: 24,
         simulation_distance: 10,
         graphics_preset: "fabulous".into(),
-        horizon: crate::graphics::Graphics {
-            preset: crate::graphics::Preset::Ultra,
+        horizon: horizon_client_render::graphics::Graphics {
+            preset: horizon_client_render::graphics::Preset::Ultra,
             lod_distance: 128,
-            far_detail: crate::graphics::FarDetail::Reduced,
+            far_detail: horizon_client_render::graphics::FarDetail::Reduced,
             ..Default::default()
         },
         ..Default::default()
@@ -1066,7 +1072,7 @@ fn start_message_records_client_view_and_graphics_settings() {
 
 #[test]
 fn client_settings_omit_unrecognized_preset_text() {
-    let settings = crate::settings::Settings {
+    let settings = horizon_client_render::settings::Settings {
         graphics_preset: "/home/someone/private".into(),
         ..Default::default()
     };

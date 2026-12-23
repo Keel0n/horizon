@@ -562,7 +562,7 @@ horizon-ctl profile mark NAME
   `stop` ends the capture with every side it holds (a `--side` it does not hold is an error), `status` lists
   the sides that run, and `mark` goes to every running side or the one `--side` names. Replies list `sides`, server first; on `start` they are the sides asked for, and `status` and `stop` confirm which wrote. A `mark` reply's `t` is the window's game clock for every side, while the file stores it from the capture's start. With `--threads all`
   the window's sampler claims every opted-in thread, the server thread included, so the server side has no samples of its own.
-- **As built:** `crates/horizon-client/src/perf_net.rs` is the wire (a `Request` of `Start` or `Stop`, a `Reply` of
+- **As built:** `crates/horizon-client-perf/src/perf_net.rs` is the wire (a `Request` of `Start` or `Stop`, a `Reply` of
   `Started`, `Finished` or `Refused`, and the client's `Link` state) and `game/interface/perf_remote.rs` the server's half. A request
   is checked where it arrives: the guest must be a Horizon client (brand `horizon`) and at operator level 4, else
   `Denied`; the guest's switches are held to `profile start`'s limits on decode and never carry a file or a GPU switch. A

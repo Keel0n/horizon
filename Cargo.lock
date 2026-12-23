@@ -2569,6 +2569,7 @@ dependencies = [
  "horizon-bench",
  "horizon-client-core",
  "horizon-client-input",
+ "horizon-client-perf",
  "horizon-client-render",
  "horizon-command",
  "horizon-core",
@@ -2586,7 +2587,6 @@ dependencies = [
  "horizon-mod-wasm",
  "horizon-narrator",
  "horizon-optifine",
- "horizon-perf",
  "horizon-perf-format",
  "horizon-protocol",
  "horizon-server-files",
@@ -2622,6 +2622,25 @@ dependencies = [
  "winit",
  "xxhash-rust",
  "zip",
+]
+
+[[package]]
+name = "horizon-client-perf"
+version = "0.1.0"
+dependencies = [
+ "fs4",
+ "horizon-bench",
+ "horizon-client-core",
+ "horizon-client-render",
+ "horizon-hooks",
+ "horizon-perf",
+ "horizon-perf-format",
+ "horizon-protocol",
+ "horizon-threads",
+ "log",
+ "serde",
+ "serde_json",
+ "wgpu",
 ]
 
 [[package]]

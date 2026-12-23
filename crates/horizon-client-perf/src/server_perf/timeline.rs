@@ -1,5 +1,5 @@
 //! The spans of every thread as the capture's `timeline` chunks, within the caps of docs/perf-platform.md §3.7.
-use crate::spans::timeline::{self, ThreadEvents};
+use horizon_client_render::spans::timeline::{self, ThreadEvents};
 use horizon_perf_format::v1::{Side, TimelineChunk, Warning, WarningCode};
 use horizon_perf_format::{Interner, ProtoMessage};
 use std::time::Instant;
@@ -161,7 +161,7 @@ pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spans::timeline::Event;
+    use horizon_client_render::spans::timeline::Event;
     use horizon_perf_format::v1::StringEntry;
 
     fn event(name: &'static str, start_us: u64, dur_us: u32, depth: u8) -> Event {

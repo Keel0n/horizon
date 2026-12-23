@@ -1,6 +1,6 @@
 //! The performance overlay (Horizon's Overlay setting): frames per second,
 //! frame, CPU, GPU and wait times, and a graph of recent frame times.
-use crate::{
+use horizon_client_render::{
     gfx::NotDrawn,
     graphics::Overlay,
     hud::{HudAtlas, HudBatch, HudGlyphScratch, rgba},

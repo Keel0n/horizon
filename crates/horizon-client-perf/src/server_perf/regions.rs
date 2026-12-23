@@ -1,7 +1,7 @@
 //! Completed resident ticks for one server capture. The worker owns its thread-local spans.
 //! Only the server thread interns names or writes blocks, just as for its own tick stream.
 use super::{Field, Session, Side, Span, SpanRecorder, Tick, Unit};
-use crate::spans;
+use horizon_client_render::spans;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
