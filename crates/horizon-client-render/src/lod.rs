@@ -1421,6 +1421,37 @@ impl Column {
             spans,
         }
     }
+    /// Reduce a `side x side` row-major grid of columns (such as `2x2` or
+    /// `4x4` chunk-wide summaries for `stride = 32` or `64` tiles) with the
+    /// same sweep-line rules as [`Column::reduced`].
+    pub fn reduced_square(columns: &[Column], side: usize) -> Self {
+        if side == 0 {
+            return Self::default();
+        }
+        assert_eq!(columns.len(), side * side);
+        if side == 1 {
+            return columns[0].clone();
+        }
+        let mut spans = Spans::new();
+        REDUCE.with_borrow_mut(|scratch| {
+            reduce_spans_into(
+                |dx, dz| columns[dz * side + dx].spans.as_slice(),
+                0,
+                0,
+                side,
+                &mut scratch.events,
+                &mut scratch.sorted,
+                &mut scratch.votes,
+                &mut scratch.rooted_votes,
+                &mut scratch.coverage,
+                &mut spans,
+            );
+        });
+        Self {
+            surface: None,
+            spans,
+        }
+    }
     pub fn from_surface(surface: Option<Surface>) -> Self {
         let mut column = Self {
             surface,

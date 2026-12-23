@@ -8375,6 +8375,7 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
             cache: Default::default(),
             details: Vec::new(),
             approximate: false,
+            max_saved_stride: far_lod::SAVED_LOD_STRIDE,
             generated,
             bake,
         })

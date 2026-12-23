@@ -2429,6 +2429,7 @@ fn saved_far_surface_reads_builds_and_water_without_gameplay_chunks() {
         cache: Default::default(),
         details: Vec::new(),
         approximate: false,
+        max_saved_stride: far_lod::SAVED_LOD_STRIDE,
         generated: Arc::new(crate::lod::cache::DiskCache::new(dir.join("far"), 1)),
         bake: None,
         seen: 0,
