@@ -254,14 +254,16 @@ impl Game<'_> {
             })
     }
     /// `ItemStack.canFitInsideContainerItems` for a stack whose item this client
-    /// has: the block the item places decides (`ItemInfo.block`), which is the
-    /// rule in `menu::container_items`.
+    /// has: the block the item places decides (`ItemInfo.block`), then the
+    /// parts of the stack's item, as in `menu::container_items`.
     fn stack_fits_inside_container_items(&self, stack: &ItemStack) -> bool {
-        horizon_client::menu::container_items::vanilla_fits_inside_container_items_for_item(
+        use horizon_client::menu::container_items;
+        let vanilla = container_items::vanilla_fits_inside_container_items_for_item(
             self.res.items(),
             self.res.facts(),
             stack,
-        )
+        );
+        container_items::fits_inside_container_items_from(&self.loop_context, stack, vanilla)
     }
     /// Opening an ender chest shows the player's ender inventory in its place.
     pub(super) fn open_ender_chest(&mut self, key: (i32, i32, i32)) {

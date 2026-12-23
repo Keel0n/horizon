@@ -764,6 +764,8 @@ impl Game<'_> {
                 .as_ref()
                 .is_some_and(|host| host.hub.provenance_on())
             && self.res.behaviours().is_shulker_box(state)
+            // Another item placing this block is consumed like any other.
+            && stack.item == self.res.facts().get(state).item
             && let Some(held) = self
                 .stack_in(source_slot)
                 .filter(|held| held.count == 1 && held.item == stack.item)

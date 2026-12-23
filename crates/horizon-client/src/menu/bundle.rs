@@ -36,9 +36,10 @@ impl Menu {
                     let mut remainder = Some(stack);
                     self.safe_insert(env, s, &mut remainder, count);
                     match remainder {
+                        // It was inside: it goes back whatever the answer is
+                        // now, or it would be lost.
                         Some(mut rest) => {
-                            let fits = fits_inside_container_items(env.loop_context, &rest);
-                            contents.try_insert(env.items, &mut rest, fits);
+                            contents.try_insert(env.items, &mut rest, true);
                         }
                         None => self.state.player_sounds.push(REMOVE_ONE),
                     }
