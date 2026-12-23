@@ -226,5 +226,6 @@ horizon-client-render = { path = "../horizon-client-render", features = ["test-s
 horizon-items = { path = "../horizon-items", features = ["test-support"] }
 horizon-gameplay = { path = "../horizon-gameplay", features = ["test-support"] }
 horizon-perf = { path = "../horizon-perf" }
+horizon-pregen-runner = { path = "../horizon-pregen-runner" }
 # Every WGSL shader translated as wgpu's DirectX 12 backend does (gfx.rs tests).
 naga = { version = "31.0.1", features = ["wgsl-in", "hlsl-out", "msl-out", "spv-out"] }

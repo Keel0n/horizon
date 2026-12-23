@@ -193,7 +193,7 @@ pub(in crate::game) struct CommandExtras {
     /// does for a command that calls no `broadcastChanges` (`/loot give`).
     pub broadcast_announced: usize,
     /// The running `/pregen` task.
-    pub pregen: Option<super::pregen::PregenTask>,
+    pub pregen: Option<super::pregen::PregenState>,
 }
 
 fn num(n: impl std::fmt::Display) -> Text {

@@ -75,6 +75,7 @@
     "horizon-discord": "horizon",
     "horizon-name-tag": "horizon",
     "horizon-pregen": "horizon",
+    "horizon-pregen-runner": "platform",
     "horizon-friends": "horizon",
     "horizon-heartbeat": "horizon",
     "horizon-launcher": "horizon",

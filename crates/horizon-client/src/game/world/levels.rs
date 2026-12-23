@@ -3318,6 +3318,7 @@ mod tests {
         let (mut game, _alice, _bob) =
             commands::server_with_two_operators(dir.path(), &mut resources);
         vanilla::set_horizon_commands(true);
+        let _ = horizon_pregen_runner::register();
         game.ui.dispatcher = crate::game::chat::SessionDispatcher(Arc::new(
             vanilla::session_dispatcher(&game.level.rule_registry, &game.level.enabled_features),
         ));
