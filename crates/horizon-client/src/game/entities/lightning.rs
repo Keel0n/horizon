@@ -236,25 +236,23 @@ impl Game<'_> {
             self.bolts.extend(fresh);
         }
     }
-    /// `ServerLevel.findLightningRod`: `PoiManager.findClosest` over the
-    /// lightning rod points of interest within 128 blocks of `center` whose
-    /// block is the top (`WORLD_SURFACE`) of its column; the strike lands one
-    /// above it. Horizon keeps no point-of-interest index, so this scans the
-    /// loaded chunks the way `/locate poi` does.
-    /// Whether `state` belongs to `#minecraft:lightning_rods` (`BlockTags.LIGHTNING_RODS`
-    /// for skeleton traps, `channeling.json` for trident channeling).
+    /// Whether `state` belongs to the world's `#minecraft:lightning_rods`, data packs
+    /// included (`BlockTags.LIGHTNING_RODS` for skeleton traps, `channeling.json` for
+    /// trident channeling).
     pub(in crate::game) fn in_lightning_rods_tag(
         &self,
         state: horizon_world::registry::BlockStateId,
     ) -> bool {
-        let behaviours = self.res.behaviours();
-        behaviours
-            .tag("minecraft:lightning_rods")
-            .is_some_and(|rods| rods.contains(behaviours.block(state)))
+        self.items()
+            .block_tags
+            .get("minecraft:lightning_rods")
+            .is_some_and(|rods| rods.contains(&self.res.facts().get(state).name))
     }
-    /// `ServerLevel.findLightningRod`: the nearest `PoiTypes.LIGHTNING_ROD`
-    /// (`saved_poi`, covering vanilla rods and mod POI extensions) within
-    /// 128 blocks at the top of the world surface.
+    /// `ServerLevel.findLightningRod`: `PoiManager.findClosest` over the
+    /// lightning rod points of interest (`saved_poi`, covering vanilla rods and mod POI
+    /// extensions) within 128 blocks of `center` whose block is the top (`WORLD_SURFACE`)
+    /// of its column; the strike lands one above it. Horizon keeps no point-of-interest
+    /// index, so this scans the loaded chunks the way `/locate poi` does.
     fn find_lightning_rod(&self, center: [i32; 3]) -> Option<[i32; 3]> {
         const RANGE: i32 = 128;
         let facts = self.res.facts();
