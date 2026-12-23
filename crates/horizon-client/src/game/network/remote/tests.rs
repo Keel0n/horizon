@@ -5980,7 +5980,7 @@ fn a_living_entitys_move_snaps_or_steps() {
     );
     assert_eq!(snap, Some(at(100.0, 90.0)));
     assert!(!handler.active());
-    assert_eq!(handler.interpolate(), None, "no step back toward x 5");
+    assert_eq!(handler.interpolate(1.0), None, "no step back toward x 5");
     // A rotation-only move packet.
     let turn = stepped_move(
         &mut handler,
@@ -5991,7 +5991,7 @@ fn a_living_entitys_move_snaps_or_steps() {
         Some((180.0, 0.0)),
     );
     assert_eq!(turn, None);
-    let steps: Vec<_> = std::iter::from_fn(|| handler.interpolate()).collect();
+    let steps: Vec<_> = std::iter::from_fn(|| handler.interpolate(1.0)).collect();
     assert_eq!(
         steps.iter().map(|s| s.yaw).collect::<Vec<_>>(),
         [120.0, 150.0, 180.0]
@@ -8407,5 +8407,64 @@ fn client_five_reads_window_tick_count_bar_facts_and_channel() {
         game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
         game.player.as_mut().unwrap().entity_id = 10;
         assert_eq!(game.entity(10).unwrap().tick_count(game), Some(0));
+    });
+}
+
+/// A listener keeps the chat when the game would clear it; a mod's own
+/// `clear_chat` does not ask it.
+#[test]
+#[ignore = "daily"]
+fn client_chat_clear_can_keep_the_chat() {
+    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
+    use mod_api::prelude::NetworkClientHost;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ASKED: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+    static KEEP: AtomicBool = AtomicBool::new(false);
+    struct Keep;
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Keep {
+        fn client_chat_clear(
+            &self,
+            _: &mut dyn mod_api::ClientHost,
+            event: &mut mod_api::ClientChatClearEvent,
+        ) -> mod_api::Flow {
+            ASKED.lock().unwrap().push(event.clear_sent);
+            if KEEP.load(Ordering::Relaxed) {
+                return mod_api::Flow::Cancel;
+            }
+            mod_api::Flow::Continue
+        }
+    }
+    mod_platform::__private::install(std::sync::Arc::from([mod_api::ModEntry::new(
+        "test-chat-clear",
+        Box::new(Keep),
+    )]));
+
+    with_game(|game| {
+        game.options.execution_role = ExecutionRole::Client;
+        let line = |game: &mut super::super::Game<'_>| {
+            NetworkClientHost::chat_line(game, mod_api::Text::literal("kept?")).unwrap();
+            game.ui.chat.add_recent("sent");
+        };
+        line(game);
+        ASKED.lock().unwrap().clear();
+
+        KEEP.store(true, Ordering::Relaxed);
+        game.clear_chat_unless_kept(true);
+        assert_eq!(game.ui.chat.recent_lines(10), ["kept?"]);
+        assert!(!game.ui.chat.recent.is_empty());
+
+        KEEP.store(false, Ordering::Relaxed);
+        game.clear_chat_unless_kept(false);
+        assert!(game.ui.chat.recent_lines(10).is_empty());
+        assert!(!game.ui.chat.recent.is_empty(), "sent history stays");
+
+        line(game);
+        NetworkClientHost::clear_chat(game, true);
+        assert!(game.ui.chat.recent_lines(10).is_empty());
+        assert!(game.ui.chat.recent.is_empty());
+        assert_eq!(*ASKED.lock().unwrap(), [true, false]);
     });
 }

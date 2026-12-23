@@ -182,9 +182,11 @@ impl Game<'_> {
             }
             KeyCode::KeyP => {
                 self.pause_focus = None;
-                self.screen = Screen::Paused;
-                self.pause_menu = true;
-                self.capture(false);
+                self.set_screen(Screen::Paused);
+                if self.screen == Screen::Paused {
+                    self.pause_menu = true;
+                    self.capture(false);
+                }
             }
             _ => {}
         }
@@ -1093,7 +1095,7 @@ impl Game<'_> {
             // A replay opened over another: mods hear the old one close before the new one opens.
             // The kept synthetic session isn't made anew, so what the old recording set outside
             // it goes here.
-            self.ui.chat.clear();
+            self.clear_chat_for_new_session(false);
             self.reset_replay_world_extras();
             self.native_replay_closed(&previous);
         } else {
@@ -1109,8 +1111,10 @@ impl Game<'_> {
         self.replay.driver = Some(Box::new(driver));
         self.camera_type = horizon_client::camera::CameraType::FirstPerson;
         self.title = None;
-        self.screen = Screen::Playing;
-        self.audio.resume();
+        self.set_screen(Screen::Playing);
+        if self.screen == Screen::Playing {
+            self.audio.resume();
+        }
         self.capture(false);
         self.dragging = false;
         // A standalone replay is a fresh ClientLevel; one opened over another already reset
