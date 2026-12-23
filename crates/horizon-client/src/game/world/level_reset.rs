@@ -113,7 +113,9 @@ impl Game<'_> {
             self.enter_level(hold)?;
         }
         // With those of a reset refused before: their level is no longer there to be dropped again.
-        self.levels.closing.retain(|(_, save)| save.strong_count() > 0);
+        self.levels
+            .closing
+            .retain(|(_, save)| save.strong_count() > 0);
         let mut discarded = 0;
         for dim in VANILLA {
             if self.levels.parked.contains_key(&dim) {
@@ -237,10 +239,7 @@ impl Game<'_> {
     /// `close_parked_level` tells them, but what it held is not written, because its files are about to go. What
     /// was queued before is written first: a far read may hold the save open, and its writer with it. Returns
     /// [`SaveDir::closed`](horizon_client::save::SaveDir::closed) of its save.
-    fn discard_parked_level(
-        &mut self,
-        dim: Dim,
-    ) -> horizon_client::Result<std::sync::Weak<()>> {
+    fn discard_parked_level(&mut self, dim: Dim) -> horizon_client::Result<std::sync::Weak<()>> {
         let back = self.dim;
         self.enter_level(dim)?;
         let save = std::sync::Arc::clone(&self.save);

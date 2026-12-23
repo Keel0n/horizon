@@ -707,7 +707,13 @@ impl Game<'_> {
             let Some(shulker) = self.be_anims.shulkers.get_mut(&pos) else {
                 continue;
             };
+            let before = shulker.clone();
             let tick = shulker.tick(pos, facing);
+            if let Some(hub) = self.lan.as_mut().map(|host| &mut host.hub)
+                && *shulker != before
+            {
+                super::piston_push::note_lid(hub, pos, facing, before, shulker, tick.push);
+            }
             if tick.neighbor_updates != 0 {
                 // The neighbour updates need the collision shape for this tick.
                 self.world.shulkers.insert(pos, shulker.clone());

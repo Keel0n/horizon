@@ -48,7 +48,7 @@ pub fn usage() -> String {
     format!(
         "\
 usage:
-  horizon-perf summary [FILE|latest] [--baseline FILE] [--budget TOKENS] [--side client|server] [--thread T] [--slow|--all] [--dir DIR]
+  horizon-perf summary [FILE|latest] [--json] [--baseline FILE] [--budget TOKENS] [--side client|server] [--thread T] [--slow|--all] [--dir DIR]
   horizon-perf query   OP [ARGS] [FILE...] [FILTERS]   JSON always
   horizon-perf diff    A B [--min-ms X] [--calls] [--side client|server] [--thread T] [--limit N] [--json] [--dir DIR]
   horizon-perf list    [DIR]
@@ -342,6 +342,7 @@ fn summary(args: &[String], env: &Env, out: &mut dyn Write) -> Result<(), CliErr
     let parsed = parse(
         args,
         &[
+            Flag::Json,
             Flag::Budget,
             Flag::Side,
             Flag::Thread,
@@ -377,7 +378,11 @@ fn summary(args: &[String], env: &Env, out: &mut dyn Write) -> Result<(), CliErr
         ..options
     };
     let path = resolve(parsed.one_file()?, dir, env, true)?;
-    let text = ops::summary(&path, &options).map_err(failed)?;
+    let text = if parsed.flags.contains_key(&Flag::Json) {
+        json_line(&ops::summary_json(&path, &options).map_err(failed)?)?
+    } else {
+        ops::summary(&path, &options).map_err(failed)?
+    };
     out.write_all(text.as_bytes()).map_err(failed)
 }
 

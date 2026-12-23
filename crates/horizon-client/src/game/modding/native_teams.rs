@@ -275,16 +275,18 @@ impl Game<'_> {
     }
     /// `Entity.isAlliedTo` between two loaded mobs.
     pub(super) fn mobs_are_allied(&self, a: u32, b: u32) -> bool {
-        let side = |id| AllySide {
-            target: Target::Mob(id),
-            team: self.mob_team(id),
-        };
-        let (own, other) = (side(a), side(b));
+        self.targets_are_allied(Target::Mob(a), Target::Mob(b))
+    }
+    /// `Entity.isAlliedTo` between two loaded mobs or players.
+    pub(super) fn targets_are_allied(&self, a: Target, b: Target) -> bool {
+        let (own, other) = (self.ally_side(a), self.ally_side(b));
         a == b || self.considers_ally(own, other) || self.considers_ally(other, own)
     }
     /// The loaded entity with this UUID as one side of an ally check.
     fn ally_side_of(&self, uuid: [i32; 4]) -> Option<AllySide<'_>> {
-        let target = self.target_by_uuid(ints_uuid(uuid))?;
+        Some(self.ally_side(self.target_by_uuid(ints_uuid(uuid))?))
+    }
+    fn ally_side(&self, target: Target) -> AllySide<'_> {
         let team = match target {
             Target::Player => self.score.board.players_team(&self.local_scoreboard_name()),
             Target::Guest(conn) => self
@@ -293,7 +295,7 @@ impl Game<'_> {
             Target::Mob(id) => self.mob_team(id),
             _ => None,
         };
-        Some(AllySide { target, team })
+        AllySide { target, team }
     }
     /// The mob a side of an ally check is.
     fn ally_mob(&self, side: AllySide<'_>) -> Option<&Mob> {
@@ -368,9 +370,10 @@ impl Game<'_> {
             } else {
                 self.ally_side_of(owned.extra.owner?)?
             };
-            let Some(next) = self.ally_mob(owner).filter(|m| {
-                m.species() == Species::Vex || is_tamable(m) || is_equine(m.species())
-            }) else {
+            let Some(next) = self
+                .ally_mob(owner)
+                .filter(|m| m.species() == Species::Vex || is_tamable(m) || is_equine(m.species()))
+            else {
                 return Some(owner);
             };
             if seen.contains(&next.id) {

@@ -1058,23 +1058,26 @@ impl Dispatcher {
         for action in ["start", "stop"] {
             let action_node = d.literal(command, action);
             d.executes(action_node, PROFILER_COMMAND);
-            for side in ["client", "server"] {
-                let side = d.literal(action_node, side);
-                d.executes(side, PROFILER_COMMAND);
-                if action == "start" {
+            let client = d.literal(action_node, "client");
+            let server = d.literal(action_node, "server");
+            d.executes(client, PROFILER_COMMAND);
+            d.executes(server, PROFILER_COMMAND);
+            if action == "start" {
+                for parent in [action_node, client, server] {
                     for gpu in PROFILER_GPU {
-                        let gpu = d.literal(side, gpu);
+                        let gpu = d.literal(parent, gpu);
                         d.executes(gpu, PROFILER_COMMAND);
                     }
-                }
-            }
-            if action == "start" {
-                for gpu in PROFILER_GPU {
-                    let gpu = d.literal(action_node, gpu);
-                    d.executes(gpu, PROFILER_COMMAND);
+                    let detail = d.literal(parent, "detailed");
+                    d.executes(detail, PROFILER_COMMAND);
+                    let seconds =
+                        d.argument(detail, "seconds", ArgType::Integer { min: 1, max: 60 });
+                    d.executes(seconds, PROFILER_COMMAND);
                 }
             }
         }
+        let compare = d.literal(command, "compare");
+        d.executes(compare, PROFILER_COMMAND);
         let status = d.literal(command, "status");
         d.executes(status, PROFILER_COMMAND);
         for action in ["open", "share"] {

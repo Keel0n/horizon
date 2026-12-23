@@ -393,8 +393,23 @@ impl Game<'_> {
             projectiles.take_owned_pass(),
             horizon_client::join_seq::RestoreOrder::SurvivorsFirst,
         );
+        // One that ends on its hit (a skull, a snowball) is in the level too while the
+        // mods hear it, so they can look it up and discard it.
+        let mut ending = Vec::new();
+        for impact in &impacts {
+            if let Some(i) = removed.iter().position(|q| q.id == impact.before.id) {
+                let p = removed.remove(i);
+                ending.push(p.join);
+                self.creatures.projectiles.push(p);
+            }
+        }
         let canceled = self.native_projectile_impacts(&impacts);
         *projectiles = self.creatures.projectiles.lift();
+        if !ending.is_empty() {
+            for p in projectiles.extract_if(|p| ending.contains(&p.join)) {
+                removed.push(p);
+            }
+        }
         if !canceled.contains(&true) {
             return;
         }
@@ -405,11 +420,12 @@ impl Game<'_> {
             drop_hits[impact.hit_slot] = true;
             drop_events[impact.events.clone()].fill(true);
             let present = projectiles.iter().position(|q| q.id == impact.before.id);
+            let ended = removed.iter().position(|q| q.id == impact.before.id);
             if self
                 .persist
                 .removals
                 .contains(&super::commands::Target::Projectile(impact.before.id))
-                || present.is_none() && listed[impact.index]
+                || present.is_none() && (listed[impact.index] || ended.is_none())
             {
                 continue;
             }
@@ -427,10 +443,7 @@ impl Game<'_> {
                     projectiles.remove(i);
                 }
                 (None, true) => {
-                    let i = removed
-                        .iter()
-                        .position(|q| q.id == p.id)
-                        .expect("unlisted impact owner");
+                    let i = ended.expect("unlisted impact owner");
                     let mut owner = removed.remove(i);
                     horizon_client::join_seq::store_back(&mut owner, p);
                     projectiles.push(owner);

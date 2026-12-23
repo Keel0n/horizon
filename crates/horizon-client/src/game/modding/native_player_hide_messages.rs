@@ -7,7 +7,11 @@ impl Game<'_> {
     /// Stops the server sending `player` the lines of `kinds` (replacing what was set): the hubs
     /// of every region read it by UUID. False, changing nothing, for a stale or offline player, or no
     /// server list.
-    pub(super) fn player_hide_messages(&mut self, player: PlayerRef, kinds: &[PlayerMessageKind]) -> bool {
+    pub(super) fn player_hide_messages(
+        &mut self,
+        player: PlayerRef,
+        kinds: &[PlayerMessageKind],
+    ) -> bool {
         let Some(uuid) = self.message_player_uuid(player) else {
             return false;
         };
@@ -31,7 +35,10 @@ impl Game<'_> {
     }
 
     /// The kinds `player_hide_messages` set; the outer None is a stale or offline player, or no server list.
-    pub(super) fn player_hidden_messages(&self, player: PlayerRef) -> Option<Vec<PlayerMessageKind>> {
+    pub(super) fn player_hidden_messages(
+        &self,
+        player: PlayerRef,
+    ) -> Option<Vec<PlayerMessageKind>> {
         let uuid = self.message_player_uuid(player)?;
         let host = self.lan.as_ref()?;
         let mask = host.hub.lan.shared.hidden_lines_of(uuid);
@@ -65,10 +72,7 @@ mod tests {
             let b = game.player(13).unwrap();
             assert_eq!(game.player_hidden_messages(a), Some(vec![]));
             assert!(game.player_hide_messages(a, &[Death, Join]));
-            assert_eq!(
-                game.player_hidden_messages(a),
-                Some(vec![Join, Death])
-            );
+            assert_eq!(game.player_hidden_messages(a), Some(vec![Join, Death]));
             assert_eq!(game.player_hidden_messages(b), Some(vec![]));
             assert!(game.player_hide_messages(a, &[]));
             assert_eq!(game.player_hidden_messages(a), Some(vec![]));

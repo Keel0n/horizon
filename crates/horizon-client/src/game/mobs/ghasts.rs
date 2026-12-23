@@ -71,7 +71,20 @@ impl Game<'_> {
     /// is the still timeout for a player too, so a guest collides with what an item does
     /// ([`Self::item_entity_collisions`]). A passenger's move replays no collision, so no
     /// vehicle is left out (`isPassengerOfSameVehicle`).
-    pub(in crate::game) fn guest_entity_collisions(&self, into: &mut Vec<Aabb>) {
+    /// `ids`: whose each box is.
+    pub(in crate::game) fn guest_entity_collisions(
+        &self,
+        into: &mut Vec<Aabb>,
+        ids: &mut Vec<u32>,
+    ) {
+        ids.clear();
+        ids.extend(
+            self.mobs
+                .iter()
+                .filter(|m| stops_movers(m))
+                .map(|m| m.id)
+                .chain(self.boats.iter().map(|b| b.id)),
+        );
         into.clear();
         into.extend(
             self.mobs

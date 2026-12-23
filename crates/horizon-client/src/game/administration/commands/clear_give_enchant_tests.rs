@@ -379,15 +379,18 @@ fn effect_give_and_clear_reach_an_armor_stand() {
     game.chat_capture = Some(Vec::new());
     let ok =
         game.run_command("data get entity @e[type=minecraft:armor_stand,limit=1] active_effects");
-    let said = game
-        .chat_capture
-        .take()
-        .unwrap_or_default()
-        .iter()
-        .map(Text::plain)
-        .collect::<Vec<_>>();
+    let said = game.chat_capture.take().unwrap_or_default();
     assert!(ok, "{said:?}");
-    assert!(said.iter().any(|l| l.contains("weaving")), "{said:?}");
+    assert!(
+        said.iter().any(|reply| {
+            reply.translation_key() == Some("commands.data.entity.query")
+                && reply
+                    .source_component()
+                    .and_then(|component| component.pointer("/with/1"))
+                    .is_some_and(|snbt| snbt.to_string().contains("weaving"))
+        }),
+        "{said:?}"
+    );
     assert!(ran(
         &mut game,
         "effect clear @e[type=minecraft:armor_stand,limit=1] minecraft:weaving"
@@ -420,21 +423,26 @@ fn enchant_reaches_an_armor_stands_main_hand() {
 #[test]
 fn enchant_an_empty_handed_stand_reports_no_item() {
     let Some(mut game) = game() else { return };
-    assert!(ran(&mut game, "summon minecraft:armor_stand 0 100 0"));
+    assert!(ran(
+        &mut game,
+        r#"summon minecraft:armor_stand 0 100 0 {CustomName:"Empty Stand"}"#
+    ));
     game.chat_capture = Some(Vec::new());
     let ok =
         game.run_command("enchant @e[type=minecraft:armor_stand,limit=1] minecraft:quick_charge 0");
-    let said = game
-        .chat_capture
-        .take()
-        .unwrap_or_default()
-        .iter()
-        .map(Text::plain)
-        .collect::<Vec<_>>();
+    let said = game.chat_capture.take().unwrap_or_default();
     assert!(!ok, "{said:?}");
+    let itemless = serde_json::json!({
+        "translate": "commands.enchant.failed.itemless",
+        "with": [{"text": "Empty Stand"}],
+    });
     assert!(
-        said.iter()
-            .any(|l| l == "Armor Stand is not holding any item"),
+        said.iter().filter_map(Text::source_component).any(|reply| {
+            reply == &itemless
+                || reply["extra"]
+                    .as_array()
+                    .is_some_and(|siblings| siblings.contains(&itemless))
+        }),
         "{said:?}"
     );
 }

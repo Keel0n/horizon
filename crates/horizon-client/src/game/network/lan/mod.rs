@@ -1639,6 +1639,7 @@ impl Game<'_> {
         let far = (net.lod_distance > 0)
             .then(|| horizon_client::lod_net::Service::new(net.lod_distance, biome_names.clone()));
         let lan = Lan::start_far(sync.clone(), net, far.as_ref().map(|f| f.front()))?;
+        lan.shared.chunk_refs.open(&self.save.root);
         let mut hub = Hub::new(lan, sync, encoder, config, self.loop_context.clone());
         self.bind_guest_residency(&mut hub);
         self.passages.record_on(&mut hub);
@@ -2637,7 +2638,10 @@ impl Game<'_> {
         let mut previous = None;
         for i in 0..host.hub.guests.len() {
             if !host.hub.guests[i].unhandled.is_empty() {
-                let late = host.hub.guests.update(i, |g| std::mem::take(&mut g.unhandled));
+                let late = host
+                    .hub
+                    .guests
+                    .update(i, |g| std::mem::take(&mut g.unhandled));
                 host.events.extend(late);
             }
         }
@@ -3017,9 +3021,9 @@ impl Game<'_> {
                 }
                 // handleClientTickEnd's movement reset, in packet order behind the
                 // MoveVehicle the hub queued for this drain (a rider's move of the tick).
-                HostEvent::TickEnd(conn) => {
+                HostEvent::TickEnd(conn, known) => {
                     if let Some(host) = self.lan.as_mut() {
-                        host.hub.client_tick_end(conn);
+                        host.hub.client_tick_end(conn, known);
                     }
                 }
                 HostEvent::Jump { conn, from, yaw } => {
@@ -3059,7 +3063,7 @@ impl Game<'_> {
         // before this tick moves anyone.
         let entities = std::mem::take(&mut host.states);
         // What the guests' moves collide with, as last tick left it.
-        self.guest_entity_collisions(&mut host.hub.entity_colliders);
+        self.guest_entity_collisions(&mut host.hub.entity_colliders, &mut host.hub.solids.ids);
         let spawn = self.world_spawn_position();
         // The hub is out of the game while it reads the connections: a panic puts it back.
         let events = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3496,7 +3500,8 @@ impl Game<'_> {
             host.hub.far_level(&self.save);
             // What the guests' moves collide with (a paused tick drains here).
             let mut colliders = std::mem::take(&mut host.hub.entity_colliders);
-            self.guest_entity_collisions(&mut colliders);
+            let mut collider_ids = std::mem::take(&mut host.hub.solids.ids);
+            self.guest_entity_collisions(&mut colliders, &mut collider_ids);
             let spawn = self.world_spawn_position();
             // Pull shared cross-region hides before `tick_level`'s `sync_tab_lists`, so local
             // viewers' `sees_hidden` sets are refreshed before player-list packets go out.
@@ -3507,6 +3512,7 @@ impl Game<'_> {
                     return;
                 };
                 host.hub.entity_colliders = colliders;
+                host.hub.solids.ids = collider_ids;
                 let mut ctx = TickCtx {
                     sea_level: self.end.locator().map_or(63, |terrain| terrain.sea_level()),
                     world: &mut self.world,

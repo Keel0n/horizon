@@ -85,7 +85,8 @@ fn a_destroyed_crystal_heals_no_summoned_dragon() {
     with_boss_and_summoned(|game| {
         // Out of reach of each other's explosion.
         for (id, x) in [(301, 0.0), (302, 30.0)] {
-            game.crystals.push(Crystal::new(id, Vec3::new(x, 100.0, 0.0), false, 0));
+            game.crystals
+                .push(Crystal::new(id, Vec3::new(x, 100.0, 0.0), false, 0));
         }
         let second = game.crystals[1].join;
         // One tick of a `NoAI` dragon on its healing beat: what it healed. A seed whose

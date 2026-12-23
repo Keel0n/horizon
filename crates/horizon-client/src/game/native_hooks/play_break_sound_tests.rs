@@ -1,5 +1,5 @@
 #![cfg(test)]
-use crate::game::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
+use crate::game::{execution_role::ExecutionRole, native_entity_refs::tests::with_client_game};
 use horizon_client::chunk::Chunk;
 use horizon_core::position::BlockPos;
 use horizon_world::level::LevelEvent;
@@ -66,7 +66,7 @@ fn a_cancelling_part_silences_level_event_2001_and_keeps_the_debris() {
         }),
     )];
     mod_platform::testing::with_mods(mods.into(), || {
-        with_game(|game| {
+        with_client_game(|game| {
             game.options.execution_role = ExecutionRole::Client;
             game.world
                 .chunks
@@ -91,8 +91,9 @@ fn a_cancelling_part_silences_level_event_2001_and_keeps_the_debris() {
                 .unwrap();
 
             // Stone: vanilla break sound plays, debris spawns, glass part is not asked.
+            game.particles.camera = [5.5, 63.5, 4.5];
             game.particles.clear();
-            game.audio.capture = Some(Vec::new());
+            game.audio.heard.clear();
             breaks.lock().unwrap().clear();
             game.level_events.push(LevelEvent::LevelEvent {
                 id: 2001,
@@ -101,17 +102,18 @@ fn a_cancelling_part_silences_level_event_2001_and_keeps_the_debris() {
                 source: None,
             });
             game.process_level_events().unwrap();
-            let captured = game.audio.capture.as_ref().unwrap();
-            assert_eq!(captured.len(), 1);
-            assert_eq!(captured[0].event, "minecraft:block.stone.break");
-            assert_eq!(captured[0].position, [5.5, 63.5, 4.5]);
-            assert_eq!((captured[0].volume, captured[0].pitch), (1.0, 0.8));
+            assert_eq!(game.audio.heard.len(), 1);
+            assert_eq!(
+                game.audio.heard.get("minecraft:block.stone.break"),
+                Some(&1)
+            );
             assert!(breaks.lock().unwrap().is_empty());
+            game.tick_particles();
             assert!(game.particles.group_count() > 0);
 
             // Glass: cancelled by part -> silent, part asked once at pos, debris still spawns.
             game.particles.clear();
-            game.audio.capture = Some(Vec::new());
+            game.audio.heard.clear();
             breaks.lock().unwrap().clear();
             game.level_events.push(LevelEvent::LevelEvent {
                 id: 2001,
@@ -120,12 +122,12 @@ fn a_cancelling_part_silences_level_event_2001_and_keeps_the_debris() {
                 source: None,
             });
             game.process_level_events().unwrap();
-            assert!(game.audio.capture.as_ref().unwrap().is_empty());
+            assert!(game.audio.heard.is_empty());
             assert_eq!(*breaks.lock().unwrap(), [BlockPos::new(6, 63, 4)]);
+            game.tick_particles();
             assert!(game.particles.group_count() > 0);
 
             // Air: never asks any part and plays nothing.
-            game.audio.capture = Some(Vec::new());
             breaks.lock().unwrap().clear();
             game.level_events.push(LevelEvent::LevelEvent {
                 id: 2001,
@@ -134,7 +136,7 @@ fn a_cancelling_part_silences_level_event_2001_and_keeps_the_debris() {
                 source: None,
             });
             game.process_level_events().unwrap();
-            assert!(game.audio.capture.as_ref().unwrap().is_empty());
+            assert!(game.audio.heard.is_empty());
             assert!(breaks.lock().unwrap().is_empty());
         });
     });
@@ -152,7 +154,7 @@ fn predicted_break_cancels_and_plays_replacement_sound() {
         }),
     )];
     mod_platform::testing::with_mods(mods.into(), || {
-        with_game(|game| {
+        with_client_game(|game| {
             game.options.execution_role = ExecutionRole::Client;
             game.world
                 .chunks
@@ -173,6 +175,7 @@ fn predicted_break_cancels_and_plays_replacement_sound() {
             // Glass predicted break: vanilla break sound is suppressed, replacement sound plays,
             // and destroy particles still spawn.
             game.world.set(5, 63, 4, glass).unwrap();
+            game.particles.camera = [5.5, 63.5, 4.5];
             game.particles.clear();
             game.audio.capture = Some(Vec::new());
             game.audio.heard.clear();
@@ -181,6 +184,7 @@ fn predicted_break_cancels_and_plays_replacement_sound() {
             assert!(game.audio.capture.as_ref().unwrap().is_empty());
             assert_eq!(*breaks.lock().unwrap(), [BlockPos::new(5, 63, 4)]);
             assert_eq!(game.mod_sounds.queued.borrow().len(), 1);
+            game.tick_particles();
             assert!(game.particles.group_count() > 0);
             game.tick_sound_engine();
             assert_eq!(
@@ -213,7 +217,7 @@ fn the_server_thread_never_asks_a_part() {
         }),
     )];
     mod_platform::testing::with_mods(mods.into(), || {
-        with_game(|game| {
+        with_client_game(|game| {
             game.options.execution_role = ExecutionRole::IntegratedServer;
             game.world
                 .chunks

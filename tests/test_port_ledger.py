@@ -297,6 +297,25 @@ class PortLedgerFixTests(unittest.TestCase):
             self.assertEqual([c.args[0][:2] for c in run.call_args_list],
                              [["git", "merge-base"], ["git", "diff"], ["git", "ls-files"]])
 
+    def test_changed_ranges_reads_utf8_diff_in_a_non_utf8_locale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rust = root / "crates/example/src/lib.rs"
+            rust.parent.mkdir(parents=True)
+            rust.write_text("pub fn entry() {}\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "add", "--", "crates"], cwd=root, check=True)
+            subprocess.run(["git", "-c", "user.name=Ledger test", "-c", "user.email=test@example.test",
+                            "commit", "--no-gpg-sign", "-qm", "Initial source"], cwd=root, check=True)
+            rust.write_text("/// \u00dd\npub fn entry() {}\n", encoding="utf-8")
+
+            env = dict(os.environ, PORT_LEDGER_ROOT=str(root), PYTHONUTF8="0", PYTHONCOERCECLOCALE="0", LC_ALL="C")
+            script = 'import json; from tools.port_ledger import changed_ranges; print(json.dumps(changed_ranges("HEAD")[1]))'
+            done = subprocess.run([sys.executable, "-c", script], cwd=SCRIPT.parents[1], env=env,
+                                  capture_output=True, encoding="utf-8", errors="replace")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(done.stdout), {"crates/example/src/lib.rs": [[1, 1]]})
+
     def test_diff_ledgers_reports_removed_method(self):
         cls, k = "a/b/C", "a/b/C#m"
         old = self.ledger(classes={cls: {"file": "C.java"}}, methods={k: self.method(cls, "m")})

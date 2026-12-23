@@ -12,8 +12,7 @@ test is in (`lib`, `bin:NAME` or `test:NAME`, as the daily run selects it), TEST
 `select` reads a measurement of verify's tests (tab-separated with a header: package, target_kind, target, test,
 source, max_seconds, ...; each test timed in-process by libtest's --report-time) and prints the tests that move:
 - `slow`: its slower run took more than 2 seconds (the unit tier's limit; CONTRIBUTING.md "CI tiers");
-- `game-boot`: it reaches a game-boot fixture (tools/ci/check_game_boot_tests.py, the same check verify-tree
-  runs, so after the move that check passes).
+- `game-boot`: it reaches a game-boot fixture (tools/ci/check_game_boot_tests.py).
 A test that is both is `slow`. Rows that are not Rust tests (documentation examples, Python) are reported, not
 listed: an attribute cannot move them.
 
@@ -60,7 +59,7 @@ def select(measurement, root=ROOT):
     names = check_game_boot_tests.fixtures()
     booting = {}  # file -> {fn line: chain}
     rows, skipped = [], []
-    with open(measurement, newline="") as handle:
+    with open(measurement, encoding="utf-8", newline="") as handle:
         for entry in csv.DictReader(handle, delimiter="\t"):
             slow = float(entry["max_seconds"]) > SLOW_SECONDS
             target = target_of(entry["target_kind"], entry["target"])
@@ -72,8 +71,8 @@ def select(measurement, root=ROOT):
                 continue
             if not slow:
                 if path not in booting:
-                    booting[path] = {function.line: chain for function, chain in check_game_boot_tests.offenders(
-                        (root / path).read_text(errors="replace"), names)} if (root / path).is_file() else {}
+                    booting[path] = {function.line: chain for function, chain in check_game_boot_tests.offenders_in_file(
+                        path, names, root=root)} if (root / path).is_file() else {}
                 if int(line) not in booting[path]:
                     continue
             rows.append((entry["package"], target, entry["test"], entry["source"], "slow" if slow else "game-boot"))
@@ -82,7 +81,7 @@ def select(measurement, root=ROOT):
 
 def read_list(path):
     rows = []
-    for number, line in enumerate(Path(path).read_text().splitlines(), 1):
+    for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         fields = line.split("\t")
@@ -96,7 +95,7 @@ def policy_rows(folder):
     """(package, test) -> (file name, row text) of every row in the policy folder."""
     listed = {}
     for path in sorted(folder.glob("*.txt")):
-        for line in path.read_text().splitlines():
+        for line in path.read_text(encoding="utf-8").splitlines():
             fields = line.split(" # ", 1)[0].split()
             if fields and not fields[0].startswith("#") and len(fields) >= 2:
                 listed[fields[0], fields[1]] = (path.name, " ".join(fields))
@@ -143,12 +142,13 @@ def mark(lines, index):
 def write_row(folder, package, row):
     """Add `row` to daily-<package>.txt, keeping its rows sorted; False if it is already there."""
     path = folder / f"daily-{package}.txt"
-    lines = path.read_text().splitlines() if path.exists() else FILE_HEADER.format(package=package).splitlines()
+    lines = (path.read_text(encoding="utf-8").splitlines() if path.exists()
+             else FILE_HEADER.format(package=package).splitlines())
     if row in lines:
         return False
     header = [line for line in lines if line.startswith("#") or not line.strip()]
     rows = sorted([line for line in lines if line.strip() and not line.startswith("#")] + [row])
-    path.write_text("\n".join(header + rows) + "\n")
+    path.write_text("\n".join(header + rows) + "\n", encoding="utf-8")
     return True
 
 
@@ -164,7 +164,7 @@ def apply(rows, root=ROOT, folder=POLICY):
         if not source.is_file():
             skipped.extend((row, f"{path} does not exist") for row in file_rows)
             continue
-        text = source.read_text()
+        text = source.read_text(encoding="utf-8")
         lines = text.splitlines()
         # Bottom first, so an insertion never shifts a line still to place.
         placed = []
@@ -192,7 +192,7 @@ def apply(rows, root=ROOT, folder=POLICY):
             (moved if outcome == "marked" or added else already).append(row)
         new = "\n".join(lines) + ("\n" if text.endswith("\n") else "")
         if new != text:
-            source.write_text(new)
+            source.write_text(new, encoding="utf-8")
     return moved, already, skipped
 
 
@@ -204,7 +204,7 @@ def restore(rows, root=ROOT, folder=POLICY):
         by_file.setdefault(row[3].rpartition(":")[0], []).append(row)
     for path, file_rows in sorted(by_file.items()):
         source = root / path
-        text = source.read_text()
+        text = source.read_text(encoding="utf-8")
         lines = text.splitlines()
         placed = []
         for row in file_rows:
@@ -233,13 +233,13 @@ def restore(rows, root=ROOT, folder=POLICY):
                 continue
             package, target, test, _location, reason = row
             policy = folder / f"daily-{package}.txt"
-            kept = [line for line in policy.read_text().splitlines()
+            kept = [line for line in policy.read_text(encoding="utf-8").splitlines()
                     if line != f"{package} {test} {target} daily {reason}"]
-            policy.write_text("\n".join(kept) + "\n")
+            policy.write_text("\n".join(kept) + "\n", encoding="utf-8")
             restored.append(row)
         new = "\n".join(lines) + ("\n" if text.endswith("\n") else "")
         if new != text:
-            source.write_text(new)
+            source.write_text(new, encoding="utf-8")
     return restored, skipped
 
 
@@ -269,4 +269,5 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     sys.exit(main(sys.argv[1:]))

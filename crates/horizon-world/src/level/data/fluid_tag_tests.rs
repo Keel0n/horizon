@@ -63,6 +63,30 @@ fn gameplay_fluid_tags_read_every_namespace_nested_paths_and_skip_malformed_file
 }
 
 #[test]
+fn canonical_fluid_tag_members_match_source_and_flowing_states() {
+    let root = std::env::temp_dir().join(format!(
+        "horizon-canonical-fluid-tags-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let dir = root.join("data/minecraft/tags/fluid");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("water.json"), r#"{"values":["minecraft:water"]}"#).unwrap();
+    fs::write(dir.join("lava.json"), r#"{"values":["minecraft:lava"]}"#).unwrap();
+    let tags = load_fluid_tags(&root).unwrap();
+    let _ = fs::remove_dir_all(&root);
+    for kind in [FluidKind::Water, FluidKind::FlowingWater] {
+        assert_ne!(tags.water & kind.mask(), 0);
+        assert_eq!(tags.lava & kind.mask(), 0);
+    }
+    for kind in [FluidKind::Lava, FluidKind::FlowingLava] {
+        assert_ne!(tags.lava & kind.mask(), 0);
+        assert_eq!(tags.water & kind.mask(), 0);
+    }
+    assert_eq!((tags.water | tags.lava) & FluidKind::Empty.mask(), 0);
+}
+
+#[test]
 fn cache_source_paths_include_fluid_tags_from_all_namespaces_and_nested_folders() {
     let root = std::env::temp_dir().join(format!(
         "horizon-cache-fluid-paths-{}-{}",

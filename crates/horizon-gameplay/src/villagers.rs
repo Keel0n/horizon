@@ -144,7 +144,8 @@ pub fn villager_meet<L: VillagerLevel + ?Sized>(l: &mut L, a: u32, b: u32) -> us
     let p = l.parts();
     let now = p.world.game_time;
     let meeting = villager::meet(p.mobs, ia, ib, now, p.items, &professions);
-    for stack in meeting.thrown {
+    for mut stack in meeting.thrown {
+        l.rekey_copied_stack(&mut stack);
         l.villager_throw(meeting.from, meeting.eye, meeting.to, stack);
     }
     if meeting.gossiped {

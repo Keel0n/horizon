@@ -31,12 +31,12 @@ fn level_block_break_effect_plays_without_writing_and_refuses_invalid_levels() {
         let level = game.level(game.dim.id()).unwrap();
         let stone = api_state(game, "minecraft:stone");
         let before = game.world.block(4, 70, 4);
-        game.audio.capture = Some(Vec::new());
+        game.audio.heard.clear();
 
         assert_eq!(level.block_break_effect(game, [4, 70, 4], stone), Ok(()));
         assert_eq!(game.world.block(4, 70, 4), before, "nothing written");
         assert!(
-            !game.audio.capture.as_ref().unwrap().is_empty(),
+            game.audio.heard.contains_key("minecraft:block.stone.break"),
             "break sound played"
         );
 

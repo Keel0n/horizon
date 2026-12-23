@@ -15,12 +15,16 @@ import json
 import os
 import re
 import shutil
-import signal
 import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+try:
+    from . import process_tree
+except ImportError:
+    import process_tree
 
 ROOT = Path(__file__).resolve().parents[1]
 # tools/parity.py stops a harness after `--timeout` (2400 s hosted), the game's build included; what the fuzzer
@@ -152,19 +156,20 @@ def slices(args):
                    '--binary', str(args.binary), '--work-dir', str(work)] + (['--ordinary'] if args.ordinary else [])
         log = (work / 'output.txt').open('w', encoding='utf-8')
         # A session of its own: a slice stopped at the limit takes its harness, game and oracle with it.
-        process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                                   env={**{name: value for name, value in os.environ.items() if name not in STEP_FILES},
-                                        'HORIZON_HOME': str(work / 'home')})
+        process = process_tree.popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+                                     env={**{name: value for name, value in os.environ.items() if name not in STEP_FILES},
+                                          'HORIZON_HOME': str(work / 'home')})
         running.append((first, work, log, process))
     deadline, lost, ended = time.monotonic() + args.limit, [], {}
     for first, work, log, process in running:
         try:
-            process.wait(max(1.0, deadline - time.monotonic()))
-            ended[first] = f'exited {process.returncode}'
+            code = process_tree.wait(process, max(1.0, deadline - time.monotonic()))
+            ended[first] = f'exited {code}'
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            process_tree.kill(process)
+            process_tree.wait(process)
             ended[first] = f'stopped after {args.limit} s'  # what it found by then is in found.json, written before it shrinks
+        process_tree.ended(process)
         log.close()
     emptied(args.out)
     args.out.mkdir(parents=True)  # new: nothing a slice could have put there

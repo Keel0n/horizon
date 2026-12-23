@@ -1,7 +1,11 @@
 //! `PLAYER_HURT_ENTITY` at every player-caused mob hurt (melee, mace smash,
 //! sweep, spear, thorns) and `ENTITY_HURT_PLAYER` for mob and environmental
 //! player hurts, each exactly where `LivingEntity.hurtServer` fires them.
-use crate::game::{Game, native_machines::tests::server_game};
+use crate::game::{
+    Game,
+    dragon::{Dragon, SPECIAL},
+    native_machines::tests::server_game,
+};
 use horizon_client::{
     advancements::{Advancement, Criterion, Rewards, Tree},
     items::ItemStack,
@@ -414,4 +418,50 @@ fn entity_hurt_player_fallback_view_is_indirect_for_indirect_magic() {
         !game.adv.progress.has("test:direct", "hit"),
         "indirect_magic fallback hurt granted an is_direct: true criterion"
     );
+}
+
+/// A hit on the dragon fires with the damage of the part it met
+/// (`EnderDragon.hurt`): whole on the head, a quarter plus one on the body. So a
+/// smash of 100 on the head earns `adventure/overoverkill`. A hit the damage
+/// cooldown absorbs returns before the trigger.
+#[test]
+#[ignore = "daily"]
+fn a_hit_on_the_dragon_fires_player_hurt_entity_with_the_parts_damage() {
+    let smash = |dealt: serde_json::Value| {
+        serde_json::json!({"damage": {
+            "dealt": dealt,
+            "type": {"tags": [{"expected": true, "id": "#minecraft:mace_smash"}]},
+        }})
+    };
+    let hurt = "minecraft:player_hurt_entity";
+    // The player's 1 and a 100 block smash: 3 * 4 + 5 * 2 + 92 = 114.
+    for (part, dealt, overkill) in [(0, 115.0, true), (2, 115.0 / 4.0 + 1.0, false)] {
+        let mut game = game_with(&[
+            (
+                "test:overkill",
+                hurt,
+                smash(serde_json::json!({"min": 100.0})),
+            ),
+            ("test:dealt", hurt, smash(serde_json::json!(dealt))),
+            (
+                "test:absorbed",
+                hurt,
+                serde_json::json!({"damage": {"dealt": {"max": 2.0}}}),
+            ),
+        ]);
+        let mut dragon = Dragon::new(Vec3::new(0.5, 64.0, 8.5), 0.0, 0);
+        dragon.id = 225_300;
+        game.dragon.replace(dragon);
+        game.creative = false;
+        game.inventory[game.selected] = Some(ItemStack::new("minecraft:mace", 1));
+        for fall in [100.0, 0.0] {
+            game.attack_ticks = 100;
+            game.player.as_mut().unwrap().fall_distance = fall;
+            assert!(game.strike_dragon(SPECIAL + part));
+        }
+        let has = |id| game.adv.progress.has(id, "hit");
+        assert!(has("test:dealt"), "part {part}");
+        assert_eq!(has("test:overkill"), overkill, "part {part}");
+        assert!(!has("test:absorbed"), "part {part}");
+    }
 }

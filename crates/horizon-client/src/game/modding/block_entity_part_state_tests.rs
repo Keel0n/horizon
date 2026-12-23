@@ -537,7 +537,7 @@ fn native_and_compiled_wasm_part_state_count_ticks() {
     horizon_guest_stack::run_on_guest_stack(|| {
         let wasm = std::env::var("PART_STATE_TARGET").unwrap() == "wasm";
         let mods: mod_api::Mods = if wasm {
-            super::block_entity_tick_reply_tests::wasm_mods()
+            super::block_entity_tick_reply_tests::wasm_mods_beside(Some(fixture::PROBE))
         } else {
             vec![mod_api::ModEntry::new(
                 "wasm_fixture",

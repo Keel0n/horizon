@@ -2,7 +2,7 @@
 //! (176 bytes) for each quad (`particles::emit_quad`), which the entity batch then copies by
 //! material and the frame uploads; a [`ParticleQuad`] holds the same quad in 64.
 //!
-//! With `HORIZON_PARTICLES_GPU=1` ([`wanted`]) the game hands a frame's quads to the renderer as
+//! Unless `HORIZON_PARTICLES_GPU=0` ([`wanted`]), the game hands a frame's quads to the renderer as
 //! records ([`ParticleQuads`], `Renderer::stage_particle_quads`) wherever nothing reads the CPU
 //! entity stream they then stay out of (`Renderer::expands_particles`).
 //! `EntityBatch::update_with_particles` puts their vertices where the engine would have pushed
@@ -28,14 +28,15 @@ const HEAD_WORDS: usize = 8;
 /// The storage buffers the pass binds: the records and the entity vertices.
 const STORAGE_BUFFERS: u32 = 2;
 
-/// `HORIZON_PARTICLES_GPU=1`: a frame's particle quads come to the renderer as records where they
-/// may (`Renderer::expands_particles`). Off by default, for A/B runs against the vertices.
+/// Whether a frame's particle quads come to the renderer as records where they may
+/// (`Renderer::expands_particles`): yes, unless `HORIZON_PARTICLES_GPU=0`, for A/B runs against the
+/// vertices.
 pub(super) fn wanted() -> bool {
     static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WANTED.get_or_init(|| {
-        matches!(
+        !matches!(
             std::env::var("HORIZON_PARTICLES_GPU").as_deref(),
-            Ok("1" | "on" | "true")
+            Ok("0" | "off" | "false")
         )
     })
 }
@@ -194,7 +195,7 @@ pub(super) struct ParticleExpand {
 }
 
 impl ParticleExpand {
-    /// The pass with `HORIZON_PARTICLES_GPU=1` and compute shaders, else `None` (the batch then
+    /// The pass where records are [`wanted`] and compute shaders run, else `None` (the batch then
     /// writes the records' vertices itself).
     pub(super) fn new(device: &wgpu::Device, compute: bool) -> Option<Self> {
         if !wanted() || !compute {

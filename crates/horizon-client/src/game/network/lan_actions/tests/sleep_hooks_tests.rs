@@ -49,7 +49,7 @@ fn overlay_packets(rx: &mpsc::Receiver<horizon_client::lan::Out>) -> Vec<String>
         .filter_map(|p| match p {
             Clientbound::SystemChat(chat) if chat.overlay => {
                 Some(horizon_client::component::name_text(&chat.content).plain())
-            },
+            }
             _ => None,
         })
         .collect()

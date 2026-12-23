@@ -192,6 +192,26 @@ impl Game<'_> {
             );
         }
     }
+
+    /// A stack split off an existing stack keeps the source stack's ID in its
+    /// old holder; give the split part a fresh reserved ID so a census cannot
+    /// see the same ID at two locations.
+    pub(super) fn provenance_rekey_copy(&mut self, stack: &mut ItemStack) {
+        if !self.provenance_on() {
+            return;
+        }
+        let max = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
+        let Some(mut host) = self
+            .lan
+            .as_mut()
+            .and_then(|lan| lan.hub.provenance_host_mut())
+        else {
+            return;
+        };
+        let mut view = host.hygiene_and_collect(&max);
+        view.rekey_copies();
+        view.stack(Location::Entity { uuid: 0, slot: 0 }, stack);
+    }
 }
 
 impl GameLevel<'_> {

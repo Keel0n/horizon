@@ -1,0 +1,2 @@
+# ClientHost::local_equipment (native_client_session); needs prepared game resources, so it runs daily not in verify.
+horizon-client game::native_client_session::tests::local_equipment_reads_each_slot_from_its_own_place lib daily resources

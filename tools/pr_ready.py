@@ -759,7 +759,7 @@ def plan(args, base, changed, crates_of, libraries, dependencies, review_base=No
              + shlex.quote(review_base or base) + " --against HEAD --worktree", where="here"),
         # Always, as in CI: some read the crates, the roadmap or the workflows.
         python_tests,
-        # CI's own scan (tools/ci/format_scan.py): cargo fmt, then the files no `mod` line reaches, by path.
+        # Cargo fmt, then the files no `mod` line reaches, checked by path.
         Step("rustfmt", "python3 tools/ci/format_scan.py", skip=None if rust else no_rust),
         Step("clippy", clippy, skip=None if rust else no_rust),
         Step("holder actor", HOLDER_ACTOR,

@@ -2722,9 +2722,9 @@ def changed_ranges(base):
     if mb.returncode:
         sys.exit(f"No merge base with {base}: {mb.stderr.strip()}")
     diff = subprocess.run(["git", "diff", "-U0", mb.stdout.strip(), "--", "crates", "launcher"],
-                          cwd=ROOT, capture_output=True, text=True).stdout
+                          cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace").stdout
     ranges, path = defaultdict(list), None
-    for line in diff.splitlines():
+    for line in diff.split("\n"):
         if line.startswith("+++ "):
             path = line[6:] if line.startswith("+++ b/") else None
         elif line.startswith("@@") and path and path.endswith(".rs"):

@@ -354,7 +354,7 @@ impl<'a> Parser<'a> {
             Ok(value)
         } else {
             let start = self.cursor;
-            match self.integer_literal() {
+            match self.integer_literal(false) {
                 Ok(integer) => self.create_integer(integer, None),
                 Err(error) => {
                     // The number lookahead does not cut the alternatives:
@@ -607,7 +607,7 @@ impl<'a> Parser<'a> {
         let mut longs = Vec::new();
         if !self.eat(b']') {
             loop {
-                let integer = self.integer_literal()?;
+                let integer = self.integer_literal(true)?;
                 let value = integer_value(self.create_integer(integer, Some(kind))?);
                 match kind {
                     0 => bytes.push(value as u8),
@@ -812,8 +812,24 @@ impl<'a> Parser<'a> {
             })))
         }
     }
-    fn integer_literal(&mut self) -> Result<IntegerLiteral<'a>, SnbtError> {
+    fn integer_literal(&mut self, typed_array: bool) -> Result<IntegerLiteral<'a>, SnbtError> {
+        // Typed-array entries go straight to IntegerLiteral rather than the
+        // general value alternatives. The optional sign's literal failure
+        // precedes the numeral branches; after an explicit sign, the zero
+        // literal is first instead. Keep those terminals for LongestOnly.
+        if typed_array {
+            self.skip();
+            if !matches!(self.peek(), Some(0x2b | 0x2d)) {
+                self.record_literal(self.cursor, "+", &["+", "-"]);
+            }
+        }
         let minus = self.sign();
+        if typed_array {
+            self.skip();
+            if self.peek() != Some(u32::from(b'0')) {
+                self.record_literal(self.cursor, "0", &["0"]);
+            }
+        }
         let (digits, radix) = if self.eat(b'0') {
             if self.eat(b'x') || self.eat(b'X') {
                 (self.required_digits(16)?, 16)
@@ -1011,6 +1027,35 @@ fn push_code_point(units: &mut Vec<u16>, value: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_array_integer_diagnostics_follow_vanilla_term_precedence() {
+        // TagParser.parseAsArgument in vanilla 26.4.1.
+        for (text, expected, cursor) in [
+            ("[I;,]", "+", 3),
+            ("[B;,]", "+", 3),
+            ("[L;,]", "+", 3),
+            ("[I; ,]", "+", 4),
+            ("[I;1,,2]", "+", 5),
+            ("[I;foo]", "+", 3),
+            ("[I;.]", "+", 3),
+            ("[I;+ ,]", "0", 5),
+            ("[I;- ,]", "0", 5),
+            ("{v:[I;,]}", "+", 6),
+        ] {
+            let error = parse_snbt_argument(text).unwrap_err();
+            assert_eq!(error.key, "argument.literal.incorrect", "{text}");
+            assert_eq!(error.args, [expected], "{text}");
+            assert_eq!(error.cursor, cursor, "{text}");
+        }
+        let error = parse_snbt_argument("[I;0x]").unwrap_err();
+        assert_eq!(error.key, "snbt.parser.expected_hex_numeral");
+        assert_eq!(error.cursor, 5);
+        assert_eq!(
+            parse_snbt_argument("[I;+1,-2,]").unwrap().0,
+            Tag::IntArray(vec![1, -2])
+        );
+    }
 
     #[test]
     fn full_persistent_grammar_preserves_utf16_and_numeric_types() {

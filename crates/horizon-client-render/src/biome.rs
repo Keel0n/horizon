@@ -134,7 +134,7 @@ impl BiomeInfo {
             .collect()
     }
 
-    fn temperature_settings(
+    pub fn temperature_settings(
         &self,
     ) -> horizon_world::worldgen::biome_temperature::BiomeTemperatureSettings {
         use horizon_world::worldgen::biome_temperature::{

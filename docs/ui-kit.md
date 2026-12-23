@@ -395,24 +395,32 @@ Each overlay's captions now fit their room:
 
 ### Its look
 
-The shell paints through `graphics_style` in vanilla's look, with the same layout as before: what
-vanilla's Options screens draw, from the player's resource packs. Panels are the list background between
-its header and footer separators, and the open page is a selection list's entry (a grey edge round black,
-white with the focus). Controls are the `widget/*` sprites: a value a press steps through is a
-`CycleButton`-style button, and sliders always show their track. A row the cursor or the focus is on gets
-the grey edge, and its control lights. Text colours come from `menu_style`; the official game gives no
-style, so it draws in `NEUTRAL` (vanilla's greys and chat colours, the pack's font).
+The shell paints through `graphics_style`, which follows the menu style the layer above gives
+(`menu_style::install`). Its `surfaces` picks one of two looks, with the same layout:
+
+- `Surfaces::Flat`: see-through glass panels and flat controls in the style's colours. The official game
+  gives this with Horizon's Blocks palette (`horizon-game/src/look.rs`).
+- `Surfaces::Vanilla`: what vanilla's Options screens draw, from the player's resource packs. Panels are
+  the list background between its header and footer separators, and the open page is a selection
+  list's entry (a grey edge round black, white with the focus). Controls are the `widget/*` sprites: a
+  value a press steps through is a `CycleButton`-style button, and sliders always show their track.
+  A row the cursor or the focus is on gets the grey edge, and its control lights. `NEUTRAL`, the look
+  with no style given, uses it, so the engine built alone looks vanilla.
 
 Two of vanilla's pieces draw in any look, for overlays that use them: `graphics_style::vanilla_tab`
 (a Create World tab, `MenuTabBar.MenuTabButton`) and `ui::tooltip_panel` (a tooltip's background and
 frame round any content).
 
-The radial menu draws on vanilla's surfaces (`graphics_style::vanilla_surfaces()`). On vanilla's surfaces
+The radial menu follows the same switch (`graphics_style::vanilla_surfaces()`). On vanilla's surfaces
 every slot is an advancement task frame with its item: the picked one in the obtained (gold) frame under
 a container's hover glow, one that can't run dimmed, an empty one faded. The hub is a tooltip with one
 short line (the item's name), the pages are Create World's tabs, and there are no
 state chips. A view too tight for the frames takes vanilla's 18 px inventory slots before the HUD's rows
 are covered (`radial_overlay/vanilla.rs`).
+
+`HORIZON_MENU_STYLE=vanilla` starts the official game with no style given, so it draws in `NEUTRAL`.
+Use it to see and test the vanilla look; `pad_menu_e2e.py` passes the variable on to the game.
+
 ### Moving a screen onto the shell
 
 A settings screen on the shell describes its pages, groups and rows, and says what a press does. The
@@ -431,6 +439,9 @@ Polytone config entries, a page per section, with Undo from a snapshot taken whe
    Right), `Slider`, `Binding`, `Read` (a value the focus reaches, which nothing presses), `Press` or
    `Note`. A row says what it does (`about`), what its chosen value does (`chosen`), and why it is greyed
    (`blocked`); the strip shows them and the search finds them.
+   `default` is what a row would read at its default: the strip says it.
+   `segments` shows a `Choice`'s values side by side to
+   pick with one press (`Screen::pick`), and falls back to `<` `>` where they don't fit.
 3. **Say what a press does** in `press`, `slide`, `wheel_step` and, for a binding row's reset button,
    `reset`, as `Output`s: an `Event` for the game, `Push` another page, `Done`. The shell has already
    played the click. `side` gives lines to show under the page list, such as whose settings these are

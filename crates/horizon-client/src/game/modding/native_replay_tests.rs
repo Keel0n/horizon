@@ -1612,7 +1612,7 @@ fn air_column(game: &crate::game::Game<'_>) -> horizon_protocol::packets::play::
             non_empty: 0,
             fluids: 0,
             states: Paletted::from_values(&[air; 4096], Strategy::Blocks, 16),
-            biomes: Paletted::from_values(&[0; 64], Strategy::Biomes, 2),
+            biomes: Paletted::from_values(&[0; 4096], Strategy::BlockBiomes, 2),
         })
         .collect();
     play::Clientbound::LevelChunkWithLight(play::LevelChunkWithLight {
@@ -1922,6 +1922,8 @@ fn a_forward_seek_across_a_relative_teleport_lands_where_a_rebuild_does() {
             .open_studio_replay(&path.display().to_string())
             .unwrap();
         assert_eq!(answer["ok"], true);
+        // The player moves once the level has loaded around it.
+        game.remote.as_mut().unwrap().loaded_sent = true;
         for _ in 0..10 {
             game.tick_remote_level().unwrap();
         }

@@ -1,0 +1,4 @@
+# A vanilla-like client stands on, jumps on and rides a floating boat from the packets the server sends of it; needs prepared client resources.
+horizon-client game::prediction_boat_tests::a_client_stands_on_a_boat_that_drifts lib daily resources
+horizon-client game::prediction_boat_tests::a_client_stands_walks_and_jumps_on_a_floating_boat lib daily resources
+horizon-client game::prediction_boat_tests::a_client_stays_on_a_boat_that_lies_still lib daily resources

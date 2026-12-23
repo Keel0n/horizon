@@ -1423,10 +1423,7 @@ impl Game<'_> {
                 .iter()
                 .find(|a| a.id == id)
                 .map(|a| a.health > 0.0),
-            Target::Dragon(id) => self
-                .dragon
-                .get(id)
-                .map(|d| d.alive()),
+            Target::Dragon(id) => self.dragon.get(id).map(|d| d.alive()),
             // A part is an entity for as long as its parent is, and the walk
             // never finds it, so the fallback below would call a dead
             // dragon's parts alive.
@@ -1838,8 +1835,7 @@ pub(super) mod tests {
             horizon_client::motion::PlayerMotion::new(motion, horizon_core::geometry::Vec3::ZERO)
                 .unwrap()
         });
-        body.entity_id =
-            i32::try_from(id).expect("fixture entity ID fits the protocol");
+        body.entity_id = i32::try_from(id).expect("fixture entity ID fits the protocol");
         game.level.player_uuid = Some(horizon_client::lan::playerdata::uuid_ints(uuid));
         game.bind_local_player_residency();
         game.lan_acting_entity = Some(id);

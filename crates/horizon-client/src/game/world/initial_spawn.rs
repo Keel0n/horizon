@@ -656,13 +656,7 @@ mod preset_spawn_tests {
                 let scratch = tempfile::tempdir().unwrap();
                 game.world_root = scratch.path().into();
                 game.level.seed = -1;
-                let data = scratch.path().join("data/minecraft");
-                std::fs::create_dir_all(&data).unwrap();
-                horizon_client::save::write_dat(
-                    &data.join("world_gen_settings.dat"),
-                    Tag::compound([("data", settings("test:islands", -17))]),
-                )
-                .unwrap();
+                game.level.world_gen_settings = Some(settings("test:islands", -17));
                 assert_eq!(game.spawn_origin().unwrap(), ((-2, -1), 64));
                 assert_eq!(game.find_world_spawn().unwrap(), Some([217, 90, -47]));
                 assert_eq!(game.level.world_spawn_angle, [19.0, -12.0]);

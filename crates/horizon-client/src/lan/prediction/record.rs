@@ -196,6 +196,9 @@ pub struct Record {
     pub(super) log: Option<Vec<Op>>,
     /// The backlog credit while no replay plays ([`super::LagCredit`]).
     pub(crate) lag: super::LagCredit,
+    /// The server ticks a shulker box's lid near the player moved in lately
+    /// ([`crate::lan::lids::Near::span`]), set by the game before each turn.
+    pub lids: Option<(u64, u64)>,
 }
 
 impl Record {

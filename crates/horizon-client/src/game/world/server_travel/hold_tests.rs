@@ -869,12 +869,7 @@ fn a_held_player_lets_go_shoots_and_drops_as_a_standing_one_does() {
     );
     send(&mut game, action(4));
     assert_eq!(game.lan.as_ref().unwrap().hub.guests[0].inventory[1], None);
-    let there = |game: &Game<'_>| {
-        (
-            game.creatures.projectiles.len(),
-            game.dropped.len(),
-        )
-    };
+    let there = |game: &Game<'_>| (game.creatures.projectiles.len(), game.dropped.len());
     assert_eq!(there(&game), (1, 1));
     for _ in 0..5 {
         game.tick_server_travel();

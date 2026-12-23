@@ -16,12 +16,18 @@ fn dragon_spawn_appends_and_kill_targets_one_owner() {
             .spawn_dragon_spawned([1.0, 80.0, 0.0], SpawnSite::Plain)
             .unwrap();
         assert_eq!(second, before + 10);
-        assert_eq!(game.dragon.iter().map(|d| d.id).collect::<Vec<_>>(), [id, second]);
+        assert_eq!(
+            game.dragon.iter().map(|d| d.id).collect::<Vec<_>>(),
+            [id, second]
+        );
         for part in id + 1..=id + 8 {
             assert!(game.dragon_part(part).is_some());
         }
         game.kill_dragon(id);
-        assert_eq!(game.dragon.iter().map(|d| d.id).collect::<Vec<_>>(), [second]);
+        assert_eq!(
+            game.dragon.iter().map(|d| d.id).collect::<Vec<_>>(),
+            [second]
+        );
         game.kill_dragon(second);
         assert!(game.dragon.is_none());
     });
@@ -79,8 +85,14 @@ fn client_dragons_append_and_remove_independently() {
         let before = game.next_entity;
         game.spawn_remote_dragon(420, [1.0, 80.0, 2.0], 45.0);
         game.spawn_remote_dragon(840, [3.0, 90.0, 4.0], 90.0);
-        assert_eq!(game.dragon.iter().map(|d| d.id).collect::<Vec<_>>(), [420, 840]);
-        assert_eq!(game.dragon.get(840).unwrap().position, Vec3::new(3.0, 90.0, 4.0));
+        assert_eq!(
+            game.dragon.iter().map(|d| d.id).collect::<Vec<_>>(),
+            [420, 840]
+        );
+        assert_eq!(
+            game.dragon.get(840).unwrap().position,
+            Vec3::new(3.0, 90.0, 4.0)
+        );
         assert_eq!(game.next_entity, before);
         game.remove_remote_dragon(420);
         assert_eq!(game.dragon.iter().map(|d| d.id).collect::<Vec<_>>(), [840]);

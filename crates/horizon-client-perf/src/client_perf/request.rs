@@ -306,6 +306,9 @@ pub struct Stopped {
     /// The viewer page, when the build has a part that opens captures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_at: Option<String>,
+    /// Present only when the local writer was asked for a JSON companion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_saved: Option<bool>,
     pub removed: Vec<String>,
 }
 

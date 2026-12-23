@@ -1079,6 +1079,8 @@ impl Prepared {
 /// another thread is still writing is waited for (`OnceLock::get_or_init`).
 struct Bodies {
     columns: Vec<Prepared>,
+    /// Columns that may not be sent: whoever sends one compresses it.
+    later: crate::fast_hash::FxHashSet<usize>,
     next: AtomicUsize,
     done: Vec<OnceLock<std::sync::Mutex<Vec<u8>>>>,
 }
@@ -1094,7 +1096,9 @@ impl Bodies {
                 let body = column.write();
                 // Compression is the other big cost of a column: do it here, on every core,
                 // not on each connection's writer thread.
-                super::conn::precompress(&body);
+                if !self.later.contains(&i) {
+                    super::conn::precompress(&body);
+                }
                 std::sync::Mutex::new(body)
             });
         }
@@ -1774,7 +1778,7 @@ impl ChunkEncoder {
     /// The non-air sections of the column and its neighbours, as bits. A
     /// neighbour still a proto chunk counts too, as vanilla's light storage
     /// counts a neighbour at INITIALIZE_LIGHT (#4294).
-    fn around(
+    pub(super) fn around(
         &self,
         chunk: &Chunk,
         world: &crate::world::World,
@@ -1797,6 +1801,25 @@ impl ChunkEncoder {
             }
         }
         around
+    }
+
+    /// The section, cell and state of each block of the column that may have a block entity.
+    pub(super) fn entity_candidates(&self, chunk: &Chunk) -> Vec<(u16, u16, u32)> {
+        chunk
+            .sections
+            .iter()
+            .enumerate()
+            .skip(self.sections.start)
+            .take(self.sections.len())
+            .flat_map(|(i, s)| {
+                let (_, entities) = self.section_wire(s);
+                let section = i as u16;
+                entities
+                    .iter()
+                    .map(|&(cell, state)| (section, cell, state))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// The chunk column with its light and block entities, as the body
@@ -2115,6 +2138,18 @@ impl ChunkEncoder {
         world: &crate::world::World,
         protos: &dyn Fn(i32, i32) -> Option<SectionMask>,
     ) -> Vec<Vec<u8>> {
+        self.bodies_sending(chunks, world, protos, Default::default())
+    }
+
+    /// [`Self::bodies_with`], leaving the columns at `later` uncompressed: each goes to one
+    /// client that may hold it already and be sent a reference instead.
+    pub(super) fn bodies_sending(
+        &self,
+        chunks: &[&Chunk],
+        world: &crate::world::World,
+        protos: &dyn Fn(i32, i32) -> Option<SectionMask>,
+        later: crate::fast_hash::FxHashSet<usize>,
+    ) -> Vec<Vec<u8>> {
         let columns: Vec<Prepared> = chunks
             .iter()
             .map(|c| self.prepare(c, &world.block_entities, self.around(c, world, protos)))
@@ -2130,6 +2165,7 @@ impl ChunkEncoder {
         let job = Arc::new(Bodies {
             done: columns.iter().map(|_| OnceLock::new()).collect(),
             columns,
+            later,
             next: AtomicUsize::new(0),
         });
         pool.post(Job::Bodies(job.clone()));
@@ -2243,7 +2279,7 @@ impl ChunkEncoder {
         (wires, entity_infos)
     }
 
-    fn chunk_entity_info<E: std::hash::BuildHasher>(
+    pub(super) fn chunk_entity_info<E: std::hash::BuildHasher>(
         &self,
         chunk: &Chunk,
         block_entities: &HashMap<(i32, i32, i32), BlockEntity, E>,
@@ -2272,7 +2308,7 @@ impl ChunkEncoder {
         })
     }
 
-    fn order_chunk_entities(chunk: &Chunk, entity_infos: &mut Vec<BlockEntityInfo>) {
+    pub(super) fn order_chunk_entities(chunk: &Chunk, entity_infos: &mut Vec<BlockEntityInfo>) {
         // A loaded chunk's block entities enter its maps in the save's order
         // (ChunkAccess.pendingBlockEntities, then LevelChunk.blockEntities):
         // keys that share a bucket keep that order. Others follow in scan order.

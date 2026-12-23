@@ -1270,7 +1270,8 @@ mod tests {
         with_game(|game| {
             let (villager, rx, first) = open_trade(game, 1);
 
-            // MerchantOffers packets (id 53) the guest was sent since last asked.
+            // MerchantOffers packets the guest was sent since last asked.
+            let offers = u8::try_from(horizon_protocol::ids::play::clientbound::MERCHANT_OFFERS);
             let sent_offers = || {
                 let mut n = 0;
                 while let Ok(out) = rx.try_recv() {
@@ -1279,7 +1280,10 @@ mod tests {
                         horizon_client::lan::Out::Packets(bodies) => bodies,
                         _ => Vec::new(),
                     };
-                    n += bodies.iter().filter(|b| b.first() == Some(&53)).count();
+                    n += bodies
+                        .iter()
+                        .filter(|b| b.first() == offers.as_ref().ok())
+                        .count();
                 }
                 n
             };
@@ -1310,12 +1314,9 @@ mod tests {
                     .unwrap()
             );
             assert_eq!(sent_offers(), 3);
-            // The mob still has the old offers; the screen has the new ones.
-            assert_eq!(
-                game.mobs[0].extra.trade.as_ref().unwrap().offers,
-                vec![first]
-            );
+            // The mob and the open screen have the one list of offers, as in vanilla.
             let live = vec![changed.clone(), second.clone()];
+            assert_eq!(game.mobs[0].extra.trade.as_ref().unwrap().offers, live);
             assert_eq!(villager.offers(game), Some(live.try_into_api().unwrap()));
             assert_eq!(villager.xp(game), Some(40));
             assert_eq!(villager.level(game), Some(3));

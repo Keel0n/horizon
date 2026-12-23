@@ -2937,7 +2937,7 @@ impl Game<'_> {
     }
 
     /// Whether region multithreading or region state is active for this game.
-    /// When false (single-threaded mode with `[regions]` off), saves skip region entity
+    /// When false (single-threaded mode with `[regions]` off), live saves skip region entity
     /// reconciliation and inventory scans completely for zero overhead.
     pub(super) fn regions_active(&self) -> bool {
         self.regions.worker
@@ -4516,7 +4516,10 @@ impl Game<'_> {
             dragons = by_region(
                 regions,
                 |d: &super::dragon::Dragon| v3(&d.position),
-                |take| self.dragon.extract_if(|d| Some(d.id) != fight_dragon && take(d)),
+                |take| {
+                    self.dragon
+                        .extract_if(|d| Some(d.id) != fight_dragon && take(d))
+                },
             );
             breath_clouds = split_resident(&mut self.breath_clouds, regions, |b| a3(&b.at));
             tridents = split_list(&mut self.tridents, regions, |t| v3(&t.position));

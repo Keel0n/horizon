@@ -228,7 +228,7 @@ def listed_entries():
     rows = []
     for path in sorted(POLICY.glob("*.txt")):
         file = f"{POLICY_PATH}/{path.name}"
-        for number, text in enumerate(path.read_text().splitlines(), 1):
+        for number, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             line = text.split(" # ", 1)[0].split()
             if not line or line[0].startswith("#"):
                 continue
@@ -360,7 +360,7 @@ def run_one_process_each(variable, jobs=None, report=None):
         # required harness variable itself.
         with scratch_env() as env:
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                       errors="replace", env=env)
+                                       encoding="utf-8", errors="replace", env=env)
             passed = False
             for line in process.stdout:
                 print(line, end="", flush=True)
@@ -776,7 +776,7 @@ def run(package, skip, number=None, count=None, only=None):
         # What the package's tests need built first (ignored_shards.PREPARE: the command verify runs too).
         if prepare := ignored_shards.PREPARE.get(package):
             built = subprocess.run(prepare, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                   errors="replace", env=env, cwd=ROOT / workspace)
+                                   encoding="utf-8", errors="replace", env=env, cwd=ROOT / workspace)
             if built.returncode:
                 print(f"{package}: building what its tests need failed (cargo exit {built.returncode})")
                 compile_diagnostics(built.stdout)
@@ -791,7 +791,7 @@ def run(package, skip, number=None, count=None, only=None):
             # List what exists, then skip every test another leg owns.
             listing = subprocess.run(
                 [*command, "--", "--list", "--include-ignored"],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env,
                 cwd=ROOT / workspace,
             )
             names = {found[1] for line in listing.stdout.splitlines() if (found := LISTED.match(line))}
@@ -815,7 +815,7 @@ def run(package, skip, number=None, count=None, only=None):
             ["--include-ignored", "--exact", f"--test-threads={threads}", *skips]
         process = subprocess.run(
             [*command, "--", *selection],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", env=env,
             cwd=ROOT / workspace,
         )
         if timing:
@@ -1082,6 +1082,7 @@ def main(shards, report=None, without_data=False):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("shards", nargs="*", metavar="SHARD")
     parser.add_argument("--needs", metavar="VARIABLE", help="the tests marked `needs VARIABLE`")

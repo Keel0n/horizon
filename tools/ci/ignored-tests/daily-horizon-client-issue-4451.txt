@@ -1768,6 +1768,7 @@ horizon-client game::native_level_world::tests::dimension_shape_reads_current_pa
 horizon-client game::native_level_world::tests::enabled_features_default_to_vanilla_and_follow_the_world lib daily resources
 horizon-client game::native_level_world::tests::native_mod_reads_registered_bool_rule_by_key lib daily resources
 horizon-client game::native_level_world::tests::rain_at_a_position_checks_sky_roof_and_biome lib daily resources
+horizon-client game::native_level_world::tests::rain_at_a_position_needs_no_worldgen_features lib daily resources
 horizon-client game::native_level_world::tests::rule_reads_distinguish_unknown_stale_and_unavailable_and_snapshot_values lib daily resources
 horizon-client game::native_level_world::tests::weather_read_resolves_levels_and_refuses_stale_or_unavailable_handles lib daily resources
 horizon-client game::native_live_holder_tests::a_declared_type_ticks_once_whichever_path_named_it lib daily resources

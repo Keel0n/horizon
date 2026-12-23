@@ -109,6 +109,10 @@ impl Resource {
     pub fn bytes(bytes: Vec<u8>) -> Self {
         Self(ResourceStorage::Bytes(bytes.into()), None)
     }
+    /// The same file, of the same mod, with other contents.
+    pub fn with_bytes(&self, bytes: Vec<u8>) -> Self {
+        Self(ResourceStorage::Bytes(bytes.into()), self.1.clone())
+    }
     pub fn read(&self) -> io::Result<Vec<u8>> {
         match &self.0 {
             ResourceStorage::File { source, name } => source.read(name),

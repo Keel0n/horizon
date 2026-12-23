@@ -69,21 +69,40 @@ fn game_with<'a>(
     game
 }
 
-/// Runs `command`: whether it succeeded and what the issuer was told.
-fn run(game: &mut Game<'_>, command: &str) -> (bool, Vec<String>) {
+/// Runs `command`: whether it succeeded and the messages its issuer was told.
+fn run(game: &mut Game<'_>, command: &str) -> (bool, Vec<horizon_client::text::Text>) {
     game.chat_capture = Some(Vec::new());
     let ok = game.run_command(command);
-    let said = game.chat_capture.take().unwrap_or_default();
-    (
-        ok,
-        said.iter().map(horizon_client::text::Text::plain).collect(),
-    )
+    (ok, game.chat_capture.take().unwrap_or_default())
 }
 
-/// The one line a command told its issuer.
-fn only(said: &[String]) -> &str {
+/// The translation key and the first argument of the one message a command told its issuer, as
+/// the client gets them: no language is loaded here to put them into words.
+fn only(said: &[horizon_client::text::Text]) -> (String, String) {
+    fn told(message: &serde_json::Value) -> Option<(String, String)> {
+        if let Some(key) = message["translate"].as_str() {
+            let value = &message["with"][0];
+            let value = match value.as_i64() {
+                Some(number) => number.to_string(),
+                None => value
+                    .as_str()
+                    .or_else(|| value["text"].as_str())?
+                    .to_owned(),
+            };
+            return Some((key.to_owned(), value));
+        }
+        message["extra"].as_array()?.iter().find_map(told)
+    }
     assert_eq!(said.len(), 1, "{said:?}");
-    &said[0]
+    told(&said[0].component()).unwrap_or_else(|| panic!("no translated message in {said:?}"))
+}
+
+/// `ComputeCommand`'s message for an exact `value` of an inline provider.
+fn exact(value: &str) -> (String, String) {
+    (
+        "command.compute.result.unnamed.exact".to_owned(),
+        value.to_owned(),
+    )
 }
 
 /// `ConditionalValue` picks `on_true` or `on_false` from its condition, whose
@@ -105,19 +124,19 @@ fn a_conditional_reads_its_random_chance_provider() {
             &conditional(r#"{type:"minecraft:constant",value:1.0}"#),
         );
         assert!(ok, "{said:?}");
-        assert_eq!(only(&said), "Number provider returned value 5");
+        assert_eq!(only(&said), exact("5"));
         let (ok, said) = run(
             &mut game,
             &conditional(r#"{type:"minecraft:constant",value:0.0}"#),
         );
         assert!(ok, "{said:?}");
-        assert_eq!(only(&said), "Number provider returned value 7");
+        assert_eq!(only(&said), exact("7"));
         let (ok, said) = run(
             &mut game,
             &conditional(r#"{type:"minecraft:div",left:1,right:0}"#),
         );
         assert!(ok, "{said:?}");
-        assert_eq!(only(&said), "Number provider returned value 7");
+        assert_eq!(only(&said), exact("7"));
     }
 }
 
@@ -136,13 +155,13 @@ fn a_non_finite_binomial_probability_fails_the_command() {
         &binomial(r#"{type:"minecraft:constant",value:1.0}"#),
     );
     assert!(ok, "{said:?}");
-    assert_eq!(only(&said), "Number provider returned value 3");
+    assert_eq!(only(&said), exact("3"));
     let (ok, said) = run(
         &mut game,
         &binomial(r#"{type:"minecraft:constant",value:0.0}"#),
     );
     assert!(ok, "{said:?}");
-    assert_eq!(only(&said), "Number provider returned value 0");
+    assert_eq!(only(&said), exact("0"));
     let (ok, said) = run(
         &mut game,
         &binomial(r#"{type:"minecraft:div",left:1,right:0}"#),
@@ -150,7 +169,10 @@ fn a_non_finite_binomial_probability_fails_the_command() {
     assert!(!ok, "vanilla throws ArithmeticException: {said:?}");
     assert_eq!(
         only(&said),
-        "Number provider returned invalid value (Invalid value: Infinity)"
+        (
+            "command.compute.result.unnamed.invalid".to_owned(),
+            "Invalid value: Infinity".to_owned()
+        )
     );
 }
 
@@ -187,5 +209,5 @@ fn a_self_referencing_random_chance_provider_stops_at_the_depth_guard() {
         r#"compute default integer {type:"minecraft:conditional",condition:{type:"minecraft:random_chance",chance:"minecraft:loop"},on_true:5,on_false:7}"#,
     );
     assert!(ok, "{said:?}");
-    assert_eq!(only(&said), "Number provider returned value 7");
+    assert_eq!(only(&said), exact("7"));
 }

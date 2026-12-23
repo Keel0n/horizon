@@ -167,7 +167,10 @@ fn a_trident_stays_its_throwers_while_another_region_holds_them() {
             let mut b = a.region_topology().born.into_iter().next().unwrap().game;
             b.lan.as_ref().unwrap().hub.publish_roster();
             let hub = &a.lan.as_ref().unwrap().hub;
-            assert!(hub.guest(13).is_none(), "the thrower is in the other region");
+            assert!(
+                hub.guest(13).is_none(),
+                "the thrower is in the other region"
+            );
             check(a, true, "other region");
             credits(&mut b, true);
             check(a, false, "other region, credits");
@@ -628,6 +631,49 @@ fn limbo_entity_in_unheld_chunk_survives_terminal_save_without_clobbering_live_l
     });
 }
 
+/// #27355: an entity teleported from a loaded chunk into an unloaded one survives a terminal
+/// save even when no region worker is active; a live save still leaves unloaded chunks alone.
+#[test]
+#[ignore = "daily"]
+fn terminal_save_writes_teleported_entity_in_unloaded_chunk_with_no_active_regions() {
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        assert!(
+            !game.regions_active(),
+            "precondition: the single-region path is active"
+        );
+        game.world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+        );
+        let cow = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+        let uuid = [9, 7, 0, 0];
+        let at = Vec3::new(100000.5, 64.0, 4.5);
+        let far_chunk = ((at.x.floor() as i32) >> 4, 0);
+        let mut mob = Mob::new(999, cow, at, 0.0);
+        mob.previous = at;
+        game.mobs.push(mob);
+        game.persist.uuids.insert(999, uuid);
+
+        game.save_entities(true).unwrap();
+        assert_eq!(
+            saved_copies_in(game, uuid, &[far_chunk]),
+            0,
+            "a live save must not write an entity in an unloaded chunk"
+        );
+        game.save_entities_with(true, true).unwrap();
+        assert_eq!(
+            saved_copies_in(game, uuid, &[far_chunk]),
+            1,
+            "a terminal save must write the entity into its unloaded chunk"
+        );
+        assert_eq!(
+            saved_copies_in(game, uuid, &[(0, 0)]),
+            0,
+            "the old loaded chunk must not keep the teleported entity"
+        );
+    });
+}
+
 /// B2: server game with 0 local entities + 2 lent entities does NOT trigger false-positive
 /// `save lost entities`, while a genuine partial loss IS flagged with per-entity diagnostics.
 #[test]
@@ -1026,7 +1072,10 @@ fn abandoned_region_cannot_overwrite_recovered_raids_or_dragon_fight() {
                 .map(|d| horizon_client::raid::Raids::from_nbt(&d, 0))
                 .expect("raids.dat must exist");
             assert_eq!(
-                disk_raids.map.get(&id).map(|r| (r.center, r.groups_spawned)),
+                disk_raids
+                    .map
+                    .get(&id)
+                    .map(|r| (r.center, r.groups_spawned)),
                 Some(([999, 64, 0], 3)),
                 "abandoned region must not overwrite newer recovered raids.dat"
             );
@@ -1372,9 +1421,7 @@ fn an_ender_pearl_goes_on_ticking_past_a_region_border_with_nobody_near() {
             assert!(!b.tickets.levels().entity_ticking(300, 0));
 
             hanging_pearl(a, FAR - 0.3);
-            a.creatures
-                .projectiles
-                .for_each_mut(|p| p.velocity.x = 0.5);
+            a.creatures.projectiles.for_each_mut(|p| p.velocity.x = 0.5);
             a.tickets.add_ender_pearl((299, 0));
             tick_pearls(a);
             a.hand_off_strays(None);

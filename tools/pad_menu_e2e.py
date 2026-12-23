@@ -57,7 +57,7 @@ Cases:
 - extras_shell: Horizon Extras on the settings shell: the D-pad walks its rows and scrolls through the hidden ones, past
   a greyed row, the right stick scrolls it, A changes and saves a toggle, the strip follows the row, B leaves.
 - graphics_shell: the Graphics screen on the settings shell: the D-pad goes from its Quality page into the rows, A
-  turns Fog off and saves it, X presses the Undo that appears, which puts it back, and B leaves.
+  turns Fog off and saves it, and B leaves.
 - shell_choice_step: on Graphics, Left and Right on a focused choice (Preset) step it back and on, from the D-pad
   and the arrow keys alike, and the focus stays; up and down leave the row, and LB goes to the page list.
 - shader_screens: Shaders, on the settings shell, with a pack of more screens than its page list has rows for: they
@@ -80,8 +80,8 @@ Cases:
 - creative_destroy_slot: the creative inventory's Destroy Item slot is a target: a held D-pad stops at the hotbar's
   end, a fresh press steps onto it, a drag doesn't; A and X there destroy the carried stack and no other, and Y
   empties the inventory.
-- osk_labels: the on-screen keyboard over chat draws its keys' labels in the game's look, where the overlays have no
-  fonts of their own and use the pack's.
+- osk_labels: the on-screen keyboard over chat draws its keys' labels, in Horizon's look and with no menu style given
+  (`HORIZON_MENU_STYLE=vanilla`, where the overlays have no fonts of their own and use the pack's).
 - first_press_lands: on an inventory opened from the keyboard, or after the mouse moved, the first press of the left
   stick, View, A, X or Y lands the crosshair and changes nothing in the inventory; the next one acts.
 - keyboard_leaves_with_pad: the mouse taking over closes chat's on-screen keyboard and keeps chat and its text; the
@@ -1752,7 +1752,7 @@ def extras_shell(args, name):
 
 
 FOG = 'Fog'
-GRAPHICS_PAGES = ('General', 'Quality', 'Performance', 'Shaders', 'Advanced', 'HDR')
+GRAPHICS_PAGES = ('General', 'Display', 'Quality', 'Performance', 'Shaders', 'Advanced', 'HDR')
 
 
 def graphics_saved(game):
@@ -1769,7 +1769,6 @@ def graphics_shell(args, name):
         time.sleep(SETTLE)
         game.wait_targets()
         check(declared(game).get('Done') is True, f'Graphics declares {declared(game)}')
-        check('Apply' not in declared(game), f'Undo shows with nothing changed: {declared(game)}')
         # Down the page list from the search field to Quality, which opens it, and right into its rows.
         for _ in range(len(GRAPHICS_PAGES)):
             game.pad('down')
@@ -1788,10 +1787,6 @@ def graphics_shell(args, name):
         label = game.focused_label() or ''
         check(label.endswith('Off'), f'A left {FOG} as {label}')
         check('fog:false' in graphics_saved(game), 'Fog off was not saved to horizon-graphics.txt')
-        check(declared(game).get('Apply') is True, f'Undo did not appear: {declared(game)}')
-        game.pad('west')
-        check(label_of(game, FOG) and label_of(game, FOG)['label'].endswith('On'), f'X did not undo: {labels(game)}')
-        check('Apply' not in declared(game), f'Undo stayed after undoing: {declared(game)}')
         game.pad('east')
         game.wait_targets()
         check(label_of(game, FOG) is None, f'B did not leave Graphics: {labels(game)}')
@@ -1800,7 +1795,7 @@ def graphics_shell(args, name):
     return check.failures
 
 
-PRESET = 'Horizon Preset'
+PRESET = 'Preset'
 
 
 def shell_choice_step(args, name):
@@ -2373,22 +2368,25 @@ def label_pixels(rows, width, channels, row, left, units):
 
 
 def osk_labels(args, name):
-    game = Game(args, name, world=True)
-    check = Check()
-    try:
-        game.pad('up')
-        time.sleep(SETTLE)
-        check(game.menu()['keyboard'], 'the keyboard did not open over chat')
-        path = game.home / 'keyboard.png'
-        game.ctl('screenshot', path, timeout=120)
-        shot(game, 'osk-labels')
-        rows, width, channels = png_rows(path)
-        for key, (row, left, units) in LABELLED_KEYS.items():
-            ink = label_pixels(rows, width, channels, row, left, units)
-            check(ink >= LABEL_PIXELS, f'the {key} key draws no label ({ink} bright pixels)')
-    finally:
-        game.quit()
-    return check.failures
+    failures = []
+    for look, env in (('horizon', None), ('vanilla', {'HORIZON_MENU_STYLE': 'vanilla'})):
+        game = Game(args, f'{name}-{look}', world=True, env=env)
+        check = Check()
+        try:
+            game.pad('up')
+            time.sleep(SETTLE)
+            check(game.menu()['keyboard'], f'{look}: the keyboard did not open over chat')
+            path = game.home / 'keyboard.png'
+            game.ctl('screenshot', path, timeout=120)
+            shot(game, f'osk-labels-{look}')
+            rows, width, channels = png_rows(path)
+            for key, (row, left, units) in LABELLED_KEYS.items():
+                ink = label_pixels(rows, width, channels, row, left, units)
+                check(ink >= LABEL_PIXELS, f'{look}: the {key} key draws no label ({ink} bright pixels)')
+        finally:
+            game.quit()
+        failures += check.failures
+    return failures
 
 def walk_to_field(game, check):
     """The D-pad, towards the screen's text field."""
@@ -2900,11 +2898,11 @@ def creative_destroy_slot(args, name):
         game.pad('down')
         # The survival inventory's tab: the one that shows the armour slots.
         for _ in range(16):
-            if any(w['id'] == 'slot-500' for w in game.widgets()):
+            if any(w['id'] == 'slot-560' for w in game.widgets()):
                 break
             game.pad('rb')
         slots = {w['id']: w['bounds'] for w in game.widgets() if w['kind'] == 'slot'}
-        check('slot-500' in slots, 'the bumpers never reached the inventory tab')
+        check('slot-560' in slots, 'the bumpers never reached the inventory tab')
         x, y, w, h = slots['slot-8']
         destroy = (x + DESTROY_SLOT_STEP, y, w, h)
         check(destroy in game.rects(), f'no target on Destroy Item at {destroy}')

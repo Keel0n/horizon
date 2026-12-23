@@ -988,6 +988,17 @@ impl LevelAccess for GameLevel<'_> {
         let chunk = self.world.chunks.get(&(pos.x >> 4, pos.z >> 4))?;
         Some(&self.biomes.get(chunk.biome(pos.x, pos.y, pos.z)).name)
     }
+    fn biome_temperature(
+        &self,
+        pos: BlockPos,
+    ) -> Option<horizon_world::worldgen::biome_temperature::BiomeTemperatureSettings> {
+        let chunk = self.world.chunks.get(&(pos.x >> 4, pos.z >> 4))?;
+        Some(
+            self.biomes
+                .get(chunk.biome(pos.x, pos.y, pos.z))
+                .temperature_settings(),
+        )
+    }
     fn world_seed(&self) -> i64 {
         self.seed
     }

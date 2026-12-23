@@ -189,7 +189,6 @@ fn hdr_auto_can_be_selected_before_querying_and_brightness_waits_for_output() {
         press(&mut ui, &mut s, at(calibrate)),
         [CLICK, Output::Push(OptionsPage::HdrCalibration)]
     );
-    assert!(ui.changed());
 }
 
 #[test]
@@ -442,37 +441,6 @@ fn a_device_loss_hold_is_said_on_the_page_and_a_mode_change_drops_it() {
     assert!(said.is_some_and(|t| t.contains("lost the graphics device")));
     Item::Horizon(H::Hdr).cycle(&mut s, false, FB, &out);
     assert_eq!(s.horizon.safe_start, None);
-}
-
-/// Undo never brings the hold back: held Auto, changed to On (HDR tried again), then
-/// undone, is Auto without the hold. With the mode left alone, it keeps the hold as it is.
-#[test]
-fn undo_never_restores_a_held_hdr_start() {
-    let mut screen = GraphicsScreen {
-        framebuffer: FB,
-        output: NONE,
-        benchmark: None,
-    };
-    let mut opened = Settings::default();
-    opened.horizon.hdr = HdrMode::Auto;
-    opened.horizon.hdr_failed_start = Some("Vulkan 10de:2684 GPU; driver; 1.0; os".into());
-    let mut s = opened.clone();
-    let out = offering(true, Some(true));
-    Item::Horizon(H::Hdr).cycle(&mut s, true, FB, &out);
-    assert_eq!(
-        (s.horizon.hdr, &s.horizon.hdr_failed_start),
-        (HdrMode::On, &None)
-    );
-    screen.undo(&mut s, &opened);
-    assert_eq!(
-        (s.horizon.hdr, &s.horizon.hdr_failed_start),
-        (HdrMode::Auto, &None)
-    );
-    // Another row changed and undone: the hold stays.
-    let mut s = opened.clone();
-    s.horizon.fxaa = !s.horizon.fxaa;
-    screen.undo(&mut s, &opened);
-    assert_eq!(s.horizon, opened.horizon);
 }
 
 /// The Calibrate row's descriptions fit the strip's two lines at vanilla's 427-wide GUI (a

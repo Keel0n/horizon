@@ -324,9 +324,14 @@ pub struct Guest {
     /// A mod's personal sidebar is on this client (`Game::native_sidebar`); it is gone with the
     /// connection.
     pub personal_sidebar: bool,
+    /// The number of the last personal sidebar sent or taken away, 0 before the first
+    /// (`Game::sidebar_send`).
+    pub personal_sidebar_number: u64,
     /// A mod's one-shot sidebar objective is on this client (`Game::native_send_sidebar`),
     /// apart from the personal one; it is gone with the connection.
     pub sent_sidebar_exists: bool,
+    /// As `personal_sidebar_number`, of the one-shot sidebar.
+    pub sent_sidebar_number: u64,
     /// The one-shot sidebar uses slot 1 or is waiting for the managed sidebar to clear.
     /// A world write to slot 1 ends that claim without removing the objective.
     pub sent_sidebar_claims_slot: bool,
@@ -560,6 +565,9 @@ pub struct Guest {
     pub sent_chunks: crate::fast_hash::FxHashSet<(i32, i32)>,
     /// Sent as far-ring columns and needing a near snapshot on promotion.
     pub far_sent_chunks: crate::fast_hash::FxHashSet<(i32, i32)>,
+    /// The sent columns that went as a reference (`lan::chunk_ref`), with its hash: each may be
+    /// missed once.
+    pub referenced: crate::fast_hash::FxHashMap<(i32, i32), u64>,
     /// The near chunks the mods were told this player watches
     /// (`lan::chunk_watch`); empty while no mod listens.
     pub watched: crate::fast_hash::FxHashSet<(i32, i32)>,
@@ -758,6 +766,8 @@ pub struct Guest {
     /// `ServerPlayer.lastKnownClientMovement`: the last move accepted from
     /// their client, zero after a client tick without one.
     pub known_movement: [f64; 3],
+    /// Raised by each [`Self::set_known_movement`].
+    known_movements: u32,
     pub dead: bool,
     /// A cancelled die at non-positive health belongs to this body, across full restores.
     pub death_canceled: bool,
@@ -872,6 +882,14 @@ pub struct Guest {
     /// Recipes unlocked since the client was last told
     /// (`ServerRecipeBook.addRecipes` sends them).
     pub recipes_unlocked: Vec<String>,
+}
+
+/// What a client tick left as its player's known movement ([`Guest::end_movement_tick`]).
+#[derive(Clone, Copy, Debug)]
+pub struct TickMovement {
+    known: [f64; 3],
+    /// [`Guest::known_movements`] at its end.
+    movements: u32,
 }
 
 impl Guest {
@@ -1102,7 +1120,9 @@ impl Guest {
             disconnect_pending: false,
             leaving: false,
             personal_sidebar: false,
+            personal_sidebar_number: 0,
             sent_sidebar_exists: false,
+            sent_sidebar_number: 0,
             sent_sidebar_claims_slot: false,
             display_objectives: crate::fast_hash::FxHashMap::default(),
             uuid: j.uuid,
@@ -1202,6 +1222,7 @@ impl Guest {
             center: None,
             sent_chunks: Default::default(),
             far_sent_chunks: Default::default(),
+            referenced: Default::default(),
             watched: Default::default(),
             chunk_queue: Vec::new(),
             far_queue: Vec::new(),
@@ -1291,6 +1312,7 @@ impl Guest {
             moves_origin: MoveOrigin::default(),
             movement_boundary: None,
             known_movement: [0.0; 3],
+            known_movements: 0,
             dead: false,
             death_canceled: false,
             after_arrival: None,
@@ -1650,6 +1672,32 @@ impl Guest {
     pub fn accept_move(&mut self, to: [f64; 3]) {
         self.previous_position = self.position;
         (self.position, self.held_ticket_chunk) = (to, None);
+    }
+    /// `handlePlayerKnownMovement`: a move of its own or of its vehicle was taken, or
+    /// (not `received`) taken back.
+    pub fn set_known_movement(&mut self, moved: [f64; 3], received: bool) {
+        self.known_movement = moved;
+        self.movement_this_tick = received;
+        self.known_movements = self.known_movements.wrapping_add(1);
+    }
+    /// A client tick ends (`handleClientTickEnd`): what it leaves as the known movement, none
+    /// without a move in that tick.
+    pub fn end_movement_tick(&mut self) -> TickMovement {
+        let received = std::mem::take(&mut self.movement_this_tick);
+        TickMovement {
+            known: if received {
+                self.known_movement
+            } else {
+                [0.0; 3]
+            },
+            movements: self.known_movements,
+        }
+    }
+    /// The known movement of a client tick that `end`ed, unless a move came since.
+    pub fn leave_movement_tick(&mut self, end: TickMovement) {
+        if end.movements == self.known_movements {
+            self.known_movement = end.known;
+        }
     }
     /// The chunk the player's `DistanceManager` tickets are at. Teleporting
     /// does not move them: `ServerChunkCache.move` does, and its callers are an

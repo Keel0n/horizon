@@ -14,6 +14,17 @@ fn plane(name: &str, children: Vec<Part>) -> Part {
         children,
     }
 }
+fn polygon_count(part: &Part) -> usize {
+    part.polygons.len() + part.children.iter().map(polygon_count).sum::<usize>()
+}
+fn empty_part(name: &str, children: Vec<Part>) -> Part {
+    Part {
+        name: name.into(),
+        pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        polygons: Vec::new(),
+        children,
+    }
+}
 fn get<'a>(part: &'a Part, name: &str) -> &'a Part {
     fn walk<'a>(p: &'a Part, name: &str) -> Option<&'a Part> {
         (p.name == name)
@@ -48,6 +59,9 @@ fn layer_names() {
         ("zombie_baby", "zombie_baby#main"),
         ("sheep_wool", "sheep#wool"),
         ("sheep_baby_wool", "sheep_baby#wool"),
+        ("player_cape", "player#cape"),
+        ("elytra", "elytra#main"),
+        ("elytra_baby", "elytra_baby#main"),
         ("drowned_baby_outer", "drowned_baby#outer"),
         ("cold_chicken", "cold_chicken#main"),
         ("puffer_fish_big", "pufferfish_big#main"),
@@ -82,6 +96,75 @@ fn layer_names() {
     assert_eq!(
         layer_keys("zombie_horse_armor"),
         ["undead_horse_armor#main"]
+    );
+}
+
+#[test]
+fn player_cape_and_elytra_reshape_their_layers_and_babies_fall_back() {
+    let root = std::env::temp_dir().join(format!("horizon-cem-player-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let cem_dir = root.join("assets/minecraft/optifine/cem");
+    fs::create_dir_all(&cem_dir).unwrap();
+    let box_ = r#""boxes": [{"coordinates": [0, 0, 0, 1, 1, 1], "textureOffset": [0, 0]}]"#;
+    fs::write(
+        cem_dir.join("player_cape.jem"),
+        format!(
+            r#"{{"texture": "textures/entity/player/cape_custom.png", "models": [{{"part": "cape", "id": "cape", {box_}, "animations": [{{"cape.tx": "8"}}]}}]}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        cem_dir.join("elytra.jem"),
+        format!(
+            r#"{{"models": [{{"part": "right_wing", "id": "right_wing", {box_}, "animations": [{{"right_wing.ty": "4"}}]}}]}}"#
+        ),
+    )
+    .unwrap();
+    let cape = Arc::new(empty_part("root", vec![empty_part("cape", vec![])]));
+    let wing = Arc::new(empty_part(
+        "root",
+        vec![
+            empty_part("left_wing", vec![]),
+            empty_part("right_wing", vec![]),
+        ],
+    ));
+    let vanilla: HashMap<&str, (&Arc<Part>, &str)> = [
+        ("player#cape", (&cape, "minecraft:player")),
+        ("elytra#main", (&wing, "minecraft:mannequin")),
+        ("elytra_baby#main", (&wing, "minecraft:mannequin")),
+    ]
+    .into_iter()
+    .collect();
+    let source = ResourceSource::directory(root.clone());
+    let (models, _) = CemModels::from_files(&source, &jem_files(&source), &vanilla);
+    fs::remove_dir_all(&root).unwrap();
+
+    let cape_layer = models
+        .layer("player#cape")
+        .expect("player_cape maps to player#cape");
+    assert_eq!(
+        polygon_count(&cape_layer.model),
+        6,
+        "the cape file's box is the drawn geometry"
+    );
+    assert_eq!(
+        cape_layer.texture.as_deref(),
+        Some("entity/player/cape_custom")
+    );
+    assert!(cape_layer.animation.is_some());
+    for key in ["elytra#main", "elytra_baby#main"] {
+        let layer = models.layer(key).unwrap_or_else(|| panic!("{key}"));
+        assert_eq!(
+            polygon_count(&layer.model),
+            6,
+            "{key}: the elytra file's box is the drawn geometry"
+        );
+        assert!(layer.animation.is_some());
+    }
+    assert!(
+        crate::mobs::species::def(Species::Mannequin)
+            .layer_prefixes()
+            .contains(&"elytra")
     );
 }
 

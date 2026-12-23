@@ -154,7 +154,10 @@ fn spawn_egg_dragons_join_independently_and_canceled_spawn_fails() {
             assert!(game.spawn_dragon_spawned(at, dispenser).is_none());
             assert!(game.dragon.is_none(), "a refused dragon never stays loaded");
             game.native_joins_flush(false, 0);
-            assert_eq!(*joins.lock().unwrap(), vec![(id, false), (id + 9, false), (id + 18, false)]);
+            assert_eq!(
+                *joins.lock().unwrap(),
+                vec![(id, false), (id + 9, false), (id + 18, false)]
+            );
         });
     });
 }

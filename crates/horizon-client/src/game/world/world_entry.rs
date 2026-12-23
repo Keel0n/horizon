@@ -731,7 +731,9 @@ impl Game<'_> {
             files,
             conditions,
             hidden: filters,
-        } = horizon_client::spans::startup::time("wt.overlay", || build_pack_overlay(&self.mods, stack, root, contributed))?;
+        } = horizon_client::spans::startup::time("wt.overlay", || {
+            build_pack_overlay(&self.mods, stack, root, contributed)
+        })?;
         let overlay = horizon_world::loot::PackOverlay {
             conditions: &conditions,
             files: &files,
@@ -744,7 +746,9 @@ impl Game<'_> {
         } else {
             &self.res.motion().health
         };
-        let health = horizon_client::spans::startup::time("wt.health", || base.with_packs(root, &overlay, reload))?;
+        let health = horizon_client::spans::startup::time("wt.health", || {
+            base.with_packs(root, &overlay, reload)
+        })?;
         let shared = self.res.rest.get().filter(|rest| {
             let inputs = &rest.table_inputs;
             !reload
@@ -791,9 +795,10 @@ impl Game<'_> {
         })?;
         let bound = match self.world_tables.as_ref().filter(|_| reload) {
             Some(tables) => tables.bound.clone(),
-            None => Arc::new(horizon_client::spans::startup::time("wt.bind_registries", || {
-                self.bind_world_registries(root, &overlay, &items, &health.damage)
-            })?),
+            None => Arc::new(horizon_client::spans::startup::time(
+                "wt.bind_registries",
+                || self.bind_world_registries(root, &overlay, &items, &health.damage),
+            )?),
         };
         let (recipes, stations, reload_sources) = if let Some(rest) = shared
             && bindings_match

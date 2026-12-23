@@ -61,6 +61,10 @@ What the project does not check, the import does:
   dropped or invented is dropped and reported the same way a broken `%s` field is.
 - **Control characters.** A translation that carries a control character is dropped and reported: a line break is
   fine, a tab or a bidi embedding, override or isolate control only where its English text has one.
+- **Project-only locales.** Pirate English (`en-PT`) and Traditional Chinese (`zh-TW`) are enabled in Crowdin
+  but have no local game or launcher catalog yet. The importer skips their files in both downloads; their
+  translations and approvals stay in Crowdin until those catalogs exist. Never treat them as European
+  Portuguese (`pt-PT`) or Simplified Chinese (`zh-CN`). Other unknown locales still fail the import.
 - **Broken exports.** An export file that names no language the table knows, or a second file for the same
   language, in either download fails the run before anything is written, and so does an export that is not a flat
   map of key to text, repeats a key, is larger than 4 MiB (no more is read) or holds a string longer than 4,096

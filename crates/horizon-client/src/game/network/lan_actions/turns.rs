@@ -639,18 +639,24 @@ impl Game<'_> {
         let building_boxes = std::mem::replace(&mut self.lan_building_boxes, other_boxes);
         #[cfg(test)]
         LOCAL_SWAPS.with(|n| n.set(n.get() + 1));
-        Ok(GuestSwap {
+        let outer = self.lan_outer_players.len();
+        self.lan_outer_players.push(OuterPlayer {
+            conn,
+            uuid: acting.2,
+            player,
+            selected,
             attachments,
+        });
+        Ok(GuestSwap {
+            outer,
             conn,
             i,
             play,
-            player,
             player_save_projection,
             warden_loaded,
             eye,
             yaw,
             pitch,
-            selected,
             mode,
             creative,
             previous_mode,
@@ -802,17 +808,15 @@ impl Game<'_> {
             }
         }
         let GuestSwap {
-            attachments,
+            outer,
             conn,
             i,
             mut play,
-            mut player,
             player_save_projection,
             warden_loaded,
             eye,
             yaw,
             pitch,
-            selected,
             mode,
             creative,
             previous_mode: outer_previous,
@@ -877,6 +881,17 @@ impl Game<'_> {
             player_sounds,
             level_sounds,
         } = swap;
+        // A turn left open inside this one (above) left its entry behind this one's.
+        self.lan_outer_players.truncate(outer + 1);
+        let Some(OuterPlayer {
+            mut player,
+            selected,
+            attachments,
+            ..
+        }) = self.lan_outer_players.pop()
+        else {
+            unreachable!("a guest turn ends once, after the turns inside it");
+        };
         // `ServerPlayer.permissions()` back to the host's after the turn.
         self.ui.registries.permission = permission;
         self.sculk.swap_player(&mut play.sculk);

@@ -201,8 +201,8 @@ pub(crate) fn mods() -> &'static [ModEntry] {
 /// cleared, so a later or partial report adds to the table instead of replacing it.
 static PATCHED: OnceLock<Box<[std::sync::atomic::AtomicBool]>> = OnceLock::new();
 
-#[cfg(any(test, feature = "testing"))]
 thread_local! {
+    #[cfg(any(test, feature = "testing"))]
     static TEST_PATCHED: std::cell::Cell<Option<&'static [std::sync::atomic::AtomicBool]>> = const { std::cell::Cell::new(None) };
 }
 

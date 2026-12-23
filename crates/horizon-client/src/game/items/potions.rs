@@ -456,6 +456,8 @@ pub(super) struct PotionOwner {
     /// On a server, the guest (by connection) who threw it: whose kill the mobs it hurts are
     /// (`LivingEntity.lastHurtByPlayer`).
     guest: Option<u32>,
+    /// Its entity id, 0 when it is not known: the `DamageSource.getEntity` a hit's hooks hear.
+    entity: i32,
 }
 impl PotionOwner {
     /// The owner as a damage source's causing entity.
@@ -1364,6 +1366,10 @@ impl Game<'_> {
         }
     }
     pub(super) fn apply_effect_action(&mut self, action: EffectAction) {
+        self.apply_effect_action_by(action, 0);
+    }
+    /// [`Self::apply_effect_action`] of an effect the entity `causing` put on them (0 for none).
+    fn apply_effect_action_by(&mut self, action: EffectAction, causing: i32) {
         let action = match action {
             EffectAction::Heal(mut amount) => {
                 if let Some(player) = self.player.as_ref() {
@@ -1411,13 +1417,16 @@ impl Game<'_> {
             EffectAction::Hurt(source, amount) => {
                 let mut canceled = false;
                 if let Some(id) = self.motion.health.damage.id(source)
-                    && let Ok(o) = p.hurt_blocking(
+                    && let Ok(o) = p.hurt_caused_by(
                         crate::game::entity::damage_level_of!(self, scoped on player),
                         &self.motion.health,
                         rules,
                         id,
                         amount,
                         None,
+                        false,
+                        causing,
+                        false,
                     )
                 {
                     canceled = o.canceled;
@@ -2247,6 +2256,9 @@ impl Game<'_> {
                 name: owner,
                 attacker: None,
                 guest,
+                entity: thrower
+                    .and_then(|_| self.player_entity_id_by_connection(guest))
+                    .unwrap_or(0),
             };
             self.splash(&stack, at, mob, block, age, &owner, silent, motion);
             if item != "minecraft:experience_bottle" {
@@ -2579,6 +2591,7 @@ impl Game<'_> {
         // else the cloud.
         let mut cloud_owner = self.potion_owner(owner, guest);
         cloud_owner.name.get_or_insert_with(|| source.clone());
+        let attack = self.attack_of(cloud_owner.entity);
         // MobEffectInstance.withScaledDuration: floor(duration * scale), at least 1; an infinite
         // effect stays infinite.
         let scaled = |duration| horizon_client::effects::scaled_duration(duration, duration_scale);
@@ -2590,7 +2603,9 @@ impl Game<'_> {
                     };
                     if e.instant {
                         if let Some(a) = horizon_client::effects::instant(id, *amp, 0.5) {
-                            g.apply_indirect_effect_action(a, &cloud_owner);
+                            g.with_attack(attack.clone(), |g| {
+                                g.apply_indirect_effect_action(a, &cloud_owner);
+                            });
                         }
                     } else {
                         let mut instance = EffectInstance::new(e.id, scaled(*duration), *amp);
@@ -2629,7 +2644,7 @@ impl Game<'_> {
                                 // HealOrHarmMobEffect.applyInstantaneousEffect: indirectMagic(cloud, owner).
                                 let source = Damage::indirect_magic(owner, at);
                                 let hurt = m.damage_by(
-                                    crate::game::entity::damage_level_of!(self, scoped),
+                                    crate::game::entity::damage_level_of!(self, &attack),
                                     amount(6),
                                     source,
                                     "minecraft:area_effect_cloud",
@@ -2896,7 +2911,7 @@ impl Game<'_> {
             }
             a => a,
         };
-        self.apply_effect_action(a);
+        self.apply_effect_action_by(a, owner.entity);
     }
     /// A splash potion's effects on the player in place, by their distance,
     /// for the stack's `potion_duration_scale`. `ThrownSplashPotion.onHitAsPotion`
@@ -2976,6 +2991,7 @@ impl Game<'_> {
                     attacker: None,
                     player: true,
                     guest,
+                    entity: self.player_entity_id_by_connection(guest).unwrap_or(0),
                 }
             }
             Some(Who::Mob(id)) => PotionOwner {
@@ -2983,6 +2999,7 @@ impl Game<'_> {
                 attacker: Some(id),
                 player: false,
                 guest: None,
+                entity: id as i32,
             },
             None => PotionOwner::default(),
         }
@@ -3156,8 +3173,11 @@ impl Game<'_> {
                 hits.push((i, 1.0 - d2.sqrt() / 4.0, inverted));
             }
         }
+        let attack = self.attack_made_by(owner.entity);
         self.for_each_player_meeting(reach, |g| {
-            g.splash_on_player(&effects, at, age, owner, duration_scale)
+            g.with_attack(attack.clone(), |g| {
+                g.splash_on_player(&effects, at, age, owner, duration_scale)
+            })
         });
         for (i, intensity, inverted) in hits {
             for e in &effects {

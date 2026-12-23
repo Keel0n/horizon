@@ -13,7 +13,7 @@ impl Game<'_> {
         // now; no callback captures a TickCtx or an as_guest world swap.
         let clock_rate = self.network_clock_rate();
         // A raw root may have moved, added or removed what the guests' moves collide with.
-        self.guest_entity_collisions(&mut hub.entity_colliders);
+        self.guest_entity_collisions(&mut hub.entity_colliders, &mut hub.solids.ids);
         let mut ctx = TickCtx {
             sea_level: self.end.locator().map_or(63, |terrain| terrain.sea_level()),
             world: &mut self.world,

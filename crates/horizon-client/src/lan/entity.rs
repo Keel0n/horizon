@@ -467,6 +467,17 @@ fn full_precision_required(e: &EntityState, delta: [i64; 3]) -> bool {
     e.vertical_collision && vertical || e.horizontal_collision && horizontal
 }
 
+/// Where a client is told entity `e` at `at` is: a boat's or a raft's height on the 1/4096 grid
+/// its relative moves keep to. Told the exact height instead, as vanilla does after every 400
+/// ticks, the copy of a boat at rest on the water could rise by less than a step, and whoever
+/// stood on it dropped through it.
+fn standable(e: &EntityState, at: [f64; 3]) -> [f64; 3] {
+    if e.kind.ends_with("_boat") || e.kind.ends_with("_raft") {
+        return [at[0], encode(at[1]) as f64 / 4096.0, at[2]];
+    }
+    at
+}
+
 /// A mod's tracking range in whole blocks, rounded up; a range that is not finite or is negative
 /// counts as none.
 fn override_blocks(blocks: Option<f64>) -> Option<i32> {
@@ -643,7 +654,7 @@ impl ServerEntity {
             id: e.id,
             uuid: e.uuid,
             kind,
-            position: at.position,
+            position: standable(e, at.position),
             velocity: at.velocity,
             pitch: at.rotation.0,
             yaw: at.rotation.1,
@@ -807,7 +818,10 @@ impl ServerEntity {
             self.ticks_since_step = 0;
             let sync = EntityPositionSync {
                 id: e.id,
-                path: path.clone(),
+                path: match &path {
+                    PositionPath::Linear(at) => PositionPath::Linear(standable(e, *at)),
+                    stepped => stepped.clone(),
+                },
                 yaw: e.yaw,
                 pitch: e.pitch,
                 head_yaw: e.head_yaw,

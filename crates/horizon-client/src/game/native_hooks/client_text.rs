@@ -207,6 +207,9 @@ mod tests {
                         .to_vec()
                 })
             }
+            fn exists(&self, path: &str) -> bool {
+                path == "assets/minecraft/lang/ar_sa.json"
+            }
         }
 
         crate::game::native_entity_refs::tests::with_game(|game| {

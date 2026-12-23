@@ -577,10 +577,7 @@ impl Game<'_> {
                 .iter()
                 .find(|a| a.id == id)
                 .map(|a| a.health),
-            Target::Dragon(id) => self
-                .dragon
-                .get(id)
-                .map(|d| d.health),
+            Target::Dragon(id) => self.dragon.get(id).map(|d| d.health),
             _ => None,
         }
     }
@@ -844,7 +841,10 @@ impl Game<'_> {
                     .set(slot as usize, updated);
             }
             Target::Dragon(id) => {
-                self.dragon.get_mut(id)?.equipment.set(slot as usize, updated);
+                self.dragon
+                    .get_mut(id)?
+                    .equipment
+                    .set(slot as usize, updated);
             }
             _ => return None,
         }
@@ -2971,19 +2971,19 @@ mod tests {
         use horizon_client::motion::PlayerMotion;
         use mod_api::Host;
         super::super::native_entity_refs::tests::with_game(|game| {
-            // Two zombies an arm's length apart, and one a stride away.
-            let zombie = game
+            // Two piglins an arm's length apart, and one a stride away.
+            let piglin = game
                 .res
                 .mob_types()
-                .get("minecraft:zombie")
+                .get("minecraft:piglin")
                 .unwrap()
                 .clone();
             game.mobs
-                .push(Mob::new(30, zombie.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0));
+                .push(Mob::new(30, piglin.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0));
             game.mobs
-                .push(Mob::new(31, zombie.clone(), Vec3::new(1.5, 64.0, 0.5), 0.0));
+                .push(Mob::new(31, piglin.clone(), Vec3::new(1.5, 64.0, 0.5), 0.0));
             game.mobs
-                .push(Mob::new(32, zombie, Vec3::new(5.5, 64.0, 0.5), 0.0));
+                .push(Mob::new(32, piglin, Vec3::new(5.5, 64.0, 0.5), 0.0));
             let near = game.living(game.entity(30).unwrap()).unwrap();
             let beside = game.entity(31).unwrap();
             let far = game.entity(32).unwrap();
@@ -3024,7 +3024,7 @@ mod tests {
 
             // The melee goal's own reach: beside it, yes; a stride away, no.
             // The freeze tick's decision, and a freeze-immune wearable on it.
-            // The air tick's gate: a zombie drowns.
+            // The air tick's gate: a piglin drowns.
             {
                 let host: &dyn Host = game;
                 assert_eq!(near.in_melee_range(host, beside), Some(true));

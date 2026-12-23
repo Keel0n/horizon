@@ -18,6 +18,37 @@ def fields(target):
     return [cmd(f'/data get entity {target} {key}') for key in FIELDS]
 
 
+def ice_ball_damage():
+    """A fresh unarmoured pig takes the official IceBall.getDamage at impact."""
+    pig = '@e[type=minecraft:pig,tag=ice_ball_target,limit=1]'
+    ball = '@e[type=minecraft:ice_ball,tag=ice_ball_probe,limit=1]'
+    ops = setup(f'/kill {pig}', f'/kill {ball}')
+    # The speeds straddle damage rounding boundaries. The diagonal case
+    # checks that damage uses the vector length, not an individual axis.
+    for dx, dz, z, health in [
+        ('0.5', '0.0', '8.5', 9),
+        ('0.75', '0.0', '8.5', 9),
+        ('0.8', '0.0', '8.5', 8),
+        ('1.5', '0.0', '8.5', 8),
+        ('2.0', '0.0', '8.5', 7),
+        ('2.5', '0.0', '8.5', 6),
+        ('1.5', '2.0', '7.5', 6),
+    ]:
+        ops.extend([
+            cmd('/summon minecraft:pig 5.5 234 8.5 '
+                '{NoAI:1b,NoGravity:1b,Health:10f,Tags:["ice_ball_target"]}'),
+            cmd(f'/data get entity {pig} Health', expect_result=10),
+            cmd(f'/summon minecraft:ice_ball 4.75 234.4 {z} '
+                f'{{NoGravity:1b,Motion:[{dx}d,0d,{dz}d],Tags:["ice_ball_probe"]}}'),
+            cmd(f'/execute if entity {ball}', expect_result=1),
+            {'op': 'tick', 'n': 1},
+            cmd(f'/execute unless entity {ball}', expect_result=1),
+            cmd(f'/data get entity {pig} Health', expect_result=health),
+            *setup(f'/kill {pig}', f'/kill {ball}'),
+        ])
+    return ops
+
+
 def groups():
     summon = []
     for kind in KINDS:
@@ -394,6 +425,7 @@ def groups():
         ('wither skull chunk reload', skull_reload),
         ('projectile fire and water', block_effects),
         ('other projectile codecs', controls),
+        ('ice ball damage', ice_ball_damage()),
         ('Rotation on falling blocks, shulkers and clouds', extra),
         ('Rotation on falling blocks, shulkers and clouds reload', extra_reload),
         ('cloud fang and eye fire', fire),

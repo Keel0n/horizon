@@ -174,7 +174,10 @@ mod tests {
         with_probe(|game, log| {
             let pos = [0, 64, 0];
             game.set_mode_id(0);
-            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 3.5)).unwrap());
+            let mut player = PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 3.5)).unwrap();
+            // Off the ground a dig takes five times as long.
+            player.ground.on_ground = true;
+            game.player = Some(player);
             game.world.chunks.insert(
                 (0, 0),
                 Arc::new(Chunk::with_layout(0, 0, game.world.layout())),

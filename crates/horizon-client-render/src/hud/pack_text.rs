@@ -301,6 +301,9 @@ impl super::HudRenderer {
             .iter()
             .map(|(rect, animation)| (*rect, animation.clone(), (usize::MAX, 0, 0)))
             .collect();
+        self.gpu_animator = self.atlas_texture.as_ref().and_then(|texture| {
+            super::animate::HudGpuAnimator::new(device, texture, &self.sprite_animations)
+        });
         self.set_text_shaders(device, &atlas.text_shaders);
         self.set_gui_shader(device, atlas.gui_shader.as_deref());
         self.set_blit_shader(device, atlas.blit_shader.as_deref());

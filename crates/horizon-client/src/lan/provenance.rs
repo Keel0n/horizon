@@ -764,15 +764,34 @@ impl<'a> View<'a> {
     }
 
     pub fn saved_vehicle_tree(&mut self, tag: &mut horizon_core::nbt::Tag) {
-        maybe_disk_codec(true, || self.vehicle_tree(tag));
+        maybe_disk_codec(true, || self.entity_tree(tag));
     }
 
-    fn vehicle_tree(&mut self, tag: &mut horizon_core::nbt::Tag) {
+    /// Census every item a saved entity tag holds, including single-item entities
+    /// (dropped items and item frames) at every depth of a vehicle tree.
+    pub fn saved_entity_tree(&mut self, tag: &mut horizon_core::nbt::Tag) {
+        maybe_disk_codec(true, || self.entity_tree(tag));
+    }
+
+    fn entity_tree(&mut self, tag: &mut horizon_core::nbt::Tag) {
         use horizon_core::nbt::Tag;
+        let kind = crate::save::text(tag.get("id"));
+        let held_item = kind.as_deref().is_some_and(|id| {
+            matches!(
+                id,
+                "minecraft:item" | "minecraft:item_frame" | "minecraft:glow_item_frame"
+            )
+        });
         let uuid = crate::entity_nbt::uuid(tag).map(super::playerdata::ints_uuid);
-        let vehicle = crate::save::text(tag.get("id")).is_some_and(|id| {
+        let vehicle = kind.as_deref().is_some_and(|id| {
             id.ends_with("_boat") || id.ends_with("_raft") || id.ends_with("minecart")
         });
+        if held_item
+            && let Some(uuid) = uuid
+            && let Some(item) = tag.get_mut("Item")
+        {
+            self.saved_entity_stack(uuid, 0, item);
+        }
         if let Some(uuid) = uuid {
             if let Some(Tag::List(items)) = tag.get_mut("Items") {
                 for (index, item) in items.iter_mut().enumerate() {
@@ -796,7 +815,7 @@ impl<'a> View<'a> {
         }
         if let Some(Tag::List(passengers)) = tag.get_mut("Passengers") {
             for passenger in passengers {
-                self.vehicle_tree(passenger);
+                self.entity_tree(passenger);
             }
         }
     }
@@ -931,6 +950,62 @@ mod report_tests {
         assert!(unwound.is_err());
         drop(ProvenanceHost::new(sink.clone()));
         assert_eq!(*sink.0.lock().unwrap(), ["Save", "Save"]);
+    }
+
+    #[test]
+    fn saved_entity_tree_censuses_single_items_riding_vehicles() {
+        use horizon_core::nbt::Tag;
+        let passenger = Tag::compound([
+            ("id", Tag::String("minecraft:item".into())),
+            ("UUID", Tag::IntArray(vec![0, 0, 0, 2])),
+            (
+                "Item",
+                crate::save::item_to_nbt(&ItemStack::new("minecraft:diamond", 1)),
+            ),
+        ]);
+        let mut root = Tag::compound([
+            ("id", Tag::String("minecraft:oak_boat".into())),
+            ("UUID", Tag::IntArray(vec![0, 0, 0, 1])),
+            ("Passengers", Tag::List(vec![passenger])),
+        ]);
+        let mut view = View::new(Policy::default(), None, &|_| 1);
+        view.saved_entity_tree(&mut root);
+        let held = view.finish();
+        assert_eq!(held.len(), 1);
+        assert!(held[0].at.same_slot(Location::Entity {
+            uuid: super::super::playerdata::ints_uuid([0, 0, 0, 2]),
+            slot: 0,
+        }));
+        assert_eq!(held[0].item.as_ref(), "minecraft:diamond");
+    }
+
+    #[test]
+    fn saved_entity_tree_censuses_allay_and_villager_inventories() {
+        use horizon_core::nbt::Tag;
+        for kind in ["minecraft:allay", "minecraft:villager"] {
+            let mut root = Tag::compound([
+                ("id", Tag::String(kind.into())),
+                ("UUID", Tag::IntArray(vec![0, 0, 0, 1])),
+                (
+                    "Inventory",
+                    Tag::List(vec![crate::save::item_to_nbt(&ItemStack::new(
+                        "minecraft:diamond",
+                        1,
+                    ))]),
+                ),
+            ]);
+            let mut view = View::new(Policy::default(), None, &|_| 1);
+            view.saved_entity_tree(&mut root);
+            let held = view.finish();
+            assert_eq!(held.len(), 1, "{kind}");
+            assert!(
+                held[0].at.same_slot(Location::Entity {
+                    uuid: super::super::playerdata::ints_uuid([0, 0, 0, 1]),
+                    slot: 512,
+                }),
+                "{kind}"
+            );
+        }
     }
 
     #[test]

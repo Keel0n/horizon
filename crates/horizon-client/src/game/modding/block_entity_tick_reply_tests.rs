@@ -55,6 +55,12 @@ impl Hooks for Effects {
 }
 
 pub(super) fn wasm_mods() -> Vec<mod_api::ModEntry> {
+    wasm_mods_beside(None)
+}
+
+/// The compiled fixture, told that mod `probe` is installed too: it registers some of its parts
+/// only for the test that asks for them.
+pub(super) fn wasm_mods_beside(probe: Option<&str>) -> Vec<mod_api::ModEntry> {
     use horizon_mod_package::manifest::Package;
     use horizon_mod_wasm::{WasmPackage, load};
     let path = std::path::PathBuf::from(std::env::var_os("HORIZON_WASM_FIXTURE").unwrap());
@@ -76,7 +82,18 @@ pub(super) fn wasm_mods() -> Vec<mod_api::ModEntry> {
     );
     assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
     assert_eq!(loaded.mods.len(), 1);
-    loaded.initialize(&[info]).unwrap();
+    let mut infos = vec![info];
+    infos.extend(probe.map(|id| {
+        mod_api::PackageInfo::new(
+            id.into(),
+            "1".into(),
+            mod_api::PackageKind::Code,
+            mod_api::Side::Both,
+            vec![id.into()],
+            vec![],
+        )
+    }));
+    loaded.initialize(&infos).unwrap();
     loaded.mods
 }
 

@@ -651,7 +651,9 @@ impl Game<'_> {
         // validate before anything is published, so a refusal keeps the live library, tables
         // and timer queue.
         drop(stack_step);
-        let prepared = horizon_client::spans::startup::time("dp.conditions", || self.begin_condition_reload(&stack, &resources))?;
+        let prepared = horizon_client::spans::startup::time("dp.conditions", || {
+            self.begin_condition_reload(&stack, &resources)
+        })?;
         let context_step = horizon_client::spans::startup::step("dp.loop_context");
         let context = self
             .prepare_loop_context(&resources)
@@ -698,8 +700,10 @@ impl Game<'_> {
         // Explicit reloads and fresh world opens both bind the content tables
         // before admission. A library-only load keeps the caller's world tables.
         if mode == PackLoad::OpenWorld {
-            horizon_client::spans::startup::time("dp.world_tables", || self.open_world_tables(&stack, &resources))
-                .map_err(|error| ReloadStageError::DataSource(error.to_string()))?;
+            horizon_client::spans::startup::time("dp.world_tables", || {
+                self.open_world_tables(&stack, &resources)
+            })
+            .map_err(|error| ReloadStageError::DataSource(error.to_string()))?;
         }
         self.fns.loaded = true;
         self.fns.load_pending = true;
@@ -710,9 +714,15 @@ impl Game<'_> {
                 self.refresh_creative_catalog();
             }
         }
-        horizon_client::spans::startup::time("dp.native_commands", || self.build_native_commands(enabled_features));
-        horizon_client::spans::startup::time("dp.apply_reload", || self.apply_server_reload(prepared, &stack));
-        horizon_client::spans::startup::time("dp.advancement_grants", || self.run_native_advancement_grants());
+        horizon_client::spans::startup::time("dp.native_commands", || {
+            self.build_native_commands(enabled_features)
+        });
+        horizon_client::spans::startup::time("dp.apply_reload", || {
+            self.apply_server_reload(prepared, &stack)
+        });
+        horizon_client::spans::startup::time("dp.advancement_grants", || {
+            self.run_native_advancement_grants()
+        });
         // The schedule is the world's live `TimerQueue` `SavedData`, not pack
         // content: firing an event (`TimerQueue.tick`) and `/schedule clear`
         // (`TimerQueue.remove`) drop it from the queue, and a reload only
@@ -771,7 +781,9 @@ impl Game<'_> {
         registries.loot_tables.dedup();
         // The candidate's recipes and advancements (`/recipe`, `/advancement`
         // parse against them while their functions compile, as `ResourceArgument`
-        // resolves at parse in 26.4).
+        // resolves at parse in 26.4). `files` leaves out what only the built-in pack has,
+        // the mods' own ones among it.
+        let hidden = pack_filters(stack);
         for (field, kind) in [
             (&mut registries.recipes, "recipe/"),
             (&mut registries.advancements, "advancement/"),
@@ -782,6 +794,14 @@ impl Game<'_> {
                     .keys()
                     .filter_map(|id| id.strip_prefix(kind).map(str::to_owned)),
             );
+            let selected = |id: &String| {
+                let key = format!("{kind}{id}");
+                let skipped = stack.skipped_recipes.get();
+                !skipped.is_some_and(|skipped| skipped.contains(&key))
+                    && !hidden.iter().any(|filter| datapack::hides_content(filter, &key))
+            };
+            let content = stack.content.ids(kind.trim_end_matches('/'));
+            field.extend(content.into_iter().filter(selected));
             field.sort();
             field.dedup();
         }

@@ -178,3 +178,16 @@ fn a_file_just_created_is_not_complete() {
     fs::File::create(&path).unwrap();
     assert!(!files::is_complete(&path).unwrap());
 }
+
+#[test]
+fn retention_reconciles_only_canonical_orphan_summaries() {
+    let scratch = Scratch::new("summaries");
+    let dir = &scratch.0;
+    let keep = touch(dir, "profile-20251107-120000Z.hzperf", 10);
+    let paired = touch(dir, "profile-20251107-120000Z.hzperf.summary.json", 10);
+    let orphan = touch(dir, "profile-20251107-110000Z.hzperf.summary.json", 10);
+    let renamed = touch(dir, "mine.hzperf.summary.json", 10);
+    files::retain(dir, &keep, 30, 1000).unwrap();
+    assert!(keep.exists() && paired.exists() && renamed.exists());
+    assert!(!orphan.exists());
+}

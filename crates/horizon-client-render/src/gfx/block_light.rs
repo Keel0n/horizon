@@ -24,8 +24,58 @@ const MAX_SOURCES: usize = 2048;
 const COLOR_RANGE: f32 = 4.0;
 
 /// The light-giving blocks each section mesh lists (`SectionMesh::lights`), `(block, state)`,
-/// by section: shared, so the ray light sources' worker reads them without a copy.
-pub type SectionLights = FxHashMap<SectionKey, std::sync::Arc<[([i32; 3], u32)]>>;
+/// by section.
+pub type SectionLights = FxHashMap<SectionKey, SectionSources>;
+
+/// One section's light-giving blocks in 4 bytes each, a quarter of `([i32; 3], u32)`: lava
+/// makes them millions in the Nether (98 MB at render distance 32). Shared, so the ray light
+/// sources' worker reads them without a copy.
+#[derive(Clone, PartialEq)]
+pub struct SectionSources {
+    /// The section's lowest corner.
+    origin: [i32; 3],
+    /// `state << 12 | y << 8 | z << 4 | x`, in the mesh's order. States are far under 2^20.
+    cells: std::sync::Arc<[u32]>,
+}
+
+impl SectionSources {
+    pub fn iter(&self) -> impl Iterator<Item = ([i32; 3], u32)> + '_ {
+        let [x, y, z] = self.origin;
+        self.cells.iter().map(move |&cell| {
+            let at = |shift: u32| (cell >> shift & 15) as i32;
+            ([x + at(0), y + at(8), z + at(4)], cell >> 12)
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+}
+
+/// The blocks of one section, so of one `>> 4` on every axis.
+impl From<&[([i32; 3], u32)]> for SectionSources {
+    fn from(blocks: &[([i32; 3], u32)]) -> Self {
+        let origin = blocks.first().map_or([0; 3], |(p, _)| p.map(|v| v & !15));
+        let cells = blocks
+            .iter()
+            .map(|&([x, y, z], state)| {
+                debug_assert!(state < 1 << 20 && [x, y, z].map(|v| v & !15) == origin);
+                state << 12 | ((y & 15) << 8 | (z & 15) << 4 | (x & 15)) as u32
+            })
+            .collect();
+        Self { origin, cells }
+    }
+}
+
+impl From<Vec<([i32; 3], u32)>> for SectionSources {
+    fn from(blocks: Vec<([i32; 3], u32)>) -> Self {
+        blocks.as_slice().into()
+    }
+}
 
 /// The light a block state gives off: its `[[lights]]` colour and its level, 1 to 15.
 pub type LightTable = FxHashMap<u32, ([f32; 3], u8)>;
@@ -141,7 +191,7 @@ fn build(table: &LightTable, origin: [i32; 3], camera: DVec3, sections: &Section
         if (0..3).any(|i| key[i] < lo[i] || key[i] > hi[i]) {
             continue;
         }
-        for &(pos, state) in lights.iter() {
+        for (pos, state) in lights.iter() {
             let Some(&(color, level)) = table.get(&state) else {
                 continue;
             };
@@ -201,6 +251,13 @@ fn build(table: &LightTable, origin: [i32; 3], camera: DVec3, sections: &Section
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_sources_keep_their_blocks_below_zero() {
+        let blocks = vec![([-16, -64, -1], 1), ([-1, -49, -16], 30_000)];
+        let packed = SectionSources::from(blocks.clone());
+        assert_eq!(packed.iter().collect::<Vec<_>>(), blocks);
+    }
 
     #[test]
     fn a_source_tints_the_cells_it_reaches_with_its_colour() {

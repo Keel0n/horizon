@@ -108,6 +108,9 @@ impl MobLevel for Game<'_> {
         }
         Some(id)
     }
+    fn rekey_copied_stack(&mut self, stack: &mut ItemStack) {
+        Game::provenance_rekey_copy(self, stack);
+    }
     fn item_entity_mut(&mut self, id: u32) -> Option<&mut ItemEntity> {
         Game::dropped_item_mut(self, id)
     }

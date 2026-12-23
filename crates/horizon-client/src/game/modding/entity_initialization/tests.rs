@@ -489,6 +489,11 @@ fn server_players_initialize_on_join_and_new_respawn_but_not_rebind() {
         crate::game::native_guest_turn_tests::with_guests(|game| {
             game.options.dedicated = Some(Vec::new());
             game.world_root = game.save.root.clone();
+            // A new player is placed once the chunks around their spawn are lit.
+            for (x, z) in (-4..=4).flat_map(|x| (-4..=4).map(move |z| (x, z))) {
+                let chunk = horizon_client::chunk::Chunk::empty(x, z);
+                game.streaming.insert_remote(&mut game.world, chunk);
+            }
             game.lan
                 .as_mut()
                 .unwrap()

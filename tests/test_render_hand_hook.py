@@ -11,7 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 class RenderHandHookTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("rustc"), "requires Rust")
     def test_each_hand_can_be_cancelled_posed_or_drawn_in(self):
-        source = next(p.read_text() for p in [ROOT / "crates/horizon-client/src/game.rs", *sorted((ROOT / "crates/horizon-client/src/game").rglob("*.rs"))] if "fn hand_geometry(" in p.read_text())
+        client_source = ROOT / "crates/horizon-client/src"
+        paths = [client_source / "game.rs", *sorted((client_source / "game").rglob("*.rs"))]
+        sources = (path.read_text(encoding="utf-8") for path in paths)
+        source = next(text for text in sources if "fn hand_geometry(" in text)
         start = source.index("            let snapshot =", source.index("fn hand_geometry("))
         end = source.index("            // No mod moved the hand", start)
         dispatch = source[start:end]
@@ -99,6 +102,6 @@ fn cancellation_and_pose_share_one_dispatch_for_each_hand() {
         target.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=target) as folder:
             src, exe = Path(folder) / "hand.rs", Path(folder) / "hand.exe"
-            src.write_text(fixture)
+            src.write_text(fixture, encoding="utf-8")
             subprocess.run(["rustc", "--edition=2024", "--test", str(src), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)

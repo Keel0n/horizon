@@ -138,7 +138,7 @@ pub(super) fn build_renderer(
 /// pack's GUI atlas is ready) over one opaque white block-sprite layer, an
 /// empty border texture and the title panorama once the menu bundle is ready.
 pub(super) fn loading_renderer(
-    window: Arc<Window>,
+    window: horizon_client::gfx::RendererWindow<'_>,
     offscreen: bool,
     atlas: Option<&horizon_client::hud::HudAtlas>,
     panorama: Option<&Arc<horizon_client::gfx::panorama::Faces>>,

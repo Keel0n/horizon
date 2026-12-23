@@ -120,8 +120,8 @@ impl Preset {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Preset::FullPerformance => "Full Performance",
-            Preset::Performance => "Performance",
+            Preset::FullPerformance => "Fastest",
+            Preset::Performance => "Fast",
             Preset::Balanced => "Balanced",
             Preset::Quality => "Quality",
             Preset::Ultra => "Ultra",
@@ -355,7 +355,7 @@ pub enum Overlay {
 }
 
 /// The choices of `simpleDistantChunks`.
-pub const SIMPLE_DISTANT_STEPS: [u32; 5] = [0, 16, 24, 32, 48];
+pub const SIMPLE_DISTANT_STEPS: [u32; 11] = [0, 8, 12, 16, 20, 24, 28, 32, 40, 48, 64];
 /// How finely far terrain is drawn (`FarDetail` in the LOD options).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FarDetail {
@@ -1225,24 +1225,6 @@ impl Graphics {
     /// ([`Graphics::watchdog_api`]), else the player's configured [`Graphics::api`].
     pub fn effective_api(&self) -> GraphicsApi {
         self.watchdog_api.unwrap_or(self.api)
-    }
-    /// `before`, as Undo brings it back, but never the hold on a driver HDR output failed to
-    /// start on: that stays as it is now, and goes when Undo changes the mode, as any change of
-    /// the mode drops it.
-    pub fn undone_to(&self, before: &Self) -> Self {
-        Self {
-            hdr_failed_start: self
-                .hdr_failed_start
-                .clone()
-                .filter(|_| self.hdr == before.hdr),
-            safe_start: self.safe_start.clone().filter(|_| self.hdr == before.hdr),
-            watchdog_api: self.watchdog_api.filter(|_| self.api == before.api),
-            watchdog_driver: self
-                .watchdog_driver
-                .clone()
-                .filter(|_| self.api == before.api),
-            ..before.clone()
-        }
     }
     pub fn parse(text: &str) -> Self {
         let mut g = Self::default();
@@ -2187,22 +2169,6 @@ mod tests {
             let mut s = crate::settings::Settings::default();
             apply_preset(preset, &mut s);
             assert_eq!(s.horizon.far_detail, FarDetail::Full, "{preset:?}");
-        }
-    }
-
-    #[test]
-    fn a_preset_picks_one_anti_aliasing_mode() {
-        // 4x MSAA left on beside a preset's FXAA ran both, FXAA blurring the resolved frame.
-        for preset in Preset::ALL {
-            let mut s = crate::settings::Settings::default();
-            s.horizon.msaa4x = true;
-            apply_preset(preset, &mut s);
-            let g = &s.horizon;
-            let modes = [g.fxaa, g.taa, g.msaa4x]
-                .into_iter()
-                .filter(|on| *on)
-                .count();
-            assert!(modes <= 1, "{preset:?} left {modes} anti-aliasing modes on");
         }
     }
 

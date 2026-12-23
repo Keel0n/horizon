@@ -327,7 +327,8 @@ const DETAIL_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
 /// after its last mesh before the next one. Decoration delivers a batch a
 /// chunk at a time: meshed at once, a tile was meshed and uploaded again for
 /// nearly every chunk, 17 meshes a tile over a build at distance 128, a third
-/// of them for nothing. Anything else that changes a tile meshes it at once.
+/// of them for nothing. Anything else that changes a tile, or a tile covered
+/// by an active [`ZoomAim`] cone, meshes it at once.
 const REFINE_REMESH: std::time::Duration = std::time::Duration::from_millis(500);
 /// Top solid face and optional fluid face, in absolute block coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3762,6 +3763,10 @@ impl Lod {
             && !self.plan.split.contains(key)
             && !(key.level == 0 && self.covered.contains(&(key.x, key.z)))
     }
+    /// Whether an active [`ZoomAim`] cone covers `key`.
+    fn in_zoom_aim(&self, key: TileKey, camera: [i32; 2]) -> bool {
+        self.plan.aim.is_some_and(|aim| aim.covers(key, camera))
+    }
     pub fn removed(&mut self) -> Vec<TileKey> {
         std::mem::take(&mut self.removed)
     }
@@ -4597,9 +4602,12 @@ impl Lod {
             |column| self.summary_on_its_way(column),
             &self.detail_masks,
         ));
-        keys.sort_unstable_by_key(|key| (key.distance(camera), *key));
-        let mut chunks = FxHashSet::default();
+        keys.sort_unstable_by_key(|key| {
+            (!self.in_zoom_aim(*key, camera), key.distance(camera), *key)
+        });
+        let mut chunks = FxHashMap::default();
         for key in keys {
+            let outside = !self.in_zoom_aim(key, camera);
             let [ox, _, oz] = key.origin();
             let stride = key.size() / 16;
             let mask = self.detail_masks.get(&key).copied().unwrap_or_default();
@@ -4613,7 +4621,7 @@ impl Lod {
                     if self.full.contains(&chunk) {
                         self.detail_masks.entry(key).or_default()[index / 64] |= 1 << (index % 64);
                     } else {
-                        chunks.insert(chunk);
+                        chunks.entry(chunk).or_insert(outside);
                     }
                 }
             }
@@ -4622,12 +4630,13 @@ impl Lod {
             }
         }
         let mut chunks: Vec<_> = chunks.into_iter().collect();
-        chunks.sort_unstable_by_key(|&(x, z)| {
+        chunks.sort_unstable_by_key(|&((x, z), outside)| {
             let dx = i64::from(x * 16 + 8 - camera[0]);
             let dz = i64::from(z * 16 + 8 - camera[1]);
-            dx * dx + dz * dz
+            (outside, dx * dx + dz * dz, x, z)
         });
         chunks.truncate(DETAIL_REQUEST);
+        let chunks: Vec<_> = chunks.into_iter().map(|(chunk, _)| chunk).collect();
         if chunks.is_empty() {
             self.detail_request_at = std::time::Instant::now();
             return;
@@ -5205,7 +5214,13 @@ impl Lod {
             .retain(|key| !self.active.contains(key));
     }
     /// Whether a dirty tile is waiting out [`REFINE_REMESH`].
-    fn waits_to_remesh(&self, key: &TileKey) -> bool {
+    ///
+    /// Tiles covered by an active [`ZoomAim`] cone skip the wait so zoomed
+    /// detail lands while the zoom is held; every other tile keeps it.
+    fn waits_to_remesh(&self, key: &TileKey, camera: [i32; 2]) -> bool {
+        if self.in_zoom_aim(*key, camera) {
+            return false;
+        }
         self.refining.contains_key(key)
             && self
                 .recent_meshes
@@ -5241,7 +5256,7 @@ impl Lod {
             if !self.active.contains(&key) || !self.ready.contains_key(&key) {
                 continue;
             }
-            if self.waits_to_remesh(&key) {
+            if self.waits_to_remesh(&key, camera) {
                 waiting.push((key, version));
             } else {
                 keys.push((key, version));
@@ -5383,7 +5398,11 @@ impl Lod {
             // One far job at a time; a sampled tile is meshed before the next.
             usize::from(
                 self.far_jobs_in_flight() == 0
-                    && !(self.mesh_turn && self.dirty.keys().any(|key| !self.waits_to_remesh(key))),
+                    && !(self.mesh_turn
+                        && self
+                            .dirty
+                            .keys()
+                            .any(|key| !self.waits_to_remesh(key, camera))),
             )
         } else {
             // `SAMPLE_JOBS` while the near terrain loads, the full queue
@@ -8431,6 +8450,155 @@ mod tests {
         // An observed edit goes at once, and takes the waiting detail with it.
         detail(&mut lod, 73, false);
         assert_eq!(jobs(&mut lod), 1);
+    }
+    /// Inside an active zoom cone, `request_detail` asks for aimed tiles ahead
+    /// of closer or equal-distance peripheral tiles while keeping deterministic
+    /// distance+key order within each group and across `DETAIL_REQUEST` cuts.
+    #[test]
+    fn request_detail_prioritizes_zoom_cone_tiles() {
+        let camera = [8, 8];
+        let aim = ZoomAim::new(0.0, 7.0, 10.0).expect("a tenth of the field of view zooms");
+        let tile = |x, z, level| TileKey { x, z, level };
+        let mut lod = Lod::scheduler_for_test();
+        Arc::make_mut(&mut lod.plan.split).clear();
+        lod.plan.aim = Some(aim);
+        lod.detail_request_pending = false;
+        lod.detail_request_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+
+        // Aimed tiles are farther from `camera` than every peripheral tile.
+        let aimed_near = tile(0, 8, 0);
+        let aimed_tie_west = tile(-1, 10, 0);
+        let aimed_tie_east = tile(1, 10, 0);
+        let periph_near = tile(0, -1, 0);
+        let periph_tie_west = tile(-1, -2, 0);
+        let periph_tie_east = tile(1, -2, 0);
+        for key in [
+            aimed_near,
+            aimed_tie_west,
+            aimed_tie_east,
+            periph_near,
+            periph_tie_west,
+            periph_tie_east,
+        ] {
+            let expected_aimed = key.z > 0;
+            assert_eq!(aim.covers(key, camera), expected_aimed, "{key:?}");
+            lod.active.insert(key);
+        }
+        lod.request_detail(camera);
+        let Some(Job::RequestDetail { chunks, .. }) = lod.shared.jobs.lock().unwrap().pop_front()
+        else {
+            panic!("detail batch was not requested");
+        };
+        assert_eq!(
+            chunks,
+            vec![(0, 8), (-1, 10), (1, 10), (0, -1), (-1, -2), (1, -2)],
+            "aimed tiles come first, then deterministic distance+key order within each group"
+        );
+
+        // Saturation case: 500 farther aimed chunks plus 16 closer peripheral
+        // chunks from one level-2 tile must keep all 500 aimed chunks after
+        // truncating to `DETAIL_REQUEST`.
+        lod.active.clear();
+        lod.detail_masks.clear();
+        lod.detail_request_pending = false;
+        lod.detail_request_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        for z in 10..510 {
+            lod.active.insert(tile(0, z, 0));
+        }
+        let periph_coarse = tile(0, -2, 2);
+        assert!(!aim.covers(periph_coarse, camera));
+        lod.active.insert(periph_coarse);
+        lod.request_detail(camera);
+        let Some(Job::RequestDetail { chunks, .. }) = lod.shared.jobs.lock().unwrap().pop_front()
+        else {
+            panic!("saturated detail batch was not requested");
+        };
+        assert_eq!(chunks.len(), DETAIL_REQUEST);
+        assert_eq!(
+            chunks[..500],
+            (10..510).map(|z| (0, z)).collect::<Vec<_>>(),
+            "closer peripheral chunks must not evict aimed chunks"
+        );
+        assert!(
+            chunks[500..].iter().all(|&(_, z)| z < 0),
+            "remaining slots fill with peripheral chunks"
+        );
+    }
+    /// An active `ZoomAim` skips `REFINE_REMESH` for tiles inside the cone
+    /// while preserving the cooldown for peripheral tiles and after zoom ends.
+    #[test]
+    fn zoom_aim_bypasses_refine_remesh_only_inside_active_cone() {
+        let camera = [0, 0];
+        let aim = ZoomAim::new(0.0, 7.0, 10.0).expect("a tenth of the field of view zooms");
+        let aimed = TileKey {
+            x: 0,
+            z: 8,
+            level: 1,
+        };
+        let peripheral = TileKey {
+            x: 0,
+            z: -9,
+            level: 1,
+        };
+        assert!(aim.covers(aimed, camera));
+        assert!(!aim.covers(peripheral, camera));
+
+        let mut lod = Lod::scheduler_for_test();
+        for key in [aimed, peripheral] {
+            lod.active.insert(key);
+            lod.ready.insert(key, TileColumns::empty());
+            lod.sync_sample(key);
+            lod.mark_mesh(key);
+        }
+        let dispatch = |lod: &mut Lod| {
+            lod.dispatch_meshes(camera);
+            let dispatched = std::mem::take(&mut *lod.shared.mesh_jobs.lock().unwrap())
+                .into_iter()
+                .map(|queued| queued.job.key)
+                .collect::<Vec<_>>();
+            lod.outstanding_meshes = 0;
+            dispatched
+        };
+        let detail = |lod: &mut Lod, chunk, height| {
+            let column = Column::from_surface(Some(Surface {
+                height,
+                state: BlockStateId(1),
+                water: None,
+                biome: 0,
+            }));
+            let columns = ReducedColumns::new(Arc::new(std::array::from_fn(|_| column.clone())));
+            lod.finish_detail(chunk, columns, true);
+        };
+        // First dispatch records both tiles in `recent_meshes`.
+        assert_eq!(dispatch(&mut lod).len(), 2);
+        lod.shown_version.insert(aimed, 0);
+        lod.shown_version.insert(peripheral, 1);
+
+        // With `aim == None`, both tiles obey `REFINE_REMESH`.
+        detail(&mut lod, (0, 16), 71);
+        detail(&mut lod, (0, -18), 71);
+        assert!(lod.waits_to_remesh(&aimed, camera));
+        assert!(lod.waits_to_remesh(&peripheral, camera));
+        assert!(dispatch(&mut lod).is_empty());
+
+        // Activating `aim` releases the aimed tile immediately while keeping
+        // the peripheral tile throttled.
+        lod.plan.aim = Some(aim);
+        assert!(!lod.waits_to_remesh(&aimed, camera));
+        assert!(lod.waits_to_remesh(&peripheral, camera));
+        assert_eq!(dispatch(&mut lod), vec![aimed]);
+
+        // Subsequent arriving detail inside the cone also bypasses the wait.
+        detail(&mut lod, (0, 16), 72);
+        assert_eq!(dispatch(&mut lod), vec![aimed]);
+        assert!(lod.dirty.contains_key(&peripheral));
+
+        // Releasing zoom restores the cooldown for the aimed tile because its
+        // recent mesh timestamp was still recorded while zoomed.
+        lod.plan.aim = None;
+        detail(&mut lod, (0, 16), 73);
+        assert!(lod.waits_to_remesh(&aimed, camera));
+        assert!(dispatch(&mut lod).is_empty());
     }
     /// Neither the cutout nor the removal of a replaced tile waits for a drawn
     /// tile's later detail: the mesh sent before it covers the same ground.

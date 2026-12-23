@@ -265,7 +265,10 @@ impl Game<'_> {
     /// after an EnderDragonPart is successfully hit.
     pub(super) fn post_attack_dragon_burst(&mut self, dragon_id: u32) {
         if let Some(held) = self.held().cloned() {
-            let origin = self.dragon.get(dragon_id).map(|d| [d.position.x, d.position.y, d.position.z]);
+            let origin = self
+                .dragon
+                .get(dragon_id)
+                .map(|d| [d.position.x, d.position.y, d.position.z]);
             self.post_attack_bursts(
                 &held,
                 "minecraft:ender_dragon",

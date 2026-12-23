@@ -1479,6 +1479,14 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn biome_name(&self, _pos: BlockPos) -> Option<&str> {
         None
     }
+    /// The climate of the biome at `pos` from the level's own biomes. A client on a server has
+    /// no worldgen features to look it up in and answers rain and snow from this.
+    fn biome_temperature(
+        &self,
+        _pos: BlockPos,
+    ) -> Option<crate::worldgen::biome_temperature::BiomeTemperatureSettings> {
+        None
+    }
     /// World seed (`WorldGenLevel.getSeed`) for seed-derived feature noise.
     fn world_seed(&self) -> i64 {
         0

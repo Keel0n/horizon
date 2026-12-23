@@ -3766,6 +3766,7 @@ use root_lifetime::prune_roots;
 
 pub use root_lifetime::{RootHold, retain_root};
 mod load_conditions;
+mod old_names;
 use load_conditions::{TagLayers, TagMerge, merge_tag, tag_list};
 pub use load_conditions::{build_with_conditions, resource_root_with_conditions};
 
@@ -4120,6 +4121,7 @@ pub fn resolved_resources(
             }
         }
     }
+    old_names::update(&mut changes);
     let mut assets_base = base_source.clone();
     if prepared != base {
         // Held before the first read: a prune in another game can't retire it meanwhile.

@@ -312,3 +312,47 @@ fn a_projectile_removed_in_its_impact_hook_stays_removed_after_replay() {
         assert!(!game.creatures.projectiles.iter().any(|p| p.id == ids[1]));
     });
 }
+
+/// A wither skull ends on its hit, yet a mod that cancels the hit can still discard it:
+/// it does not fly on through the wall (#27398).
+#[test]
+#[ignore = "daily"]
+fn a_wither_skull_discarded_in_its_canceled_impact_does_not_fly_on() {
+    let observed = Arc::new(Mutex::new(Observed::default()));
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "discard-wither-skull",
+        Box::new(CancelImpacts(observed.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let obsidian = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:obsidian")
+                .unwrap();
+            game.world.set(2, 64, 0, obsidian).unwrap();
+            game.next_entity += 1;
+            let id = game.next_entity;
+            let mut skull = Projectile::new(
+                ProjectileKind::WitherSkull { dangerous: false },
+                Vec3::new(0.5, 64.5, 0.5),
+                None,
+            );
+            skull.id = id;
+            skull.velocity = Vec3::new(3.0, 0.0, 0.0);
+            game.creatures.projectiles.push(skull);
+            observed.lock().unwrap().remove = Some(id);
+            game.tick_projectiles().unwrap();
+            assert_eq!(observed.lock().unwrap().impacts, [id]);
+            assert!(game.entity(id).is_none());
+            game.native_removals_flush();
+            assert!(!game.creatures.projectiles.iter().any(|p| p.id == id));
+        });
+    });
+}

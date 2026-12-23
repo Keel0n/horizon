@@ -67,7 +67,7 @@ impl mod_api::Hooks for Probe {
         if self.bad_recipe.load(Ordering::Relaxed) {
             event.files.push((
                 "recipe/recipe_probe:bad".into(),
-                br#"{"type":"missing:serializer"}"#.to_vec(),
+                br#"{"type":"recipe_probe:missing"}"#.to_vec(),
             ));
         }
     }
@@ -243,7 +243,7 @@ fn unregistered_serializer_failed_reload_preserves_previous_recipes() {
                 .expect("unknown serializer must fail reload");
             let text = format!("{error:?}");
             assert!(
-                text.contains("bad.json") && text.contains("missing:serializer"),
+                text.contains("bad.json") && text.contains("recipe_probe:missing"),
                 "{text}"
             );
             assert!(game.recipes().recipe("recipe_probe:literal").is_some());

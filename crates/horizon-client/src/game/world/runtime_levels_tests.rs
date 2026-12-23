@@ -1620,7 +1620,9 @@ fn a_native_reset_refused_for_a_save_in_use_is_refused_until_it_closes() {
         write_file(&region);
         let seed_on_disk = |game: &super::Game<'_>| {
             horizon_client::save::read_saved_dat(
-                &game.world_root.join("data/minecraft/world_gen_settings.dat"),
+                &game
+                    .world_root
+                    .join("data/minecraft/world_gen_settings.dat"),
             )
             .and_then(|t| t.get("data")?.get("seed").cloned())
         };
@@ -1629,7 +1631,11 @@ fn a_native_reset_refused_for_a_save_in_use_is_refused_until_it_closes() {
             game.apply_runtime_levels();
             assert!(region.exists(), "{attempt}: the terrain stays");
             assert_eq!(game.level.seed, 7, "{attempt}");
-            assert_eq!(seed_on_disk(game), Some(horizon_core::nbt::Tag::Long(7)), "{attempt}");
+            assert_eq!(
+                seed_on_disk(game),
+                Some(horizon_core::nbt::Tag::Long(7)),
+                "{attempt}"
+            );
         }
         assert!(seen.resets.lock().unwrap().is_empty());
         drop(reader);

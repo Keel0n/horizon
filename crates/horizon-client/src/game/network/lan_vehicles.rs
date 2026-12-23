@@ -768,8 +768,7 @@ impl Game<'_> {
             // is the player's known movement (ServerPlayer.getKnownSpeed), which a
             // spear charge reads as the speed it stabs with. `ClientTickEnd` keeps
             // it for the tick like any other move.
-            g.known_movement = [target.x - old.x, target.y - old.y, target.z - old.z];
-            g.movement_this_tick = true;
+            g.set_known_movement([target.x - old.x, target.y - old.y, target.z - old.z], true);
         });
         if let Some(i) = mount {
             let mut m = self.mobs[i].clone();

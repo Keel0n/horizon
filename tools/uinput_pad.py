@@ -5,10 +5,13 @@ Standard library only. The device disappears when it is closed or this process e
 that reads controllers sees it, so keep runs short and other games closed.
 """
 
-import fcntl
 import os
 import struct
+import sys
 import time
+
+if sys.platform == 'linux':
+    import fcntl
 
 UINPUT = '/dev/uinput'
 
@@ -43,7 +46,7 @@ AXES = (0, 1, 3, 4)
 
 
 def available():
-    return os.access(UINPUT, os.W_OK)
+    return sys.platform == 'linux' and os.access(UINPUT, os.W_OK)
 
 
 class Pad:
@@ -57,6 +60,8 @@ class Pad:
         self.plug()
 
     def plug(self):
+        if sys.platform != 'linux':
+            raise OSError(f'Linux {UINPUT} is required')
         self.fd = os.open(UINPUT, os.O_WRONLY | os.O_NONBLOCK)
         fcntl.ioctl(self.fd, _SET_EVBIT, _EV_KEY)
         fcntl.ioctl(self.fd, _SET_EVBIT, _EV_ABS)

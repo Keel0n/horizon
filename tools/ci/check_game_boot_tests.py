@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""verify-tree's guard of the unit tier: a test that boots the game is a daily test.
+"""Check the unit tier: a test that boots the game is a daily test.
 
 Fails naming every `#[test]` function that is not `#[ignore]`d and calls a game-boot fixture, directly or through a
 helper function of the same file that does. The fixtures are the names in tools/ci/game-boot-fixtures.txt (one
@@ -10,6 +10,9 @@ early having checked nothing; the daily run (tools/ci/ignored-tests/) runs it wi
 Limits (tools/ci/rust_tests.py reads the source, it does not compile it): calls are matched by name, so a helper
 in another file, a method reached through a trait, or a call a macro writes is not followed; a same-file helper
 and a fixture match any function or method of that name. Builds nothing.
+
+In the launcher's separate workspace, `Game::new` builds a release model and `with_game` supplies mock
+shader-API metadata. Those two names count as engine fixtures only outside that workspace.
 
 Usage: check_game_boot_tests.py [FILE.rs...]   (default: every tracked .rs file under crates/ and launcher/)
 """
@@ -24,6 +27,7 @@ from tools.ci import rust_tests  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = Path(__file__).with_name("game-boot-fixtures.txt")
+LAUNCHER_MODEL_NAMES = {"Game::new", "with_game"}
 
 
 def fixtures(path=FIXTURES):
@@ -92,11 +96,18 @@ def tracked_sources():
     return [path for path in listing.stdout.split("\0") if path]
 
 
+def offenders_in_file(path, names, root=ROOT):
+    source = (root / path).resolve()
+    if source.is_relative_to((root / "launcher").resolve()):
+        names = [name for name in names if name not in LAUNCHER_MODEL_NAMES]
+    return offenders(source.read_text(encoding="utf-8", errors="replace"), names)
+
+
 def main(paths):
     names = fixtures()
     problems = []
     for path in paths or tracked_sources():
-        for function, chain in offenders((ROOT / path).read_text(errors="replace"), names):
+        for function, chain in offenders_in_file(path, names, root=ROOT):
             problems.append(f"{path}:{function.line}: test `{function.name}` boots the game ({chain})")
     for problem in problems:
         print(f"::error::{problem}: a game-boot test runs daily; mark it #[ignore = \"daily\"] and add its row "

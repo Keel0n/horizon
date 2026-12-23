@@ -316,6 +316,12 @@ impl horizon_world::level::LevelAccess for DryLevel<'_> {
     fn biome_name(&self, pos: horizon_core::position::BlockPos) -> Option<&str> {
         self.base.biome_name(pos)
     }
+    fn biome_temperature(
+        &self,
+        pos: horizon_core::position::BlockPos,
+    ) -> Option<horizon_world::worldgen::biome_temperature::BiomeTemperatureSettings> {
+        self.base.biome_temperature(pos)
+    }
     fn world_seed(&self) -> i64 {
         self.base.world_seed()
     }

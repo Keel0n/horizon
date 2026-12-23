@@ -186,7 +186,7 @@ fn base_state_round_trips_for_non_mob_entity_families() {
         game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
         crate::game::native_entity_refs::tests::bind_local_player(game, 20, 123);
         let hook = Hook::remote(105, Vec3::ZERO, [1, 2, 3, 4]);
-        game.hook.put_back(hook);
+        game.install_fishing_hook(hook);
         let bobber = game.entity(105).unwrap();
         round_trip_base_state(game, bobber, "fishing_bobber");
 

@@ -2121,12 +2121,7 @@ impl Game<'_> {
         }
     }
     /// `EndCrystal.onDestroyedBy`: also called before removal by EndCrystal.kill.
-    fn crystal_destroyed(
-        &mut self,
-        c: &Crystal,
-        by: Option<FightWho>,
-        respawn_crystal: bool,
-    ) {
+    fn crystal_destroyed(&mut self, c: &Crystal, by: Option<FightWho>, respawn_crystal: bool) {
         if !self.dimension_type().has_ender_dragon_fight {
             return;
         }
@@ -2194,7 +2189,11 @@ impl Game<'_> {
     pub(in crate::game) fn special_targets(&self) -> Vec<(u32, Aabb)> {
         let mut out = Vec::new();
         for (index, d) in self.dragon.iter().enumerate().filter(|(_, d)| d.alive()) {
-            let base = if index == 0 { SPECIAL } else { d.id.saturating_add(1) };
+            let base = if index == 0 {
+                SPECIAL
+            } else {
+                d.id.saturating_add(1)
+            };
             for i in 0..8 {
                 out.push((base + i as u32, d.part_box(i)));
             }
@@ -2500,7 +2499,13 @@ impl Game<'_> {
         ))
         .then(|| self.player.as_ref().map(|p| p.position))
         .flatten();
-        self.hurt_dragon_part_at(
+        let taken = |g: &Self| {
+            g.dragon
+                .as_ref()
+                .map(|d| (d.id, d.invulnerable, d.last_hurt))
+        };
+        let before = taken(self);
+        let hurt = self.hurt_dragon_part_at(
             part,
             damage,
             counts,
@@ -2512,12 +2517,35 @@ impl Game<'_> {
                 from,
                 invulnerability_checked: false,
             },
-        )
+        );
+        // The end of `LivingEntity.hurtServer`: PLAYER_HURT_ENTITY with the part's
+        // damage, whole also when the damage cooldown let only its excess through.
+        // A hit that returned early left the cooldown as it was.
+        if let Some((id, _, amount)) = taken(self).filter(|now| Some(*now) != before)
+            && by == Some(self.acting_player())
+            && (direct.is_some() || super::creatures::melee(kind))
+        {
+            let victim = self.entity_view_of(Target::Dragon(id));
+            let direct = direct.map(|p| {
+                self.projectile_view(p.entity_type(), p.position, |g| g.projectile_nbt(p))
+            });
+            self.player_hit(
+                &victim,
+                super::creatures::damage_type(kind, true),
+                direct,
+                amount,
+            );
+        }
+        hurt
     }
     /// The parts a player's spear can hit (`PiercingWeapon.canHitEntity`), with
     /// their ids for `hit_special`: all of a dragon's, unless it is the player's
     /// root vehicle.
     pub(super) fn stabbable_dragon_parts(&self) -> Vec<(u32, Aabb)> {
+        // Before `special_targets`, which also lists every End crystal.
+        if self.dragon.is_none() {
+            return Vec::new();
+        }
         let own = (self.own_entity_id() as u32, self.riding);
         let mut parts = self.special_targets();
         parts.retain(|(id, _)| {
@@ -3486,9 +3514,7 @@ impl Game<'_> {
         let crystals = &self.crystals;
         let d = self.dragon.as_mut().expect("dragon");
         // `EndCrystal.isRemoved`.
-        d.nearest_crystal = d
-            .nearest_crystal
-            .filter(|&c| crystals.locate(c).is_some());
+        d.nearest_crystal = d.nearest_crystal.filter(|&c| crystals.locate(c).is_some());
         if d.nearest_crystal.is_some() && d.ticks % 10 == 0 && d.health < MAX_HEALTH {
             // LivingEntity.setHealth clamps to the maximum.
             d.health = (d.health + 1.0).min(MAX_HEALTH);
@@ -3652,27 +3678,31 @@ impl Game<'_> {
     /// `Level.getEntity`: revenge goals must resolve a dragon too.
     pub(super) fn dragon_targets(&self) -> Vec<(u32, horizon_client::mobs::TargetInfo)> {
         let target = |d: &Dragon| {
-        let p = d.position;
-        let bounds = Aabb::new(
-            Vec3::new(p.x - 8.0, p.y, p.z - 8.0),
-            Vec3::new(p.x + 8.0, p.y + 8.0, p.z + 8.0),
-        );
-        (
-            d.id,
-            horizon_client::mobs::TargetInfo {
-                position: p,
-                eye_y: p.y + 6.8,
-                bounds,
-                hitbox: bounds,
-                alive: true,
-                can_be_seen_as_enemy: true,
-                is_player: false,
-                creative: false,
-                passenger: false,
-            },
-        )
+            let p = d.position;
+            let bounds = Aabb::new(
+                Vec3::new(p.x - 8.0, p.y, p.z - 8.0),
+                Vec3::new(p.x + 8.0, p.y + 8.0, p.z + 8.0),
+            );
+            (
+                d.id,
+                horizon_client::mobs::TargetInfo {
+                    position: p,
+                    eye_y: p.y + 6.8,
+                    bounds,
+                    hitbox: bounds,
+                    alive: true,
+                    can_be_seen_as_enemy: true,
+                    is_player: false,
+                    creative: false,
+                    passenger: false,
+                },
+            )
         };
-        self.dragon.iter().filter(|d| d.alive()).map(target).collect()
+        self.dragon
+            .iter()
+            .filter(|d| d.alive())
+            .map(target)
+            .collect()
     }
     /// Wing knockback, head and neck damage, and breaking blocks in the way.
     fn dragon_contacts(&mut self) {
@@ -4193,9 +4223,7 @@ impl Game<'_> {
     /// `DamageEntity.apply`: the dragon's own random, including when the
     /// wearer's mob source cannot take health from it.
     pub(super) fn dragon_effect_random(&mut self, id: u32) -> Option<f32> {
-        self.dragon
-            .get_mut(id)
-            .map(|d| d.random.next_float())
+        self.dragon.get_mut(id).map(|d| d.random.next_float())
     }
     /// `EnderDragon.hurtServer`: Thorns hits the body part, so damage is
     /// quartered plus at most one, with the player as its causing entity.
@@ -4641,7 +4669,8 @@ impl Game<'_> {
         // The healing beam to the nearest crystal.
         if let Some(c) = d
             .nearest_crystal
-            .and_then(|c| self.crystals.get(self.crystals.locate(c)?)) {
+            .and_then(|c| self.crystals.get(self.crystals.locate(c)?))
+        {
             let bob = f64::from(horizon_client::end_crystal::y(c.time as f32 + a));
             let to = glam::DVec3::new(c.position.x, c.position.y + bob, c.position.z);
             self.crystal_beam(pos, to - pos, self.visual_ticks() as f32 + a, camera, out);
@@ -6010,11 +6039,20 @@ impl Game<'_> {
             .iter()
             .filter(|d| d.alive() && d.id != 0)
             .filter_map(|d| {
-                d.parts.iter().enumerate().filter_map(|(i, part)| {
-                    let b = d.part_box(i);
-                    super::ray_box(eye, dir, reach, b)
-                        .map(|t| ((d.id + 1 + i as u32) as i32, t, [part.0.x, part.0.y, part.0.z]))
-                }).min_by(|a, b| a.1.total_cmp(&b.1))
+                d.parts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, part)| {
+                        let b = d.part_box(i);
+                        super::ray_box(eye, dir, reach, b).map(|t| {
+                            (
+                                (d.id + 1 + i as u32) as i32,
+                                t,
+                                [part.0.x, part.0.y, part.0.z],
+                            )
+                        })
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }

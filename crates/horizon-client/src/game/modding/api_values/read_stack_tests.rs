@@ -132,6 +132,7 @@ impl Engine {
 }
 struct Context<'a> { game: &'a Engine, engine: &'a Engine, surface: &'a mut Vec<Stack> }
 impl Context<'_> {
+    fn translated_at(&self, at: [f32; 2]) -> [f32; 2] { at }
     fn fire(&mut self, stack: &Stack) -> bool {
         let at = [0.; 2]; let size = 16.; let text: Option<&str> = None;
         let display = Display; let owner_yaw: Option<f32> = None; let seed = 0;

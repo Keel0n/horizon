@@ -29,10 +29,10 @@ another build's surface:
 horizon-stage uses MADE_FOR_SURFACE MOD_DIR --json uses.json --made-for BUILD
 horizon-stage fits uses.json TARGET_SURFACE
 ```
-+
-+If the mod declares mixins, loops or internals, add `--build-data MADE_FOR_DIR` to `uses` and
-+`--build-data TARGET_DIR` to `fits`, using each build's own build-data folder. `uses` refuses to write
-+a table if it cannot find a fingerprint for every declaration.
+
+If the mod declares mixins, loops or internals, add `--build-data MADE_FOR_DIR` to `uses` and
+`--build-data TARGET_DIR` to `fits`, using each build's own build-data folder. `uses` refuses to write
+a table if it cannot find a fingerprint for every declaration.
 
 `uses` prints each API item the mod uses with the place that brought it in, then how the mod builds each struct
 it builds with a literal. The table it writes records, per item, its hash at the made-for build. It also records
@@ -54,8 +54,16 @@ an inline module, a macro or attribute that is not standard or the API's) could 
 the mod has no `include!`. One exception: a variant of an enum defined at the top of the same file is not the
 API's struct when that file shows it plainly (`Kind::V { … }`, `self::Kind::V { … }`, `Self::V { … }` in
 `impl Kind`, or a name imported by `use self::Kind::V;`). Everywhere else the check stays on the safe side: it
-may say a mod builds an API struct when it does not, never the other way round for ordinary code. What the
-parser cannot see counts as doubt, which refuses rather than guesses:
+may say a mod builds an API struct when it does not, never the other way round for ordinary code.
+
+If a mod is refused over an API struct it never builds, look for a type or enum variant of its own with the same
+name. With `enum Target` in `src/rules.rs`, `rules::Target::Block { … }` in `src/lib.rs` counts as building the
+API's `Block`. Rename the mod's own one (`Target::OneBlock`) and build the package again.
+To find a clash before players meet it, look through the list `cargo horizon-mod check --uses` prints: an API
+struct listed at a line that really names the mod's own type is one. `built field by field` after it means a
+literal counts as building it too, so one new field in the API's struct is enough to refuse the mod.
+
+What the parser cannot see counts as doubt, which refuses rather than guesses:
 - inside a macro body, an API struct name followed by `{` or `(` is a build, in full unless it ends in `..`,
   wherever it stands (`a < Pos(1, 2)`, `for Pos(x, y) in v`). A tuple or unit struct's name with no bracket
   after it is a build too, except where only a type stands or as a type written after `name:` in parameters,

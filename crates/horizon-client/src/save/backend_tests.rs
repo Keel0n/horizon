@@ -425,38 +425,36 @@ fn an_unreadable_poi_record_is_not_overwritten_with_fresh_claims() {
     assert_eq!(kept.compressed, old.compressed);
 }
 
-#[test]
-fn synchronous_forceload_generates_after_a_native_read_error() {
-    use crate::{
-        blocks::BlockFacts,
-        light::LightTables,
-        mesher::MeshTables,
-        streaming::{Proto, Streaming, WorkerContext},
-        world::World,
-    };
-    use horizon_world::block_render::FaceVisibility;
-
-    struct Generator;
-    impl ChunkGenerator for Generator {
-        type Worker = ();
-        fn worker(&self) {}
-        fn proto(&self, _: &mut (), x: i32, z: i32) -> Proto {
-            Box::new((x, z, false))
-        }
-        fn restore_proto(&self, proto: &mut Proto, saved: SavedProto) {
-            proto.downcast_mut::<(i32, i32, bool)>().unwrap().2 = saved.decorated;
-        }
-        fn finish(&self, proto: Proto) -> Chunk {
-            let (x, z, restored) = *proto.downcast::<(i32, i32, bool)>().unwrap();
-            let mut chunk = Chunk::empty(x, z);
-            chunk.fresh = true;
-            if restored {
-                chunk.set(0, 64, 0, 1);
-            }
-            chunk
-        }
+/// Makes empty chunks, each with one entity of its own; a block marks one restored from a decorated proto
+/// chunk.
+struct Generator;
+impl ChunkGenerator for Generator {
+    type Worker = ();
+    fn worker(&self) {}
+    fn proto(&self, _: &mut (), x: i32, z: i32) -> crate::streaming::Proto {
+        Box::new((x, z, false))
     }
+    fn restore_proto(&self, proto: &mut crate::streaming::Proto, saved: SavedProto) {
+        proto.downcast_mut::<(i32, i32, bool)>().unwrap().2 = saved.decorated;
+    }
+    fn finish(&self, proto: crate::streaming::Proto) -> Chunk {
+        let (x, z, restored) = *proto.downcast::<(i32, i32, bool)>().unwrap();
+        let mut chunk = Chunk::empty(x, z);
+        chunk.fresh = true;
+        chunk.entities.push(entity("placed"));
+        if restored {
+            chunk.set(0, 64, 0, 1);
+        }
+        chunk
+    }
+}
+fn entity(id: &str) -> Tag {
+    Tag::compound([("id", string(id))])
+}
 
+/// A streamer that generates the chunks `save` doesn't hold.
+fn streaming(save: Arc<SaveDir>) -> crate::streaming::Streaming {
+    use crate::{blocks::BlockFacts, light::LightTables, mesher::MeshTables};
     let root = tempfile::tempdir().unwrap();
     fs::write(
         root.path().join("gameplay-facts.json"),
@@ -483,9 +481,16 @@ fn synchronous_forceload_generates_after_a_native_read_error() {
     .unwrap();
     let resources = horizon_assets::resource_source::ResourceRoot::directory(root.path().into());
     let render = Arc::new(assets.reload_for_server(&resources).unwrap());
-    let context = Arc::new(WorkerContext {
+    let context = Arc::new(crate::streaming::WorkerContext {
         tables: Arc::new(
-            MeshTables::new(&assets, &render, &facts, FaceVisibility::empty(), None).unwrap(),
+            MeshTables::new(
+                &assets,
+                &render,
+                &facts,
+                horizon_world::block_render::FaceVisibility::empty(),
+                None,
+            )
+            .unwrap(),
         ),
         light: Arc::new(LightTables::new(&facts)),
         biomes: biomes().clone(),
@@ -494,6 +499,22 @@ fn synchronous_forceload_generates_after_a_native_read_error() {
         hidden_states: Arc::from([]),
         part_tables: Default::default(),
     });
+    let generator = Arc::new(Persistent {
+        inner: Arc::new(Generator),
+        save,
+        registry: assets,
+        biomes: biomes().clone(),
+    });
+    let mut streaming = crate::streaming::Streaming::new(generator, context, 1);
+    streaming.radius = 4;
+    streaming
+}
+
+#[test]
+fn synchronous_forceload_generates_after_a_native_read_error() {
+    use crate::world::World;
+
+    let root = tempfile::tempdir().unwrap();
     let full_key = (0, 0);
     let full_control = (2, 0);
     let proto_key = (1, 0);
@@ -541,14 +562,7 @@ fn synchronous_forceload_generates_after_a_native_read_error() {
         backend.clone(),
     ));
     save.tables.set(Arc::new(tables())).ok().unwrap();
-    let generator = Arc::new(Persistent {
-        inner: Arc::new(Generator),
-        save,
-        registry: assets,
-        biomes: biomes().clone(),
-    });
-    let mut streaming = Streaming::new(generator, context, 1);
-    streaming.radius = 4;
+    let mut streaming = streaming(save);
     let mut world = World::new(BlockStateId(0), 0);
     for (x, z) in [full_key, full_control, proto_key, corrupt_key, valid_key] {
         assert!(streaming.set_forced_loaded(&mut world, x, z, true));
@@ -559,6 +573,108 @@ fn synchronous_forceload_generates_after_a_native_read_error() {
     assert_eq!(world.chunks[&full_key].get(0, 64, 0), 0);
     assert_eq!(world.chunks[&proto_key].get(0, 64, 0), 0);
     assert_eq!(world.chunks[&corrupt_key].get(0, 64, 0), 0);
+}
+
+/// An entity can be saved in a chunk that has never been generated: one that was teleported there.
+/// `PersistentEntitySectionManager` reads a chunk's stored entities when it becomes accessible,
+/// whatever its terrain came from, and before it stores any there.
+#[test]
+fn a_generated_chunk_takes_the_entities_saved_in_it_once() {
+    use crate::world::World;
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let save = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+        assert!(save.tables.set(Arc::new(tables())).is_ok());
+        Arc::new(save)
+    };
+    let (new, proto, bare) = ((0, 0), (1, 0), (2, 0));
+    let save = open();
+    save.save_entities(vec![
+        (new, vec![entity("in new")]),
+        (proto, vec![entity("in proto")]),
+    ])
+    .unwrap();
+    let mut column = Chunk::empty(proto.0, proto.1);
+    column.set(0, 64, 0, 1);
+    save.save_protos(
+        vec![SavedProto {
+            column,
+            decorated: true,
+            block_entities: Vec::new(),
+            entities: Vec::new(),
+            noise_biomes: None,
+            retrogen: None,
+        }],
+        registry(),
+        biomes(),
+    )
+    .unwrap();
+    save.flush().unwrap();
+    drop(save);
+
+    let expected = [
+        (new, vec![entity("placed"), entity("in new")]),
+        (proto, vec![entity("placed"), entity("in proto")]),
+        (bare, vec![entity("placed")]),
+    ];
+    // Generated, then read back.
+    for generated in [true, false] {
+        let save = open();
+        let mut streaming = streaming(save.clone());
+        let mut world = World::new(BlockStateId(0), 0);
+        for ((x, z), _) in &expected {
+            assert!(streaming.set_forced_loaded(&mut world, *x, *z, true));
+            assert_eq!(world.chunks[&(*x, *z)].generated, generated);
+        }
+        for ((x, z), entities) in &expected {
+            let got: Vec<_> = world
+                .loaded_entities
+                .iter()
+                .filter(|(key, _)| key == &(*x, *z))
+                .flat_map(|(_, entities)| entities.clone())
+                .map(|e| e.into_parts().0)
+                .collect();
+            assert_eq!(&got, entities, "({x}, {z}) generated: {generated}");
+            save.save_later(&[world.chunks[&(*x, *z)].clone()], registry(), biomes())
+                .unwrap();
+            save.save_entities_later(vec![((*x, *z), got)]).unwrap();
+        }
+        assert_eq!(world.chunks[&proto].get(0, 64, 0), 1);
+        save.flush().unwrap();
+    }
+}
+
+/// A generated chunk's save leaves an entity record alone that could not be read, as a loaded one's does.
+#[test]
+fn a_generated_chunk_keeps_an_entity_record_it_could_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let save = Arc::new(SaveDir::new(
+        dir.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+    ));
+    assert!(save.tables.set(Arc::new(tables())).is_ok());
+    let path = save.region_path("entities", 0, 0);
+    let region = cached_region(&save.entity_regions, (0, 0), &path, true)
+        .unwrap()
+        .unwrap();
+    let unreadable = ChunkRecord {
+        compression: Compression::Gzip,
+        compressed: vec![0xff; 16],
+        timestamp: 7,
+    };
+    {
+        let mut region = region.lock().unwrap();
+        region.write(ChunkPos::new(0, 0), &unreadable).unwrap();
+        region.sync().unwrap();
+    }
+    let mut world = crate::world::World::new(BlockStateId(0), 0);
+    assert!(streaming(save.clone()).set_forced_loaded(&mut world, 0, 0, true));
+    assert!(world.chunks[&(0, 0)].generated);
+    save.save_entities(vec![((0, 0), vec![entity("placed")])])
+        .unwrap();
+    let kept = region.lock().unwrap().read(ChunkPos::new(0, 0));
+    assert_eq!(kept.unwrap().unwrap().compressed, unreadable.compressed);
 }
 
 #[test]

@@ -391,7 +391,7 @@ fn map_surface_packet(
     let sections: Vec<_> = (0..24)
         .map(|section| {
             let mut states = [air as i32; 4096];
-            let mut biomes = [0; 64];
+            let mut biomes = [0; 4096];
             let (non_empty, fluids) = match section {
                 7 => {
                     states[12 << 8 | 1] = stone as i32; // (-15, 60, -16)
@@ -403,7 +403,7 @@ fn map_surface_packet(
                 }
                 23 => {
                     states[4095] = log as i32; // (-1, 319, -1)
-                    biomes[63] = 1;
+                    biomes[4092..].fill(1); // the quart cell row (-4..0, 319, -1)
                     (1, 0)
                 }
                 _ => (0, 0),
@@ -412,7 +412,7 @@ fn map_surface_packet(
                 non_empty,
                 fluids,
                 states: Paletted::from_values(&states, Strategy::Blocks, 16),
-                biomes: Paletted::from_values(&biomes, Strategy::Biomes, 1),
+                biomes: Paletted::from_values(&biomes, Strategy::BlockBiomes, 1),
             }
         })
         .collect();

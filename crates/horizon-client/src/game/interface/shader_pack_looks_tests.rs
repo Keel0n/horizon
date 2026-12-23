@@ -188,6 +188,11 @@ fn terrain_looks_stay_with_their_quads_through_pack_changes() {
         frame(game);
         frame(game);
         held_as_handed(game, key, "the same pack again");
+        // A device without flat draws (a software renderer) keeps that arena under every pack.
+        if !game.renderer.as_ref().unwrap().flat_draws() {
+            assert!(split, "the translucent arena is always there");
+            return;
+        }
         // Without `[shadow]`, flat draws give translucent quads an arena of their own: the
         // layout change drops every section, which the game meshes again.
         install(game, false);

@@ -18,6 +18,8 @@ use model_reducing::{full_size_sprites, mod_namespaces, reducible_model_sprites}
 mod animate;
 #[cfg(test)]
 mod atlas_32x_tests;
+#[cfg(test)]
+mod atlas_limit_tests;
 pub mod cit_glint;
 mod clip_corner;
 pub mod decode_cache;
@@ -197,18 +199,36 @@ pub struct HudAtlas {
 }
 /// Atlas rows reserved for glyphs rasterized at run time.
 pub const GLYPH_ROWS: u32 = 512;
-/// The largest atlas side: the 2D texture limit of the GPUs Horizon runs on
-/// (Apple silicon, RADV and Intel allow 16384; NVIDIA 32768).
+/// The largest atlas side of the GPUs Horizon runs on: Apple silicon, RADV and
+/// Intel allow 16384; NVIDIA 32768. Also the side the atlas falls back to until
+/// a renderer has opened (a headless test), before the device's own limit is
+/// noted.
 pub const MAX_ATLAS_SIZE: u32 = 16384;
+/// The largest atlas side Horizon ever lays out, whatever a device reports:
+/// NVIDIA's 32768 `max_texture_dimension_2d` (a 32768² RGBA atlas is 4 GiB).
+/// A device reporting more than that is absurd, and is capped here.
+pub const MAX_ATLAS_SIDE: u32 = 32768;
+/// The most RGBA bytes the atlas may take, whatever side the device allows: it is built in
+/// memory and then held again by the GPU, and a 32768² one would be 4 GiB. 1 GiB is a full
+/// [`MAX_ATLAS_SIZE`] atlas, what was already uploaded before: no out-of-memory error scope
+/// surrounds the texture's creation, so a larger one would end the game on a small GPU.
+const MAX_ATLAS_BYTES: usize = 1 << 30;
+/// The RGBA bytes of a `width` x `height` atlas. None past [`MAX_ATLAS_BYTES`].
+fn atlas_bytes(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+        .filter(|&bytes| bytes <= MAX_ATLAS_BYTES)
+}
 /// The opened device's `max_texture_dimension_2d`, noted by `Renderer::new`
 /// (`gfx.rs`): a resource load runs on its own threads and reads it here, as it
 /// reads the adapter's sprite arrays there. Until a renderer has opened (a
 /// headless test), [`MAX_ATLAS_SIZE`].
 static ATLAS_TEXTURE_LIMIT: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(MAX_ATLAS_SIZE);
-/// `gpu_limit` as an atlas side: at least a texel, at most [`MAX_ATLAS_SIZE`].
+/// `gpu_limit` as an atlas side: at least a texel, at most [`MAX_ATLAS_SIDE`].
 fn clamp_atlas_limit(gpu_limit: u32) -> u32 {
-    gpu_limit.clamp(1, MAX_ATLAS_SIZE)
+    gpu_limit.clamp(1, MAX_ATLAS_SIDE)
 }
 /// Note the device's texture limit for the atlases built from now on
 /// (`Renderer::new`, before it wakes the loads waiting for its adapter).
@@ -219,7 +239,7 @@ pub(crate) fn note_atlas_limit(gpu_limit: u32) {
     );
 }
 /// The largest atlas side a pack may lay out: the GPU's limit, at most
-/// [`MAX_ATLAS_SIZE`].
+/// [`MAX_ATLAS_SIDE`].
 pub(crate) fn atlas_limit() -> u32 {
     clamp_atlas_limit(ATLAS_TEXTURE_LIMIT.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -1467,7 +1487,11 @@ impl HudAtlas {
                     Self::shelves(images, width, true),
                 ]
                 .into_iter()
-                .filter(|(_, glyph_region)| glyph_region + GLYPH_ROWS <= max)
+                .filter(|(_, glyph_region)| {
+                    let rows = glyph_region + GLYPH_ROWS;
+                    // `pack` rounds the height up to a multiple of 1024.
+                    rows <= max && atlas_bytes(width, rows.next_multiple_of(1024)).is_some()
+                })
                 .min_by_key(|&(_, glyph_region)| glyph_region);
                 if let Some((placements, glyph_region)) = best {
                     return Ok((width, placements, glyph_region));
@@ -1476,7 +1500,7 @@ impl HudAtlas {
             if width >= max {
                 let texels: u64 = images.iter().map(|i| u64::from(i.1) * u64::from(i.2)).sum();
                 return Err(format!(
-                    "the textures ({} images, {texels} texels) do not fit a {max}x{max} atlas",
+                    "the textures ({} images, {texels} texels) do not fit a {max}x{max} atlas of at most 1 GiB",
                     images.len()
                 )
                 .into());
@@ -2075,7 +2099,9 @@ impl HudAtlas {
         // A multiple of 1024 rather than a power of two: the default resources
         // need 4096x5120 (8192 rows before), Faithful 32x 4096x12288 (16384).
         let height = (glyph_region + GLYPH_ROWS).next_multiple_of(1024);
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let bytes = atlas_bytes(width, height)
+            .ok_or_else(|| format!("a {width}x{height} atlas is past the 1 GiB limit"))?;
+        let mut pixels = vec![0u8; bytes];
         let mut sprites = HashMap::new();
         let mut at_scale_one = HashMap::new();
         let mut translucent = HashSet::new();
@@ -4287,6 +4313,7 @@ pub struct HudRenderer {
     dynamic_groups: HashMap<u32, (u64, wgpu::BindGroup)>,
     dynamic_missing_group: Option<wgpu::BindGroup>,
     pub sprite_animations: Vec<(Rect, crate::sprites::SpriteAnimation, (usize, usize, u32))>,
+    gpu_animator: Option<animate::HudGpuAnimator>,
     animate_scratch: animate::AnimateScratch,
     /// The shared atlas texture, for run-time glyph uploads.
     pub atlas_texture: Option<wgpu::Texture>,
@@ -4613,6 +4640,7 @@ impl HudRenderer {
             dynamic_missing_group: None,
             atlas_texture: None,
             sprite_animations: Vec::new(),
+            gpu_animator: None,
             animate_scratch: animate::AnimateScratch::default(),
             pipeline,
             picture_pipeline,

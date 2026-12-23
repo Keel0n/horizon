@@ -946,9 +946,7 @@ impl Game<'_> {
         if let Some((_, kind)) = self.combat.exploded_kinds.iter().rfind(|(m, _)| *m == id) {
             return Some(kind.clone());
         }
-        self.dragon
-            .get(id)
-            .map(|_| "minecraft:ender_dragon".into())
+        self.dragon.get(id).map(|_| "minecraft:ender_dragon".into())
     }
 
     /// The dying guest's last blow (`LivingEntity.getLastDamageSource`), its

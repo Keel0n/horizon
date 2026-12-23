@@ -3,6 +3,9 @@
 use mod_api::*;
 use std::sync::Arc;
 
+/// The mod beside which the fixture has these: without it no other test meets the block or the type.
+pub const PROBE: &str = "wasm_part_state_probe";
+
 pub static COUNT: AttachmentType<i32> = AttachmentType {
     namespace: "wasm_fixture",
     name: "part_state_count",

@@ -115,7 +115,7 @@ LOCALES: dict[str, tuple[str, ...]] = {
     "oc_fr": ("oc-FR", "oc"),
     "pl_pl": ("pl-PL", "pl"),
     "pt_br": ("pt-BR",),
-    "pt_pt": ("pt-PT", "en-PT"),
+    "pt_pt": ("pt-PT",),
     "ro_ro": ("ro-RO", "ro"),
     "ru_ru": ("ru-RU", "ru"),
     "sah_sah": ("sah-SAH", "sah"),
@@ -212,7 +212,7 @@ LAUNCHER_LOCALES: dict[str, tuple[str, ...]] = {
     "no": ("no-NO", "no", "nb", "nb-NO"),
     "oc": ("oc-FR", "oc"),
     "pl": ("pl-PL", "pl"),
-    "pt": ("pt-PT", "en-PT"),
+    "pt": ("pt-PT",),
     "pt-br": ("pt-BR",),
     "ro": ("ro-RO", "ro"),
     "ru": ("ru-RU", "ru"),
@@ -239,10 +239,15 @@ LAUNCHER_LOCALES: dict[str, tuple[str, ...]] = {
     "zu": ("zu-ZA", "zu"),
 }
 
-# Crowdin exports every project language for every file, and the project has both Serbian
-# variants for the game's sr_cs/sr_sp. The launcher has one sr catalog (sr_sp's text), so
-# sr_cs exports are skipped for the launcher instead of colliding with sr_sp in inventory().
-LAUNCHER_EXCLUDED_EXPORTS = frozenset({"sr-cs"})
+# Crowdin exports every project language for every file. Pirate English (en-PT)
+# and Traditional Chinese (zh-TW) have no Horizon game or launcher catalog yet.
+# Keep their translations and approvals in Crowdin until those catalogs exist;
+# never import them as European Portuguese or Simplified Chinese.
+PROJECT_ONLY_EXPORTS = frozenset({"en-pt", "zh-tw"})
+
+# The project also has both Serbian variants for the game's sr_cs/sr_sp.
+# The launcher has one sr catalog (sr_sp's text), so sr_cs is skipped there.
+LAUNCHER_EXCLUDED_EXPORTS = PROJECT_ONLY_EXPORTS | {"sr-cs"}
 
 GAME_ENGLISH = "en_us.json"
 LAUNCHER_ENGLISH = "en.json"
@@ -269,8 +274,7 @@ def index(locales: dict[str, tuple[str, ...]] | None = None) -> dict[str, str]:
             table[key(locale)] = code
             subtags.setdefault(key(locale).split("-")[0], set()).add(code)
     for subtag, codes in subtags.items():
-        # `en` never earns a subtag entry: en-PT is an exact alias for European Portuguese,
-        # and an en_GB export must not resolve to it by its subtag.
+        # English variants must never resolve to a non-English catalog.
         if len(codes) == 1 and subtag not in table and subtag != "en":
             table[subtag] = next(iter(codes))
     return table
@@ -281,6 +285,10 @@ def language(locale: str, table: dict[str, str]) -> str | None:
     exact = key(locale)
     if exact in table:
         return table[exact]
+    # A regional Chinese locale may use a different script, so do not guess
+    # that an unknown variant is the Simplified Chinese catalog.
+    if exact.startswith("zh-"):
+        return None
     # `uk_UA` for a language the table holds as `uk`: the subtag is only in the table when one code
     # claims it, so an ambiguous one (`pt`, `sr` without a region) stays unnamed.
     return table.get(exact.split("-")[0])
@@ -407,7 +415,8 @@ def inventory(folder: Path, table: dict[str, str],
     unmapped, twice = [], []
     for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
         if key(path.stem) in excluded:
-            continue  # a locale this scope does not carry (LAUNCHER_EXCLUDED_EXPORTS)
+            print(f"{folder.name}/{path.name}: no local catalog in this scope; skipped", file=sys.stderr)
+            continue
         code = language(path.stem, table)
         if code is None:
             unmapped.append(f"{folder.name}/{path.name}")
@@ -578,7 +587,7 @@ def sync(translations: Path, approved: Path, lang: Path = LANG, review: Path = R
     if english_file.problem:
         raise SystemExit(f"{lang / english_name}: {english_file.problem}")
     english = english_file.entries
-    excluded = LAUNCHER_EXCLUDED_EXPORTS if launcher else frozenset()
+    excluded = LAUNCHER_EXCLUDED_EXPORTS if launcher else PROJECT_ONLY_EXPORTS
     exported = inventory(translations, table, excluded)
     proofread = inventory(approved, table, excluded)
     # Every file in both folders, a proofread one without a translations file included.

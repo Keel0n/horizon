@@ -154,6 +154,26 @@ pub(super) fn client_only(why: &str) -> Notice {
     )
 }
 
+pub(super) fn compare(recent: &[Option<horizon_client::server_perf::FrameStats>; 2]) -> Notice {
+    let [Some(a), Some(b)] = recent else {
+        return say(tr("horizon.perf.compare_missing", &[]));
+    };
+    let ms = |v: f64| Text::literal(format!("{v:.2}"));
+    let mut line = tr(
+        "horizon.perf.compare",
+        &[
+            Text::literal(a.count.to_string()),
+            Text::literal(b.count.to_string()),
+            ms(a.mean_ms),
+            ms(b.mean_ms),
+        ],
+    );
+    if let (Some(old), Some(new)) = (a.slowest_1pct_ms, b.slowest_1pct_ms) {
+        line.push(tr("horizon.perf.compare_tail", &[ms(old), ms(new)]));
+    }
+    say(line)
+}
+
 /// `file` is the saved profile, `shown` its path as the player sees it, `can_open_and_share` whether this build has the hooks.
 pub(super) fn saved(secs: f64, file: &Path, shown: &str, can_open_and_share: bool) -> Notice {
     let id = file.file_stem().and_then(|s| s.to_str());
@@ -220,6 +240,10 @@ pub(super) fn upload_failed(error: &str, file: &Path) -> Notice {
         "horizon.perf.upload_failed",
         &[Text::literal(error), retry],
     ))
+}
+
+pub(super) fn summary_failed() -> Notice {
+    fail(tr("horizon.perf.summary_failed", &[]))
 }
 
 pub(super) fn error(error: &str) -> Notice {
@@ -367,6 +391,25 @@ mod tests {
         let idle = line(&[], None);
         assert_eq!(idle.plain(), "[H] Not profiling. [Start]");
         assert_eq!(click(&idle, "[Start]"), &run("/profiler start"));
+    }
+
+    #[test]
+    fn comparison_shows_older_then_newer_costs_and_requires_two_runs() {
+        let stats = |count, mean_ms, tail| {
+            Some(horizon_client::server_perf::FrameStats {
+                count,
+                mean_ms,
+                slowest_1pct_ms: Some(tail),
+                slowest_01pct_ms: None,
+            })
+        };
+        let first = stats(100, 15.0, 40.0);
+        let second = stats(150, 10.0, 25.0);
+        let line = english(|| chat(compare(&[first, second])).plain());
+        assert!(line.contains("100 → 150"), "{line}");
+        assert!(line.contains("15.00 → 10.00"), "{line}");
+        assert!(line.contains("1% mean 40.00 → 25.00"), "{line}");
+        assert!(english(|| chat(compare(&[None, first])).plain()).contains("Save two"));
     }
 
     #[test]

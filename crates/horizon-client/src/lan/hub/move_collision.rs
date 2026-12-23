@@ -3,7 +3,7 @@
 //! player are the same boxes its client moves it through.
 use super::{BlockCollisionRegistry, Guest, Hub, TickCtx, World};
 use crate::collisions::{EntityCollisions, SceneCollisions};
-use crate::lan::pullback::Cause;
+use crate::lan::{pullback::Cause, solids};
 use horizon_core::geometry::{Aabb, Axis, COLLISION_EPSILON, ShapeOp, Vec3, VoxelShape};
 use horizon_world::{
     block_collision_scan::{BlockCollisionScan, BlockCollisionWorld},
@@ -40,6 +40,21 @@ impl Hub {
     }
 
     pub(super) fn collide_move(&self, i: usize, to: [f64; 3], ctx: &TickCtx) -> MoveCheck {
+        let mut check = self.collide_shapes(i, to, ctx);
+        let g = &self.guests[i];
+        if check.refusal.is_none()
+            && !g.spectator()
+            && !g.sleeping
+            && ctx
+                .collision
+                .is_some_and(|binding| enters_a_base(g, to, ctx.world, binding))
+        {
+            check.refusal = Some(Cause::Block);
+        }
+        check
+    }
+
+    fn collide_shapes(&self, i: usize, to: [f64; 3], ctx: &TickCtx) -> MoveCheck {
         let g = &self.guests[i];
         // noPhysics (spectators) and sleepers move freely.
         let Some(binding) = ctx.collision else {
@@ -97,7 +112,63 @@ impl Hub {
             !owner
                 && crate::move_gate::move_check_allowed(&self.loop_context, g.uuid, &g.name, reason)
         };
-        check_scene_move(g, to, requested, movement, overridden, &allow, scene)
+        let check = check_scene_move(g, to, requested, movement, overridden, &allow, &[], scene);
+        let refused = matches!(
+            check.refusal,
+            Some(Cause::Entity | Cause::Block | Cause::MovedWrongly)
+        );
+        if overridden || !refused {
+            return check;
+        }
+        // The client moved against its own copies of the entities, which may be elsewhere
+        // than the server's: a boat's top a 1/4096 step lower or a boat still settling sent a
+        // player landing on it back into the air, again and again. What refuses it must stand
+        // in the way of every copy the client could have.
+        let reach = body(g, g.position)
+            .union_bounds(body(g, to))
+            .inflate(Vec3::new(0.6, 0.6, 0.6));
+        // Its own shulker boxes' lids are behind the server's as well: what only the server's fills
+        // is no wall, as long as nothing else is there.
+        let heard = self.entities_heard(i);
+        let lids: Vec<Aabb> = self
+            .lids
+            .near(&g.dimension, g.position)
+            .unsure(heard.saturating_sub(crate::lan::lids::EARLY))
+            .filter(|&([x, y, z], part)| {
+                part.intersects(reach) && self.encoder.is_air(ctx.world.block(x, y, z).0)
+            })
+            .map(|(_, part)| part)
+            .collect();
+        let boats = check.refusal != Some(Cause::Block)
+            && self.entity_colliders.iter().any(|b| b.intersects(reach));
+        if lids.is_empty() && !boats {
+            return check;
+        }
+        let certain = self
+            .solids
+            .certain(&g.dimension, &self.entity_colliders, heard, &reach);
+        let scene = EntityCollisions {
+            blocks: SceneCollisions {
+                world: ctx.world,
+                binding,
+                subject: None,
+            },
+            entities: &certain,
+            border: Some((ctx.border.geometry(), [g.position[0], g.position[2]])),
+        };
+        let own = check_scene_move(g, to, requested, movement, false, &|_| false, &lids, scene);
+        if own.refusal.is_none() { own } else { check }
+    }
+
+    /// The server tick guest `i`'s copies of the entities may still be from
+    /// ([`solids::heard_since`]).
+    pub(in crate::lan) fn entities_heard(&self, i: usize) -> u64 {
+        let g = &self.guests[i];
+        solids::heard_since(
+            self.ticks,
+            g.record.as_deref().and_then(|record| record.seen()),
+            g.latency.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     /// Whether guest `i`'s box at `at` rests on something: the same collision as a move's,
@@ -223,7 +294,11 @@ impl Hub {
             entities: &self.entity_colliders,
             border: Some((border, [x, z])),
         };
-        let check = check_scene_move(g, to, requested, requested, false, &|_| false, scene);
+        let mut check =
+            check_scene_move(g, to, requested, requested, false, &|_| false, &[], scene);
+        if check.refusal.is_none() && enters_a_base(g, to, world, binding) {
+            check.refusal = Some(Cause::Block);
+        }
         self.guests.update(i, |g| {
             if let Some(pending) = g.pending_move.as_mut() {
                 if check.refusal.is_some() {
@@ -256,9 +331,11 @@ fn check_scene_move(
     movement: Vec3,
     overridden: bool,
     allow: &dyn Fn(mod_api::MoveFail) -> bool,
+    spared: &[Aabb],
     mut scene: impl BlockCollisionWorld<Error = io::Error> + EntityMovementWorld<Error = io::Error>,
 ) -> MoveCheck {
-    if g.collision_exclusions.is_empty() {
+    let boxes = g.collision_exclusions.boxes();
+    if boxes.is_empty() && spared.is_empty() {
         return check_move(g, to, requested, movement, overridden, allow, &mut scene);
     }
     check_move(
@@ -270,9 +347,120 @@ fn check_scene_move(
         allow,
         &mut Excluding {
             world: &mut scene,
-            boxes: g.collision_exclusions.boxes(),
+            boxes: &[boxes, spared].concat(),
         },
     )
+}
+
+/// Guest `g`'s box in its pose at `at`.
+fn body(g: &Guest, at: [f64; 3]) -> Aabb {
+    let d = g.dimensions();
+    let half = f64::from(d.width) / 2.0;
+    Aabb::new(
+        Vec3::new(at[0] - half, at[1], at[2] - half),
+        Vec3::new(at[0] + half, at[1] + f64::from(d.height), at[2] + half),
+    )
+}
+
+/// Whether guest `g` goes to `to` into or through a shulker box whose lid it is in: the box always
+/// blocks, whatever its lid does.
+fn enters_a_base(
+    g: &Guest,
+    to: [f64; 3],
+    world: &World,
+    binding: &BlockCollisionRegistry<'_>,
+) -> bool {
+    if world.shulkers.is_empty() {
+        return false;
+    }
+    let (old, new) = (body(g, g.position), body(g, to));
+    // A lid reaches half a block out of its cell.
+    let from = old.min_position();
+    let upto = old.max_position();
+    let cells = |lo: f64, hi: f64| (lo - 1.0).floor() as i32..=(hi + 1.0).floor() as i32;
+    cells(from.x, upto.x)
+        .flat_map(|x| cells(from.y, upto.y).map(move |y| (x, y)))
+        .flat_map(|(x, y)| cells(from.z, upto.z).map(move |z| [x, y, z]))
+        .filter(|p| world.shulkers.contains_key(p))
+        .any(|p @ [x, y, z]| {
+            let mut scene = SceneCollisions {
+                world,
+                binding,
+                subject: None,
+            };
+            let corner = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
+            let base = Aabb::unit_cube(corner);
+            let whole = binding
+                .collision_shape(&mut scene, world.block(x, y, z), p)
+                .ok()
+                .and_then(|shape| shape.bounds())
+                .map(|b| b.move_by(corner));
+            whole.is_some_and(|b| b.union_bounds(base) == b && b.intersects(old))
+                && !g
+                    .collision_exclusions
+                    .boxes()
+                    .iter()
+                    .any(|b| b.intersects(base))
+                && enters(base, old, new)
+        })
+}
+
+/// How deep a body may be in a box and still stand at its face.
+const TOUCH: f64 = 1.0e-5;
+
+/// Whether the way from `old` to `new` goes into or through `base`. A body no deeper in it than
+/// [`TOUCH`] stands at its face; one deeper was there before.
+fn enters(base: Aabb, mut old: Aabb, new: Aabb) -> bool {
+    let edge = Vec3::new(TOUCH, TOUCH, TOUCH);
+    if base.intersects(old.deflate(edge)) {
+        return false;
+    }
+    if base.intersects(old) {
+        // The shortest way out.
+        let ways = Axis::ALL.into_iter().flat_map(|axis| {
+            [
+                (axis, base.min(axis) - old.max(axis)),
+                (axis, base.max(axis) - old.min(axis)),
+            ]
+        });
+        if let Some((axis, out)) = ways.min_by(|a, b| a.1.abs().total_cmp(&b.1.abs())) {
+            old = old.move_by(along(axis, out));
+        }
+    }
+    base.intersects(new.deflate(edge)) || stopped_by(base, old, new)
+}
+
+fn along(axis: Axis, v: f64) -> Vec3 {
+    match axis {
+        Axis::X => Vec3::new(v, 0.0, 0.0),
+        Axis::Y => Vec3::new(0.0, v, 0.0),
+        Axis::Z => Vec3::new(0.0, 0.0, v),
+    }
+}
+
+/// Whether `base` alone stops the way from `old` to `new` well short of its end, whichever of the
+/// two level axes goes first (`Entity.collide`: up and down, then the longer one).
+fn stopped_by(base: Aabb, old: Aabb, new: Aabb) -> bool {
+    let way = new.min_position().subtract(old.min_position());
+    let shape = VoxelShape::block().moved(base.min_position());
+    [[Axis::X, Axis::Z], [Axis::Z, Axis::X]]
+        .into_iter()
+        .all(|[a, b]| {
+            let mut at = old;
+            let mut done = Vec3::ZERO;
+            for axis in [Axis::Y, a, b] {
+                let asked = match axis {
+                    Axis::X => way.x,
+                    Axis::Y => way.y,
+                    Axis::Z => way.z,
+                };
+                let step = along(axis, shape.collide(axis, at, asked));
+                at = at.move_by(step);
+                done = done.add_vector(step);
+            }
+            let short = way.subtract(done);
+            short.x * short.x + short.z * short.z > 0.0625 || short.y.abs() > 0.5
+        })
 }
 
 /// [`Hub::supported`] against `world`'s blocks.
@@ -553,6 +741,71 @@ fn old_shape_cached(cache: &mut Option<VoxelShape>, old_box: Aabb) -> Option<&Vo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client flush against a box, near and far out, slides along it, presses on it and leaves:
+    /// its moves are its own collision's, from the position it sends. None of them enters the box;
+    /// one from a little inside the face to the box's other side does.
+    #[test]
+    fn a_body_at_the_face_of_a_box_moves_freely_and_never_through() {
+        let half = f64::from(0.6_f32) / 2.0;
+        let body = |p: Vec3| {
+            Aabb::new(
+                Vec3::new(p.x - half, p.y, p.z - half),
+                Vec3::new(p.x + half, p.y + f64::from(1.8_f32), p.z + half),
+            )
+        };
+        for far in [0.0, 24.0, 2_000_000.0, 29_000_000.0, -29_000_000.0] {
+            let corner = Vec3::new(far, 64.0, -far);
+            let base = Aabb::unit_cube(corner);
+            let shape = VoxelShape::block().moved(corner);
+            for axis in Axis::ALL {
+                for side in [-1.0, 1.0] {
+                    let mut p = corner.add_vector(Vec3::new(0.37, -0.4, 0.61));
+                    // Two blocks off, then up against the face as the client's collision ends it.
+                    p = p.add_vector(along(axis, side * 3.0));
+                    let press = |p: Vec3, way: Vec3| {
+                        let mut at = body(p);
+                        for a in [Axis::Y, Axis::X, Axis::Z] {
+                            let asked = match a {
+                                Axis::X => way.x,
+                                Axis::Y => way.y,
+                                Axis::Z => way.z,
+                            };
+                            at = at.move_by(along(a, shape.collide(a, at, asked)));
+                        }
+                        let (lo, hi) = (at.min_position(), at.max_position());
+                        Vec3::new((lo.x + hi.x) / 2.0, lo.y, (lo.z + hi.z) / 2.0)
+                    };
+                    p = press(p, along(axis, -side * 4.0));
+                    for i in 0..200 {
+                        let turn = f64::from(i) * 0.7;
+                        let mut way = Vec3::new(0.05 * turn.sin(), 0.04 * turn.cos(), 0.0);
+                        way.z = 0.05 * (turn * 1.3).cos();
+                        way = way.add_vector(along(axis, -side * 0.3));
+                        let to = press(p, way);
+                        assert!(
+                            !enters(base, body(p), body(to)),
+                            "{far} {axis:?} {side} {i}"
+                        );
+                        p = to;
+                    }
+                    let away = p.add_vector(along(axis, side * 0.4));
+                    assert!(
+                        !enters(base, body(p), body(away)),
+                        "{far} {axis:?} {side}: away"
+                    );
+                    let sunk = p.add_vector(along(axis, -side * 5.0e-6));
+                    let past = p.add_vector(along(axis, -side * 4.0));
+                    for from in [p, sunk] {
+                        assert!(
+                            enters(base, body(from), body(past)),
+                            "{far} {axis:?} {side}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// `from_box_would_err` is `from_box`'s error condition (`check_move`'s early return
     /// must stay ahead of its queries), pinned against `from_box` on the boxes that

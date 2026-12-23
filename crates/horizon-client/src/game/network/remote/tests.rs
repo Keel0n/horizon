@@ -1932,6 +1932,83 @@ pub(crate) fn spawn_menu_test(
     spawn
 }
 
+/// A player killed while away joins dead (#19556): the server sends its
+/// health, never the death packet (`handlePlayerCombatKill`). Once the level
+/// loading screen has closed, `Gui.tick` shows the death screen, or asks for
+/// the respawn when the server hides it, and the dead player doesn't fall.
+#[test]
+#[ignore = "daily"]
+fn a_player_who_joins_dead_gets_the_death_screen_or_asks_to_respawn() {
+    use super::super::{Screen, native_entity_refs::tests::with_game};
+    use horizon_client::chunk::Chunk;
+    use horizon_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
+
+    with_game(|game| {
+        let (mut reader, _writer) = connect_menu_test(game);
+        spawn_menu_test(game);
+        // Its health can come before its new player (a level change on the way in).
+        game.handle_packet(C::SetHealth(play::SetHealth {
+            health: 0.0,
+            food: 20,
+            saturation: 5.0,
+        }))
+        .unwrap();
+        game.handle_packet(C::PlayerPosition(play::PlayerPosition {
+            teleport: 1,
+            position: [8.5, 70.0, 8.5],
+            delta: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            relatives: 0,
+        }))
+        .unwrap();
+        assert_eq!(game.player.as_ref().unwrap().health.health(), 0.0);
+        game.streaming
+            .insert_remote(&mut game.world, Chunk::empty(0, 0));
+        let remote = game.remote.as_mut().unwrap();
+        remote.level_load.finish();
+        remote.loaded_sent = true;
+        game.tick_remote_player(true, false).unwrap();
+        assert_eq!(game.screen, Screen::Dead);
+
+        // The server hides the death screen (`immediate_respawn`): the respawn
+        // is asked for instead, and the dead player stays in the air meanwhile.
+        game.handle_packet(C::GameEvent(play::GameEvent {
+            event: 11,
+            param: 1.0,
+        }))
+        .unwrap();
+        game.screen = Screen::Playing;
+        game.tick_remote_player(true, false).unwrap();
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(game.player.as_ref().unwrap().position.y, 70.0);
+        reader
+            .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        let respawns = std::iter::from_fn(|| reader.recv().ok())
+            .filter(|(id, body)| {
+                matches!(
+                    S::decode(*id, body),
+                    Ok(S::ClientCommand(play::ClientCommand { action: 0 }))
+                )
+            })
+            .count();
+        // One for the hidden screen; the death screen asked for none.
+        assert_eq!(respawns, 1);
+
+        // Nor is it driven by a vehicle it was riding.
+        let boat = horizon_core::geometry::Vec3::new(9.5, 70.0, 8.5);
+        game.boats
+            .push(crate::game::boats::Boat::new(9, "oak".into(), boat, 0.0));
+        game.riding = Some(9);
+        game.keys.insert(super::super::KeyCode::KeyW);
+        game.tick_remote_player(true, false).unwrap();
+        let at = game.player.as_ref().unwrap().position;
+        assert_eq!((at.x, at.y, at.z), (8.5, 70.0, 8.5));
+        assert_eq!(game.boats[0].position.z, 8.5);
+    });
+}
+
 /// A right-click with an empty hand on the inventory's crafting result goes to the server
 /// as a click on menu slot 0, whether the result is empty or a stack that could split.
 #[test]
@@ -5516,6 +5593,9 @@ fn a_reconfiguring_client_plays_menu_music_and_never_indexes_past_the_biomes() {
     r.reconfiguring = Some(ticks);
     game.player = None;
     assert_eq!(game.situational_music().0, Some(Music::menu()));
+    // The silent output stands in for a loaded one: an engine that is not loaded starts nothing,
+    // and the manager keeps no track that did not start.
+    game.audio.engine.loaded = true;
     // A new manager waits its first 100 ticks, then starts the menu track.
     let menu = (0..=100).any(|_| {
         game.tick_music();
@@ -7402,6 +7482,7 @@ fn open_screen_replacement_clears_station_and_separates_container_state_ids() {
     with_game(|game| {
         game.options.execution_role = ExecutionRole::Client;
         let (mut reader, _writer) = connect_menu_test(game);
+        spawn_menu_test(game);
 
         let anvil = game
             .remote
@@ -7471,7 +7552,10 @@ fn open_screen_replacement_clears_station_and_separates_container_state_ids() {
         let r = game.remote.as_ref().unwrap();
         assert_eq!(r.inventory_state_id, 42);
         assert_eq!(r.menu_state_id, 7);
-        let open_menu = game.screen_menu().expect("open chest menu handle");
+        let open_menu = game
+            .local_player()
+            .and_then(|p| p.container_menu(game))
+            .expect("open chest menu handle");
         assert_eq!(open_menu.state_id(game), Some(7));
         game.handle_packet(C::ContainerSetSlot(play::ContainerSetSlot {
             container: 2,

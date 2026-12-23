@@ -540,3 +540,57 @@ fn an_unknown_item_leaves_the_rest_of_the_inventory_readable() {
         );
     });
 }
+
+/// A slot that reads as empty because its stack can't be handed to mods refuses a stack in either
+/// write, in the player's turn and out of it, and keeps its own; the transaction the write was in
+/// gives back what it already moved. Emptying the slot first is allowed.
+#[test]
+#[ignore = "daily"]
+fn an_unknown_item_is_not_written_over() {
+    with_guests(|game| {
+        let players = game.players().server_players();
+        let (a, b) = (players[0], players[1]);
+        let rock = stack(game, r#"{id:"minecraft:stone",count:1}"#);
+        let unknown = || Some(horizon_client::items::ItemStack::new("missing:item", 7));
+        let host = game.lan.as_mut().unwrap();
+        let index = host.hub.guests.iter().position(|g| g.conn == 13).unwrap();
+        host.hub.guests.update(index, |g| {
+            g.inventory[9] = unknown();
+            g.armor[0] = unknown();
+            g.offhand = unknown();
+        });
+        for slot in [9, 39, 40] {
+            assert_eq!(
+                b.set_inventory_slot(game, slot, Some(rock.clone())),
+                Err(PlayerDataRefusal::Unreadable)
+            );
+            assert_eq!(
+                b.update_inventory_slot(game, slot, rock.clone()),
+                Err(PlayerDataRefusal::Unreadable)
+            );
+        }
+        let moved = game.transaction(|host, _| {
+            b.set_inventory_slot(host, 8, Some(rock.clone()))?;
+            b.set_inventory_slot(host, 9, Some(rock.clone()))
+        });
+        assert_eq!(moved, Err(PlayerDataRefusal::Unreadable));
+        let g = guest(game, 13);
+        assert!(g.inventory[8].is_none(), "the first write was undone");
+        for held in [&g.inventory[9], &g.armor[0], &g.offhand] {
+            assert_eq!(*held, unknown());
+        }
+        game.as_guest(12, |game| {
+            game.inventory[9] = unknown();
+            assert_eq!(
+                a.set_inventory_slot(game, 9, Some(rock.clone())),
+                Err(PlayerDataRefusal::Unreadable)
+            );
+            assert_eq!(game.inventory[9], unknown());
+        })
+        .unwrap();
+
+        assert_eq!(b.set_inventory_slot(game, 9, None), Ok(()));
+        assert_eq!(b.set_inventory_slot(game, 9, Some(rock.clone())), Ok(()));
+        assert_eq!(b.inventory_slots(game), Some(vec![(9, rock)]));
+    });
+}

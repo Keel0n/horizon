@@ -1,0 +1,7 @@
+# HitHost::causing names the player behind a hit on a guest and behind a potion cloud: the test game reads the prepared data.
+# PACKAGE TEST TARGET daily REASON, sorted.
+horizon-client game::native_hit_causing_tests::a_mods_hit_on_a_guest_lends_its_causing_player_also_from_their_turn lib daily resources
+horizon-client game::native_hit_causing_tests::a_players_blast_lends_them_to_a_hit_on_a_guest lib daily resources
+horizon-client game::native_hit_causing_tests::a_players_cloud_lends_them_to_a_hit_on_a_guest lib daily resources
+horizon-client game::native_hit_causing_tests::a_players_cloud_lends_them_to_a_hit_on_a_mob lib daily resources
+horizon-client game::native_hit_causing_tests::a_players_splash_potion_lends_them_to_a_hit_on_a_guest lib daily resources

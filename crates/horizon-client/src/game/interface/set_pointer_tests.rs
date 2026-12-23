@@ -181,7 +181,19 @@ fn a_screen_moves_the_pointer_at_every_gui_scale() {
                     },
                 );
                 let pressed = std::mem::take(&mut trace.lock().unwrap().pressed);
-                assert_eq!(pressed, [target], "scale {scale}");
+                // `MouseHandler.getScaledXPos`: over the GUI's size, which a window the scale
+                // does not divide rounds up.
+                let heard: [f32; 2] = std::array::from_fn(|i| {
+                    let size = SIZE[i] as f32;
+                    target[i] * scale * (size / scale).ceil() / size
+                });
+                let [[x, y]] = pressed[..] else {
+                    panic!("scale {scale}: one press, not {pressed:?}")
+                };
+                assert!(
+                    (x - heard[0]).abs() < 1.0e-3 && (y - heard[1]).abs() < 1.0e-3,
+                    "scale {scale}: {pressed:?}, not {heard:?}"
+                );
                 assert_eq!(
                     game_moves(game).last(),
                     Some(&[101.0 * f64::from(scale), 57.5 * f64::from(scale)]),
@@ -191,9 +203,10 @@ fn a_screen_moves_the_pointer_at_every_gui_scale() {
 
             let host = |game: &Game<'_>, at: [f32; 2]| (game as &dyn ClientHost).set_pointer(at);
             assert!(!host(game, [f32::NAN, 1.0]));
-            game.capture(true);
+            // `capture` refuses to grab for a screen that keeps the pointer free, as this one does.
+            game.captured = true;
             assert!(!host(game, [10.0, 10.0]), "the pointer is grabbed");
-            game.capture(false);
+            game.captured = false;
             let moves = game_moves(game).len();
             let was = game.screen_mouse();
             assert!(host(game, [10.0, 10.0]));

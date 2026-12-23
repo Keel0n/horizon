@@ -458,6 +458,9 @@ pub fn rule_index(rules: &[Rule], m: &Mob) -> f32 {
 /// The CEM model names with a layer key of their own; any other name `n` is `n#main`.
 const LAYERS: &[(&str, &str)] = &[
     ("sheep_wool", "sheep#wool"),
+    ("player_cape", "player#cape"),
+    ("elytra", "elytra#main"),
+    ("elytra_baby", "elytra_baby#main"),
     ("creeper_charge", "creeper#armor"),
     ("slime_outer", "slime#outer"),
     ("drowned_outer", "drowned#outer"),

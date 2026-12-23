@@ -77,6 +77,12 @@ pub(in crate::game) fn convertible_stacks<T>(
         .collect()
 }
 
+/// Whether writing `new` over `held` would destroy a stack [`convertible_stacks`] keeps from mods.
+/// Emptying the slot is a mod's way to say it means to.
+pub(super) fn hides_a_stack(held: Option<&ItemStack>, new: Option<&ItemStack>) -> bool {
+    new.is_some() && held.is_some_and(|held| held.count > 0 && held.try_into_api().is_err())
+}
+
 impl Game<'_> {
     /// `Inventory.getItem` for every slot that holds a stack mods can be handed
     /// ([`convertible_stacks`]).
@@ -171,9 +177,14 @@ impl Game<'_> {
             slot,
             last: SLOTS - 1,
         })?;
-        let mut set = false;
+        let stack = stack.filter(|s| s.count > 0);
+        let (mut set, mut hidden) = (false, false);
         let ran = self.native_as_player_handle(player, |game| {
-            set = game.slot_set(&target, stack.filter(|s| s.count > 0));
+            hidden = hides_a_stack(game.slot_get(&target).as_ref(), stack.as_ref());
+            if hidden {
+                return;
+            }
+            set = game.slot_set(&target, stack);
             if set {
                 game.after_commit(super::transactions::After::ProvenanceModWrite(
                     player.uuid(),
@@ -183,7 +194,9 @@ impl Game<'_> {
                 game.after_commit(super::transactions::After::InventoryTrigger(player.uuid()));
             }
         });
-        if ran && set {
+        if hidden {
+            Err(PlayerDataRefusal::Unreadable)
+        } else if ran && set {
             Ok(())
         } else {
             Err(PlayerDataRefusal::Stale)
@@ -204,12 +217,16 @@ impl Game<'_> {
             last: SLOTS - 1,
         })?;
         let stack = Some(stack).filter(|s| s.count > 0);
-        let mut set = false;
+        let (mut set, mut hidden) = (false, false);
         let ran = self.native_as_player_handle(player, |game| {
-            let in_place = stack.as_ref().is_some_and(|new| {
-                game.slot_get(&target)
-                    .is_some_and(|old| old.count > 0 && old.item == new.item)
-            });
+            let held = game.slot_get(&target);
+            hidden = hides_a_stack(held.as_ref(), stack.as_ref());
+            if hidden {
+                return;
+            }
+            let in_place = stack
+                .as_ref()
+                .is_some_and(|new| held.is_some_and(|old| old.count > 0 && old.item == new.item));
             set = if in_place {
                 game.slot_set_in_place(&target, stack)
             } else {
@@ -224,7 +241,9 @@ impl Game<'_> {
                 game.after_commit(super::transactions::After::InventoryTrigger(player.uuid()));
             }
         });
-        if ran && set {
+        if hidden {
+            Err(PlayerDataRefusal::Unreadable)
+        } else if ran && set {
             Ok(())
         } else {
             Err(PlayerDataRefusal::Stale)

@@ -79,6 +79,9 @@ pub trait MobLevel {
         pickup_delay: u32,
         thrower: Option<[i32; 4]>,
     ) -> Option<u32>;
+    /// A stack split off an existing stack: give the copy its own provenance
+    /// identity when this level tracks one (a no-op without a provenance host).
+    fn rekey_copied_stack(&mut self, _stack: &mut ItemStack) {}
     /// The dropped item entity `id`, if it is still in the level.
     fn item_entity_mut(&mut self, id: u32) -> Option<&mut ItemEntity>;
     /// `Entity.getUUID` of a mob, made up for a new one.

@@ -1,9 +1,4 @@
 {
-  "__private/points.rs::OPEN": {
-    "type": "Mutex<Open>",
-    "category": "dispatch table",
-    "reason": "Temporary points exception pending #2697: open injection-listener routing and seal state remain in the unchanged points module."
-  },
   "__private/render_registrations.rs::BLOCK_TINT_SOURCES": {
     "type": "OnceLock<BTreeMap<String,Arc<[TintLayer]>>>",
     "category": "installed render lookup",
@@ -59,10 +54,10 @@
     "category": "Parts lookup table",
     "reason": "Resolved engine registry identity lookup, replaced on registry reload; it stores installed slot mappings, not authoring requests."
   },
-  "content/registry_keys.rs::MENUS": {
+  "content/registry_keys.rs::resolved_menus::FALLBACK": {
     "type": "std::sync::LazyLock<std::sync::RwLock<Option<horizon_mod_runtime::registry_keys::Names>>,>",
     "category": "Parts lookup table",
-    "reason": "Resolved engine registry identity lookup, replaced on registry reload; it stores installed slot mappings, not authoring requests."
+    "reason": "Fallback for the resolved menu identities when no installed Parts context is active. Each installed context owns its own menu table."
   },
   "content/registry_keys.rs::resolved_block_keys::EMPTY": {
     "type": "std::sync::OnceLock<horizon_mod_runtime::block_definitions::Blocks>",
@@ -218,5 +213,80 @@
     "type": "OnceLock<Arc<dynStartupScreen>>",
     "category": "dispatch table",
     "reason": "One engine-installed startup-screen service; registration contexts carry this same resource to native and wasm mods, and retained progress handles use it after registration."
+  },
+  "__private/render_registrations.rs::FACE_SPRITE_PICKERS": {
+    "type": "OnceLock<Box<[RegisteredPicker]>>",
+    "category": "installed render lookup",
+    "reason": "Set-once face sprite picker callbacks and their panic guards, shared with the renderer across resource reloads."
+  },
+  "command/owners.rs::USAGE_OWNERS": {
+    "type": "RefCell<Vec<&'staticstr>>",
+    "category": "scoped dispatch state",
+    "reason": "Records the owners of the command entries collected on this thread. The engine consumes and clears the list after each registration dispatch."
+  },
+  "command/owners.rs::RUN_OWNER": {
+    "type": "Cell<Option<&'staticstr>>",
+    "category": "scoped dispatch state",
+    "reason": "Routes a command to its owning mod for one dispatch. A scope guard restores the previous owner when the call exits."
+  },
+  "content/crash.rs::RECOVERY_DEPTH": {
+    "type": "std::cell::Cell<u32>",
+    "category": "reentrancy guard",
+    "reason": "Tracks nesting of recoverable mod callbacks on the current thread. The unwind guard restores the depth when each callback exits."
+  },
+  "content/registry_keys.rs::EFFECT_OWNERS": {
+    "type": "std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<u32,&'staticstr>>,>",
+    "category": "dispatch table",
+    "reason": "Maps installed effect keys to their declaring mods so each effect tick is routed to its owner."
+  },
+  "content/registry_keys.rs::ACTIVE_TICK_EFFECTS": {
+    "type": "std::cell::RefCell<Vec<EffectKey>>",
+    "category": "scoped dispatch state",
+    "reason": "Exposes the ticking holder's active effect keys during one callback. A scope guard restores the previous list when the callback exits."
+  },
+  "parts/capabilities.rs::InstalledProviders": {
+    "type": "InstalledProviders",
+    "category": "immutable table identity",
+    "reason": "Provides a distinct nonzero-sized identity for the installed provider table when capability lookups are compared."
+  },
+  "parts/capabilities.rs::ACTIVE": {
+    "type": "RefCell<Vec<Discovery>>",
+    "category": "reentrancy guard",
+    "reason": "Tracks provider calls on this thread to stop recursive discovery for the same provider, level, block position and side. Scoped guards remove completed calls."
+  },
+  "published_forms.rs::ANSWERED": {
+    "type": "RefCell<crate::ScreenExtras>",
+    "category": "scoped dispatch state",
+    "reason": "Carries the extra fields from a Wasm screen reply to the current screen query. The query drains the slot before and after the callback."
+  },
+  "runtime.rs::LISTENED_BITS": {
+    "type": "[std::sync::atomic::AtomicBool;generated::HOOK_COUNT]",
+    "category": "dispatch table",
+    "reason": "Caches the presence of installed subscribers by hook ID for the production dispatch path."
+  },
+  "runtime.rs::PATCHED": {
+    "type": "OnceLock<Box<[std::sync::atomic::AtomicBool]>>",
+    "category": "dispatch table",
+    "reason": "Records hook targets patched by native mixins. The flags only accumulate reports for the running game."
+  },
+  "runtime.rs::TEST_PATCHED": {
+    "type": "std::cell::Cell<Option<&'static[std::sync::atomic::AtomicBool]>>",
+    "category": "test-support",
+    "reason": "Provides a thread-local patched-hook table for tests so they can exercise independent native mixin configurations. The declaration is gated by test or the testing feature."
+  },
+  "wire/mod.rs::LAYOUT_REVISION": {
+    "type": "std::cell::Cell<u32>",
+    "category": "scoped wire layout state",
+    "reason": "Holds the requested ABI revision while a layout is described. A scope guard restores the previous revision."
+  },
+  "wire/mod.rs::grown::GROWN": {
+    "type": "std::cell::RefCell<HashMap<(&'staticstr,u32),Result<bool,WireError>>>",
+    "category": "immutable lookup cache",
+    "reason": "Memoizes a type's wire compatibility result by type name and ABI revision on each thread."
+  },
+  "world/phase.rs::PHASE_REFUSAL": {
+    "type": "std::cell::RefCell<PhaseRefusalState>",
+    "category": "scoped dispatch state",
+    "reason": "Latches the refusal for the active world-phase callback so its caller can report it. The guard restores the outer scope after the callback."
   }
 }

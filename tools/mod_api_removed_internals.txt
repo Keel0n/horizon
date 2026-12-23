@@ -116,6 +116,10 @@ horizon_client::game::Game<'_>::entity_reach  kind=field  #23127
 horizon_client::game::hand::Game<'_>::update_interaction_ranges  kind=method  #23127
 horizon_client::game::lan_actions::GuestSwap::block_reach  kind=field  #23127
 horizon_client::game::lan_actions::GuestSwap::entity_reach  kind=field  #23127
+# The displaced player of a guest turn waits in `lan_outer_players`, where a hit can lend their body.
+horizon_client::game::lan_actions::GuestSwap::attachments  kind=field  #27460
+horizon_client::game::lan_actions::GuestSwap::player  kind=field  #27460
+horizon_client::game::lan_actions::GuestSwap::selected  kind=field  #27460
 horizon_client_render::mesher::mod_geometry::Renderer  kind=struct  #19713
 horizon_client::game::native_entity_layers::Game<'_>::mod_layers  #22892
 horizon_client::game::native_entity_layers::LayerRegistration<'_>::routed  kind=field  #22892
@@ -849,6 +853,10 @@ horizon_client_lib::server_perf::WorldCounts  #27349
 horizon_client_lib::server_perf::regions::Batch  #27349
 horizon_client_lib::server_perf::regions::Recording  #27349
 horizon_client_lib::server_perf::regions::RegionFeed  #27349
+horizon_client_lib::server_perf::report::FrameStats  #27349
+horizon_client_lib::server_perf::report::Phase  #27349
+horizon_client_lib::server_perf::report::Report  #27349
+horizon_client_lib::server_perf::report::Spike  #27349
 horizon_client_lib::server_perf::samples::linux::Sampling  #27349
 horizon_client_lib::server_perf::samples::other::Sampling  #27349
 horizon_client_lib::server_perf::spans::Key  #27349
@@ -867,3 +875,6 @@ horizon_client_lib::server_perf::world::LevelCounts  #27349
 horizon_client_lib::server_perf::world::MobCost  #27349
 horizon_client_lib::server_perf::world::MobCosts  #27349
 horizon_client_lib::server_perf::world::WorkerJobs  #27349
+# The entities of a stored tree that are written elsewhere are taken out one by one (`stored_tree::merge`).
+horizon_client::game::persist::tag_overlaps_uuids  #25473
+horizon_client_render::font::Font::has_default  #27425

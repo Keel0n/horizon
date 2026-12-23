@@ -68,8 +68,11 @@ fn a_new_player_after_a_portal_keeps_the_old_ones_modifiers() {
         worn(&game, "minecraft:armor", 8.0),
         worn(&game, "minecraft:armor_toughness", 2.0),
     ];
-    game.handle_packet(C::UpdateAttributes(play::UpdateAttributes { id: 7, values }))
-        .unwrap();
+    game.handle_packet(C::UpdateAttributes(play::UpdateAttributes {
+        id: 7,
+        values,
+    }))
+    .unwrap();
     game.player
         .as_mut()
         .unwrap()

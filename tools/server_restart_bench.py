@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """How long `horizon-server` takes to start, and to come back from a restart with players on.
 
-Each run starts `horizon-server` (regions on) on a fresh copy of the world, times launch → status answered,
+Each run starts `horizon-server` (regions on) on a fresh copy of the world, times launch to status answered,
 joins `horizon-bots --reconnect` (spread out so each is a region of its own), restarts it and times the five
 phases of the downtime:
 
   stop    the trigger (`horizon-server restart`, or with `--countdown` the game's "Stopping server" line after
-          `/restart`'s 60 s) → the old game process exits
-  gap     old process exits → new process spawned
-  start   new process spawned → `Done (`
-  ready   `Done (` → a status request answered by the game
-  rejoin  status answered → every bot is back in play, holding the chunks round it
+          `/restart`'s 60 s) to the old game process exiting
+  gap     old process exits to new process spawned
+  start   new process spawned to `Done (`
+  ready   `Done (` to a status request answered by the game
+  rejoin  status answered to every bot being back in play, holding the chunks round it
 
 Process spawn and exit are watched on the processes themselves (pidfd). Each `--bin` is a folder holding
 horizon-server, horizon-client and horizon-bots (and, if it has one, a server.properties whose lines are added
@@ -27,7 +27,6 @@ import json
 import math
 import os
 from pathlib import Path
-import resource
 import select
 import shutil
 import signal
@@ -53,6 +52,10 @@ SPACING = 1024
 
 def raise_stack():
     """The game needs a 136 MiB stack; a runner's hard limit is often lower."""
+    if sys.platform != "linux":
+        raise SystemExit("the server restart benchmark requires Linux")
+    import resource
+
     if resource.getrlimit(resource.RLIMIT_STACK)[1] != resource.RLIM_INFINITY:
         subprocess.run(["sudo", "-n", "prlimit", f"--pid={os.getpid()}", "--stack=unlimited:unlimited"],
                        check=True)

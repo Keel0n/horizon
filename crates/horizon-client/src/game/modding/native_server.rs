@@ -85,6 +85,23 @@ pub(crate) struct NativeSidebar {
     pub(crate) lines: Vec<(Text, Option<Text>)>,
 }
 
+/// One sidebar a mod sent: the connection it is for (None: a player with no record), and its
+/// number among the server's, higher for a later one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SidebarSend {
+    pub(crate) conn: Option<u32>,
+    pub(crate) number: u64,
+}
+
+/// What becomes of a [`SidebarSend`] in this game.
+enum SidebarWay {
+    Here,
+    /// Another game of the server holds the player: it goes there.
+    Follow,
+    /// A later one was shown, or the player has come back on another connection.
+    Stale,
+}
+
 /// The objective a mod's sidebar is sent as: the player's client only; the
 /// server's scoreboard never holds it. The space keeps it apart from every
 /// objective of the world: commands take only `[A-Za-z0-9_.+-]` in a name.
@@ -1245,6 +1262,41 @@ impl Game<'_> {
         host.hub.send_list_to(g.conn, packets);
         true
     }
+    /// Where a mod's sidebar goes that was sent as `send`; `shown` is the number of the last one
+    /// of its kind on a record. A player who left this game, also in the tick it was sent in, is
+    /// followed with the whole sidebar, not its packets: what their client shows is noted on their
+    /// record, and a vanilla client told twice of a new objective ends its connection.
+    fn sidebar_way(&self, uuid: u128, send: SidebarSend, shown: fn(&Guest) -> u64) -> SidebarWay {
+        let held = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().find(|g| g.uuid == uuid));
+        let theirs = |conn: u32| send.conn.is_none_or(|c| c == conn);
+        match held {
+            Some(g) if theirs(g.conn) && shown(g) < send.number => SidebarWay::Here,
+            Some(_) => SidebarWay::Stale,
+            None => match self.far_player(uuid) {
+                Some(far) if theirs(far.conn) => SidebarWay::Follow,
+                Some(_) => SidebarWay::Stale,
+                None => SidebarWay::Here,
+            },
+        }
+    }
+
+    /// The next number of the server's sidebars, for the connection that player has now.
+    pub(super) fn sidebar_send(&self, uuid: u128) -> SidebarSend {
+        let conn = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().find(|g| g.uuid == uuid))
+            .map(|g| g.conn)
+            .or_else(|| self.far_player(uuid).map(|far| far.conn));
+        SidebarSend {
+            conn,
+            number: self.regions.tasks.next_sidebar(),
+        }
+    }
+
     /// Shows `sidebar` on that player's screen, in place of the one shown
     /// before, or takes it away (None). Only their client holds it: the
     /// server's scoreboard, its `/scoreboard` and the other players don't
@@ -1256,6 +1308,28 @@ impl Game<'_> {
     /// player is on now) back to the objectives the world shows there, and
     /// sends nothing when no personal sidebar is on. False when they aren't on.
     pub(super) fn native_sidebar(&mut self, uuid: u128, sidebar: Option<&NativeSidebar>) -> bool {
+        let send = self.sidebar_send(uuid);
+        self.native_sidebar_as(uuid, sidebar, send)
+    }
+
+    /// [`Self::native_sidebar`], sent as `send`. False also when a later one or another connection
+    /// has taken its place.
+    pub(super) fn native_sidebar_as(
+        &mut self,
+        uuid: u128,
+        sidebar: Option<&NativeSidebar>,
+        send: SidebarSend,
+    ) -> bool {
+        match self.sidebar_way(uuid, send, |g| g.personal_sidebar_number) {
+            SidebarWay::Here => {}
+            SidebarWay::Stale => return false,
+            SidebarWay::Follow => {
+                let sidebar = sidebar.cloned();
+                return self.forward_to_far_player(uuid, move |game| {
+                    game.native_sidebar_as(uuid, sidebar.as_ref(), send);
+                });
+            }
+        }
         self.load_scoreboard();
         // The slot of the player's team colour (DisplaySlot ids: list 0, sidebar 1, below name 2, then
         // the team colours in the order of the chat colours).
@@ -1282,7 +1356,8 @@ impl Game<'_> {
                     .position(|c| c.1 == color)?;
                 Some(3 + index as i32)
             });
-        let was_set = found.as_ref().is_some_and(|(_, _, set, _)| *set);
+        // A player whose record isn't here: a vanilla client ignores the removal of what it hasn't.
+        let was_set = found.as_ref().is_none_or(|(_, _, set, _)| *set);
         let one_shot_claims_slot = found.as_ref().is_some_and(|(.., claims_slot)| *claims_slot);
         let slots: Vec<i32> = std::iter::once(1).chain(team_slot).collect();
         let mut packets = Self::sidebar_packets(SIDEBAR_OBJECTIVE, sidebar, was_set, &slots);
@@ -1317,7 +1392,10 @@ impl Game<'_> {
         if sent && let Some((conn, ..)) = found {
             let set = sidebar.is_some();
             if let Some(host) = self.lan.as_mut() {
-                host.hub.update_guest(conn, |g| g.personal_sidebar = set);
+                host.hub.update_guest(conn, |g| {
+                    g.personal_sidebar = set;
+                    g.personal_sidebar_number = send.number;
+                });
             }
         }
         sent
@@ -1335,6 +1413,27 @@ impl Game<'_> {
         uuid: u128,
         sidebar: Option<&NativeSidebar>,
     ) -> bool {
+        let send = self.sidebar_send(uuid);
+        self.native_send_sidebar_as(uuid, sidebar, send)
+    }
+
+    /// [`Self::native_send_sidebar`], sent as `send`, as [`Self::native_sidebar_as`] does.
+    pub(super) fn native_send_sidebar_as(
+        &mut self,
+        uuid: u128,
+        sidebar: Option<&NativeSidebar>,
+        send: SidebarSend,
+    ) -> bool {
+        match self.sidebar_way(uuid, send, |g| g.sent_sidebar_number) {
+            SidebarWay::Here => {}
+            SidebarWay::Stale => return false,
+            SidebarWay::Follow => {
+                let sidebar = sidebar.cloned();
+                return self.forward_to_far_player(uuid, move |game| {
+                    game.native_send_sidebar_as(uuid, sidebar.as_ref(), send);
+                });
+            }
+        }
         self.load_scoreboard();
         let found = self
             .lan
@@ -1348,7 +1447,8 @@ impl Game<'_> {
                     g.sent_sidebar_claims_slot,
                 )
             });
-        let (_, managed, existed, claims_slot) = found.unwrap_or_default();
+        // As above: with no record here, removed first.
+        let (_, managed, existed, claims_slot) = found.unwrap_or((0, false, true, false));
         let slots: &[i32] = if managed { &[] } else { &[1] };
         let mut packets = Self::sidebar_packets(SENT_SIDEBAR_OBJECTIVE, sidebar, existed, slots);
         if sidebar.is_none()
@@ -1370,6 +1470,7 @@ impl Game<'_> {
             if let Some(host) = self.lan.as_mut() {
                 host.hub.update_guest(conn, |g| {
                     g.sent_sidebar_exists = set;
+                    g.sent_sidebar_number = send.number;
                     g.sent_sidebar_claims_slot = set;
                 });
             }

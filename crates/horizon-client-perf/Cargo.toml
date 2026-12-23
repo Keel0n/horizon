@@ -18,11 +18,12 @@ horizon-protocol = { path = "../horizon-protocol" }
 horizon-threads = { path = "../horizon-threads" }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["raw_value"] }
+tempfile = "3"
 
 [dev-dependencies]
 # Reads back the captures the client_perf and server_perf tests write.
 horizon-perf = { path = "../horizon-perf" }
-serde_json = { version = "1.0.151", features = ["raw_value"] }
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "metal", "wgsl", "naga-ir"] }
 
 [lints]

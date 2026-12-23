@@ -70,6 +70,7 @@ fn worn(game: &Game<'_>, item: &str, damage: u32) -> ItemStack {
 #[test]
 #[ignore = "daily"]
 fn item_loop_parts_start_from_vanilla_and_decide_the_menus_answers() {
+    crate::entry::install_client_hooks();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let parts = [
         ("minecraft:iron_sword", false),

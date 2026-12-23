@@ -86,6 +86,10 @@ pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
             Some(p) => p,
             None => return Ok(None),
         },
+        cb::COMMAND_SUGGESTIONS => match command_suggestions_down(payload) {
+            Ok(down) => down,
+            Err(_) => return Ok(None),
+        },
         cb::SET_PLAYER_TEAM => team_down(payload)?,
         // The show flag is the last field; 1.21.4 has none. (The display text was
         // already converted by `layout_26_2::advancements`, which rewrites this packet
@@ -101,6 +105,31 @@ pub(super) fn clientbound(state: State, id: i32, payload: &[u8]) -> Result<Optio
 // An advancement update in 1.21.4's form: display titles and descriptions in its event
 // spelling, and no trailing show flag (1.21.4 has none). A packet this step cannot read
 // keeps the raw flag strip.
+
+/// A command-suggestions packet in 1.21.4's form: transaction id, range, texts and any
+/// trailing bytes copied, each tooltip in 1.21.4's event spelling. The packet has no pinned
+/// struct, so its fields are copied one by one. An unreadable packet is left as it is by the caller.
+fn command_suggestions_down(payload: &[u8]) -> Result<Vec<u8>> {
+    let mut r = Reader::new(payload);
+    let mut w = Writer::new();
+    w.varint(r.varint()?); // transaction id
+    w.varint(r.varint()?); // range start
+    w.varint(r.varint()?); // range length
+    let n = r.count(r.remaining())?;
+    w.varint(n as i32);
+    for _ in 0..n {
+        w.string(&r.string(32767)?);
+        let tooltip = r.bool()?;
+        w.bool(tooltip);
+        if tooltip {
+            let mut tip = r.nbt()?;
+            text::component_down(&mut tip);
+            w.nbt(&tip);
+        }
+    }
+    w.bytes(r.rest());
+    Ok(w.data)
+}
 
 /// A packet that carries text components, with their click and hover events in 1.21.4's form: `None` for any
 /// other packet. Not converted yet: books and the item components of a `show_item` hover.
@@ -978,6 +1007,33 @@ mod tests {
         };
         assert_eq!(inline.chat.style, click_old());
         assert_eq!(inline.narration.style, click_old());
+    }
+
+    #[test]
+    fn a_command_suggestion_tooltip_takes_the_old_event_spelling() {
+        let id = packet_ids::play::clientbound::COMMAND_SUGGESTIONS;
+        let mut pinned = Writer::new();
+        pinned.varint(7); // transaction id
+        pinned.varint(5); // range start
+        pinned.varint(3); // range length
+        pinned.varint(2);
+        pinned.string("heal");
+        pinned.bool(true);
+        pinned.nbt(&click_new());
+        pinned.string("help");
+        pinned.bool(false);
+        let down = clientbound(State::Play, id, &pinned.data).unwrap().unwrap();
+        let mut r = Reader::new(&down);
+        assert_eq!(r.varint().unwrap(), 7);
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.string(32767).unwrap(), "heal");
+        assert!(r.bool().unwrap());
+        assert_eq!(r.nbt().unwrap(), click_old());
+        assert_eq!(r.string(32767).unwrap(), "help");
+        assert!(!r.bool().unwrap());
+        assert_eq!(r.remaining(), 0, "entries end the packet");
     }
 
     #[test]

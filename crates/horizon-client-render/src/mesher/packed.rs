@@ -5,6 +5,8 @@
 //! a record is kept only when it gives back the quad's four vertices bit for bit), so every
 //! pass draws the same picture from either layout.
 //!
+//! While nothing reads per-slot side data, `narrow` rewrites the range with 12-byte records.
+//!
 //! A mesh's solid range is then one record per quad in mesh order (so `Sides` and the draws
 //! count quads as before), padding to a multiple of 4 slots, the quads no record fits as
 //! their four vertices, and the box quads' second slots, padded to a multiple of 4 again. A

@@ -16,7 +16,7 @@ const RAW: u8 = 16;
 /// Rows in a section.
 const ROWS: usize = 256;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct NibbleRows {
     /// Bits per row index (0, 1, 2, 4 or 8), or `RAW`.
     bits: u8,

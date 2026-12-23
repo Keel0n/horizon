@@ -23,6 +23,7 @@ horizon-client game::region_teleport_tests::a_big_fill_in_a_whole_level_converge
 # A player's connection belongs to their region: joins, leaves, deaths, respawns, chat and the tab list across regions land none.
 horizon-client game::region_teleport_tests::players_join_leave_die_respawn_chat_and_change_the_tab_list_across_regions_with_no_landing lib daily resources
 horizon-client game::region_teleport_tests::a_native_mod_reaches_players_in_every_region_and_its_tasks_run_where_their_place_is_with_no_landing lib daily resources
+horizon-client game::region_teleport_tests::a_sidebar_sent_as_its_player_changes_regions_is_added_once_and_taken_away lib daily resources
 # Commands run in the region of the player who typed them and reach players in other regions and levels: the review's teleport table, /give, /kill, /effect, /msg, /data get, execute as @a, the console, none landing a region.
 horizon-client game::region_teleport_tests::commands_reach_players_in_other_regions_and_levels_and_the_teleport_table_passes_with_no_landing lib daily resources
 # Saves while regions tick: an autosave that fails is tried again and never ends the server's tick.

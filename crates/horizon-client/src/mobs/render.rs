@@ -2275,9 +2275,22 @@ pub fn cape(
     uv: [f32; 4],
     light: u32,
     data: &MobData,
+    uv_of: &dyn Fn(&str) -> Option<[f32; 4]>,
     out: &mut Vec<Vertex>,
 ) {
-    let Some(model) = m.kind.layer("player#cape") else {
+    // Read the upper-body bend before holding the CEM read guard (upper_body reads it too).
+    let upper = upper_body(m, data);
+    let cem = data
+        .cem
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let custom = (!cem.is_empty())
+        .then(|| cem.layer_of("player#cape", m))
+        .flatten();
+    let Some(model) = custom
+        .map(|c| &c.model)
+        .or_else(|| m.kind.layer("player#cape"))
+    else {
         return;
     };
     let s = anim::state(m, alpha);
@@ -2304,11 +2317,35 @@ pub fn cape(
     let (z, y, x) = (now * by).to_euler(glam::EulerRot::ZYX);
     (pose[3], pose[4], pose[5]) = (x, y, z);
     // It hangs from the shoulders: a body a mod bent (`set_player_pose`) carries it on its chest.
-    if let Some(upper) = upper_body(m, data) {
+    if let Some(upper) = upper {
         *pose = anim::carried(upper, *pose);
     }
-    // RenderTypes.entitySolid with OverlayTexture.NO_OVERLAY.
-    draw(model, base, &poses, uv, 0xFFFF_FFFF, light, 0, out);
+    if let Some(animation) = custom.and_then(|c| c.animation.as_ref()) {
+        animation.run(m, &s, &mut poses);
+    }
+    fire_living_model_posed(m, alpha, "player#cape", model, &mut poses);
+    // A `.jem`'s bones with a texture of their own draw in it, as other CEM layers do.
+    let textured = if custom.is_some_and(|c| !c.borrowed) {
+        part_textures(custom, &|t| uv_of(t).map(|uv| (uv, None)))
+    } else {
+        Vec::new()
+    };
+    if textured.is_empty() {
+        // RenderTypes.entitySolid with OverlayTexture.NO_OVERLAY.
+        draw(model, base, &poses, uv, 0xFFFF_FFFF, light, 0, out);
+        return;
+    }
+    let mut layer_painters = Vec::new();
+    painters(model, &textured, &mut layer_painters);
+    let mut main = Poses::pooled();
+    only_painted_by(model, &layer_painters, None, &poses, &mut main);
+    draw(model, base, &main, uv, 0xFFFF_FFFF, light, 0, out);
+    let mut painted = Poses::pooled();
+    for (j, bone) in textured.iter().enumerate() {
+        let Some(bone_uv) = bone.uv else { continue };
+        only_painted_by(model, &layer_painters, Some(j), &poses, &mut painted);
+        draw(model, base, &painted, bone_uv, 0xFFFF_FFFF, light, 0, out);
+    }
 }
 /// The matrix (in blocks) of the upper half of `m`'s body in the body's space when a mod bent it
 /// at the waist (`set_player_pose`), for what hangs from the shoulders: the elytra's wings.
@@ -6484,7 +6521,7 @@ mod random_texture_tests {
 #[cfg(test)]
 mod texture_table_tests {
     use super::{VILLAGER_TYPES, body, layers};
-    use crate::mobs::{Mob, Species};
+    use crate::mobs::{Mob, Part, Species};
     use std::sync::Arc;
 
     fn mob_of_species(species: Species) -> Mob {
@@ -7105,5 +7142,58 @@ mod texture_table_tests {
             [("nautilus_armor#main", "entity/equipment/nautilus_body/gold")]
         );
         assert!(super::layers(&nautilus, 0.0, &super::WornArmor::default()).is_empty());
+    }
+
+    #[test]
+    fn a_player_cape_uses_the_cem_model_and_animation() {
+        let root = std::env::temp_dir().join(format!("horizon-cape-cem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cem_dir = root.join("assets/minecraft/optifine/cem");
+        std::fs::create_dir_all(&cem_dir).unwrap();
+        std::fs::write(
+            cem_dir.join("player_cape.jem"),
+            r#"{"models": [{"part": "cape", "id": "cape", "translate": [0, 0, 0],
+                "boxes": [{"coordinates": [0, 0, 0, 1, 1, 1], "textureOffset": [0, 0]}],
+                "animations": [{"cape.tx": "16"}]}]}"#,
+        )
+        .unwrap();
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.id = "minecraft:player".into();
+        kind.species = Species::Mannequin;
+        kind.anim = crate::mobs::Anim::Humanoid { zombie_arms: false };
+        kind.model = Arc::new(Part::parse(
+            "root",
+            &serde_json::json!({"children": {"body": {}}}),
+        ));
+        let cape = serde_json::json!({"children": {"cape": {"pose": [0.0, 0.0, 0.0], "polygons": [
+            [[0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 1.0, 0.0],
+             [1.0, 0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0]]]}}});
+        kind.layers
+            .insert("player#cape".into(), Arc::new(Part::parse("root", &cape)));
+        let kind = Arc::new(kind);
+        let m = Mob::new(1, kind.clone(), horizon_core::geometry::Vec3::ZERO, 0.0);
+        let source = horizon_assets::resource_source::ResourceSource::directory(root.clone());
+        let types = [(kind.id.clone(), kind)].into_iter().collect();
+        let cem = crate::mobs::cem::CemModels::load(&source, &types);
+        std::fs::remove_dir_all(&root).unwrap();
+        let data = super::empty_mob_data();
+        *data.cem.write().unwrap() = Arc::new(cem);
+        let mut out = Vec::new();
+        super::cape(
+            &m,
+            0.0,
+            glam::Mat4::IDENTITY,
+            [0.0, 0.0, 1.0, 1.0],
+            0xF0_00F0,
+            &data,
+            &|_| None,
+            &mut out,
+        );
+        assert_eq!(out.len(), 24, "the jem's box replaces the vanilla quad");
+        let max_x = out.iter().map(|v| v.pos[0]).fold(f32::MIN, f32::max);
+        assert!(
+            max_x > 0.9,
+            "the cape animation moved the box: max x {max_x}"
+        );
     }
 }

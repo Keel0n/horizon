@@ -568,7 +568,12 @@ impl Game<'_> {
             });
         }
         if let Some(host) = self.lan.as_ref() {
-            for g in host.hub.guests.iter().filter(|g| host.hub.here(g) && !g.won_game) {
+            for g in host
+                .hub
+                .guests
+                .iter()
+                .filter(|g| host.hub.here(g) && !g.won_game)
+            {
                 let [x, y, z] = g.position;
                 out.push(Catcher {
                     guest: Some(g.conn),

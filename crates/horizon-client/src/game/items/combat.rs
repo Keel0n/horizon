@@ -446,6 +446,15 @@ impl Game<'_> {
         let causing = Self::projectile_cause(owner, guest);
         (causing, self.causing_abilities(causing).0)
     }
+    /// The attack in place when `attacker` made it, else none: for a hit that goes on in a
+    /// guest's turn, whose combat state does not see this one's.
+    pub(super) fn attack_made_by(&self, attacker: i32) -> Attack {
+        if attacker != 0 && self.combat.attack.attacker == attacker {
+            self.combat.attack.clone()
+        } else {
+            Attack::default()
+        }
+    }
     /// The attack the hits on the player land in now (a reader of `combat.attack`).
     pub(super) fn current_attack(&self) -> Attack {
         self.combat.attack.clone()
