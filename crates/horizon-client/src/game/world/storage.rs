@@ -247,23 +247,15 @@ impl Game<'_> {
     /// `!(block instanceof ShulkerBoxBlock)`).
     pub(super) fn refuses(&self, slot: usize, stack: &ItemStack) -> bool {
         (300..400).contains(&slot)
-            && !self.stack_fits_inside_container_items(stack)
+            && !horizon_client::menu::fits_inside_container_items(
+                &self.loop_context,
+                self.res.items(),
+                stack,
+            )
             && self.container.is_some_and(|k| {
                 let state = self.world.block(k.0, k.1, k.2);
                 is_shulker_box(self.res.behaviours(), state)
             })
-    }
-    /// `ItemStack.canFitInsideContainerItems` for a stack whose item this client
-    /// has: the block the item places decides (`ItemInfo.block`), then the
-    /// parts of the stack's item, as in `menu::container_items`.
-    fn stack_fits_inside_container_items(&self, stack: &ItemStack) -> bool {
-        use horizon_client::menu::container_items;
-        let vanilla = container_items::vanilla_fits_inside_container_items_for_item(
-            self.res.items(),
-            self.res.facts(),
-            stack,
-        );
-        container_items::fits_inside_container_items_from(&self.loop_context, stack, vanilla)
     }
     /// Opening an ender chest shows the player's ender inventory in its place.
     pub(super) fn open_ender_chest(&mut self, key: (i32, i32, i32)) {
@@ -870,7 +862,8 @@ mod tests {
         assert_eq!(game.craft_size, 3);
         assert_eq!(game.craft_table, Some([1, 64, 1]));
         assert_eq!(
-            game.stats.get("custom", "minecraft:interact_with_crafting_table"),
+            game.stats
+                .get("custom", "minecraft:interact_with_crafting_table"),
             0
         );
         game.craft_size = 2;
@@ -915,9 +908,7 @@ mod tests {
             .default_state("minecraft:lectern")
             .unwrap();
         let mut lectern = game.pack.assets.registry.state(state).unwrap().clone();
-        lectern
-            .properties
-            .insert("has_book".into(), "true".into());
+        lectern.properties.insert("has_book".into(), "true".into());
         let state = game.pack.assets.registry.resolve(&lectern).unwrap();
         game.world
             .set(lectern_pos.0, lectern_pos.1, lectern_pos.2, state)

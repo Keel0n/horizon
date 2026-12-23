@@ -133,12 +133,12 @@ impl Pending {
     }
     /// Copy what was remembered for `pos` into a drop of the block.
     pub(super) fn attach(&mut self, pos: [i32; 3], stack: &mut ItemStack) {
-        if !horizon_client::menu::container_items::vanilla_fits_inside_container_items(stack)
+        if horizon_client::containers::is_shulker_box_block(&stack.item)
             && let Some(id) = self.shulker_ids.remove(&pos)
         {
             stack.stack_id = id;
         }
-        if !horizon_client::menu::container_items::vanilla_fits_inside_container_items(stack)
+        if horizon_client::containers::is_shulker_box_block(&stack.item)
             && let Some(contents) = self.shulker.remove(&pos)
             && !contents.is_empty()
         {

@@ -313,6 +313,7 @@ pub(super) struct Containers<'a> {
     world: &'a World,
     behaviours: &'a Behaviours,
     items: &'a Items,
+    loop_context: &'a horizon_world::native_load_context::LoopContext,
     registry: &'static horizon_world::registry::BlockRegistry,
     /// Brewing recipes, for what a brewing stand accepts (not needed for signals).
     brewing: Option<&'a horizon_client::brewing::Brewing>,
@@ -546,14 +547,12 @@ impl Containers<'_> {
                         .get(&stack.item)
                         .is_some_and(|i| i.compostable.is_some())
             }
-            // ShulkerBoxBlockEntity.canPlaceItemThroughFace:
-            // `!(Block.byItem(item) instanceof ShulkerBoxBlock)`, so the block the
-            // item places decides, not its id; an item that places no block fits.
-            Kind::Shulker => self
-                .items
-                .get(&stack.item)
-                .and_then(|i| i.block)
-                .is_none_or(|block| !self.behaviours.is_shulker_box(block)),
+            // ShulkerBoxBlockEntity.canPlaceItemThroughFace.
+            Kind::Shulker => horizon_client::menu::fits_inside_container_items(
+                self.loop_context,
+                self.items,
+                stack,
+            ),
             Kind::Crafter => match self.world.block_entities.get(&view.parts[0].0) {
                 Some(BlockEntity::Crafter(c)) => slot < 9 && !c.disabled[slot],
                 _ => false,
@@ -847,6 +846,7 @@ pub(super) fn container_signal(level: &mut super::GameLevel<'_>, pos: BlockPos) 
         world: &*level.world,
         behaviours: level.behaviours,
         items: level.items,
+        loop_context: level.loop_context,
         registry: level.registry,
         brewing: None,
         mobs: level.entities().mobs,
@@ -864,6 +864,7 @@ pub(super) fn container_signal(level: &mut super::GameLevel<'_>, pos: BlockPos) 
         world: &*level.world,
         behaviours: level.behaviours,
         items: level.items,
+        loop_context: level.loop_context,
         registry: level.registry,
         brewing: None,
         mobs: level.entities().mobs,
@@ -927,6 +928,7 @@ impl Game<'_> {
             world: &self.world,
             behaviours: self.res.behaviours(),
             items: self.items(),
+            loop_context: &self.loop_context,
             registry: self.pack.assets.registry,
             brewing: Some(&self.stations().brewing),
             mobs: &self.mobs,
@@ -3662,6 +3664,8 @@ mod capacity_tests {
             world: &world,
             behaviours: &behaviours,
             items: &items,
+            loop_context: &crate::game::test_server_load()
+                .loop_context(horizon_world::native_load_context::LoopSide::Server, []),
             registry,
             brewing: Some(&brewing),
         };
@@ -4867,6 +4871,7 @@ mod can_take_tests {
                 world: &game.world,
                 behaviours: game.res.behaviours(),
                 items,
+                loop_context: &game.loop_context,
                 registry: game.pack.assets.registry,
                 brewing: None,
                 mobs: &[],
