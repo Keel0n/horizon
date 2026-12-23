@@ -198,17 +198,13 @@ impl Game<'_> {
             self.local_difficulty([f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])])
                 .effective,
         );
-        let below = &self
-            .res
-            .facts()
-            .get(self.world.block(pos[0], pos[1] - 1, pos[2]))
-            .name;
+        let below = self.world.block(pos[0], pos[1] - 1, pos[2]);
         let trap = self
             .ui
             .rules
             .bool_at(horizon_client::gamerules::vanilla::SPAWN_MOBS)
             && self.world.random.next_double() < difficulty * 0.01
-            && !below.ends_with("lightning_rod");
+            && !self.in_lightning_rods_tag(below);
         if !self.lightning_strike_allowed(None, pos, "weather") {
             return;
         }
@@ -245,9 +241,24 @@ impl Game<'_> {
     /// block is the top (`WORLD_SURFACE`) of its column; the strike lands one
     /// above it. Horizon keeps no point-of-interest index, so this scans the
     /// loaded chunks the way `/locate poi` does.
+    /// Whether `state` belongs to `#minecraft:lightning_rods` (`BlockTags.LIGHTNING_RODS`
+    /// for skeleton traps, `channeling.json` for trident channeling).
+    pub(in crate::game) fn in_lightning_rods_tag(
+        &self,
+        state: horizon_world::registry::BlockStateId,
+    ) -> bool {
+        let behaviours = self.res.behaviours();
+        behaviours
+            .tag("minecraft:lightning_rods")
+            .is_some_and(|rods| rods.contains(behaviours.block(state)))
+    }
+    /// `ServerLevel.findLightningRod`: the nearest `PoiTypes.LIGHTNING_ROD`
+    /// (`saved_poi`, covering vanilla rods and mod POI extensions) within
+    /// 128 blocks at the top of the world surface.
     fn find_lightning_rod(&self, center: [i32; 3]) -> Option<[i32; 3]> {
         const RANGE: i32 = 128;
         let facts = self.res.facts();
+        let registry = self.pack.assets.registry;
         let mut is_rod: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
         let mut best: Option<(i64, [i32; 3])> = None;
         let (cx0, cz0) = ((center[0] - RANGE) >> 4, (center[2] - RANGE) >> 4);
@@ -260,10 +271,12 @@ impl Game<'_> {
                 for (i, section) in chunk.sections.iter().enumerate() {
                     let mut rod = |state: u32| {
                         *is_rod.entry(state).or_insert_with(|| {
-                            facts
-                                .get(horizon_world::registry::BlockStateId(state))
-                                .name
-                                .ends_with("lightning_rod")
+                            registry
+                                .state(horizon_world::registry::BlockStateId(state))
+                                .is_some_and(|s| {
+                                    horizon_world::poi::saved_poi(s)
+                                        == Some(horizon_world::poi::PoiType::LightningRod)
+                                })
                         })
                     };
                     if !section.blocks.maybe_has(&mut rod) {
@@ -532,7 +545,12 @@ impl Game<'_> {
             at[2].floor() as i32,
         ];
         let state = self.world.block(p[0], p[1], p[2]);
-        if !self.res.facts().get(state).name.ends_with("lightning_rod") {
+        if !self
+            .res
+            .behaviours()
+            .data(state)
+            .is(horizon_world::level::classes::Class::LightningRod)
+        {
             return;
         }
         let registry = self.pack.assets.registry;
