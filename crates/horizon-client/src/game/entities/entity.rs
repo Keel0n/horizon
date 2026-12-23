@@ -159,6 +159,10 @@ pub(super) trait Entity: EntityRules {
     fn is_removed(&self) -> bool {
         false
     }
+    /// `Entity.isSpectator` (a player in spectator mode).
+    fn is_spectator(&self) -> bool {
+        false
+    }
     /// `instanceof LivingEntity`.
     fn is_living(&self) -> bool {
         false
@@ -2167,6 +2171,9 @@ impl Entity for Mob {
     fn is_removed(&self) -> bool {
         self.removed
     }
+    fn is_spectator(&self) -> bool {
+        self.extra.spectator
+    }
     fn is_living(&self) -> bool {
         true
     }
@@ -3326,6 +3333,8 @@ mod portal_bounds_tests {
             water_slowdown: 0.8,
             air_speed: 0.02,
             baby_scale: 0.5,
+            always_baby: false,
+            experience_multiplier: 1.0,
             head_rot_speed: 10.0,
             max_head_x_rot: 40.0,
             max_head_y_rot: 180.0,

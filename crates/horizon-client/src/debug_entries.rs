@@ -2,6 +2,7 @@
 //! what each F3 line block and debug renderer is, whether it shows always,
 //! only in the overlay or never, the two built-in profiles, and
 //! `debug-profile.json` beside `options.txt`, which keeps them.
+use crate::debug_layout::Group;
 use mod_api::{DebugEntry, DebugGroup, DebugRenderer, Identifier};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -126,7 +127,7 @@ const fn renderer(path: &'static str) -> Entry {
 }
 
 /// `DebugScreenEntries`' registrations, in their order.
-pub const ENTRIES: [Entry; 46] = [
+pub const ENTRIES: [Entry; 49] = [
     text("game_version", true),
     text("fps", true),
     text("tps", true),
@@ -143,11 +144,14 @@ pub const ENTRIES: [Entry; 46] = [
     text("chunk_generation_stats", false),
     text("entity_render_stats", true),
     text("particle_render_stats", false),
+    text("chunk_section_status", false),
+    text("chunk_load_status", false),
     text("chunk_source_stats", true),
     text("player_position", false),
     text("player_section_position", true),
     text("player_speed", false),
     text("light_levels", false),
+    text("lightmap_texture", true),
     text("heightmap", false),
     text("biome", false),
     text("local_difficulty", false),
@@ -249,18 +253,18 @@ pub fn search(search: &str) -> Vec<Entry> {
     entries
 }
 
-/// The `DebugScreenDisplayer` group key of a vanilla group.
-pub fn group_key(group: DebugGroup) -> &'static str {
+/// The screen group of a mod's `DebugGroup`.
+pub fn screen_group(group: DebugGroup) -> Group {
     match group {
-        DebugGroup::Position => "position",
-        DebugGroup::Light => "light",
-        DebugGroup::Memory => "memory",
-        DebugGroup::LookingAtBlock => "looking_at_block",
-        DebugGroup::LookingAtEntity => "looking_at_entity",
-        DebugGroup::LookingAtFluid => "looking_at_fluid",
-        DebugGroup::ChunkGeneration => "chunk_generation",
+        DebugGroup::Position => Group::Position,
+        DebugGroup::Light => Group::Light,
+        DebugGroup::Memory => Group::Memory,
+        DebugGroup::LookingAtBlock => Group::LookingAtBlock,
+        DebugGroup::LookingAtEntity => Group::LookingAtEntity,
+        DebugGroup::LookingAtFluid => Group::LookingAtFluid,
+        DebugGroup::ChunkGeneration => Group::ChunkGeneration,
         // Has no lines: `mod_lines` leaves it out.
-        DebugGroup::Renderer => "renderer",
+        DebugGroup::Renderer => Group::Misc,
     }
 }
 
@@ -631,7 +635,7 @@ mod tests {
     #[test]
     fn the_list_sorts_text_before_renderers() {
         let all = search("");
-        assert_eq!(all.len(), 46);
+        assert_eq!(all.len(), 49);
         assert_eq!(all[0].path, "biome");
         let first_renderer = all
             .iter()
@@ -710,7 +714,7 @@ mod tests {
             groups,
             [(DebugGroup::Memory, vec!["mymod:tick_cost: 3 ms".to_owned()])]
         );
-        assert_eq!(group_key(groups[0].0), "memory");
+        assert_eq!(screen_group(groups[0].0), Group::Memory);
     }
 
     #[test]

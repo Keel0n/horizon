@@ -982,15 +982,31 @@ fn portal_ticket_can_expire(
     world: &World,
     ticket: &horizon_client::ticket_levels::PortalTicket,
 ) -> bool {
-    use horizon_client::ticket_levels::{BLOCK_TICKING, ENTITY_TICKING};
-    let r = match ticket.level {
-        l if l <= i32::from(ENTITY_TICKING) => 2,
-        l if l == i32::from(BLOCK_TICKING) => 1,
-        _ => 0,
-    };
+    let r = timed_ticket_reach(ticket);
     let (x, z) = ticket.chunk;
     world.chunks.get(&(x, z)).is_some_and(|c| c.lit)
         && (-r..=r).all(|dz| (-r..=r).all(|dx| world.chunks.contains_key(&(x + dx, z + dz))))
+}
+/// How far around its chunk a timed ticket waits for the neighbours to load.
+fn timed_ticket_reach(ticket: &horizon_client::ticket_levels::PortalTicket) -> i32 {
+    use horizon_client::ticket_levels::{BLOCK_TICKING, ENTITY_TICKING};
+    match ticket.level {
+        l if l <= i32::from(ENTITY_TICKING) => 2,
+        l if l == i32::from(BLOCK_TICKING) => 1,
+        _ => 0,
+    }
+}
+/// `TicketStorage.canTicketExpire` for a timed ticket. `ChunkHolder.isReadyForSaving` asks
+/// whether the chunk's futures are done, not whether they succeeded, so the ticket of a failed
+/// load counts down too. It would never end otherwise: it keeps its chunks asked for, and the
+/// streamer retries a failed one only once nothing does.
+fn timed_ticket_can_expire(
+    world: &World,
+    streaming: &Streaming,
+    ticket: &horizon_client::ticket_levels::PortalTicket,
+) -> bool {
+    portal_ticket_can_expire(world, ticket)
+        || streaming.load_failed(world, ticket.chunk, timed_ticket_reach(ticket))
 }
 /// Key events carry the scancode's US-layout code, which ignores XKB options like
 /// `caps:swapescape`. For the keys whose meaning the keymap may remap, take the code
@@ -2262,6 +2278,8 @@ struct Game<'a> {
     debug_options: Option<debug_options::DebugOptionsUi>,
     /// `DebugEntryMemory`'s readings (game/interface/debug_lines.rs).
     memory_meter: std::cell::RefCell<horizon_client::debug_overlay::MemoryMeter>,
+    /// Where the F3 screen's groups were last drawn (`DebugColumn.previousGroups`).
+    debug_columns: RefCell<horizon_client::debug_layout::Columns>,
     /// The F3 overlay's vertices between rebuilds (`draw_debug_overlay_under`).
     debug_paint: RefCell<horizon_client::debug_overlay::PaintCache>,
     /// The F3 overlay's last reading of the refresh rate, and when it was taken.
@@ -2277,6 +2295,8 @@ struct Game<'a> {
     rendered_mobs: std::cell::Cell<usize>,
     /// Whether a native mod requested background blur for this frame (`apply_screen_blur`).
     screen_blur_requested: std::cell::Cell<bool>,
+    /// This frame's `DrawContext::blur_region` calls, which are capped.
+    blur_regions: native_hooks::BlurRegions,
     /// `ServerChunkCache.lastSpawnState` of each level: its spawnable chunks
     /// and each `MobCategory`'s count.
     spawn_counts: HashMap<Dim, (i32, [i32; 8])>,
@@ -4406,8 +4426,10 @@ impl Game<'_> {
                     state,
                     hurt_per_distance,
                 } => {
+                    let data = self.res.behaviours().data(state);
                     let mut damage = horizon_client::falling_block::Damage::falling(
-                        &self.res.facts().get(state).name,
+                        data.is(horizon_world::level::classes::Class::Anvil),
+                        data.is(horizon_world::level::classes::Class::Brushable),
                     );
                     if let Some(per_distance) = hurt_per_distance {
                         damage.hurt_entities = true;
@@ -4672,9 +4694,14 @@ impl Game<'_> {
             None => {}
             Some(storage::ContainerRefusal::CarrierFence) => return,
             Some(storage::ContainerRefusal::Locked) => {
-                if let Some(stat) =
-                    storage::open_stat(&name).or_else(|| stations::station_open_stat(&name))
-                {
+                if let Some(stat) = storage::open_stat(&name).or_else(|| {
+                    stations::station_open_stat(
+                        &name,
+                        self.res
+                            .behaviours()
+                            .is_anvil(self.world.block(key.0, key.1, key.2)),
+                    )
+                }) {
                     self.award_custom_stat(stat, 1);
                 }
                 if self.guarded_by_piglins(&name) {
@@ -6510,6 +6537,7 @@ impl Game<'_> {
         prepared: world_loading::PreparedWorld,
         sync: Option<lan::sync::SyncPreload>,
     ) -> Result<()> {
+        use horizon_client::spans::startup;
         self.reset_tutorial();
         // Another world: its generator, not the last one's Density line.
         self.debug_density.borrow_mut().clear();
@@ -6545,7 +6573,9 @@ impl Game<'_> {
         self.end.set_locator(locator);
         self.share_spawn_conditions();
         self.score = Default::default();
-        let stack = self.open_world_datapacks(&level.enabled_features)?;
+        let stack = startup::time("open.datapacks", || {
+            self.open_world_datapacks(&level.enabled_features)
+        })?;
         if let Some(tables) = &self.world_tables {
             for id in [
                 "minecraft:overworld",
@@ -6569,6 +6599,7 @@ impl Game<'_> {
         self.session_lock = Some(session_lock);
         self.bind_parts()?;
         self.refresh_recipe_property_context();
+        let sync_step = startup::step("open.sync_data");
         // Keep the no-pack preload; a world's packs replace it atomically (reloads keep sync).
         lan::sync::open_world_sync_data(
             &self.options.resources,
@@ -6581,6 +6612,7 @@ impl Game<'_> {
                 .map(|tables| tables.bound.files.clone()),
         )
         .map_err(|e| format!("world registries: {e}"))?;
+        drop(sync_step);
         // Adopt the no-pack preload before mod hooks below call `registry_sync()`;
         // otherwise `sync_data` misses the cache and builds network recipes twice (#25257).
         if let Some(sync) = sync {
@@ -6590,7 +6622,8 @@ impl Game<'_> {
         }
         // Warm this world's pack-aware loot data before gameplay can unpack
         // a container's pending table on its first inventory access.
-        self.load_server_loot();
+        startup::time("open.loot", || self.load_server_loot());
+        let data_step = startup::step("open.saved_data");
         // MinecraftServer's constructor reads CustomBossEvents before any
         // server event.
         self.bosses = Default::default();
@@ -6608,6 +6641,8 @@ impl Game<'_> {
         self.sync_recipe_content();
         reset_world_progress(&mut self.adv, &mut self.stats);
         self.prefetch_advancement_tree(&stack);
+        drop(data_step);
+        let install_step = startup::step("open.install");
         self.restore_player_state = true;
         self.rand_sequences = rand_sequences;
         // ServerLevel.getWorldBorder: the level in place reads its own saved
@@ -6750,9 +6785,10 @@ impl Game<'_> {
         self.streaming.sky_light = facts.height.has_skylight;
         self.streaming.nether_shading =
             facts.cardinal_light == horizon_world::dimension_type::CardinalLight::Nether;
-        self.load_world_state()?;
+        drop(install_step);
+        startup::time("open.world_state", || self.load_world_state())?;
         self.native_world_opened(dim);
-        self.open_saved_portal_levels()
+        startup::time("open.portal_levels", || self.open_saved_portal_levels())
     }
     /// The world's memory went back to the allocator with it, but mimalloc hands a heap's free
     /// pages back only when that heap's own thread collects (`heap.c:191`: `mi_collect` collects
@@ -7273,9 +7309,17 @@ impl Game<'_> {
         old: BlockStateId,
         particle: &str,
     ) {
-        let old = self.pack.assets.registry.state(old).cloned();
+        let id = old;
+        let old = self.pack.assets.registry.state(id).cloned();
         let Some(old) = old else { return };
-        if !old.name.ends_with("copper_chest") {
+        // `BlockTransformer.transformBlock`'s `COPPER_CHEST` extra only reaches
+        // a `CopperChestBlock`; ask the class, not an id ending in `copper_chest`.
+        if !self
+            .res
+            .behaviours()
+            .data(id)
+            .is(horizon_world::level::classes::Class::CopperChest)
+        {
             return;
         }
         let kind = old
@@ -7507,7 +7551,9 @@ impl Game<'_> {
             let registry = self.pack.assets.registry;
             let old = registry.state(clicked);
             if let Some(state) = self.honeycomb_waxed(clicked) {
-                let other = old.and_then(|old| storage::chest_connected_pos(old, hit.pos));
+                let other = old.and_then(|old| {
+                    storage::chest_connected_pos(self.res.behaviours(), old, clicked, hit.pos)
+                });
                 // HoneycombItem.useOn: ITEM_USED_ON_BLOCK before the swap.
                 self.trigger_block("minecraft:item_used_on_block", hit.pos, stack);
                 self.level_set(hit.pos, state)?;
@@ -8728,6 +8774,7 @@ impl Game<'_> {
         else {
             return Ok(false);
         };
+        self.blur_regions.begin_frame();
         // A pack reload covers the frame with its progress (`LoadingOverlay`)
         // until its fade-out finishes, unless a mod hides it in
         // `reload_overlay`: then the frame below draws the world or screen as
@@ -12350,6 +12397,7 @@ impl<'a> Game<'a> {
             ),
             debug_options: None,
             memory_meter: Default::default(),
+            debug_columns: Default::default(),
             debug_paint: Default::default(),
             debug_refresh: Default::default(),
             gpu_utilization: 0.0,
@@ -12359,6 +12407,7 @@ impl<'a> Game<'a> {
             dynamic_resolution: Default::default(),
             rendered_mobs: Default::default(),
             screen_blur_requested: Default::default(),
+            blur_regions: Default::default(),
             spawn_counts: HashMap::new(),
             spawn_policies: HashMap::new(),
             passages: Default::default(),
@@ -12772,7 +12821,7 @@ pub(crate) fn run_with(
     let mut loaded = load_resources(
         selected_root,
         pack_finders::data_packs(&options.mods),
-        launch_world(&options),
+        launch_world(&options).as_deref(),
         &vanilla_root,
         &early_settings,
         started,
@@ -12808,6 +12857,10 @@ pub(crate) fn run_with(
         std::mem::take(&mut loaded.client_applies),
         loaded.entity_models,
     )?;
+    if game.is_none() {
+        // A dedicated server ran and stopped in there, and its game is dropped.
+        horizon_client::spans::startup::mark("stop.game_dropped");
+    }
     if let Some(mut game) = game {
         // Minecraft.onGameLoadFinished: a start that made it this far is clean.
         if game.options.execution_role.is_client() {

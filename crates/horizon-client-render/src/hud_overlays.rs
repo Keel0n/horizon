@@ -12,6 +12,7 @@ use crate::{
     text::{Style, Text},
 };
 use horizon_core::color::hsv_to_argb;
+use mod_api::CameraOverlay;
 use std::{borrow::Cow, cmp::Ordering};
 
 /// `graphics.text`: dropped when fully transparent.
@@ -933,12 +934,21 @@ pub fn spyglass(w: i32, h: i32, scale: f32) -> Vec<GuiDraw> {
 
 /// `Hud.extractPortalOverlay`: `sprite` (the nether portal's particle
 /// sprite) over the screen.
-pub fn portal_overlay(w: i32, h: i32, mut alpha: f32, sprite: &str) -> GuiDraw {
+pub fn portal_overlay(w: i32, h: i32, intensity: f32, sprite: &str) -> GuiDraw {
+    portal_blit(w, h, portal_alpha(intensity), sprite)
+}
+
+/// The opacity `extractPortalOverlay` gives a portal of this intensity.
+fn portal_alpha(mut alpha: f32) -> f32 {
     if alpha < 1.0 {
         alpha *= alpha;
         alpha *= alpha;
         alpha = alpha * 0.8 + 0.2;
     }
+    alpha
+}
+
+fn portal_blit(w: i32, h: i32, alpha: f32, sprite: &str) -> GuiDraw {
     GuiDraw::AtlasSprite {
         sprite: Cow::Owned(sprite.to_owned()),
         x: 0,
@@ -1012,40 +1022,108 @@ pub fn update_scope_scale(
     }
 }
 
+/// Whether an overlay is drawn, and how opaque: given the overlay, its texture and vanilla's
+/// opacity, `None` leaves it out.
+pub type AskCameraOverlay<'a> = dyn FnMut(CameraOverlay, &str, f32) -> Option<f32> + 'a;
+
+/// `ask`'s opacity for an overlay vanilla draws at `alpha`, kept in 0 to 1; vanilla's when the
+/// answer is not a number.
+pub fn camera_overlay_alpha(
+    ask: &mut AskCameraOverlay<'_>,
+    overlay: CameraOverlay,
+    texture: &str,
+    alpha: f32,
+) -> Option<f32> {
+    ask(overlay, texture, alpha).map(|a| if a.is_nan() { alpha } else { a.clamp(0.0, 1.0) })
+}
+
+/// [`spyglass`] at `alpha` times its opacity, the black around the scope included.
+pub fn faded_spyglass(w: i32, h: i32, scale: f32, alpha: f32) -> Vec<GuiDraw> {
+    let mut draws = spyglass(w, h, scale);
+    if alpha < 1.0 {
+        for draw in &mut draws {
+            if let GuiDraw::Blit { color, .. } | GuiDraw::Fill { color, .. } = draw {
+                *color = multiply(*color, white(alpha));
+            }
+        }
+    }
+    draws
+}
+
 /// `Hud.extractCameraOverlays`. The spyglass scope draws at `scope_scale` as
 /// [`update_scope_scale`] left it.
 pub fn camera_overlays(w: i32, h: i32, i: &CameraOverlays, scope_scale: &mut f32) -> Vec<GuiDraw> {
+    camera_overlays_asked(w, h, i, scope_scale, &mut |_, _, alpha| Some(alpha))
+}
+
+/// [`camera_overlays`], asking `ask` about each overlay. The spyglass is left to whoever draws
+/// it on the HUD, and the nausea swirl is not asked about.
+pub fn camera_overlays_asked(
+    w: i32,
+    h: i32,
+    i: &CameraOverlays,
+    scope_scale: &mut f32,
+    ask: &mut AskCameraOverlay<'_>,
+) -> Vec<GuiDraw> {
     let mut out = Vec::new();
-    if let Some((brightness, warning)) = i.vignette {
-        out.push(vignette(w, h, brightness, warning));
+    if let Some((brightness, warning)) = i.vignette
+        && let Some(alpha) =
+            camera_overlay_alpha(ask, CameraOverlay::Vignette, "misc/vignette", 1.0)
+    {
+        let mut draw = vignette(w, h, brightness, warning);
+        // The vignette darkens by texture × colour, so its colour fades it, not its alpha.
+        if alpha < 1.0
+            && let GuiDraw::Blit { color, .. } = &mut draw
+        {
+            *color = multiply(*color, color_from_float(1.0, alpha, alpha, alpha));
+        }
+        out.push(draw);
     }
     if i.first_person {
         if i.scoping {
             out.extend(spyglass(w, h, *scope_scale));
         } else {
             for texture in &i.equipment {
-                out.push(screen_blit(
-                    w,
-                    h,
-                    texture.clone(),
-                    Blend::Textured,
-                    crate::hud_layout::WHITE,
-                ));
+                if let Some(alpha) =
+                    camera_overlay_alpha(ask, CameraOverlay::Equipment, texture, 1.0)
+                {
+                    out.push(screen_blit(
+                        w,
+                        h,
+                        texture.clone(),
+                        Blend::Textured,
+                        white(alpha),
+                    ));
+                }
             }
         }
     }
-    if i.ticks_frozen > 0 {
+    if i.ticks_frozen > 0
+        && let Some(alpha) = camera_overlay_alpha(
+            ask,
+            CameraOverlay::PowderSnow,
+            "misc/powder_snow_outline",
+            i.percent_frozen,
+        )
+    {
         out.push(screen_blit(
             w,
             h,
             "misc/powder_snow_outline",
             Blend::Textured,
-            white(i.percent_frozen),
+            white(alpha),
         ));
     }
     let portal = i.portal[0] + i.partial * (i.portal[1] - i.portal[0]);
     if portal > 0.0 {
-        out.push(portal_overlay(w, h, portal, &i.portal_sprite));
+        if let Some(alpha) = camera_overlay_alpha(
+            ask,
+            CameraOverlay::Portal,
+            &i.portal_sprite,
+            portal_alpha(portal),
+        ) {
+            out.push(portal_blit(w, h, alpha, &i.portal_sprite));
+        }
     } else if i.nausea > 0.0 && i.screen_effect_scale < 1.0 {
         out.extend(confusion_overlay(
             w,
@@ -1354,136 +1432,10 @@ impl SubtitleOverlay {
 }
 
 #[cfg(test)]
-mod boss_overlay_tests {
-    use super::*;
-    use crate::hud::Rect;
-    use std::collections::HashMap;
-
-    fn font() -> Font {
-        // The missing-glyph metrics let these tests run without game assets.
-        Font::load(
-            &horizon_assets::resource_source::ResourceSource::default(),
-            &HashMap::new(),
-            &[],
-            (1, 1),
-            (0, 0),
-            Rect {
-                u0: 0.0,
-                v0: 0.0,
-                u1: 1.0,
-                v1: 1.0,
-                w: 1,
-                h: 1,
-            },
-        )
-    }
-
-    fn bars(n: usize) -> Vec<BossBar> {
-        (0..n)
-            .map(|_| BossBar {
-                name: Text::literal("Boss"),
-                progress: 1.0,
-                color: 0,
-                overlay: 0,
-            })
-            .collect()
-    }
-
-    /// The top-left corner of each bar's background sprite, in draw order.
-    fn backgrounds(draws: &[GuiDraw]) -> Vec<(i32, i32)> {
-        draws
-            .iter()
-            .filter_map(|d| match d {
-                GuiDraw::Sprite { sprite, x, y, .. } if sprite.ends_with("_background") => {
-                    Some((*x, *y))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn bars_stack_19_apart_from_12_and_cancelled_bars_keep_their_spacing() {
-        let font = font();
-        let none = boss_overlay(400, 300, &bars(3), &font, |_, _| true);
-        assert_eq!(backgrounds(&none), [(109, 12), (109, 31), (109, 50)]);
-        // Moving one bar's y doesn't move the next; cancelling one keeps its spacing.
-        let moved = boss_overlay(400, 300, &bars(3), &font, |i, at| {
-            if i == 0 {
-                at.y = 100;
-            }
-            i != 1
-        });
-        assert_eq!(backgrounds(&moved), [(109, 100), (109, 50)]);
-    }
-
-    /// Values a mod may legally write at the extremes of `i32` lay out without overflow
-    /// (Developer builds check overflow and would panic).
-    #[test]
-    fn extreme_positions_and_spacing_saturate() {
-        let font = font();
-        let draws = boss_overlay(400, 300, &bars(2), &font, |i, at| {
-            if i == 0 {
-                at.x = i32::MAX;
-                at.y = i32::MIN;
-            }
-            true
-        });
-        assert_eq!(backgrounds(&draws), [(i32::MAX, i32::MIN), (109, 31)]);
-        let draws = boss_overlay(400, 300, &bars(2), &font, |_, at| {
-            at.increment = i32::MAX;
-            false
-        });
-        assert!(draws.is_empty());
-        let draws = boss_overlay(400, 300, &bars(3), &font, |i, at| {
-            at.increment = if i == 0 { i32::MIN } else { 19 };
-            true
-        });
-        assert_eq!(backgrounds(&draws).len(), 3);
-    }
-}
+mod boss_overlay_tests;
 
 #[cfg(test)]
-mod subtitle_tests {
-    use super::*;
-
-    #[test]
-    fn candidates_and_brightness() {
-        let mut s = Subtitle {
-            key: "a".into(),
-            range: 16.0,
-            played: vec![PlayedAt {
-                location: [0.0, 0.0, 3.0],
-                time: 1000,
-            }],
-            looping: false,
-        };
-        assert_eq!(s.brightness(s.played[0], 1.0, 1000), 255);
-        assert_eq!(s.brightness(s.played[0], 1.0, 2500), 165);
-        assert_eq!(s.brightness(s.played[0], 2.0, 2500), 210);
-        assert_eq!(s.brightness(s.played[0], 1.0, 9000), 75);
-        // Equally recent plays: the farthest in range wins.
-        s.refresh([0.0, 0.0, 5.0], 1000);
-        s.refresh([0.0, 0.0, 40.0], 1000);
-        let best = s.best_candidate([0.0; 3]).unwrap();
-        assert_eq!(best.location, [0.0, 0.0, 5.0]);
-        s.purge_old_instances(3000.0, 4001);
-        assert!(s.played.is_empty());
-        assert!(!s.audible_from([0.0; 3]));
-    }
-
-    #[test]
-    fn listening_follows_the_option() {
-        let mut o = SubtitleOverlay::default();
-        o.on_play(Some("a"), [0.0; 3], 16.0, false, 0);
-        assert_eq!(o.subtitles.len(), 1);
-        o.on_play(None, [0.0; 3], 16.0, false, 0);
-        o.on_play(Some("a"), [1.0; 3], 16.0, false, 5);
-        assert_eq!(o.subtitles.len(), 1);
-        assert_eq!(o.subtitles[0].played.len(), 2);
-        assert!(!o.listening());
-    }
-}
+mod subtitle_tests;
 
 #[cfg(test)]
 mod text_position_tests {
@@ -1639,167 +1591,9 @@ mod text_position_tests {
 }
 
 #[cfg(test)]
-mod boss_bar_room_tests {
-    use super::*;
-
-    /// `BossHealthOverlay.extractRenderState` worked by hand: bars at y 12, 31, 50, 69, 88...,
-    /// each 5 tall, until the next top reaches `guiHeight() / 3`.
-    #[test]
-    fn boss_bars_end_where_vanillas_overlay_stops() {
-        assert_eq!(boss_bars_bottom(300, 0), 0);
-        assert_eq!(boss_bars_bottom(300, 1), 17);
-        assert_eq!(boss_bars_bottom(300, 2), 36);
-        assert_eq!(boss_bars_bottom(300, 3), 55);
-        // A third of 300 is 100: the fifth bar is the last (its next top would be 107).
-        assert_eq!(boss_bars_drawn(300, 9), 5);
-        assert_eq!(boss_bars_bottom(300, 9), 93);
-        // A short view still draws the first.
-        assert_eq!(boss_bars_bottom(60, 3), 17);
-        // `guiHeight() / 3` is integer division: 152 / 3 = 50 stops at two, 153 / 3 = 51 not.
-        assert_eq!(boss_bars_drawn(152, 3), 2);
-        assert_eq!(boss_bars_drawn(153, 3), 3);
-    }
-
-    #[test]
-    fn boss_bars_bottom_is_below_every_drawn_bar() {
-        // The missing-glyph metrics: no game assets needed.
-        let font = Font::load(
-            &horizon_assets::resource_source::ResourceSource::directory(
-                "/nonexistent-horizon-hud-test-resources".into(),
-            ),
-            &std::collections::HashMap::new(),
-            &[],
-            (1, 1),
-            (0, 0),
-            crate::hud::Rect {
-                u0: 0.0,
-                v0: 0.0,
-                u1: 1.0,
-                v1: 1.0,
-                w: 1,
-                h: 1,
-            },
-        );
-        let bars: Vec<BossBar> = (0..6)
-            .map(|_| BossBar {
-                name: Text::literal(""),
-                progress: 1.0,
-                color: 0,
-                overlay: 0,
-            })
-            .collect();
-        for h in [60, 120, 152, 153, 240, 300, 600] {
-            let bottom = boss_overlay(400, h, &bars, &font, |_, _| true)
-                .iter()
-                .filter_map(|d| match d {
-                    GuiDraw::Sprite { y, h, .. } => Some(y + h),
-                    _ => None,
-                })
-                .max();
-            assert_eq!(bottom, Some(boss_bars_bottom(h, bars.len())), "height {h}");
-        }
-    }
-}
+mod backdrop_tests;
 #[cfg(test)]
-mod backdrop_tests {
-    use super::*;
-
-    /// `GuiGraphicsExtractor.textWithBackdrop`: two pixels around the advance
-    /// and the nine-pixel font line, independently of glyph-background drawing.
-    #[test]
-    fn the_backdrop_frames_the_text_by_two_pixels() {
-        let mut out = Vec::new();
-        text_with_backdrop(
-            &mut out,
-            Text::literal("X"),
-            10,
-            20,
-            6,
-            u32::MAX,
-            0xFF00_0000,
-        );
-        let Some(GuiDraw::Fill { x0, y0, x1, y1, .. }) = out.first() else {
-            panic!("a backdrop is a fill first");
-        };
-        assert_eq!((*x0, *y0, *x1, *y1), (8, 18, 18, 31));
-    }
-}
+mod boss_bar_room_tests;
 
 #[cfg(test)]
-mod effect_order_tests {
-    use super::*;
-
-    fn icon(sort_order: i32, ambient: bool, duration: i32) -> EffectIcon {
-        EffectIcon {
-            id: "speed".to_owned(),
-            beneficial: true,
-            sort_order,
-            ambient,
-            duration,
-            show_icon: true,
-        }
-    }
-
-    /// Short effects order by their time left first and the sort order last; two long ones, or two
-    /// ambient ones, order by the sort order alone.
-    #[test]
-    fn both_comparator_branches_use_the_sort_order() {
-        assert_eq!(
-            compare_effects(&icon(9, false, 100), &icon(1, false, 200)),
-            Ordering::Less
-        );
-        assert_eq!(
-            compare_effects(&icon(9, false, 100), &icon(1, false, 100)),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_effects(&icon(9, false, 40_000), &icon(1, false, 50_000)),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_effects(&icon(9, true, 100), &icon(1, true, 200)),
-            Ordering::Greater
-        );
-    }
-
-    /// The HUD lists the highest sort order nearest the corner, and the extremes of `i32` compare
-    /// without wrapping.
-    #[test]
-    fn the_hud_lists_the_highest_sort_order_first() {
-        let icons = [
-            icon(i32::MIN, false, -1),
-            icon(i32::MAX, false, -1),
-            icon(0, false, -1),
-        ];
-        let corners: Vec<(i32, i32)> = effects(200, false, &icons)
-            .iter()
-            .filter_map(|d| match d {
-                GuiDraw::Sprite { sprite, x, y, .. } if sprite == "hud/effect_background" => {
-                    Some((*x, *y))
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(corners, [(175, 1), (150, 1), (125, 1)]);
-    }
-
-    /// `Hud.extractPortalOverlay` blits the portal particle sprite it is
-    /// given (resolved from the pack), not a fixed vanilla name.
-    #[test]
-    fn the_portal_overlay_draws_the_sprite_it_is_given() {
-        let draw = portal_overlay(20, 10, 1.0, "block/custom_portal");
-        assert!(
-            matches!(draw, GuiDraw::AtlasSprite { ref sprite, .. } if sprite == "block/custom_portal")
-        );
-        let overlays = CameraOverlays {
-            portal_sprite: "block/custom_portal".to_owned(),
-            portal: [1.0, 1.0],
-            ..Default::default()
-        };
-        let mut scope = 0.5;
-        let draws = camera_overlays(20, 10, &overlays, &mut scope);
-        assert!(draws.iter().any(
-            |d| matches!(d, GuiDraw::AtlasSprite { sprite, .. } if sprite == "block/custom_portal")
-        ));
-    }
-}
+mod effect_order_tests;

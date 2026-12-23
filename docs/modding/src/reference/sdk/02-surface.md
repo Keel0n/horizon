@@ -87,7 +87,13 @@ shape and not the layout, and needs a note. It reports, and fails the check only
 - a change note cannot be read, or names an item that did not change;
 - a breaking change has no change note: every breaking record the report lists, members included (a removed field is
   its own line), is named by a note the pull request adds. Conditional and additive changes need none. The gate is
-  `gate = true` in `tools/ci/surface.toml`.
+  `gate = true` in `tools/ci/surface.toml`;
+- a change makes the game refuse wasm mods built before it, and the note that names it has no `refuses_wasm`. A new
+  field or enum case marked `#[wire(since = N, absent = ...)]` refuses none, nor does a new call beside the published
+  one, so `refuses_wasm` is for the rest: a removed or retyped field, a changed argument or answer, a mark taken
+  off again, which drops a layout that earlier SDKs had and the game still served;
+- a type grew, and the last published SDK has the same `mod_api::wire::REVISION`: raise it. With the gate on, a change to a
+  mark also fails when that SDK cannot be fetched or exported.
 
 ## Wasm mods on a later build
 
@@ -132,6 +138,9 @@ wrong mark therefore refuses the mod and never misreads it.
 Only owned types take the mark. A borrowing record or a call's own arguments and answer are part of its signature: add
 a new call beside the published one instead.
 
+A hook's event can still get a field: name it with the same `N` in `GROWN` in
+`crates/horizon-mod-api-gen/src/wire/older_events.rs`. A mod built before gets the event without it.
+
 A call that more load phases may make than before (`#[access(WorldOnly)]` → `#[access(ClientSetup)]`) counts as
 unchanged. A mod may also import a panicking function of core (`Option::unwrap`'s) that this game's std doesn't export:
 it loads, and stops if it panics through it.
@@ -173,6 +182,7 @@ A change can carry a note: one file per change in `crates/horizon-mod-vocab/chan
 ids = ["hook:player_logged_in", "type:PlayerLoggedIn.player"]
 why = "The hook now fires on the server only."
 migrate = "Take `ServerPlayerRef` instead of `PlayerRef`."   # optional
+refuses_wasm = "The handle has another form on the wire."      # only when built wasm mods are refused
 ```
 
 A note with an unknown key, a missing `ids` or `why`, an empty `ids`, or an id that did not change is refused. Publishing an SDK

@@ -376,6 +376,11 @@ impl Game<'_> {
             let p = falling.position;
             hits.push((falling.id as i32, distance, [p.x, p.y, p.z]));
         }
+        if let Some((id, distance, origin)) =
+            self.general_entity_hit(self.entity_interaction_range())
+        {
+            hits.push((id, distance, origin));
+        }
         // Interaction.isPickable: an invisible box the server clicks through
         // to its scripts, for both uses and attacks.
         let reach = self.entity_interaction_range();
@@ -845,10 +850,7 @@ impl Game<'_> {
                         && !m.no_ai
                         && m.extra.rider == Some(rider)
                         && self.mobs.iter().find(|r| r.id == rider).is_some_and(|r| {
-                            !self
-                                .res
-                                .mob_data()
-                                .entity_has("minecraft:non_controlling_rider", &r.kind.id)
+                            !self.entity_type_is("minecraft:non_controlling_rider", &r.kind.id)
                         })
                 };
             } else if self.boats.iter().any(|b| b.id == id) {

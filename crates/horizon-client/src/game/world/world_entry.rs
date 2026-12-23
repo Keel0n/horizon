@@ -618,6 +618,18 @@ impl Game<'_> {
         self.world_entity_tags()
             .unwrap_or(&self.res.mob_data().entity_tags)
     }
+    /// `EntityType.is(TagKey)` by type name: the tag this world plays with.
+    /// A remote client answers from the tags its server sent (installed in
+    /// `server_items`), as `is_redirectable_type`; otherwise the world's
+    /// data packs' tags over the game's own.
+    pub(in crate::game) fn entity_type_is(&self, tag: &str, type_name: &str) -> bool {
+        if let Some(items) = &self.server_items {
+            return items.entity_type_in_tag(tag, type_name);
+        }
+        self.entity_type_tags()
+            .get(tag)
+            .is_some_and(|members| members.contains(type_name))
+    }
     /// `LivingEntity.canBreatheUnderwater` for a player (`Player` doesn't override it):
     /// `minecraft:player` in the world's `#can_breathe_under_water`. Vanilla's tag doesn't
     /// list it; a data pack can add it.
@@ -725,12 +737,15 @@ impl Game<'_> {
                 && stack.builtin.is_some()
                 && stack.enabled_packs().next().is_none()
                 && !conditions.has_registered()
-                && mod_api::__private::installed_code_ids().next().is_none()
                 && inputs.root == root
                 && inputs.content.same_generation(stack.content.source())
                 && inputs.conditions == conditions
                 && std::ptr::eq(inputs.registry, self.pack.assets.registry)
         });
+        // Reading items calls no mod code, so a code mod's server shares them
+        // too. Its recipe kinds do parse through mod code, so the tables built
+        // from recipes are read again.
+        let code_mods = mod_api::__private::installed_code_ids().next().is_some();
         let (items, bindings_match) = startup::time("world.items", || -> Result<_> {
             let mut items = if let Some(rest) = shared {
                 (*rest.items).clone()
@@ -765,6 +780,7 @@ impl Game<'_> {
         };
         let (recipes, stations, reload_sources) = if let Some(rest) = shared
             && bindings_match
+            && !code_mods
             && !rest.table_inputs.recipes_use_class_tags
         {
             (rest.recipes.clone(), rest.stations.clone(), None)
@@ -934,11 +950,8 @@ impl Game<'_> {
             Providers::load_with_overlay(root, &overlay)
         });
         drop(registries);
-        let painting_variants = if shared.is_some() {
-            self.painting_variants.clone()
-        } else {
-            paintings::PaintingVariants::load_with_overlay(root, &overlay)
-        };
+        // Nor do the startup variants: a content mod's would be missing until `/reload`.
+        let painting_variants = paintings::PaintingVariants::load_with_overlay(root, &overlay);
         // The variant registries are the server's, frozen when it starts: a `/reload` keeps
         // their entries. Their biome tags refresh only when the staged tables install
         // (`install_world_tables`), so a reload a later validation step refuses leaves the

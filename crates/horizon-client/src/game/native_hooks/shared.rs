@@ -1026,7 +1026,9 @@ pub(super) struct OpenNativeScreen {
     block: Option<String>,
     block_origin: Option<Pos>,
     screen: mod_api::Screen,
-    player_equipment: bool,
+    /// The armour column's and the off-hand slot's top left, when the menu declares
+    /// `player_equipment`.
+    equipment: Option<[[f32; 2]; 2]>,
     slot_icons: Vec<Option<String>>,
     data: Vec<i32>,
     extra: Option<horizon_protocol::menu_extra::Message>,
@@ -1041,9 +1043,22 @@ impl OpenNativeScreen {
             None => self.block_origin.map(|(x, y, z)| [x, y, z]),
         }
     }
+    /// `ContainerSetData`'s short for data slot `id` of window `window`'s
+    /// menu: it leaves a value that already has this short, the whole value
+    /// `horizon:menu_data` sent before it, and sets any other.
+    fn set_short(&mut self, window: i32, id: i16, short: i16) -> bool {
+        let whole = usize::try_from(id)
+            .ok()
+            .and_then(|i| self.data.get(i))
+            .is_some_and(|&value| value as i16 == short);
+        if window == self.window && whole {
+            return true;
+        }
+        self.set_data(window, id, i32::from(short))
+    }
     /// Data slot `id` of window `window`'s menu: false for another window's
     /// (an old or replaced one), which this screen leaves alone.
-    fn set_data(&mut self, window: i32, id: i16, value: i16) -> bool {
+    fn set_data(&mut self, window: i32, id: i16, value: i32) -> bool {
         if window != self.window {
             return false;
         }
@@ -1052,7 +1067,7 @@ impl OpenNativeScreen {
             if self.data.len() <= i {
                 self.data.resize(i + 1, 0);
             }
-            self.data[i] = i32::from(value);
+            self.data[i] = value;
         }
         true
     }
@@ -3716,15 +3731,15 @@ impl Game<'_> {
         self.with_level(|_, level, _| level.new_block_entity_for_state(state))
     }
     /// The tables of the mod blocks' block entities of one kind, by block state: `table` of each
-    /// mod block, made once, shared by its states. A table naming a `facing` property (written
-    /// for the block facing north) is turned for each state by that property's value
-    /// (`machines::turned_faces`); a block whose states don't all give a direction there has
-    /// none, with a warning.
+    /// mod block, made once, shared by its states. A table with a `facing` property (given the
+    /// block; the table is written for the block facing north) is turned for each state by that
+    /// property's value (`machines::turned_faces`); a block whose states don't all give a
+    /// direction there keeps it unturned, with a warning.
     fn mod_tables_by_state<T>(
         &self,
         kind: &str,
         mut table: impl FnMut(&str) -> Option<T>,
-        facing: impl Fn(&T) -> Option<&str>,
+        facing: impl Fn(&str, &T) -> Option<String>,
         turn: impl Fn(&T, Direction) -> T,
     ) -> FxHashMap<u32, Arc<T>> {
         use crate::game::machines::dir_from_name;
@@ -3745,7 +3760,7 @@ impl Game<'_> {
             let Some(base) = table(block) else {
                 continue;
             };
-            let Some(property) = facing(&base) else {
+            let Some(property) = facing(block, &base) else {
                 let base = Arc::new(base);
                 out.extend(states.iter().map(|&(i, _)| (i, Arc::clone(&base))));
                 continue;
@@ -3753,7 +3768,7 @@ impl Game<'_> {
             let faced: Option<Vec<(u32, Direction)>> = states
                 .iter()
                 .map(|&(i, properties)| {
-                    let value = properties.get(property)?;
+                    let value = properties.get(&property)?;
                     Some((i, dir_from_name(value)?))
                 })
                 .collect();
@@ -3793,7 +3808,7 @@ impl Game<'_> {
                 }
                 container.and_then(|c| checked_block_container(block, c))
             },
-            |c| c.facing.as_deref(),
+            |block, _| mod_api::__private::parts_installation::block_container_facing(block),
             |c, toward| ModContainer {
                 faces: crate::game::machines::turned_faces(&c.faces, toward),
                 ..c.clone()
@@ -3829,7 +3844,7 @@ impl Game<'_> {
                     f
                 })
             },
-            |f| f.facing.as_deref(),
+            |_, f| f.facing.clone(),
             |f, toward| {
                 let mut turned = f.clone();
                 turned.faces = crate::game::machines::turned_faces(&f.faces, toward);
@@ -3851,7 +3866,7 @@ impl Game<'_> {
                     e
                 })
             },
-            |e| e.facing.as_deref(),
+            |block, _| mod_api::__private::parts_installation::block_energy_facing(block),
             |e, toward| ModEnergyBuffer {
                 insert_faces: crate::game::machines::turned_faces(&e.insert_faces, toward),
                 extract_faces: crate::game::machines::turned_faces(&e.extract_faces, toward),
@@ -4053,7 +4068,27 @@ impl Game<'_> {
         }
         self.mod_screen
             .as_mut()
-            .is_some_and(|s| s.set_data(window, id, value))
+            .is_some_and(|s| s.set_short(window, id, value))
+    }
+    /// `horizon:menu_data`, before its menu's `ContainerSetData` shorts: the
+    /// open mod screen's changed data slots whole, all set here at once, sent
+    /// when more than one changed or one is, or was, outside a short.
+    pub(super) fn receive_menu_data(&mut self, data: &[u8]) {
+        let Ok(values) = horizon_protocol::menu_data::decode(data) else {
+            log::debug!("Horizon: a bad menu data payload");
+            return;
+        };
+        if self.shown_native_screen().is_none() {
+            return;
+        }
+        let Some(screen) = self.mod_screen.as_mut() else {
+            return;
+        };
+        for (id, value) in values.slots {
+            if !screen.set_data(values.window, id as i16, value) {
+                return;
+            }
+        }
     }
     /// Where the open mod screen puts container slot `slot`.
     pub(super) fn native_screen_slot(&self, slot: usize) -> Option<(f32, f32)> {
@@ -4062,7 +4097,7 @@ impl Game<'_> {
             .slots
             .get(slot)?
             .as_ref()
-            .map(|s| (s.position[0], s.position[1]))
+            .map(|s| (s[0], s[1]))
     }
     /// The container slots the open mod screen shows (300.. ids), plus
     /// 560..565 when the menu declares `player_equipment`.
@@ -4073,7 +4108,7 @@ impl Game<'_> {
             .filter(|(_, p)| p.is_some())
             .map(|(i, _)| 300 + i)
             .collect();
-        if s.player_equipment {
+        if s.equipment.is_some() {
             out.extend(560..565);
         }
         Some(out)
@@ -4084,20 +4119,20 @@ impl Game<'_> {
         let s = self.shown_native_screen()?;
         Some(
             s.screen.slots.iter().filter(|p| p.is_some()).count()
-                + if s.player_equipment { 5 } else { 0 },
+                + if s.equipment.is_some() { 5 } else { 0 },
         )
     }
     /// Top-left of the armour column on the open mod screen, when the menu
     /// declares `player_equipment`.
     pub(super) fn native_screen_armor(&self) -> Option<(f32, f32)> {
-        let s = self.shown_native_screen().filter(|s| s.player_equipment)?;
-        Some((s.screen.armor_x, s.screen.armor_y))
+        let [[x, y], _] = self.shown_native_screen()?.equipment?;
+        Some((x, y))
     }
     /// Top-left of the off-hand slot on the open mod screen, when the menu
     /// declares `player_equipment`.
     pub(super) fn native_screen_offhand(&self) -> Option<(f32, f32)> {
-        let s = self.shown_native_screen().filter(|s| s.player_equipment)?;
-        Some((s.screen.offhand_x, s.screen.offhand_y))
+        let [_, [x, y]] = self.shown_native_screen()?.equipment?;
+        Some((x, y))
     }
     /// The first row of the player's inventory on the open mod screen.
     pub(super) fn native_screen_inventory_y(&self) -> Option<f32> {
@@ -4626,7 +4661,6 @@ fn content_container(block: &str) -> Option<ModContainer> {
         inputs: Vec::new(),
         outputs: Vec::new(),
         menu: Some(id.to_owned()),
-        facing: None,
     })
 }
 
@@ -5241,12 +5275,12 @@ mod tests {
                 registrar
                     .block_entity_part(&kind, Press)
                     .expect("native type");
-                registrar.block_entity_capability(&PROBE, &kind, |_, _, _, offer| {
+                registrar.block_entity_capability_offer(&PROBE, &kind, |_, _, _, offer| {
                     offer.offer(|_, _| Box::new(Marker(6300)));
                 });
                 record_key(&self.keys.shared, kind);
                 let vanilla = registrar.block_entity_type_key("minecraft:chest");
-                registrar.block_entity_capability(&PROBE, &vanilla, |_, _, _, offer| {
+                registrar.block_entity_capability_offer(&PROBE, &vanilla, |_, _, _, offer| {
                     offer.offer(|_, _| Box::new(Marker(26)));
                 });
                 record_key(&self.keys.vanilla, vanilla);
@@ -6214,7 +6248,7 @@ mod tests {
             block_origin: None,
             block: Some("gtmod:machine".into()),
             screen: mod_api::Screen::default(),
-            player_equipment: false,
+            equipment: None,
             slot_icons: Vec::new(),
             data: Vec::new(),
             extra: None,
@@ -6222,6 +6256,37 @@ mod tests {
         assert!(s.set_data(4, 1, 7));
         assert!(!s.set_data(3, 1, 99));
         assert_eq!(s.data, [0, 7]);
+    }
+    /// A data slot keeps the i32 `horizon:menu_data` sent, outside a short,
+    /// when that value's `ContainerSetData` short follows; a short that is
+    /// another value's replaces it.
+    #[test]
+    fn mod_screen_data_keeps_a_value_outside_the_short() {
+        let mut s = super::OpenNativeScreen {
+            layout_revision: 0,
+            key: (0, 0, 0),
+            window: 4,
+            block_origin: None,
+            block: Some("gtmod:machine".into()),
+            screen: mod_api::Screen::default(),
+            equipment: None,
+            slot_icons: Vec::new(),
+            data: Vec::new(),
+            extra: None,
+        };
+        assert!(s.set_data(4, 0, 100_000));
+        assert!(s.set_data(4, 2, i32::MIN));
+        assert!(s.set_short(4, 0, 100_000_i32 as i16));
+        assert!(s.set_short(4, 2, 0));
+        assert_eq!(
+            s.data,
+            [100_000, 0, i32::MIN],
+            "each short is its whole value's"
+        );
+        assert!(s.set_short(4, 0, 7));
+        assert!(s.set_short(4, 1, -5));
+        assert!(!s.set_short(3, 2, 9), "another window's");
+        assert_eq!(s.data, [7, -5, i32::MIN]);
     }
 
     #[test]

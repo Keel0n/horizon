@@ -11,6 +11,7 @@
 //!   the `Wire` layout of every owned type it reaches, which the generator can't see. The game
 //!   compares the mod's table with its own when the mod loads.
 use super::codecs::Codecs;
+use super::older_events::Grown;
 use super::ty::{BorrowedShape, Ty, Types};
 use super::{Method, exports};
 use std::fmt::Write as _;
@@ -21,6 +22,13 @@ pub(super) fn fnv(text: &str) -> u64 {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
     }
     hash
+}
+
+impl Method {
+    /// Its name on the wire: its Rust one, but for a hook a published SDK had under another.
+    pub(super) fn wire_name(&self) -> &str {
+        self.wire.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// `ty` written by what crosses, never by the generator's numbering of types, which an added
@@ -152,6 +160,10 @@ pub(super) fn carried(types: &Types<'_>, m: &Method) -> String {
     }
     text.push_str("->");
     canon(types, &m.ret, &mut text, &mut seen);
+    if let Some(wire) = &m.wire {
+        // Its event goes by the published name as well.
+        text = text.replace(&crate::event_type(&m.name), &crate::event_type(wire));
+    }
     text
 }
 
@@ -218,8 +230,7 @@ fn checks_with<'a>(
         }
     }
     for checked in frame_accessor_of(m, dropped).into_iter().chain([m]) {
-        let level = level(checked);
-        write!(text, "{}:{level:?};", checked.name).unwrap();
+        write!(text, "{}:{:?};", checked.wire_name(), level(checked)).unwrap();
     }
     text
 }
@@ -267,7 +278,8 @@ fn narrower_signatures(
 /// The call's key in [`layouts`] and in its import name: `owner::name`, with `held-` before a
 /// method the mod calls on a handler another mod gave the game.
 pub(super) fn key(m: &Method, held: bool) -> String {
-    format!("{}{}::{}", if held { "held-" } else { "" }, m.owner, m.name)
+    let held = if held { "held-" } else { "" };
+    format!("{held}{}::{}", m.owner, m.wire_name())
 }
 
 /// The wasm import (module `horizon`) a guest calls `m` through.
@@ -285,7 +297,7 @@ pub(super) fn export_id(owner: &str, name: &str) -> u32 {
 pub(super) fn check_names(methods: &[Method]) -> Result<(), String> {
     let mut seen = std::collections::HashMap::new();
     for m in methods.iter().filter(|m| exports().contains(&m.owner)) {
-        let id = export_id(m.owner, &m.name);
+        let id = export_id(m.owner, m.wire_name());
         if let Some(other) = seen.insert(id, key(m, false))
             && other != key(m, false)
         {
@@ -386,6 +398,48 @@ fn answer_crossing(m: &Method) -> Option<&'static str> {
     })
 }
 
+/// What [`signature`] hashed for `m` before its event got its fields.
+fn carried_before(types: &Types<'_>, m: &Method, grown: &Grown) -> String {
+    let written = |ty: &Ty| {
+        let mut text = String::new();
+        canon(types, ty, &mut text, &mut Vec::new());
+        text
+    };
+    let (event, added) = grown.event(types, m);
+    let now = written(&Ty::Named(event));
+    let mut before = now.clone();
+    if grown.owned.is_some() {
+        before.clone_from(&types.defs[event].rust);
+    } else {
+        for field in added {
+            let field = format!("{}:{},", field.rust, written(&field.ty));
+            assert_eq!(before.matches(&field).count(), 1, "{field}");
+            before = before.replace(&field, "");
+        }
+    }
+    carried(types, m).replace(&now, &before)
+}
+
+/// The owned types, by name, that `m` reached before its event got its fields.
+fn owned_before(types: &Types<'_>, m: &Method, grown: &Grown) -> Vec<String> {
+    let (event, _) = grown.event(types, m);
+    let mut found = Vec::new();
+    let mut seen = vec![event];
+    let fields = types.defs[event].borrowed.fields().unwrap_or_default();
+    let kept = fields.iter().filter(|f| !grown.adds(&f.rust));
+    let others = m.params.iter().map(|(_, ty)| ty).chain([&m.ret]);
+    for ty in kept.map(|f| &f.ty).chain(others) {
+        reached(types, ty, &mut found, &mut seen);
+    }
+    let mut names: Vec<_> = (found.iter())
+        .map(|def| types.defs[*def].rust.replace("mod_api::", "crate::"))
+        .collect();
+    names.extend(grown.owned.map(str::to_owned));
+    // By the name each has for a mod, as the calls of today.
+    names.sort_by(|a, b| a.rsplit("::").next().cmp(&b.rsplit("::").next()));
+    names
+}
+
 /// A call both sides know.
 pub(super) struct Call {
     pub key: String,
@@ -397,6 +451,9 @@ pub(super) struct Call {
     /// The hash of the hand-written codecs it reaches ([`Codecs::reached`]), 0 for none.
     pub codecs: u64,
     pub export: bool,
+    /// The revision that has all of its event ([`Grown`]), and its signature and owned types
+    /// before.
+    pub before: Option<(u32, u64, Vec<String>)>,
 }
 
 /// Every call both sides know: the imports, the methods of held handlers and the exports.
@@ -427,11 +484,18 @@ pub(super) fn calls(
             }
             found.sort_by(|a, b| types.defs[*a].rust.cmp(&types.defs[*b].rust));
             let signature = checked_signature(types, m, methods, dropped);
+            let id = export_id(m.owner, m.wire_name());
             let signature = if export {
-                export_hash(signature, export_id(m.owner, &m.name))
+                export_hash(signature, id)
             } else {
                 signature
             };
+            let before = Grown::of(types, m).map(|grown| {
+                let checks = access_checks(m, methods, dropped);
+                let was = fnv(&carried_before(types, m, grown));
+                let was = export_hash(fnv(&format!("{was:016x}:{checks}")), id);
+                (grown.since, was, owned_before(types, m, grown))
+            });
             Call {
                 key: key(m, held),
                 signature,
@@ -440,6 +504,7 @@ pub(super) fn calls(
                 owned: found,
                 codecs: codecs.reached(&carried(types, m)),
                 export,
+                before,
             }
         })
         .collect()
@@ -499,6 +564,7 @@ pub(super) fn layouts(
         export,
         narrower: before,
         codecs,
+        before: grown,
     } in &calls
     {
         let reached: String = owned
@@ -509,11 +575,17 @@ pub(super) fn layouts(
             Some(ty) => format!("<{ty} as crate::wire::Wire>::layout(&mut vec![]),"),
             None => String::new(),
         };
-        writeln!(
-            code,
-            "({key:?},[{reached}{answer}].into_iter().fold({signature:#x},m),{export}),"
-        )
-        .unwrap();
+        let mut hash = format!("[{reached}{answer}].into_iter().fold({signature:#x},m)");
+        if let Some((since, signature, owned)) = grown {
+            let reached: String = owned
+                .iter()
+                .map(|ty| format!("<{ty} as crate::wire::Wire>::layout(&mut vec![]),"))
+                .collect();
+            hash = format!(
+                "if crate::wire::layout_knows({since}) {{ {hash} }} else {{ [{reached}].into_iter().fold({signature:#x},m) }}"
+            );
+        }
+        writeln!(code, "({key:?},{hash},{export}),").unwrap();
         for signature in before {
             writeln!(
                 narrower,
@@ -541,6 +613,7 @@ mod tests {
             owner,
             via: None,
             name: name.to_owned(),
+            wire: None,
             access: None,
             receiver: Some(false),
             params: vec![("value".to_owned(), param)],
@@ -583,7 +656,7 @@ mod tests {
             methods
                 .iter()
                 .filter(|m| exports().contains(&m.owner))
-                .map(|m| (key(m, false), export_id(m.owner, &m.name)))
+                .map(|m| (key(m, false), export_id(m.owner, m.wire_name())))
                 .collect()
         };
         let position = |methods: &[Method], name: &str| methods.iter().position(|m| m.name == name);

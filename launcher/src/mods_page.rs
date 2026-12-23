@@ -284,7 +284,7 @@ pub(super) struct Mods {
     reload_gen: u64,
     /// A reload was asked for while the home lock was busy: the next tick
     /// runs it in the background instead of blocking the draw on it.
-    reload_pending: bool,
+    pub(super) reload_pending: bool,
     confirm_remove: Option<String>,
     /// The project the glass look's detail card shows; the first result when none is.
     pub(super) picked: Option<String>,
@@ -2581,7 +2581,7 @@ impl Launcher {
                     },
                 )));
             }
-            picker = picker.child(choices);
+            picker = picker.child(crate::pad_nav::viewport_scope(choices));
         }
         div().child(picker)
     }

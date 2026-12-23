@@ -3,7 +3,7 @@ use horizon_assets::resource_source::{ResourceRoot, ResourceSource};
 
 #[test]
 #[ignore = "daily"]
-fn content_only_provider_override_applies_on_initial_open_and_reload() {
+fn content_only_data_applies_on_initial_open_and_reload() {
     let root = std::env::var_os("HORIZON_TEST_RESOURCES")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
@@ -28,6 +28,13 @@ fn content_only_provider_override_applies_on_initial_open_and_reload() {
     std::fs::create_dir_all(&override_dir).unwrap();
     std::fs::create_dir_all(&world_root).unwrap();
     std::fs::write(override_dir.join("time_coal.json"), "640").unwrap();
+    let paintings_dir = content_dir.join("data/mymod/painting_variant");
+    std::fs::create_dir_all(&paintings_dir).unwrap();
+    std::fs::write(
+        paintings_dir.join("tall.json"),
+        r#"{"asset_id":"mymod:tall","width":1,"height":2}"#,
+    )
+    .unwrap();
 
     let content_source = ResourceSource::directory(content_dir);
     let resource_root = ResourceRoot::directory(root.clone()).with_data(
@@ -92,6 +99,7 @@ fn content_only_provider_override_applies_on_initial_open_and_reload() {
     game.open_world_tables(&stack, &root).unwrap();
     assert_eq!(game.active_providers().int_value(&coal_provider), 640);
     assert_eq!(game.item_burn_time(coal_item), Some(640));
+    assert!(game.painting_variants().get("mymod:tall").is_some());
 
     // `/reload` (`reload = true`) must produce the same overridden value.
     let (reloaded, _, _) = game.stage_world_tables(&stack, true, &root).unwrap();
@@ -100,4 +108,43 @@ fn content_only_provider_override_applies_on_initial_open_and_reload() {
     assert_eq!(game.item_burn_time(coal_item), Some(640));
 
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// A world data pack's entity type tags replace the game's own in
+/// `EntityType.is` checks, including the mod API's `entity_type_in_tag`.
+#[test]
+#[ignore = "daily"]
+fn entity_type_tag_checks_read_the_worlds_packs() {
+    mod_platform::testing::with_mods(Default::default(), || {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let root = tempfile::tempdir().unwrap();
+            game.world_root = root.path().to_owned();
+            game.options.dedicated = Some(Vec::new());
+            let pack = root.path().join("datapacks/entity-types");
+            let file = pack.join("data/minecraft/tags/entity_type/undead.json");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(
+                pack.join("pack.mcmeta"),
+                r#"{"pack":{"description":"Entity type tag fixture"}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.path().join("datapacks.json"),
+                r#"{"enabled":["file/entity-types"],"disabled":[]}"#,
+            )
+            .unwrap();
+            std::fs::write(&file, r#"{"replace":true,"values":["minecraft:cow"]}"#).unwrap();
+            let packs = game.reload_datapacks(false, &[]).unwrap();
+            let resources = game.options.resources.clone();
+            game.world_tables = game
+                .stage_world_tables(&packs, false, &resources)
+                .unwrap()
+                .0;
+            assert!(game.entity_type_is("minecraft:undead", "minecraft:cow"));
+            assert!(!game.entity_type_is("minecraft:undead", "minecraft:zombie"));
+            assert!(game.entity_type_in_tag("minecraft:cow", "minecraft:undead"));
+            assert!(!game.entity_type_in_tag("minecraft:zombie", "minecraft:undead"));
+            game.world_tables = None;
+        });
+    });
 }

@@ -337,9 +337,14 @@ impl Game<'_> {
                 );
                 // The other half of a double chest: its particles, and a second
                 // sound from the clicked block.
-                if let Some(other) =
-                    old.and_then(|old| super::super::storage::chest_connected_pos(old, hit.pos))
-                {
+                if let Some(other) = old.and_then(|old| {
+                    super::super::storage::chest_connected_pos(
+                        self.res.behaviours(),
+                        old,
+                        clicked,
+                        hit.pos,
+                    )
+                }) {
                     self.level_event_at(3003, other, 0);
                     self.play_client_local_sound(
                         LevelSound::new("minecraft:item.honeycomb.wax_on", at, 1.0, 1.0)
@@ -425,12 +430,12 @@ impl Game<'_> {
         (changes, sounds): (&DryChanges, &Vec<DrySound>),
         seq: i32,
     ) {
+        let behaviours = self.res.behaviours();
         let facts = self.res.facts();
         let predicted = |state: BlockStateId| {
-            let name = &facts.get(state).name;
-            hand_operated(name)
+            hand_operated(behaviours.data(state))
                 || matches!(
-                    name.trim_start_matches("minecraft:"),
+                    facts.get(state).name.trim_start_matches("minecraft:"),
                     "beehive" | "bee_nest"
                 )
         };

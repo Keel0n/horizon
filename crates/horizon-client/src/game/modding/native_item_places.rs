@@ -159,7 +159,7 @@ impl Game<'_> {
     /// type tag `tag` (`minecraft:cannot_be_pushed_onto_boats`).
     pub(super) fn entity_type_in_tag(&self, entity_type: &str, tag: &str) -> bool {
         let tag = horizon_client::command::args::normalize(tag);
-        self.res.mob_data().entity_has(&tag, entity_type)
+        self.entity_type_is(&tag, entity_type)
     }
     /// `DefaultAttributes.getSupplier(type).getValue(attribute)`: the entity type's default
     /// value of `attribute`, clamped to the attribute's range, before any saved values or
@@ -2391,7 +2391,7 @@ pub(super) mod tests {
         impl Hooks for TrashCan {
             fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
                 let lodestone = r.block_key("minecraft:lodestone");
-                r.block_capability(&mod_api::ITEMS, &lodestone, |_, _, _, _, entity, offer| {
+                r.block_capability_offer(&mod_api::ITEMS, &lodestone, |_, _, _, _, entity, offer| {
                     if entity.is_none() {
                         offer.offer(|_, _| Box::new(Voids));
                     }

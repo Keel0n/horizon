@@ -230,17 +230,20 @@ impl Game<'_> {
             // position write was captured, stop after this mob, restore the
             // list, and tell its writes while the live row is readable.
             let mut section_yield = false;
-            {
+            // Kept fresh every tick: other phases read them through `mob_world_base`.
+            self.leash_boats.clear();
+            self.leash_boats
+                .extend(self.boats.iter().map(super::super::boat_leads::boat_state));
+            self.stand_targets = self.armor_stand_targets();
+            // Every mob of the pass has ticked (or none was ever there): the loan
+            // below would be built for no mob, so an empty level skips it.
+            if cursor < original_len {
                 let ticking = self.entity_ticking_area();
                 let listed = self.entity_tick_list_area();
                 let players = self.level_players();
                 let nearest = super::super::natural_spawning::NearestPlayers::new(&players);
                 // All but the snapshot is the same for every mob of the tick, so
                 // build it once: the player view and the teams scan every UUID.
-                self.leash_boats.clear();
-                self.leash_boats
-                    .extend(self.boats.iter().map(super::super::boat_leads::boat_state));
-                self.stand_targets = self.armor_stand_targets();
                 let mut base = self.mob_world_base(&[]);
                 // Install the shared observer only on the per-mob view below; keeping the
                 // reusable base empty lets its reference fields remain copyable between rows.
@@ -1402,6 +1405,38 @@ mod off_level_tests {
         });
     }
 
+    /// A level that empties and fills again: the pass skips its setup for no mobs, and
+    /// the mob that arrives after it ticks as every other.
+    #[test]
+    #[ignore = "daily"]
+    fn level_emptied_and_refilled_ticks_the_new_mob() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            let spawn = |id| {
+                let mut m = Mob::new(id, pig.clone(), Vec3::new(1.0, 80.0, 0.5), 0.0);
+                m.no_ai = true;
+                m.age = 19;
+                m
+            };
+            game.mobs.push(spawn(81));
+            game.tick_creature_entities().unwrap();
+            assert_eq!(game.mob_object(81).unwrap().age, 20);
+            game.mobs.retain(|m| m.id != 81);
+            for _ in 0..3 {
+                game.tick_creature_entities().unwrap();
+            }
+            assert!(game.mobs.is_empty());
+            game.mobs.push(spawn(82));
+            game.tick_creature_entities().unwrap();
+            assert_eq!(game.mob_object(82).unwrap().age, 20);
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn resident_descendant_does_not_tick_until_detached() {
@@ -1496,6 +1531,58 @@ mod hoglin_routing_tests {
 #[cfg(test)]
 #[path = "alert_routing_tests.rs"]
 mod alert_routing_tests;
+
+#[cfg(test)]
+mod weapon_guest_routing_tests {
+    use super::*;
+
+    /// A guest-targeted blow's `MaceHurtEnemyIfHit` and `PostPiercingAttack`
+    /// run in that guest's turn, after the guest blow read the weapon (the
+    /// post-piercing wear must not break a nearly spent Lunge spear first);
+    /// mob-targeted ones stay in the normal batch.
+    #[test]
+    fn mace_and_post_piercing_follow_the_guests_blow() {
+        let smash = |target: Who| MobEvent::MaceHurtEnemyIfHit {
+            attacker: 9000,
+            target,
+            fall: 2.0,
+            impact: [0.0, 64.0, 0.0],
+            fall_velocity_y: -0.5,
+            prev_impulse: None,
+            prev_grace: 0,
+        };
+        let mut events = vec![
+            smash(Who::Player),
+            MobEvent::PostPiercingAttack {
+                attacker: 9000,
+                player_target: true,
+            },
+            smash(Who::Mob(7)),
+            MobEvent::PostPiercingAttack {
+                attacker: 9000,
+                player_target: false,
+            },
+        ];
+        let mut guests = Vec::new();
+        route_player_events(&mut events, 0, Some(12), &[], &mut guests, 9000);
+        assert_eq!(guests.len(), 2, "the guest-targeted pair routes out");
+        assert!(matches!(
+            guests[0].2,
+            MobEvent::MaceHurtEnemyIfHit {
+                target: Who::Player,
+                ..
+            }
+        ));
+        assert!(matches!(
+            guests[1].2,
+            MobEvent::PostPiercingAttack {
+                player_target: true,
+                ..
+            }
+        ));
+        assert_eq!(events.len(), 2, "the mob-targeted pair stays put");
+    }
+}
 
 #[cfg(test)]
 #[path = "mob_tick_access_tests.rs"]

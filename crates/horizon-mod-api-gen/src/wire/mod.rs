@@ -7,6 +7,7 @@ mod calls;
 mod codecs;
 mod host;
 mod names;
+mod older_events;
 pub use names::no_wider_than;
 mod prepared;
 #[cfg(test)]
@@ -296,6 +297,8 @@ pub(super) struct Method {
     /// The area trait that declares it, when it is a part of `owner` (`host::items::ItemsHost`).
     pub(super) via: Option<String>,
     pub(super) name: String,
+    /// The hook name a published SDK had it under, where that is another.
+    pub(super) wire: Option<String>,
     pub(super) access: Option<String>,
     /// `Some(mutable)` for a `self` receiver.
     pub(super) receiver: Option<bool>,
@@ -315,7 +318,7 @@ pub(super) struct Surface<'a> {
     /// The methods that mention a type that does not cross: the traits still need them, and
     /// each answers that it is not available.
     pub(super) dropped: Vec<Method>,
-    /// The variants of the generated `HookId`, each with its hook's name.
+    /// The variants of the generated `HookId`, each with its hook's name on the wire.
     pub(super) hooks: Vec<(String, String)>,
     pub(super) types: Types<'a>,
     pub(super) methods: Vec<Method>,
@@ -325,6 +328,18 @@ pub(super) struct Surface<'a> {
     /// Each imported trait with the area traits that are parts of it.
     pub(super) parts: Vec<(&'static str, String)>,
 }
+
+/// The calls that cross with a type as a published SDK had it, though the API's own has another
+/// shape: the type, and the call itself is served by `mod_api::wire::published::<owner>_<method>`.
+/// The type names its published form as its `#[wire(via)]`, so both sides hash the call as that
+/// SDK did.
+pub(super) const PUBLISHED_FORMS: &[(&str, &str, &str)] = &[
+    ("CapabilityProviders", "block_container", "ModContainer"),
+    ("CapabilityProviders", "block_energy", "ModEnergyBuffer"),
+    ("Registrar", "block_container", "ModContainer"),
+    ("Registrar", "block_energy", "ModEnergyBuffer"),
+    ("Registrar", "menu_recipe_book", "Screen"),
+];
 
 /// The calls a wasm mod is denied, with the reply the host gives a binary that still imports
 /// one. Their trait methods are `#[cfg(not(target_arch = "wasm32"))]`, so the wasm guest has no
@@ -394,7 +409,11 @@ pub(super) fn surface_with_index<'a>(
     let mut unbound = Vec::new();
     let mut excused = Vec::new();
     let mut parts = Vec::new();
-    let hooks = hook_ids(&mut types)?;
+    let mut hooks = hook_ids(&mut types)?;
+    let renamed: std::collections::HashMap<String, String> = (crate::Catalog::load(root)?.hooks)
+        .into_iter()
+        .filter_map(|hook| Some((hook.name, hook.wire?)))
+        .collect();
     for owner in imports().iter().chain(exports()) {
         let (path, args) = owner_parts(owner)?;
         let id = match (types.index.resolve_path(api, &path), missing.as_deref_mut()) {
@@ -467,6 +486,9 @@ pub(super) fn surface_with_index<'a>(
             match method(&mut types, *module, owner, function, &subst) {
                 Ok(mut method) => {
                     method.via = via.clone();
+                    if exports().contains(owner) {
+                        method.wire = renamed.get(&method.name).cloned();
+                    }
                     methods.push(method);
                 }
                 Err(why) => unbound.push(Unbound { owner, name, why }),
@@ -489,6 +511,11 @@ pub(super) fn surface_with_index<'a>(
         excused.iter().any(|(o, n)| *o == m.owner && *n == m.name)
             || (m.owner == "LevelHost" && m.name == "tags" && frame_accessor(m))
     });
+    for (_, name) in &mut hooks {
+        if let Some(wire) = renamed.get(name) {
+            name.clone_from(wire);
+        }
+    }
     let target = root.join("target");
     std::fs::create_dir_all(&target).map_err(|e| format!("creating wire report directory: {e}"))?;
     // Track the source of checked codecs as a build-script dependency. Module
@@ -647,6 +674,7 @@ fn method(
         owner,
         via: None,
         name: sig.ident.to_string(),
+        wire: None,
         access: function
             .attrs
             .iter()
@@ -853,6 +881,44 @@ pub(crate) fn boundary(
             .map(|(item, calls)| (item, calls.into_iter().collect()))
             .collect(),
         loads: Some(mod_surface::boundary::Loads::here()),
+        revision: revision(root)?,
+    })
+}
+
+/// `mod_api::wire::REVISION` in the API at `root`; `None` before it had one.
+fn revision(root: &Path) -> Result<Option<u32>, String> {
+    let path = root.join("crates/horizon-mod-vocab/src/wire/mod.rs");
+    match std::fs::read_to_string(&path) {
+        Ok(source) => read_revision(&source).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// The wire revision a source declares. One that is there in a form this cannot read is an error:
+/// taken as absent, a type could grow without a new revision.
+fn read_revision(source: &str) -> Result<Option<u32>, String> {
+    let file = syn::parse_file(source).map_err(|e| e.to_string())?;
+    let mut found = file.items.iter().filter_map(|item| match item {
+        Item::Const(item) if item.ident == "REVISION" => Some(&*item.expr),
+        _ => None,
+    });
+    match (found.next(), found.next()) {
+        (Some(syn::Expr::Lit(value)), None) => match &value.lit {
+            syn::Lit::Int(number) => number.base10_parse().map(Some).map_err(|e| e.to_string()),
+            _ => Err("REVISION is no whole number".to_string()),
+        },
+        (None, _) if !names_revision(source.parse().map_err(|e| format!("{e}"))?) => Ok(None),
+        _ => Err("REVISION has to be one constant with a plain number".to_string()),
+    }
+}
+
+/// Whether `REVISION` occurs in the code, which leaves comments out.
+fn names_revision(code: proc_macro2::TokenStream) -> bool {
+    code.into_iter().any(|token| match token {
+        proc_macro2::TokenTree::Ident(name) => name == "REVISION",
+        proc_macro2::TokenTree::Group(group) => names_revision(group.stream()),
+        _ => false,
     })
 }
 

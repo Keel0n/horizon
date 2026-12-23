@@ -2296,6 +2296,22 @@ impl Streaming {
     fn owns(&self, x: i32, z: i32) -> bool {
         self.tenure(x, z).is_some_and(|t| t.open)
     }
+    /// Whether the square of chunks out to `radius` round `center` has ground of this streamer's own
+    /// ([`Streaming::own`]): all of it, without one. A ticket of the level asks for its square only then:
+    /// otherwise every streamer of the level reads the square, and all but its owner throw it away.
+    pub fn holds_any(&self, (x, z): (i32, i32), radius: i32) -> bool {
+        // Ground changes hands in squares at least 4 chunks wide, so every 4th chunk and the far edge
+        // meet each one. A level's alias stores the square anywhere: each chunk is looked at.
+        let stride = if self.alias.is_some() { 1 } else { 4 };
+        let steps = || (-radius..radius).step_by(stride).chain([radius]);
+        self.own.is_none()
+            || steps().any(|dx| {
+                steps().any(|dz| {
+                    let (x, z) = self.stored(x.saturating_add(dx), z.saturating_add(dz));
+                    self.tenure(x, z).is_some()
+                })
+            })
+    }
     fn tenure(&self, x: i32, z: i32) -> Option<Tenure> {
         match &self.own {
             Some(own) => own(x, z),
@@ -2960,6 +2976,10 @@ impl Streaming {
     }
     pub fn is_meshing(&self, section: (i32, i32, i32)) -> bool {
         self.meshing.contains_key(&section)
+    }
+    /// The columns of the sections being meshed, one for each section.
+    pub fn meshing_columns(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        self.meshing.keys().map(|&(x, _, z)| (x, z))
     }
     pub fn pending(&self) -> usize {
         self.shared.queue.lock().unwrap().len()
@@ -4616,6 +4636,20 @@ impl Streaming {
         world.chunks.contains_key(&key)
     }
 
+    /// Whether the columns within `reach` of `center` stopped loading without
+    /// all of them being there: a failed generation blocks a missing one, and
+    /// nothing in flight could still bring it. False while a load is only slow.
+    pub fn load_failed(&self, world: &World, center: (i32, i32), reach: i32) -> bool {
+        !self.chunks_in_flight()
+            && area_blocked_by_a_failed_generation(
+                &self.failed,
+                world,
+                self.decorates,
+                center,
+                reach,
+            )
+    }
+
     /// Release every `/forceload`ed chunk (`/forceload remove all`, a game-test
     /// batch's end). Chunks a mod holds a ticket for stay forced.
     pub fn clear_forced(&mut self) {
@@ -4655,6 +4689,14 @@ impl Streaming {
     /// `set_mod_forced`.
     pub fn take_loaded_tickets(&mut self) -> Vec<ModTicket> {
         self.mod_tickets.take_loaded()
+    }
+    /// The level's saved mod tickets did not read (`ModTickets::track_released`).
+    pub fn track_released_mod_tickets(&mut self) {
+        self.mod_tickets.track_released();
+    }
+    /// A save has read the level's mod tickets (`ModTickets::forget_released`).
+    pub fn forget_released_mod_tickets(&mut self, carried: bool) {
+        self.mod_tickets.forget_released(carried);
     }
     /// The `/forceload`ed chunks.
     pub fn commanded(&self) -> &HashSet<(i32, i32)> {
@@ -5771,6 +5813,23 @@ fn blocked_by_a_failed_generation(
     failed.iter().any(|&(fx, fz)| {
         (fx - x).abs().max((fz - z).abs()) <= reach && !world.chunks.contains_key(&(fx, fz))
     })
+}
+
+/// Whether a failed generation stops a missing column within `reach` of `(x, z)`.
+fn area_blocked_by_a_failed_generation(
+    failed: &FxHashSet<(i32, i32)>,
+    world: &World,
+    decorates: bool,
+    (x, z): (i32, i32),
+    reach: i32,
+) -> bool {
+    !failed.is_empty()
+        && (z - reach..=z + reach).any(|z| {
+            (x - reach..=x + reach).any(|x| {
+                !world.chunks.contains_key(&(x, z))
+                    && blocked_by_a_failed_generation(failed, world, decorates, x, z)
+            })
+        })
 }
 
 /// Orders dirty section indices of a column so the visible surface section
@@ -8730,6 +8789,97 @@ mod tests {
         assert!(!blocked(&[(1, 0)], &world, false, 0, 0));
     }
 
+    /// An area has failed to load only when a failed generation stops one of
+    /// its missing columns: not while columns are only late, and not when all
+    /// of them are there beside a failure.
+    #[test]
+    fn an_area_fails_only_when_a_missing_column_is_blocked() {
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let blocked = |keys: &[(i32, i32)], world: &World, decorates: bool| {
+            let failed: FxHashSet<(i32, i32)> = keys.iter().copied().collect();
+            area_blocked_by_a_failed_generation(&failed, world, decorates, (10, -5), 2)
+        };
+        for decorates in [false, true] {
+            assert!(!blocked(&[], &world, decorates), "late, not failed");
+            assert!(blocked(&[(10, -5)], &world, decorates));
+            assert!(blocked(&[(13, -5)], &world, decorates));
+            assert!(!blocked(&[(15, -5)], &world, decorates));
+        }
+        // Only decoration needs the terrain two chunks past a column.
+        assert!(blocked(&[(14, -5)], &world, true));
+        assert!(!blocked(&[(14, -5)], &world, false));
+        for x in 8..=12 {
+            for z in -7..=-3 {
+                world.chunks.insert((x, z), Arc::new(Chunk::empty(x, z)));
+            }
+        }
+        assert!(!blocked(&[(13, -5)], &world, true), "the area is loaded");
+        world.chunks.remove(&(12, -5));
+        assert!(blocked(&[(13, -5)], &world, true));
+    }
+
+    /// A generator that fails one column: the area is still loading until its
+    /// work settles, and has failed from then on. Without a failure it loads.
+    #[test]
+    fn a_failed_load_is_told_from_one_still_in_flight() {
+        use horizon_world::registry::BlockStateId;
+        use std::time::{Duration, Instant};
+
+        struct FailsAt(Option<(i32, i32)>);
+        impl ChunkGenerator for FailsAt {
+            type Worker = ();
+            fn worker(&self) {}
+            fn proto(&self, _: &mut (), x: i32, z: i32) -> Proto {
+                Box::new((x, z))
+            }
+            fn generated(&self, proto: &Proto) -> bool {
+                proto.downcast_ref::<(i32, i32)>().copied() != self.0
+            }
+            fn finish(&self, proto: Proto) -> Chunk {
+                let (x, z) = *proto.downcast::<(i32, i32)>().unwrap();
+                let mut chunk = Chunk::empty(x, z);
+                chunk.lit = true;
+                chunk.light_loaded = true;
+                chunk
+            }
+        }
+
+        horizon_threads::jobs::configure(3);
+        let (_scratch, assets, render, tables, biomes) = crate::mesher::source_tests::fixture();
+        let context = Arc::new(WorkerContext {
+            assets: Arc::new(assets),
+            render: Arc::new(render),
+            tables: Arc::new(tables),
+            biomes: Arc::new(biomes),
+            light: Arc::new(crate::light::tests::tables()),
+            hidden_states: Arc::from([]),
+            part_tables: Default::default(),
+        });
+        let loaded =
+            |world: &World| (-2..=2).all(|z| (-2..=2).all(|x| world.chunks.contains_key(&(x, z))));
+        for failing in [None, Some((3, 0))] {
+            let mut streaming = Streaming::new(Arc::new(FailsAt(failing)), context.clone(), 2);
+            streaming.mesh = false;
+            streaming.radius = -1;
+            streaming.extra = vec![((0, 0), 2)];
+            let mut world = World::new(BlockStateId(0), 0);
+            let _ = streaming.update(&mut world);
+            assert!(!streaming.load_failed(&world, (0, 0), 2), "in flight");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !loaded(&world) && !streaming.load_failed(&world, (0, 0), 2) {
+                assert!(Instant::now() < deadline, "the load did not settle");
+                streaming.wait(Duration::from_millis(5));
+                let _ = streaming.update(&mut world);
+            }
+            assert_eq!(loaded(&world), failing.is_none());
+            // The sweeps keep the mark while the area is asked for.
+            for _ in 0..20 {
+                let _ = streaming.update(&mut world);
+            }
+            assert_eq!(streaming.load_failed(&world, (0, 0), 2), failing.is_some());
+        }
+    }
+
     /// Batches taken from the plan are the full scan's, as jobs finish,
     /// columns and proto chunks leave and the centre moves.
     #[test]
@@ -9875,6 +10025,28 @@ mod reload_tests {
             }
         })));
         streaming
+    }
+
+    /// On a 5-chunk X repeat the square out to 3 round the origin is stored at X 0..=4, and X 4 only as raw
+    /// X -1: between two chunks 4 apart.
+    #[test]
+    fn an_aliased_square_holds_ground_stored_between_every_fourth_chunk() {
+        let mut streaming = streamer_of(&Arc::new(SharedLevel::new(None, None, false)));
+        streaming.set_alias(LevelAlias::new(Some(Arc::new(
+            horizon_core::chunk_alias::RepeatX(5),
+        ))));
+        let owns = |column| -> Own {
+            Arc::new(move |x, _| {
+                (x == column).then_some(Tenure {
+                    since: 1,
+                    open: true,
+                })
+            })
+        };
+        streaming.set_own(Some(owns(4)));
+        assert!(streaming.holds_any((0, 0), 3));
+        streaming.set_own(Some(owns(7)));
+        assert!(!streaming.holds_any((0, 0), 3));
     }
 
     /// Streams a level of `saved` with `hold` on chunk (1, 0) until `until`, then hands the chunk over: the

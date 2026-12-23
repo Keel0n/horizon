@@ -22,6 +22,7 @@ This registration corresponds to NeoForge's `RegisterCapabilitiesEvent`.
 | `r.block_entity_capability(&ITEMS, &kind, provider)` | The provider receives `&mut dyn ServerHost` and `BlockSide`. |
 | `r.block_capability(&ITEMS, &block, provider)` | The provider also receives the `BlockState` and `Option<BlockEntityRef>` at the position. Obtain `block` with `r.block_key("mymod:void_bin")`. |
 | `r.block_entity_capability_before_game(...)` / `r.block_capability_before_game(...)` | Register a provider ahead of the game's provider. |
+| `r.block_entity_capability_offer(...)` / `r.block_capability_offer(...)`, each also with `_before_game` | The provider looks at a read-only `LevelHost` and answers with `offer.offer(...)`. Only these also count for `LevelHost::has_item_capability`, which can't ask a provider that needs the `ServerHost`. |
 | `level.capability(host, &ITEMS, pos, side)` | Look up a handler on a `LevelRef`; `side` is `Option<Direction>`, with `None` meaning no particular side. The result is `Option<Capability<dyn ResourceHandler<ItemResource>>>`. |
 | `r.is_block_capability_registered(&KEY, &block)` | Whether any game or mod provider registered so far covers this block type. |
 | `r.is_entity_capability_registered(&KEY, &entity_type)` | The same type-coverage query for an `EntityTypeKey`, obtained with `r.entity_type_key("minecraft:pig")`. |
@@ -64,8 +65,10 @@ The three block-storage declarations accept mod blocks only, not `minecraft` blo
 type supplies its default storage. Item-container declarations may target vanilla items too, and
 their callbacks run in registration order until one returns `Some`.
 Each block-storage declaration's faces (`faces`, or energy's `insert_faces` and `extract_faces`) are
-fixed to the world unless its `facing` names a direction-valued state property of the block
-(`facing`, `horizontal_facing`, a mod's own). Then the faces are written for the block facing north
+fixed to the world unless a direction-valued state property of the block is named for them:
+`r.block_container_facing(&block, "facing")` for its item slots, `r.block_energy_facing(&block, "facing")` for its
+energy and `facing` in `ModFluidTanks` for its tanks. Each storage has its own, so slots can turn while energy stays
+fixed. Name it after the declaration; it counts only while that one supplies the block's storage. The property can be any (`facing`, `horizontal_facing`, a mod's own). Then the faces are written for the block facing north
 and each state reads them turned as a blockstate turns a north-facing model: `east`, `south` and `west`
 by `y` 90, 180 and 270, `up` by `x` 270 and `down` by `x` 90, as vanilla's observer. A machine whose
 input is on its front and output on its back declares them on north and south once. A block whose

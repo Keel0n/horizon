@@ -29,173 +29,27 @@ A mod with a `[[native.bridge]]`, `[[native.module]]` or `[[native.state]]` tabl
 
 A mod that hits none of these only needs step 1 and a rebuild.
 
-## Structs you build field by field gained fields
+## Mods already changed for a build of 17 to 22 December 2026
 
-`ModContainer` and `ModEnergyBuffer` (45 and 28 mods), and `Screen` (3 mods), are built with a struct literal, so a
-new field is a compile error. All three derive `Default`.
+Some builds of those days needed changes that later builds take back, so 26.3-era code compiles unchanged. If you
+made them, undo them:
 
-**What changed.** `ModContainer`, `ModFluidTanks` and `ModEnergyBuffer` gained `facing: Option<String>`, the
-block-state property their faces turn with, so a machine's sides follow its `FACING`
-(#24778, commit `69cc7bae8da`). `Screen` gained `armor_x`,
-`armor_y`, `offhand_x` and `offhand_y`, which place the player's armour and off-hand slots when a menu type opts in
-with `player_equipment: true` (#22698, `d1b73e155e1`).
+- `ModContainer` and `ModEnergyBuffer` have no `facing`. Delete it from the literal. A machine whose sides turn with
+  the block calls `r.block_container_facing(&block, "facing")` for its item slots and
+  `r.block_energy_facing(&block, "facing")` for its energy.
+- `Screen.slots` holds `Option<[f32; 2]>` again, and `ScreenSlot` is gone: `Some(ScreenSlot { position, .. })` is
+  `Some(position)`. `Screen` has no `armor_x`, `armor_y`, `offhand_x` and `offhand_y`. Icons for empty slots and the
+  player's equipment slots go in `r.menu_screen_extras(menu, ScreenExtras::new()...)`.
+- A capability closure that ends in `offer` goes to `r.block_capability_offer` or `r.block_entity_capability_offer`
+  (each also with `_before_game`). The names without `offer` take the 26.3 closure that returns the handler.
+- `BlockPart::neighbor_changed` with a `&mut dyn LevelWriteHost` is `neighbor_changed_v2` with a
+  `NeighborChangedV2Event`. `neighbor_changed` takes a `&mut dyn LevelTicksHost`.
+- `ItemPart::use_animation` with a `&dyn Host` is `use_animation_v2` with a `UseAnimationV2Event`. `use_animation`
+  takes a `&dyn ClientHost` and runs on the client only.
 
-Old:
-
-```rust
-ModEnergyBuffer { capacity, max_insert, max_extract, insert_faces, extract_faces }
-```
-
-New. `facing: None` keeps the faces fixed to the world, as in 26.3. To make them follow the block, name its
-direction property and write the faces for the block facing north.
-
-```rust
-ModEnergyBuffer {
-    capacity, max_insert, max_extract, insert_faces, extract_faces,
-    facing: None,
-}
-// A ModContainer literal keeps its fields and adds the new one the same way. `..Default::default()` fills
-// only the fields you leave out, so it is for a field you added, never a replacement for slots or menu:
-ModContainer { slots, faces, inputs, outputs, menu, ..Default::default() }
-```
-
-`ModFluidTanks` also gained `facing` and `filters`. It is `#[non_exhaustive]`, so a mod already builds it from
-`Default::default()` and assigns fields, and keeps compiling.
-
-## Screen slots are `ScreenSlot` (34 mods)
-
-**What changed.** A slot in `Screen.slots` is now `Option<ScreenSlot>`, not `Option<[f32; 2]>`. It pairs the position
-with an optional GUI sprite id drawn when the slot is empty, as vanilla's `Slot.getNoItemIcon` does (#22888,
-`11daf645242`). `screen_draw_v2` also gives `event.pos`, the open block's position.
-
-Old:
-
-```rust
-slots: vec![Some([8.0, 18.0]), Some([26.0, 18.0]), None],
-```
-
-New:
-
-```rust
-slots: vec![
-    Some(ScreenSlot { position: [8.0, 18.0], no_item_icon: None }),
-    Some(ScreenSlot { position: [26.0, 18.0], no_item_icon: Some("minecraft:container/slot/helmet".into()) }),
-    None,
-],
-```
-
-Add `..Default::default()` to your `Screen` literal for the four new position fields.
-
-## `PlacementContext` has no `yaw`, `pitch` or `sneaking` (26, 7 and 2 mods)
-
-**What changed.** A placement no longer always comes from a player. A dispenser or a falling block used to be given
-invented look angles, so a mod could not tell a player looking south from a south-facing dispenser. The three flat
-fields became `PlacementContext::source`, a `PlacementSource`: `Player { yaw, pitch, sneaking }` or
-`Directional { direction }` (#22758, `e0de22f8684`; `BlockPart::state_for_placement` is now version 2).
-
-Old:
-
-```rust
-fn state_for_placement(&self, host: &dyn LevelHost, event: &mut StateForPlacementEvent) -> Option<Option<BlockState>> {
-    let (yaw, sneaking) = (event.context.yaw, event.context.sneaking);
-    // ...
-}
-```
-
-New. `PlacementSource` is `#[non_exhaustive]`, so a `match` needs a wildcard arm. A mod that built a
-`PlacementContext` for a dry run uses `PlacementContext::new` for a player and `PlacementContext::directional` for a
-placer without one.
-
-```rust
-fn state_for_placement(&self, host: &dyn LevelHost, event: &mut StateForPlacementEvent) -> Option<Option<BlockState>> {
-    let (yaw, sneaking) = match event.context.source {
-        PlacementSource::Player { yaw, sneaking, .. } => (yaw, sneaking),
-        // A dispenser or similar: it has a direction, and no look angles or sneaking.
-        PlacementSource::Directional { direction } => return self.facing_for(host, direction),
-        _ => return None,
-    };
-    // ...
-}
-```
-
-`PlacementSource::Player { pitch, .. }` gives the old `pitch`. Return `None` to keep the game's own state.
-
-## `BlockPart::neighbor_changed` takes a `LevelWriteHost` (13 mods)
-
-**What changed.** The host widened from `&mut dyn LevelTicksHost` to `&mut dyn LevelWriteHost`, so a part can write
-blocks, play sounds and send particles inside `neighborChanged` without scheduling a tick (#22134, `0cc77e3c042`;
-hook version 3). `LevelWriteHost` extends `LevelTicksHost`, so the calls you already make still work.
-
-Old:
-
-```rust
-fn neighbor_changed(&self, level: &mut dyn LevelTicksHost, event: &mut NeighborChangedEvent) { /* ... */ }
-```
-
-New:
-
-```rust
-fn neighbor_changed(&self, level: &mut dyn LevelWriteHost, event: &mut NeighborChangedEvent) { /* ... */ }
-```
-
-## Block capability providers take a read-only host and an offer (12 and 4 mods)
-
-**What changed.** `Registrar::block_capability` and `Registrar::block_entity_capability` (and their
-`_before_game` forms) used to take a closure that built the handler. They now take a closure that inspects a
-read-only `&dyn LevelHost` and calls `offer.offer(...)` to provide a handler lazily. That lets
-`LevelHost::has_item_capability(pos, side)` ask whether a block offers a handler without building one or loading
-chunks (#22861, `9e0f4b12e58`). The closure that builds the handler is the old closure: it gets the same
-`&mut dyn ServerHost` and `BlockSide`.
-
-- `block_capability`: 4 arguments became 6. Old `(host, at, state, block_entity)`, new
-  `(host, pos, side, state, block_entity, offer)`.
-- `block_entity_capability`: 2 arguments became 4. Old `(host, at)`, new `(host, pos, side, offer)`.
-
-Old:
-
-```rust
-r.block_entity_capability(&ITEMS, &press, |host, at| Some(Box::new(PressItems::new(host, at))));
-r.block_capability(&ENERGY, &cable, |host, at, state, entity| {
-    entity.map(|_| Box::new(CableEnergy::new(host, at, state)))
-});
-```
-
-New. Move the old body into `offer.offer(|host, at| ...)`; it returns the handler itself, not an `Option`, so
-return early without calling `offer` where you used to return `None`.
-
-```rust
-r.block_entity_capability(&ITEMS, &press, |_, _, _, offer| {
-    offer.offer(|host, at| Box::new(PressItems::new(host, at)));
-});
-r.block_capability(&ENERGY, &cable, |_, _, _, state, entity, offer| {
-    if entity.is_some() {
-        offer.offer(move |host, at| Box::new(CableEnergy::new(host, at, state)));
-    }
-});
-```
-
-The outer closure sees the world through the read-only `LevelHost`; only the builder closure gets the
-`ServerHost`. Use `pos`, `side` and `state` for the decision, and copy what the builder needs into it with `move`.
-
-## `ItemPart::use_animation` takes `&dyn Host` (6 mods)
-
-**What changed.** The hook now runs on both sides with a read-only `&dyn Host`, so `ItemStack::use_animation(host)`
-can consult it on the server and the client (#22879, `5cc439ccf0f`; hook version 2).
-
-Old:
-
-```rust
-fn use_animation(&self, host: &dyn ClientHost, event: &mut UseAnimationEvent<'_>) { /* ... */ }
-```
-
-New:
-
-```rust
-fn use_animation(&self, host: &dyn Host, event: &mut UseAnimationEvent<'_>) { /* ... */ }
-```
-
-A body that used a `ClientHost`-only call must drop it or read the same value from `Host`. `ClientHost` extends
-`Host`, so only the signature matters for the calls both have.
+`PlacementContext` has `yaw`, `pitch` and `sneaking` beside `source`. They repeat what `source` says, so change it
+with `set_source`. A changed `yaw`, `pitch` or `sneaking` wins over `source`, as in 26.3-era code. Read `placer()` to
+tell a player from a dispenser.
 
 ## `living_breathe` is server-side with a mutable host (1 mod)
 
@@ -222,9 +76,9 @@ fn living_breathe(&self, host: &mut dyn ServerHost, event: &mut LivingBreatheEve
     let air = entity.air_supply(host);
     let max_air = entity.max_air_supply(host);
     // `event.entity.id()` is the old numeric `entity`. The old `kind` string is the entity's type key:
-    let is_zombie = host
-        .entity_kind(event.entity.entity())
-        .is_some_and(|key| host.entity_type_key_id(key) == "minecraft:zombie");
+    let is_zombie = entity
+        .kind(host)
+        .is_some_and(|key| key.id(host) == "minecraft:zombie");
     if is_zombie {
         event.can_breathe = true;
     }

@@ -5,10 +5,11 @@
 //! lines (`ServerDebug`); on another server they show what vanilla shows
 //! there, nothing or `??`.
 use super::Game;
+use crate::game::dragon::{CRYSTAL_IDS, SPECIAL};
 use horizon_client::{
     debug_entries::{self, ENTRIES},
-    debug_overlay as overlay,
-    debug_overlay::Displayer,
+    debug_layout::{Displayer, Fact, Group},
+    debug_overlay as overlay, debug_widgets,
 };
 use horizon_core::java_number;
 use horizon_world::{
@@ -21,12 +22,21 @@ use std::collections::HashSet;
 const LOOKING_AT_RANGE: f64 = 20.0;
 
 /// The entries whose lines come from the server thread.
-const SERVER_ENTRIES: [&str; 5] = [
+const SERVER_ENTRIES: [&str; 6] = [
     "chunk_generation_stats",
+    "chunk_load_status",
     "chunk_source_stats",
     "entity_spawn_counts",
     "heightmap",
     "local_difficulty",
+];
+
+/// The heightmaps the server thread reports, in `ServerDebug::heights`' order.
+const SERVER_HEIGHTMAPS: [HeightmapType; 4] = [
+    HeightmapType::WorldSurface,
+    HeightmapType::OceanFloor,
+    HeightmapType::MotionBlocking,
+    HeightmapType::MotionBlockingNoLeaves,
 ];
 
 /// What the server thread reports for the window's player
@@ -35,13 +45,20 @@ const SERVER_ENTRIES: [&str; 5] = [
 pub(super) struct ServerDebug {
     /// The server chunk's heightmaps at the feet (`keepAfterWorldgen`).
     pub heights: Option<[i32; 4]>,
-    pub difficulty: Option<String>,
-    pub spawn_counts: Option<String>,
-    pub chunks: Option<String>,
+    /// `DifficultyInstance.getEffectiveDifficulty` at the feet.
+    pub difficulty: Option<f32>,
+    pub spawn_counts: Option<(i32, [i32; 8])>,
+    /// Loaded chunks and `PersistentEntitySectionManager.gatherStats`.
+    pub chunks: Option<(usize, String)>,
     /// `ChunkAccess.isOldNoiseGeneration` of the server chunk at the feet:
     /// it was loaded with `blending_data`.
     pub old_noise: bool,
+    /// `ChunkLoadStatusView` of `LOAD_MAP_RADIUS` around the feet, when asked for.
+    pub load_map: Vec<Option<horizon_client::level_loading::Status>>,
 }
+
+/// `16 + ChunkLevel.RADIUS_AROUND_FULL_CHUNK`, the radius of the chunk load map.
+const LOAD_MAP_RADIUS: i32 = 27;
 
 impl Game<'_> {
     /// Every enabled entry's lines, by identifier.
@@ -53,21 +70,39 @@ impl Game<'_> {
             .filter(|path| self.debug_entries.enabled(path, self.debug, reduced))
             .collect();
         paths.sort_unstable();
-        let server = self.server_debug(paths.iter().any(|p| SERVER_ENTRIES.contains(p)));
+        let server = self.server_debug(
+            paths.iter().any(|p| SERVER_ENTRIES.contains(p)),
+            paths.contains(&"chunk_load_status"),
+        );
         for path in paths {
             match path {
                 "biome" => self.debug_biome_line(d),
                 "chunk_render_stats" => self.debug_chunk_render_line(d),
                 "chunk_source_stats" => self.debug_chunk_source_lines(d, server.as_ref()),
+                "chunk_load_status" => {
+                    if let Some(server) = &server
+                        && !server.load_map.is_empty()
+                    {
+                        let map = debug_widgets::load_map(LOAD_MAP_RADIUS, &server.load_map);
+                        d.widget(Group::ChunkGeneration, map);
+                    }
+                }
+                "chunk_section_status" => self.debug_section_map(d),
+                "lightmap_texture" => {
+                    if let Some(r) = &self.renderer {
+                        d.widget(Group::Light, debug_widgets::lightmap(&r.lightmap_pixels));
+                    }
+                }
                 "day_count" => {
                     if self.player.is_some() {
-                        d.line(format!("Day #{}", self.world.day_time.div_euclid(24000)));
+                        let day = self.world.day_time.div_euclid(24000);
+                        d.fact(Group::Misc, "Day", Fact::default().value(day));
                     }
                 }
                 "entity_render_stats" => self.debug_entity_render_line(d),
                 "entity_spawn_counts" => {
-                    if let Some(line) = server.as_ref().and_then(|s| s.spawn_counts.clone()) {
-                        d.line(line);
+                    if let Some((chunks, counts)) = server.as_ref().and_then(|s| s.spawn_counts) {
+                        overlay::spawn_counts(d, chunks, &counts);
                     }
                 }
                 "fps" => self.debug_fps_line(d),
@@ -75,93 +110,100 @@ impl Game<'_> {
                     "Minecraft {v} ({v}/horizon)",
                     v = horizon_client::save::VERSION_NAME
                 )),
-                "gpu_utilization" => d.line(overlay::gpu_line(self.gpu_utilization)),
+                "gpu_utilization" => overlay::gpu_utilization(d, self.gpu_utilization),
                 "heightmap" => self.debug_heightmap_lines(d, server.as_ref()),
                 "light_levels" => {
                     if let Some(feet) = self.debug_feet() {
                         let light = self.world.light(feet[0], feet[1], feet[2]);
-                        d.group("light", [overlay::light_line(light >> 4, light & 15)]);
+                        overlay::light(d, light >> 4, light & 15);
                     }
                 }
                 "local_difficulty" => {
-                    if let Some(line) = server.as_ref().and_then(|s| s.difficulty.clone()) {
-                        d.line(line);
+                    if let Some(difficulty) = server.as_ref().and_then(|s| s.difficulty) {
+                        overlay::local_difficulty(d, difficulty);
                     }
                 }
                 "looking_at_block_state" | "looking_at_block_tags" => {
-                    let lines = self.debug_looking_at_block(path == "looking_at_block_state");
-                    d.group("looking_at_block", lines);
+                    self.debug_looking_at_block(d, path == "looking_at_block_state");
                 }
                 "looking_at_entity" | "looking_at_entity_tags" => {
-                    let lines = self.crosshair_entity_type().map_or_else(Vec::new, |kind| {
+                    if let Some((kind, at)) = self.debug_crosshair_entity() {
                         if path == "looking_at_entity" {
-                            vec![format!("{}Targeted Entity", overlay::UNDERLINE), kind]
+                            let [x, y, z] = at.map(|v| java_number::format_fixed(v, 2));
+                            let at = Fact::default()
+                                .value(x)
+                                .text(", ")
+                                .value(y)
+                                .text(", ")
+                                .value(z);
+                            d.fact(Group::LookingAtEntity, "Coordinates", at);
+                            d.fact(Group::LookingAtEntity, "Type", Fact::default().value(&kind));
                         } else {
-                            overlay::tag_lines(&self.res.mob_data().entity_tags, &kind)
+                            d.lines(
+                                Group::LookingAtEntity,
+                                overlay::tag_lines(&self.res.mob_data().entity_tags, &kind),
+                            );
                         }
-                    });
-                    d.group("looking_at_entity", lines);
-                }
-                "looking_at_fluid_state" | "looking_at_fluid_tags" => {
-                    let lines = self.debug_looking_at_fluid(path == "looking_at_fluid_state");
-                    d.group("looking_at_fluid", lines);
-                }
-                "memory" => {
-                    if let Some(lines) = self.memory_meter.borrow_mut().lines() {
-                        d.group("memory", lines);
                     }
                 }
-                "particle_render_stats" => d.line(format!("P: {}", self.particles.len())),
-                "player_position" | "player_section_position" => {
+                "looking_at_fluid_state" | "looking_at_fluid_tags" => {
+                    self.debug_looking_at_fluid(d, path == "looking_at_fluid_state");
+                }
+                "memory" => self.memory_meter.borrow_mut().report(d),
+                "particle_render_stats" => d.fact(
+                    Group::PerformanceImpactors,
+                    "Particles",
+                    Fact::default().value(self.particles.len()),
+                ),
+                "player_position" => {
                     if let Some(p) = self.player.as_ref() {
-                        let mut lines = overlay::position(
+                        overlay::position(
+                            d,
                             [p.position.x, p.position.y, p.position.z],
                             self.yaw,
                             self.pitch,
                             self.dim.id(),
                             self.streaming.forced.len(),
                         );
-                        let section = lines.pop().unwrap_or_default();
-                        if path == "player_position" {
-                            d.group("position", lines);
-                        } else {
-                            d.group("position", [section]);
-                        }
+                    }
+                }
+                "player_section_position" => {
+                    if let Some(feet) = self.debug_feet() {
+                        overlay::section_position(d, feet);
                     }
                 }
                 "player_speed" => {
                     if self.player.is_some() {
-                        let speed = self.known_player_movement();
-                        d.group(
-                            "position",
-                            [format!(
-                                "Speed: {} blocks/tick",
-                                java_number::format_fixed(speed.length(), 3)
-                            )],
-                        );
+                        let speed = self.known_player_movement().length();
+                        let fact = Fact::default()
+                            .value(java_number::format_fixed(speed, 3))
+                            .text(" blocks/tick");
+                        d.fact(Group::Position, "Speed", fact);
                     }
                 }
                 "post_effects" => {
                     let effects = self.requested_post_effects();
                     if !effects.is_empty() {
-                        d.line(format!("Post: {}", effects.join(", ")));
+                        let fact = Fact::default().value(effects.join(", "));
+                        d.fact(Group::Misc, "Post Effects", fact);
                     }
                 }
                 "simple_performance_impactors" => self.debug_performance_lines(d),
                 "sound_cache" => {
                     let (buffers, bytes) = self.audio.cache_stats();
-                    d.line(overlay::sound_cache_line(buffers, bytes));
+                    overlay::sound_cache(d, buffers, bytes);
                 }
                 "sound_mood" => {
                     if self.player.is_some() {
-                        d.line(overlay::sound_mood_line(
+                        overlay::sounds(
+                            d,
                             self.audio.engine.used_channels(),
                             [
                                 horizon_client::sound_engine::STATIC_CHANNELS,
                                 horizon_client::sound_engine::STREAMING_CHANNELS,
                             ],
                             self.ambience.moodiness,
-                        ));
+                        );
                     }
                 }
                 "system_specs" => {
@@ -171,15 +213,15 @@ impl Game<'_> {
                     let pass_lines = self.renderer.as_ref().map_or_else(Vec::new, |r| {
                         overlay::shader_pass_lines(&r.shader_pass_times())
                     });
-                    if self.debug && !pass_lines.is_empty() {
-                        d.group("shader pack", pass_lines);
+                    if self.debug {
+                        d.lines(Group::ShaderPasses, pass_lines);
                     }
                     // Horizon's own passes, in a group of their own.
                     let own_lines = self.renderer.as_ref().map_or_else(Vec::new, |r| {
                         overlay::labelled_pass_lines("Horizon GPU", &r.own_pass_times())
                     });
-                    if self.debug && !own_lines.is_empty() {
-                        d.group("Horizon passes", own_lines);
+                    if self.debug {
+                        d.lines(Group::HorizonPasses, own_lines);
                     }
                     let detail_lines = self.renderer.as_ref().map_or_else(Vec::new, |r| {
                         let support = r.pass_detail_support().filter(|_| r.pass_detail());
@@ -191,8 +233,8 @@ impl Game<'_> {
                             )
                         })
                     });
-                    if self.debug && !detail_lines.is_empty() {
-                        d.group("Horizon pass detail", detail_lines);
+                    if self.debug {
+                        d.lines(Group::PassDetail, detail_lines);
                     }
                 }
                 "tps" => self.debug_tps_line(d),
@@ -215,30 +257,35 @@ impl Game<'_> {
                         ];
                         let dim = self.dim.id();
                         let mut cache = self.debug_density.borrow_mut();
-                        // `update`: the generator's `Density` line, then the
-                        // biome source's (`Biome builder`, multi-noise only).
-                        let lines = cache.lines(
+                        // `update`: the generator's debug functions, then the
+                        // biome source's climate bands (multi-noise only).
+                        let facts = cache.facts(
                             dim,
                             feet,
                             terrain.map(|t| {
                                 move || {
-                                    let density = t.density_debug_line(feet);
-                                    density
-                                        .into_iter()
-                                        .chain(t.climate_debug_line(feet))
-                                        .collect()
+                                    let mut facts = t.density_debug_facts(feet);
+                                    facts.extend(t.climate_debug_facts(feet));
+                                    facts
                                 }
                             }),
                         );
                         // Then `Blending: Old` when the server chunk is
                         // `isOldNoiseGeneration`; with no generator, nothing.
-                        if let Some(lines) = lines {
-                            let mut lines = lines.to_vec();
-                            if old_noise {
-                                lines.push("Blending: Old".to_owned());
+                        if let Some(facts) = facts {
+                            for (name, value) in facts {
+                                d.fact(
+                                    Group::ChunkGeneration,
+                                    name.as_str(),
+                                    Fact::default().value(value),
+                                );
                             }
-                            if !lines.is_empty() {
-                                d.group("chunk_generation", lines);
+                            if old_noise {
+                                d.fact(
+                                    Group::ChunkGeneration,
+                                    "Blending",
+                                    Fact::default().value("Old"),
+                                );
                             }
                         }
                     }
@@ -254,7 +301,7 @@ impl Game<'_> {
             |id| self.debug_entries.enabled(id, self.debug, reduced),
             |id, lines| self.native_debug_entry_lines(id, lines),
         ) {
-            d.group(debug_entries::group_key(group), lines);
+            d.lines(debug_entries::screen_group(group), lines);
         }
     }
 
@@ -266,14 +313,44 @@ impl Game<'_> {
 
     /// The integrated server's lines when an entry wants them; the request
     /// (the dimension and the feet) goes with it, for the next server tick.
-    fn server_debug(&self, wanted: bool) -> Option<ServerDebug> {
+    fn server_debug(&self, wanted: bool, load_map: bool) -> Option<ServerDebug> {
         let server = self.integrated.as_ref()?;
         let at = self
             .debug_feet()
             .filter(|_| wanted)
             .map(|feet| (self.dim, feet));
-        server.request_debug(at);
+        server.request_debug(at, load_map);
         at.map(|_| server.debug())
+    }
+
+    /// `DebugEntryChunkSectionStatus`, around the camera the world was last drawn from.
+    fn debug_section_map(&self, d: &mut Displayer) {
+        let Some(renderer) = &self.renderer else {
+            return;
+        };
+        let Some(sections) = renderer.section_columns() else {
+            return;
+        };
+        let mut compiling: horizon_client::fast_hash::FxHashSet<(i32, i32)> = self
+            .world
+            .dirty_sections
+            .columns()
+            .map(|(column, _)| column)
+            .collect();
+        compiling.extend(self.streaming.meshing_columns());
+        let (cx, cz) = sections.center;
+        let map = debug_widgets::section_map(sections.radius, |dx, dz| {
+            let key = (cx + dx, cz + dz);
+            let in_view = sections.meshed.get(&key).copied();
+            debug_widgets::SectionColumn {
+                meshed: in_view.is_some(),
+                compiling: compiling.contains(&key),
+                loaded: self.world.chunks.contains_key(&key),
+                lit: self.streaming.is_lit(key.0, key.1),
+                in_view: in_view == Some(true),
+            }
+        });
+        d.widget(Group::ChunkRendering, map);
     }
 
     /// `DebugEntryBiome`: the client level's biome at the feet, inside the
@@ -288,14 +365,13 @@ impl Game<'_> {
         if let Some(chunk) = self.world.chunks.get(&(x >> 4, z >> 4))
             && let Some(biome) = self.res.biomes().list.get(chunk.biome(x, y, z) as usize)
         {
-            d.line(format!("Biome: {}", biome.name));
+            d.fact(Group::Position, "Biome", Fact::default().value(&biome.name));
         }
     }
 
     /// `LevelExtractor.sectionStatistics`: the sections drawn of the view
-    /// area's (smart culling is always on), the render distance, and
-    /// `SectionRenderDispatcher.getStats` (the meshes queued; Horizon has
-    /// no buffer pool, so no buffer is ever free).
+    /// area's (smart culling is always on), the render distance, and the
+    /// meshes queued (Horizon has no buffer pool, so no buffer is ever free).
     fn debug_chunk_render_line(&self, d: &mut Displayer) {
         let Some(r) = self.renderer.as_ref() else {
             return;
@@ -303,15 +379,20 @@ impl Game<'_> {
         let distance = self.settings.render_distance;
         let side = (distance * 2 + 1) as usize;
         let total = side * side * (self.world.layout().height() / 16) as usize;
-        d.line(format!(
-            "C: {}/{total} (s) D: {distance}, pC: {:03}, aB: {:02}",
-            r.drawn_sections,
-            self.streaming.pending(),
-            0
-        ));
+        let mut fact = |name: &str, value: Fact| d.fact(Group::ChunkRendering, name, value);
+        fact(
+            "Chunk Sections",
+            Fact::default()
+                .value(r.drawn_sections)
+                .text(" / ")
+                .value(total),
+        );
+        fact("View Distance", Fact::default().value(distance));
+        fact("Queued", Fact::default().value(self.streaming.pending()));
+        fact("Avail Buffers", Fact::default().value(0));
     }
 
-    /// `LevelExtractor.entityStatistics`: the mobs drawn last frame of the
+    /// `DebugEntryEntityRenderStats`: the mobs drawn last frame of the
     /// level's entities, and the server's simulation distance.
     fn debug_entity_render_line(&self, d: &mut Displayer) {
         if self.player.is_none() {
@@ -321,11 +402,16 @@ impl Game<'_> {
             .remote
             .as_ref()
             .map_or(self.settings.simulation_distance, |r| r.simulation_distance);
-        d.line(format!(
-            "E: {}/{}, SD: {simulation}",
-            self.rendered_mobs.get(),
-            self.debug_entity_count()
-        ));
+        let entities = Fact::default()
+            .value(self.rendered_mobs.get())
+            .text(" / ")
+            .value(self.debug_entity_count());
+        d.fact(Group::Misc, "Entities", entities);
+        d.fact(
+            Group::Misc,
+            "Simulation Distance",
+            Fact::default().value(simulation),
+        );
     }
 
     /// `Level.getEntityCount` over the entities Horizon keeps.
@@ -365,10 +451,9 @@ impl Game<'_> {
         sections.len()
     }
 
-    /// `DebugEntryChunkSourceStats`: `ClientLevel.gatherChunkSourceStats`
-    /// (the chunk storage's size and its loaded chunks, then the entities,
-    /// the sections holding them and the chunks that tick them), and the
-    /// server level's when this game runs it.
+    /// `DebugEntryChunkSourceStats`: the client's chunk storage and entities
+    /// (with the sections holding them and the chunks that tick them), and
+    /// the server level's when this game runs it.
     fn debug_chunk_source_lines(&self, d: &mut Displayer, server: Option<&ServerDebug>) {
         if self.player.is_none() {
             return;
@@ -379,14 +464,31 @@ impl Game<'_> {
             .map_or(self.settings.render_distance, |r| r.view_distance);
         let side = (2 * (range.max(2) + 3) + 1) as usize;
         let loaded = self.world.chunks.len();
-        d.line(format!(
-            "Chunks[C] W: {}, {loaded} E: {},{},{loaded}",
-            side * side,
-            self.debug_entity_count(),
-            self.debug_entity_sections()
-        ));
-        if let Some(line) = server.and_then(|s| s.chunks.clone()) {
-            d.line(line);
+        let chunks = Fact::default()
+            .value(loaded)
+            .text(" loaded (")
+            .value(side * side)
+            .text(" max)");
+        d.fact(Group::PerformanceImpactors, "Client Chunks", chunks);
+        let entities = Fact::default()
+            .value(self.debug_entity_count())
+            .text(" in ")
+            .value(self.debug_entity_sections())
+            .text(" sections (")
+            .value(loaded)
+            .text(" ticking chunks)");
+        d.fact(Group::PerformanceImpactors, "Client Entities", entities);
+        if let Some((chunks, stats)) = server.and_then(|s| s.chunks.as_ref()) {
+            d.fact(
+                Group::PerformanceImpactors,
+                "Server Chunks",
+                Fact::default().value(chunks).value(" loaded"),
+            );
+            d.fact(
+                Group::PerformanceImpactors,
+                "Server Entities",
+                Fact::default().value(stats),
+            );
         }
     }
 
@@ -399,26 +501,26 @@ impl Game<'_> {
         if !self.world.loaded(x, z) {
             return;
         }
-        let heights = server.and_then(|s| s.heights);
-        let server_height = |kind: HeightmapType| {
-            let i = [
-                HeightmapType::WorldSurface,
-                HeightmapType::OceanFloor,
-                HeightmapType::MotionBlocking,
-                HeightmapType::MotionBlockingNoLeaves,
-            ]
-            .iter()
-            .position(|k| *k == kind)
-            .unwrap_or(0);
-            heights.map_or(0, |h| h[i])
+        // The server computes four types; a `_WG` map holds what its final map does.
+        let server_height = |heights: [i32; 4], kind: HeightmapType| {
+            let kind = match kind {
+                HeightmapType::WorldSurfaceWg => HeightmapType::WorldSurface,
+                HeightmapType::OceanFloorWg => HeightmapType::OceanFloor,
+                other => other,
+            };
+            let i = SERVER_HEIGHTMAPS
+                .iter()
+                .position(|k| *k == kind)
+                .unwrap_or(0);
+            heights[i] - 1
         };
-        let lines = overlay::heightmap_lines(
-            |kind| self.column_height(kind, x, z),
-            heights
-                .is_some()
-                .then_some(&server_height as &dyn Fn(_) -> i32),
+        let heights = server.and_then(|s| s.heights);
+        let server_height = heights.map(|h| move |kind| server_height(h, kind));
+        overlay::heightmaps(
+            d,
+            |kind| self.column_height(kind, x, z) - 1,
+            server_height.as_ref().map(|f| f as &dyn Fn(_) -> i32),
         );
-        d.group("heightmaps", lines);
     }
 
     /// `Heightmap.getFirstAvailable`: one above the highest block the
@@ -445,23 +547,25 @@ impl Game<'_> {
     }
 
     /// `DebugEntryLookingAt.BlockStateInfo` or `BlockTagInfo`.
-    fn debug_looking_at_block(&self, state: bool) -> Vec<String> {
+    fn debug_looking_at_block(&self, d: &mut Displayer, state: bool) {
         let Some(pos) = self.debug_block_hit() else {
-            return Vec::new();
+            return;
         };
         let id = self.world.block(pos[0], pos[1], pos[2]);
         let Some(s) = self.pack.assets.registry.state(id) else {
-            return Vec::new();
+            return;
         };
         if state {
-            overlay::state_lines(
-                "Targeted Block",
+            overlay::state(
+                d,
+                Group::LookingAtBlock,
                 pos,
                 &s.name,
                 s.properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-            )
+            );
         } else {
-            overlay::tag_lines(&self.items().block_tags, &s.name)
+            let tags = overlay::tag_lines(&self.items().block_tags, &s.name);
+            d.lines(Group::LookingAtBlock, tags);
         }
     }
 
@@ -523,99 +627,110 @@ impl Game<'_> {
     }
 
     /// `DebugEntryLookingAt.FluidStateInfo` or `FluidTagInfo`.
-    fn debug_looking_at_fluid(&self, state: bool) -> Vec<String> {
+    fn debug_looking_at_fluid(&self, d: &mut Displayer, state: bool) {
         let Some(pos) = self.debug_fluid_hit() else {
-            return Vec::new();
+            return;
         };
         let (name, properties) = self.fluid_state(pos);
         if state {
-            overlay::state_lines(
-                "Targeted Fluid",
+            overlay::state(
+                d,
+                Group::LookingAtFluid,
                 pos,
                 &name,
                 properties.iter().map(|(k, v)| (*k, v.as_str())),
-            )
+            );
         } else {
-            overlay::tag_lines(&self.items().fluid_tags, &name)
+            let tags = overlay::tag_lines(&self.items().fluid_tags, &name);
+            d.lines(Group::LookingAtFluid, tags);
         }
     }
 
-    /// `Minecraft.crosshairPickEntity`'s type: the nearest entity under the
-    /// crosshair before any block.
-    fn crosshair_entity_type(&self) -> Option<String> {
-        let mut best: Option<(f64, String)> = None;
-        let mut offer = |hit: Option<(f64, String)>| {
-            if let Some((distance, kind)) = hit
-                && self.before_block(distance)
-                && best.as_ref().is_none_or(|b| distance < b.0)
+    /// `Minecraft.crosshairPickEntity`'s type and position: the nearest entity
+    /// under the crosshair before any block.
+    fn debug_crosshair_entity(&self) -> Option<(String, [f64; 3])> {
+        let mut best: Option<(f64, String, [f64; 3])> = None;
+        let mut offer = |hit: Option<(f64, String, [f64; 3])>| {
+            if let Some(hit) = hit
+                && self.before_block(hit.0)
+                && best.as_ref().is_none_or(|b| hit.0 < b.0)
             {
-                best = Some((distance, kind));
+                best = Some(hit);
             }
         };
-        offer(
-            self.mob_hit()
-                .map(|(i, d, _)| (d, self.mobs[i].kind.id.to_string())),
-        );
-        offer(
-            self.boat_hit()
-                .map(|(i, d)| (d, self.boats[i].entity_type())),
-        );
-        offer(
-            self.cart_hit()
-                .map(|(i, d)| (d, self.carts[i].kind.id().to_owned())),
-        );
-        offer(
-            self.armor_stand_hit()
-                .map(|(_, d, _)| (d, "minecraft:armor_stand".to_owned())),
-        );
-        offer(
-            self.frame_hit()
-                .map(|(i, d)| (d, self.item_frames[i].kind().to_owned())),
-        );
-        offer(
-            self.painting_hit()
-                .map(|(_, d)| (d, "minecraft:painting".to_owned())),
-        );
-        offer(
-            self.dragon_hit()
-                .map(|(_, d)| (d, "minecraft:ender_dragon".to_owned())),
-        );
-        best.map(|b| b.1)
+        offer(self.mob_hit().map(|(i, d, _)| {
+            let m = &self.mobs[i];
+            let at = [m.position.x, m.position.y, m.position.z];
+            (d, m.kind.id.to_string(), at)
+        }));
+        offer(self.boat_hit().map(|(i, d)| {
+            let b = &self.boats[i];
+            let at = [b.position.x, b.position.y, b.position.z];
+            (d, b.entity_type(), at)
+        }));
+        offer(self.cart_hit().map(|(i, d)| {
+            let c = &self.carts[i];
+            let at = [c.position.x, c.position.y, c.position.z];
+            (d, c.kind.id().to_owned(), at)
+        }));
+        offer(self.armor_stand_hit().map(|(i, d, _)| {
+            let a = &self.armor_stands[i];
+            let at = [a.position.x, a.position.y, a.position.z];
+            (d, "minecraft:armor_stand".to_owned(), at)
+        }));
+        // A hanging entity stands at its box's centre.
+        let centre =
+            |(lo, hi): ([f64; 3], [f64; 3])| std::array::from_fn(|i| (lo[i] + hi[i]) / 2.0);
+        offer(self.frame_hit().map(|(i, d)| {
+            let f = &self.item_frames[i];
+            (d, f.kind().to_owned(), centre(f.bounds()))
+        }));
+        offer(self.painting_hit().map(|(i, d)| {
+            let at = centre(self.paintings[i].bounds());
+            (d, "minecraft:painting".to_owned(), at)
+        }));
+        // The dragon's parts and the end crystals share one picker.
+        offer(self.dragon_hit().and_then(|(id, d)| {
+            let (kind, p) = match id.checked_sub(CRYSTAL_IDS) {
+                Some(i) => (
+                    "minecraft:end_crystal",
+                    self.crystals.get(i as usize)?.position,
+                ),
+                // The picker numbers the parts from `SPECIAL`, not by entity id.
+                None => {
+                    let dragon = self.dragon.as_ref()?;
+                    let part = dragon.part_geometry(id.checked_sub(SPECIAL)? as usize);
+                    ("minecraft:ender_dragon", part.0)
+                }
+            };
+            Some((d, kind.to_owned(), [p.x, p.y, p.z]))
+        }));
+        best.map(|b| (b.1, b.2))
     }
 
     /// The server thread's half of the debug entries, in the level of
     /// `dim` while it is in place: the server chunk's heightmaps, the local
     /// difficulty, the last spawn state and the chunk source's counts.
-    pub(super) fn server_debug_lines(&self, feet: [i32; 3]) -> ServerDebug {
+    pub(super) fn server_debug_lines(&self, feet: [i32; 3], load_map: bool) -> ServerDebug {
         let [x, y, z] = feet;
         let key = (x >> 4, z >> 4);
         let loaded = self.world.chunks.contains_key(&key);
         let inside = y >= self.world.bottom_y() && y < self.world.top_y();
-        let heights = loaded.then(|| {
-            [
-                HeightmapType::WorldSurface,
-                HeightmapType::OceanFloor,
-                HeightmapType::MotionBlocking,
-                HeightmapType::MotionBlockingNoLeaves,
-            ]
-            .map(|kind| self.column_height(kind, x, z))
-        });
+        let heights = loaded.then(|| SERVER_HEIGHTMAPS.map(|kind| self.column_height(kind, x, z)));
         let difficulty = (loaded && inside).then(|| {
             let at = [f64::from(x), f64::from(y), f64::from(z)];
-            overlay::local_difficulty_line(self.local_difficulty(at).effective)
+            self.local_difficulty(at).effective
         });
-        let spawn_counts = self
-            .spawn_counts
-            .get(&self.dim)
-            .map(|(chunks, counts)| overlay::spawn_counts_line(*chunks, counts));
+        let spawn_counts = self.spawn_counts.get(&self.dim).copied();
         // ServerLevel.gatherChunkSourceStats: the chunk map's size, then
         // PersistentEntitySectionManager's known and visible entities, its
         // sections, the chunks it loaded and sees, and its two queues
         // (Horizon loads a chunk's entities with it: both stay empty).
         let (entities, loaded) = (self.debug_entity_count(), self.world.chunks.len());
-        let chunks = Some(format!(
-            "Chunks[S] W: {loaded} E: {entities},{entities},{},{loaded},{loaded},0,0",
-            self.debug_entity_sections()
+        let sections = self.debug_entity_sections();
+        let chunks = Some((
+            loaded,
+            format!("{entities},{entities},{sections},{loaded},{loaded},0,0"),
         ));
         let old_noise = self.world.chunks.get(&key).is_some_and(|chunk| {
             chunk
@@ -623,7 +738,13 @@ impl Game<'_> {
                 .as_ref()
                 .is_some_and(|saved| saved.root.contains_key(&"blending_data".into()))
         });
+        let radius = if load_map { LOAD_MAP_RADIUS } else { -1 };
+        let load_map = (-radius..=radius)
+            .flat_map(|dx| (-radius..=radius).map(move |dz| (key.0 + dx, key.1 + dz)))
+            .map(|(x, z)| self.streaming.latest_status(&self.world, x, z))
+            .collect();
         ServerDebug {
+            load_map,
             heights,
             difficulty,
             spawn_counts,
