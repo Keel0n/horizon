@@ -378,8 +378,7 @@ mod spill_tests {
             root.display()
         );
         let registry = super::super::data::load_registry(&root).expect("load registry");
-        let behaviours =
-            super::super::Behaviours::load(&registry, &root).expect("load behaviours");
+        let behaviours = super::super::Behaviours::load(&registry, &root).expect("load behaviours");
         let state = |name: &str| {
             registry
                 .default_state(name)
