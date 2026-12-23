@@ -1287,7 +1287,12 @@ impl SectionGpu {
             return self.start as u32;
         }
         if self.narrow {
-            return narrow::NARROW_BASE + 8 * self.start as u32;
+            let base = if self.packed_far {
+                crate::lod::packed::FAR_NARROW_BASE
+            } else {
+                narrow::NARROW_BASE
+            };
+            return base + 8 * self.start as u32;
         }
         let base = if self.packed_far {
             crate::lod::packed::FAR_BASE
@@ -2080,6 +2085,10 @@ pub struct Renderer {
     /// Their records are the 12-byte ones (`mesher::narrow`): nothing reads per-slot side
     /// data of them.
     narrow_quads: bool,
+    /// Far tiles' records are the 12-byte ones (`lod::packed::narrow`): no looks and no
+    /// visibility buffer (safe with flat shader packs, which decode `FAR_NARROW_BASE` and
+    /// never populate far `solid_sources`).
+    far_narrow_quads: bool,
     /// The running 0.2 pack's terrain pipelines take the quads' looks (`looks::wanted`):
     /// sections upload them (`follow_terrain_looks`).
     terrain_looks: bool,
@@ -5465,6 +5474,8 @@ impl Renderer {
         // The visibility buffer's ids name 24-byte records.
         let narrow_quads = packed_quads && !visbuffer::wanted(&device);
         narrow::narrow_quads(narrow_quads);
+        let far_narrow_quads = narrow_quads;
+        crate::lod::packed::far_narrow_quads(far_narrow_quads);
         let visbuf = flat
             .as_ref()
             .filter(|_| visbuffer::wanted(&device))
@@ -5719,6 +5730,7 @@ impl Renderer {
             flat_on: flat.is_some(),
             packed_quads,
             narrow_quads,
+            far_narrow_quads,
             terrain_looks: false,
             ray_looks: false,
             look_groups: None,
@@ -7005,10 +7017,15 @@ impl Renderer {
         // section is not drawn. The solid ones in the compact layout where the
         // mesher made it and the passes read it (`packed_quads`).
         // A narrow layout meshed before the renderer left it goes up as vertices.
+        let narrow_ok = if mesh.packed_far {
+            self.far_narrow_quads && !self.terrain_looks
+        } else {
+            self.narrow_quads && !self.terrain_looks
+        };
         let packed = self.packed_quads
             && !mesh.packed.is_empty()
             && solid > 0
-            && (!mesh.narrow || (self.narrow_quads && !self.terrain_looks));
+            && (!mesh.narrow || narrow_ok);
         let solid_slots = if packed {
             mesh.packed.len() as u64
         } else {
@@ -7946,6 +7963,7 @@ impl Renderer {
             self.packed_on,
         );
         self.follow_narrow_layout(want && !pack);
+        self.follow_far_narrow_layout(want);
         if want == self.packed_quads {
             return;
         }
@@ -7974,6 +7992,21 @@ impl Renderer {
         self.narrow_quads = want;
         narrow::narrow_quads(want);
         if !want && self.sections.values().any(|s| s.narrow) {
+            self.sections_dropped = true;
+            self.clear_sections(self.layout);
+        }
+    }
+    /// Meshes compact far records in their 12-byte form (`lod::packed::narrow`) while no
+    /// looks or visibility buffer read per-slot side data. Flat shader packs stay enabled
+    /// because far tiles carry no `solid_sources` and `PULL_FLAT` decodes `FAR_NARROW_BASE`.
+    fn follow_far_narrow_layout(&mut self, compact: bool) {
+        let want = compact && !self.terrain_looks && self.visbuf.is_none();
+        if want == self.far_narrow_quads {
+            return;
+        }
+        self.far_narrow_quads = want;
+        crate::lod::packed::far_narrow_quads(want);
+        if !want && self.lods.values().any(|t| t.holds_narrow()) {
             self.sections_dropped = true;
             self.clear_sections(self.layout);
         }
@@ -8660,6 +8693,8 @@ impl Renderer {
             packed::pack_quads(false);
             self.narrow_quads = false;
             narrow::narrow_quads(false);
+            self.far_narrow_quads = false;
+            crate::lod::packed::far_narrow_quads(false);
         }
         self.arena.set_attributes(attributes);
         if let Some(arena) = &mut self.translucent_arena {
