@@ -2117,6 +2117,7 @@ pub(crate) mod tests {
             "minecraft:diamond".into(),
             crate::items::ItemInfo {
                 max_stack: 64,
+                components: vec!["minecraft:max_stack_size".into()],
                 ..Default::default()
             },
         );
