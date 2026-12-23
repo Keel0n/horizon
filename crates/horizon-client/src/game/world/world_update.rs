@@ -1033,6 +1033,7 @@ impl Game<'_> {
                 lod.set_layout(self.world.layout());
                 lod.set_near_loading(self.streaming.terrain_loading());
                 lod.set_reduced_detail(far_reduced);
+                lod.set_target_px(self.settings.horizon.lod_target_px_override());
                 // The covered columns change only with the complete ones and
                 // the render area: rebuilt then, not every frame.
                 let at = (

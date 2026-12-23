@@ -2744,6 +2744,7 @@ impl Plan {
     }
     /// Builds a tile plan using a best-first 3D screen-space error heap
     /// bounded by `max_plan_tiles` leaves for `layout`'s vertical bounds.
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "planner takes camera, detail, distance, previous plan, quality flag, view, leaf cap, and dimension layout"
@@ -2758,6 +2759,38 @@ impl Plan {
         max_plan_tiles: usize,
         layout: crate::chunk::ColumnLayout,
     ) -> Self {
+        let target_px = if reduced {
+            DEFAULT_TARGET_PX_REDUCED
+        } else {
+            DEFAULT_TARGET_PX_FULL
+        };
+        Self::with_view_and_target(
+            camera3,
+            detail,
+            distance,
+            previous,
+            target_px,
+            view,
+            max_plan_tiles,
+            layout,
+        )
+    }
+    /// Builds a tile plan using a best-first 3D screen-space error heap
+    /// bounded by `max_plan_tiles` leaves for `target_px` and `layout`'s vertical bounds.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "planner takes camera, detail, distance, previous plan, target pixel error, view, leaf cap, and dimension layout"
+    )]
+    fn with_view_and_target(
+        camera3: [i32; 3],
+        detail: i32,
+        distance: u32,
+        previous: &Self,
+        target_px: f32,
+        view: &LodView,
+        max_plan_tiles: usize,
+        layout: crate::chunk::ColumnLayout,
+    ) -> Self {
         let camera = [camera3[0], camera3[2]];
         let range = distance.min(MAX_CHUNKS) as i32 * 16;
         let range_sq = i64::from(range) * i64::from(range);
@@ -2766,11 +2799,6 @@ impl Plan {
             root_level += 1;
         }
         let size = 16 << root_level;
-        let target_px = if reduced {
-            DEFAULT_TARGET_PX_REDUCED
-        } else {
-            DEFAULT_TARGET_PX_FULL
-        };
         let seam_base = i64::from(detail) * 16 + 16;
         let eval = |key: TileKey, inside: bool| -> PlanCandidate {
             let d_3d = key.distance_3d(camera3, layout);
@@ -3513,6 +3541,7 @@ pub struct Lod {
         i32,
         u32,
         bool,
+        u32,
         LodViewKey,
         usize,
         crate::chunk::ColumnLayout,
@@ -3524,6 +3553,8 @@ pub struct Lod {
     plan: Plan,
     /// Reduced far detail (`set_reduced_detail`).
     reduced_detail: bool,
+    /// Optional target screen-space cell span override in pixels (`set_target_px`).
+    target_px_override: Option<f32>,
     pending: FxHashSet<TileKey>,
     detail_masks: FxHashMap<TileKey, [u64; 4]>,
     detail_request_pending: bool,
@@ -3975,6 +4006,7 @@ impl Lod {
             last_replan_at: std::time::Instant::now() - ANGLE_REPLAN_COOLDOWN,
             waiting_samplers: waiting.is_some(),
             reduced_detail: false,
+            target_px_override: None,
             plan: Plan::default(),
             pending: FxHashSet::default(),
             detail_masks: FxHashMap::default(),
@@ -5125,6 +5157,7 @@ impl Lod {
             detail,
             distance,
             self.reduced_detail,
+            self.effective_target_px().to_bits(),
             view.key_in(camera_y, self.layout),
             max_tiles,
             self.layout,
@@ -5136,6 +5169,7 @@ impl Lod {
                 prev_detail,
                 prev_distance,
                 prev_reduced,
+                prev_target_px,
                 prev_view_key,
                 _prev_max_tiles,
                 prev_layout,
@@ -5144,7 +5178,8 @@ impl Lod {
                     || prev_detail != detail
                     || prev_distance != distance
                     || prev_reduced != self.reduced_detail
-                    || prev_view_key.cam_y_bucket != area.4.cam_y_bucket
+                    || prev_target_px != area.4
+                    || prev_view_key.cam_y_bucket != area.5.cam_y_bucket
                     || prev_layout != self.layout
             }
             None => true,
@@ -5202,9 +5237,10 @@ impl Lod {
         self.replan_with_mode(camera3, detail, distance, view, max_plan_tiles, false);
     }
     /// Rebuilds the quadtree and the selection it implies. When `angle_only` is
-    /// true (same camera chunk, `detail`, `distance`, `reduced_detail`, and
-    /// `cam_y_bucket`), seam kept tiles are preserved and `returned_at` is not
-    /// reset so camera turns return kept tiles immediately without pop-in.
+    /// true (same camera chunk, `detail`, `distance`, `reduced_detail`,
+    /// `target_px`, `cam_y_bucket`, and `layout`), seam kept tiles are
+    /// preserved and `returned_at` is not reset so camera turns return kept
+    /// tiles immediately without pop-in.
     fn replan_with_mode(
         &mut self,
         camera3: [i32; 3],
@@ -5214,12 +5250,12 @@ impl Lod {
         max_plan_tiles: usize,
         angle_only: bool,
     ) {
-        let plan = Plan::with_view_in(
+        let plan = Plan::with_view_and_target(
             camera3,
             detail,
             distance,
             &self.plan,
-            self.reduced_detail,
+            self.effective_target_px(),
             view,
             max_plan_tiles,
             self.layout,
@@ -9189,7 +9225,8 @@ mod tests {
             2,
             64,
             false,
-            LodView::default_isotropic().key(100),
+            DEFAULT_TARGET_PX_FULL.to_bits(),
+            LodView::default_isotropic().key_in(100, lod.layout),
             lod.max_plan_tiles(),
             lod.layout,
         ));
@@ -10873,6 +10910,46 @@ mod tests {
         lod.finish_observed((1, 1), ReducedColumns::new(columns));
         assert!(lod.stale.contains(&key));
         assert_eq!(queued(&mut lod), [key]);
+    }
+
+    #[test]
+    fn set_target_px_uses_far_detail_default_and_only_replans_when_effective_changes() {
+        let mut lod = Lod::scheduler_for_test();
+        assert_eq!(lod.effective_target_px(), DEFAULT_TARGET_PX_FULL);
+
+        let view = LodView::default_isotropic();
+        lod.update([0.0, 80.0, 0.0], 8, 128, None, Some(view));
+        let default_nodes = lod.plan.nodes.len();
+        assert!(lod.area.is_some());
+
+        // Setting explicit override equal to the current Full default causes no replan churn.
+        lod.set_target_px(Some(f64::from(DEFAULT_TARGET_PX_FULL)));
+        assert_eq!(lod.effective_target_px(), DEFAULT_TARGET_PX_FULL);
+        assert!(
+            lod.area.is_some(),
+            "matching default must not invalidate area"
+        );
+
+        // Tighter target refines tiles and invalidates cached area for replanning.
+        lod.set_target_px(Some(2.0));
+        assert_eq!(lod.effective_target_px(), 2.0);
+        assert!(
+            lod.area.is_none(),
+            "changing effective target must invalidate area"
+        );
+        lod.update([0.0, 80.0, 0.0], 8, 128, None, Some(view));
+        assert!(
+            lod.plan.nodes.len() > default_nodes,
+            "2 px target ({}) should refine beyond 6 px default ({})",
+            lod.plan.nodes.len(),
+            default_nodes
+        );
+
+        // Clearing override falls back to Reduced/Full default.
+        lod.set_reduced_detail(true);
+        lod.set_target_px(None);
+        assert_eq!(lod.effective_target_px(), DEFAULT_TARGET_PX_REDUCED);
+        assert!(lod.area.is_none());
     }
 
     #[test]

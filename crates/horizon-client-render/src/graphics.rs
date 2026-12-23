@@ -410,6 +410,20 @@ pub fn lod_disk_cache_label(mib: u32) -> &'static str {
         _ => "512 MiB",
     }
 }
+/// The choices of `lodTargetPx` in pixels; `0` is Auto (uses `farDetail`).
+pub const LOD_TARGET_PX_STEPS: [u32; 8] = [0, 1, 2, 3, 4, 6, 8, 12];
+/// Maps `0` to Auto (`0`) and snaps any other value to the nearest valid
+/// [`LOD_TARGET_PX_STEPS`] entry, breaking ties toward the finer (lower) step.
+pub fn snap_lod_target_px(value: u32) -> u32 {
+    if value == 0 {
+        return 0;
+    }
+    LOD_TARGET_PX_STEPS[1..]
+        .iter()
+        .copied()
+        .min_by_key(|&step| (step.abs_diff(value), step))
+        .unwrap_or(0)
+}
 /// How finely far terrain is drawn (`FarDetail` in the LOD options).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FarDetail {
@@ -1017,6 +1031,9 @@ pub struct Graphics {
     /// Per-dimension baked distant terrain disk cache limit in MiB; 0 disables baking,
     /// `LOD_DISK_CACHE_UNLIMITED_MIB` disables eviction. Defaults to 512 MiB.
     pub lod_disk_cache_mib: u32,
+    /// Target screen-space cell span in pixels for distant terrain SSE; 0 is
+    /// Auto (uses `far_detail`'s default).
+    pub lod_target_px: u32,
     /// Skip sections hidden behind closed ones (vanilla's occlusion graph).
     pub cave_culling: bool,
     /// Near solid terrain culled, and its draws listed, on the GPU (`gfx::gpu_culling`), where it
@@ -1180,6 +1197,7 @@ impl Default for Graphics {
             lod_distance: 0,
             far_detail: FarDetail::Full,
             lod_disk_cache_mib: LOD_DISK_CACHE_DEFAULT_MIB,
+            lod_target_px: 0,
             cave_culling: true,
             gpu_culling: GpuCullingMode::Off,
             entity_culling: EntityCullingMode::Off,
@@ -1318,6 +1336,7 @@ impl Graphics {
                 }
                 "farDetail" => g.far_detail = FarDetail::parse(value),
                 "lodDiskCacheMiB" => g.lod_disk_cache_mib = parse_lod_disk_cache_mib(value),
+                "lodTargetPx" => g.lod_target_px = snap_lod_target_px(number(g.lod_target_px)),
                 "caveCulling" => g.cave_culling = flag(g.cave_culling),
                 "gpuCulling" => g.gpu_culling = GpuCullingMode::parse(value, g.gpu_culling),
                 "entityCulling" => g.entity_culling = EntityCullingMode::parse(value),
@@ -1553,6 +1572,9 @@ impl Graphics {
         } else {
             text += &format!("lodDiskCacheMiB:{}\n", self.lod_disk_cache_mib);
         }
+        if self.lod_target_px != 0 {
+            text += &format!("lodTargetPx:{}\n", self.lod_target_px);
+        }
         text += &format!("msaa4x:{}\n", bool_text(self.msaa4x));
         text += &format!("terrainPipeline:{}\n", self.terrain_pipeline.name());
         text
@@ -1563,6 +1585,11 @@ impl Graphics {
     pub fn try_save(&self, dir: &Path) -> std::io::Result<()> {
         crate::lod::bake::set_client_limit(lod_disk_cache_limit_bytes(self.lod_disk_cache_mib));
         horizon_core::settings_file::write(&dir.join(FILE), &self.serialize())
+    }
+    /// Effective target pixel override for `Lod::set_target_px`, or `None`
+    /// when Auto (`0`) so `far_detail` picks the default.
+    pub fn lod_target_px_override(&self) -> Option<f64> {
+        (self.lod_target_px != 0).then_some(f64::from(self.lod_target_px))
     }
     /// Paper white, in nits: the player's, or on Auto the desktop's SDR white as the
     /// system `reported` it for the renderer's display, else 203 (BT.2408's reference white).
@@ -1893,6 +1920,7 @@ mod tests {
             lod_distance: 256,
             far_detail: FarDetail::Reduced,
             lod_disk_cache_mib: 2048,
+            lod_target_px: 2,
             cave_culling: false,
             gpu_culling: GpuCullingMode::On,
             entity_culling: EntityCullingMode::Synchronous,
@@ -2303,6 +2331,43 @@ mod tests {
             lod_disk_cache_limit_bytes(LOD_DISK_CACHE_UNLIMITED_MIB),
             u64::MAX
         );
+    }
+
+    #[test]
+    fn lod_target_px_defaults_to_auto_and_snaps_invalid_values() {
+        let def = Graphics::default();
+        assert_eq!(def.lod_target_px, 0);
+        assert_eq!(def.lod_target_px_override(), None);
+        assert!(
+            !def.serialize().contains("lodTargetPx:"),
+            "default Auto should omit lodTargetPx for backward compatibility"
+        );
+        assert_eq!(Graphics::parse("").lod_target_px, 0);
+        assert_eq!(Graphics::parse("lodTargetPx:0\n").lod_target_px, 0);
+        assert_eq!(Graphics::parse("lodTargetPx:invalid\n").lod_target_px, 0);
+        assert_eq!(Graphics::parse("lodTargetPx:-3\n").lod_target_px, 0);
+        assert_eq!(Graphics::parse("lodTargetPx:5\n").lod_target_px, 4);
+        assert_eq!(Graphics::parse("lodTargetPx:7\n").lod_target_px, 6);
+        assert_eq!(Graphics::parse("lodTargetPx:10\n").lod_target_px, 8);
+        assert_eq!(Graphics::parse("lodTargetPx:999\n").lod_target_px, 12);
+        for &step in &LOD_TARGET_PX_STEPS {
+            let parsed = Graphics::parse(&format!("lodTargetPx:{step}\n"));
+            assert_eq!(parsed.lod_target_px, step);
+            let round = Graphics::parse(&parsed.serialize());
+            assert_eq!(round.lod_target_px, step);
+            if step == 0 {
+                assert_eq!(parsed.lod_target_px_override(), None);
+                assert!(!parsed.serialize().contains("lodTargetPx:"));
+            } else {
+                assert_eq!(parsed.lod_target_px_override(), Some(f64::from(step)));
+                assert!(
+                    parsed
+                        .serialize()
+                        .contains(&format!("lodTargetPx:{step}\n")),
+                    "expected lodTargetPx:{step} in serialized text"
+                );
+            }
+        }
     }
 
     #[test]

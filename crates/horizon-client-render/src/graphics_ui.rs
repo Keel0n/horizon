@@ -115,6 +115,7 @@ pub enum H {
     LodDistance,
     FarDetail,
     LodDiskCache,
+    LodTargetPx,
     CaveCulling,
     GpuCulling,
     EntityCulling,
@@ -532,6 +533,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             H::FarDetail,
                             Medium,
                             "Reduced draws far terrain coarser, for GPUs it slows down.",
+                        ),
+                        h(
+                            H::LodTargetPx,
+                            Medium,
+                            "Target cell size in pixels for distant terrain; Auto follows Far Detail.",
                         ),
                         h(
                             H::SimpleDistantChunks,
@@ -1083,6 +1089,10 @@ impl H {
             H::LodDiskCache => {
                 labelled("LOD Disk Cache", lod_disk_cache_label(g.lod_disk_cache_mib))
             }
+            H::LodTargetPx => match g.lod_target_px {
+                0 => labelled("Target Pixel Detail", "Auto"),
+                n => labelled("Target Pixel Detail", lang::tr("%s px", &[&n])),
+            },
             H::CaveCulling => labelled("Cave Culling", on_off(g.cave_culling)),
             // Greyed out where it isn't offered (`Item::blocked`): Off, as it is there, while
             // the saved value waits.
@@ -1301,6 +1311,9 @@ impl H {
             H::LodDiskCache => {
                 g.lod_disk_cache_mib = step(&LOD_DISK_CACHE_STEPS, g.lod_disk_cache_mib, back)
             }
+            H::LodTargetPx => {
+                g.lod_target_px = step(&crate::graphics::LOD_TARGET_PX_STEPS, g.lod_target_px, back)
+            }
             H::CaveCulling => g.cave_culling = !g.cave_culling,
             H::GpuCulling => g.gpu_culling = step(&GpuCullingMode::ALL, g.gpu_culling, back),
             H::EntityCulling => {
@@ -1454,6 +1467,7 @@ fn graphics_key_item(key: &str) -> Option<H> {
         "lodDistance" => H::LodDistance,
         "farDetail" => H::FarDetail,
         "lodDiskCacheMiB" => H::LodDiskCache,
+        "lodTargetPx" => H::LodTargetPx,
         "caveCulling" => H::CaveCulling,
         "gpuCulling" => H::GpuCulling,
         "entityCulling" => H::EntityCulling,
@@ -1542,7 +1556,11 @@ pub fn set_key(s: &mut Settings, key: &str, value: &str) -> Result<(), String> {
     let parsed = crate::graphics::Graphics::parse(
         &others.chain([line.as_str()]).collect::<Vec<_>>().join("\n"),
     );
-    if !parsed.serialize().lines().any(|l| l == line) {
+    // `Graphics::serialize` omits `lodTargetPx` when set to Auto (`0`); still allow
+    // `options-set lodTargetPx 0` to restore Auto while rejecting invalid/snapped values.
+    if !(key == "lodTargetPx" && value == "0" && parsed.lod_target_px == 0)
+        && !parsed.serialize().lines().any(|l| l == line)
+    {
         return Err(invalid());
     }
     match key {
@@ -3819,6 +3837,50 @@ mod tests {
             assert!(warning.contains("~4 GB"), "{warning}");
             assert!(warning.contains("LOD-Weite"), "{warning}");
         });
+    }
+
+    #[test]
+    fn lod_target_px_is_in_distant_terrain_settings_beside_far_detail() {
+        let distant = rows()
+            .into_iter()
+            .find(|(page, _)| *page == Page::Performance)
+            .and_then(|(_, groups)| {
+                groups
+                    .into_iter()
+                    .find(|(name, _)| *name == "Distant terrain")
+                    .map(|(_, items)| items)
+            })
+            .expect("Distant terrain group on Performance page");
+        let far_pos = distant
+            .iter()
+            .position(|s| s.item == Item::Horizon(H::FarDetail))
+            .expect("FarDetail in Distant terrain");
+        let target_pos = distant
+            .iter()
+            .position(|s| s.item == Item::Horizon(H::LodTargetPx))
+            .expect("LodTargetPx in Distant terrain");
+        assert_eq!(target_pos, far_pos + 1);
+
+        let mut s = Settings::default();
+        let (name, value) = parts(Item::Horizon(H::LodTargetPx), &s, &NONE);
+        assert_eq!(
+            (name.as_str(), value.as_deref()),
+            ("Target Pixel Detail", Some("Auto"))
+        );
+        H::LodTargetPx.cycle(&mut s, false, &NONE);
+        assert_eq!(s.horizon.lod_target_px, 1);
+        let (name, value) = parts(Item::Horizon(H::LodTargetPx), &s, &NONE);
+        assert_eq!(
+            (name.as_str(), value.as_deref()),
+            ("Target Pixel Detail", Some("1 px"))
+        );
+        assert_eq!(graphics_key_item("lodTargetPx"), Some(H::LodTargetPx));
+        for (value, expected) in [("2", 2), ("0", 0), ("12", 12), ("0", 0)] {
+            set_key(&mut s, "lodTargetPx", value).expect(value);
+            assert_eq!(s.horizon.lod_target_px, expected);
+        }
+        assert!(set_key(&mut s, "lodTargetPx", "5").is_err());
+        assert!(set_key(&mut s, "lodTargetPx", "invalid").is_err());
     }
 
     #[test]
