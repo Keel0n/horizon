@@ -192,6 +192,24 @@ impl Bucket {
 static OPEN: Mutex<Vec<(PathBuf, Weak<LodBake>)>> = Mutex::new(Vec::new());
 /// What a folder keeps by default, in bytes, per dimension.
 pub const DEFAULT_LIMIT: u64 = 512 << 20;
+/// Sentinel for [`CLIENT_LIMIT`] meaning no client override was configured (e.g. dedicated server).
+const CLIENT_LIMIT_UNSET: u64 = u64::MAX - 1;
+static CLIENT_LIMIT: AtomicU64 = AtomicU64::new(CLIENT_LIMIT_UNSET);
+/// Record the singleplayer disk cache limit in bytes (`0` disables baking, `u64::MAX` means
+/// unlimited). Leaves dedicated-server `lod_net::caches().disk` untouched.
+pub fn set_client_limit(limit: u64) {
+    debug_assert_ne!(limit, CLIENT_LIMIT_UNSET);
+    CLIENT_LIMIT.store(limit, Ordering::Relaxed);
+}
+/// Returns the configured singleplayer disk cache limit in bytes, or `None` if unset.
+pub fn client_limit() -> Option<u64> {
+    let limit = CLIENT_LIMIT.load(Ordering::Relaxed);
+    (limit != CLIENT_LIMIT_UNSET).then_some(limit)
+}
+/// Resolve the effective disk cache limit: the client setting when configured, else the server's.
+pub fn effective_limit(client: Option<u64>, server: u64) -> u64 {
+    client.unwrap_or(server)
+}
 /// Past its limit a folder is brought down to this share of it, so that it isn't swept at every record.
 const SWEEP_TO: u64 = 90;
 
@@ -282,7 +300,7 @@ impl LodBake {
     /// the folder is under [`SWEEP_TO`] percent of it.
     fn sweep(&self) {
         let limit = self.limit.load(Ordering::Relaxed);
-        if self.size.load(Ordering::Relaxed) <= limit {
+        if limit == u64::MAX || self.size.load(Ordering::Relaxed) <= limit {
             return;
         }
         let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
@@ -892,6 +910,30 @@ mod tests {
         let (world, dimension) = world("none");
         assert!(LodBake::open(&dimension, LevelShape::OVERWORLD, 1, 1, String::new, 0).is_none());
         assert!(!dimension.join(FOLDER).exists());
+        fs::remove_dir_all(&world).unwrap();
+    }
+
+    #[test]
+    fn effective_limit_handles_off_default_and_unlimited() {
+        assert_eq!(effective_limit(None, DEFAULT_LIMIT), DEFAULT_LIMIT);
+        assert_eq!(effective_limit(Some(0), DEFAULT_LIMIT), 0);
+        assert_eq!(effective_limit(Some(512 << 20), 2048 << 20), 512 << 20);
+        assert_eq!(effective_limit(Some(u64::MAX), DEFAULT_LIMIT), u64::MAX);
+    }
+
+    #[test]
+    fn unlimited_limit_keeps_all_baked_buckets() {
+        let (world, dimension) = world("unlimited");
+        let shape = LevelShape::OVERWORLD;
+        let grid: Vec<Column> = (0..256).map(sample).collect();
+        let bake = LodBake::open(&dimension, shape, 100, 10, String::new, u64::MAX).unwrap();
+        let bucket_span = 4 * 16 * GRID_BUCKET;
+        for bx in 0..3 {
+            bake.put_grid(false, [bx * bucket_span, 0], 4, 16, &grid);
+        }
+        bake.sweep();
+        assert_eq!(bucket_files(&dimension.join(FOLDER)).len(), 3);
+        drop(bake);
         fs::remove_dir_all(&world).unwrap();
     }
 

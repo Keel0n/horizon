@@ -334,6 +334,8 @@
   "Horizon Preset": "Horizon Preset",
   "LOD Distance": "LOD Distance",
   "Far Detail": "Far Detail",
+  "LOD Disk Cache": "LOD Disk Cache",
+  "Disk cache limit per dimension for baked distant terrain in local worlds.": "Disk cache limit per dimension for baked distant terrain in local worlds.",
   "Cave Culling": "Cave Culling",
   "GPU Culling": "GPU Culling",
   "Entity Culling": "Entity Culling",
