@@ -44,7 +44,7 @@ impl Game<'_> {
             // LivingEntity.tick's checkBedExists: a sleeper whose bed is
             // gone gets up.
             let bed = self.world.block(head[0], head[1], head[2]);
-            let bed_gone = !self.res.facts().get(bed).name.ends_with("_bed");
+            let bed_gone = !self.is_bed(bed);
             // Vanilla has no Shift wake-up: the chat screen's capitals must
             // not get the sleeper up.
             let wake_immediately = bed_gone

@@ -420,7 +420,12 @@ impl Game<'_> {
         if let Some(message) = self.bed_rule_for(state).error_message.clone() {
             self.send_overlay_message(horizon_client::text::Text::from(message));
         }
-        if &*name == "minecraft:straw_bed" {
+        if self
+            .res
+            .behaviours()
+            .data(state)
+            .is(horizon_world::level::classes::Class::StrawBed)
+        {
             return self.destroy_straw_bed(head);
         }
         // removeBlock(head), then the foot behind it if it is still this bed.
@@ -568,7 +573,10 @@ impl Game<'_> {
             .bed_stand_up(StandUpType::PLAYER, pos, forward, yaw)
     }
     pub(super) fn is_bed(&self, state: BlockStateId) -> bool {
-        self.res.facts().get(state).name.ends_with("_bed")
+        self.res
+            .behaviours()
+            .data(state)
+            .is(horizon_world::level::classes::Class::AbstractBed)
     }
     /// `LivingEntity.stopSleeping`: when the block at `head` is still a bed,
     /// stand at `AbstractBedBlock.findStandUpPosition` (else 0.1 above the
@@ -605,7 +613,12 @@ impl Game<'_> {
     /// `AbstractBedBlock.getSleptInBedStatType`: the statistic sleeping in this
     /// bed counts as, which a straw bed overrides.
     pub(super) fn slept_in_bed_stat(&self, state: BlockStateId) -> &'static str {
-        if &*self.res.facts().get(state).name == "minecraft:straw_bed" {
+        if self
+            .res
+            .behaviours()
+            .data(state)
+            .is(horizon_world::level::classes::Class::StrawBed)
+        {
             "sleep_in_straw_bed"
         } else {
             "sleep_in_bed"

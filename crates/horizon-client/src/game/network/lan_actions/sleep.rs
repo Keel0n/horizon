@@ -111,7 +111,7 @@ impl Game<'_> {
             // leaves an already-occupied bed alone.
             self.occupy_bed(head);
             let block = self.world.block(head[0], head[1], head[2]);
-            let bed_exists = self.res.facts().get(block).name.ends_with("_bed");
+            let bed_exists = self.is_bed(block);
             let modded = !mod_api::__private::mods().is_empty();
             let name = if modded && !gone {
                 self.lan
