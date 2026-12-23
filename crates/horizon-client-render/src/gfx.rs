@@ -6798,6 +6798,10 @@ impl Renderer {
             }
         }
     }
+    /// Current drawable surface size in pixels (`[width, height]`).
+    pub fn surface_size(&self) -> [u32; 2] {
+        [self.config.width, self.config.height]
+    }
     /// Follows the window to `width` x `height`. A size the swapchain can't take
     /// ([`drawable_size`]) keeps the last one and draws nothing until the next.
     pub fn resize(&mut self, width: u32, height: u32) {

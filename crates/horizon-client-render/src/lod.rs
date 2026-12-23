@@ -178,260 +178,284 @@ impl FirstLoad {
 /// How long a tile whose sampling failed (`LodSampler::grid` gave no
 /// columns: a server refused or lost it) waits before it is asked again.
 const RETRY: std::time::Duration = std::time::Duration::from_secs(2);
-/// Baseline zoom boost cap when the narrowed field of view is still moderate
-/// (`> 22°`, e.g. 1.5–3× zoom from a 70°–110° view): cells three times smaller,
-/// keeping wide cones conservative.
-const BASE_ZOOM_BOOST: i32 = 3;
-/// Highest boost allowed for a very narrow zoomed field of view (`<= 10°`, such
-/// as a spyglass at 70° FOV, `7°`). Cells split up to six times smaller inside
-/// the 3D cone (and `boost` is floored to never exceed actual magnification).
-/// Because the cone is narrowed in 3D, looking steeply up or down adds no
-/// distant horizon tiles; horizontal tile growth is bounded by the narrowed
-/// cone and verified in `lod::tests::the_plan_is_finer_ahead_and_untouched_behind`.
-const MAX_ZOOM_BOOST: i32 = 6;
-/// Yaw and pitch are rounded to this many degrees before they reach the plan,
-/// so nudging the mouse does not rebuild the quadtree every frame. The cone is
-/// widened by as much, so rounding never swings it off a tile being looked at
-/// (worst-case spherical error from rounding both axes is `step * sqrt(2) / 2`,
-/// about 2.12°).
-const ZOOM_ANGLE_STEP: f32 = 3.0;
-/// Vertical quantization step (in blocks) for the zoom camera's Y inside
-/// `Lod::update`. `ZoomAim::covers` widens the tile height range downward by
-/// this much so any camera height within `[q, q + ZOOM_Y_STEP)` stays covered.
-const ZOOM_Y_STEP: i32 = 16;
-/// Fixed-point scale for [`ZoomAim`]'s quantized unit direction and cosine.
-/// Ten-thousandths keep narrow spyglass cones (`3°–10°`) sharply resolved.
-const ZOOM_SCALE: f32 = 10_000.0;
+/// Default vertical field of view and surface height when no live view is
+/// passed to `Lod::update` (tests).
+const DEFAULT_VIEW_FOV_DEG: f32 = 70.0;
+const DEFAULT_VIEW_SIZE: [u32; 2] = [1920, 1080];
+/// Minimum vertical pixel span at which a leaf tile stops splitting.
+/// Calibrated to the 1080p / 70° baseline (~8× tile width for Full, ~4× for
+/// Reduced) while scaling smoothly with resolution, altitude, and zoom.
+const DEFAULT_TARGET_PX_FULL: f32 = 6.0;
+const DEFAULT_TARGET_PX_REDUCED: f32 = 12.0;
+/// Outside the padded frustum, effective focal length shrinks by this factor.
+const OFF_FRUSTUM_SCALE: f32 = 4.0;
+/// Hysteresis multiplier keeping a previously split tile split past `target_px`.
+const SPLIT_HOLD: f32 = 1.15;
+/// Hard cap on leaf tiles in a plan, scaled down toward [`MIN_PLAN_TILES`]
+/// under memory pressure.
+const MAX_PLAN_TILES: usize = 8192;
+const MIN_PLAN_TILES: usize = 2048;
+/// Lower cap for Reduced far detail and remote `lod_net` sources.
+const REDUCED_MAX_PLAN_TILES: usize = 4096;
+/// Maximum horizontal distance (blocks) at which `wants_detail` asks for full
+/// chunk generation so distant zoomed tiles never stall decoration.
+const DETAIL_MAX_DISTANCE: i32 = 2048;
+/// Minimum cooldown between angle-only replans when the camera chunk and zoom
+/// state did not change.
+const ANGLE_REPLAN_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(100);
+/// Minimum vertical quantization step (blocks) outside `[MIN_Y, MAX_Y]`.
+const CAM_Y_STEP_MIN: i32 = 32;
 
-/// Returns the maximum zoom boost permitted for a given zoomed field of view.
-///
-/// Moderate zooms keep [`BASE_ZOOM_BOOST`] so wider cones never spike tile
-/// counts; tighter cones let the boost scale up to [`MAX_ZOOM_BOOST`].
-fn zoom_boost_cap(fov_degrees: f32) -> i32 {
-    if fov_degrees <= 10.0 {
-        MAX_ZOOM_BOOST
-    } else if fov_degrees <= 15.0 {
-        5
-    } else if fov_degrees <= 22.0 {
-        4
+/// Quantized vertical camera bucket: `0` everywhere inside `[MIN_Y, MAX_Y]`
+/// (`[-64, 320]`) so ordinary ground-level flight never triggers vertical
+/// replans, step `32` blocks for `dy <= 512`, and logarithmic relative step
+/// `~dy / 16` (`Δ ln(dy) = 1/16`) beyond `512` so high-altitude flight never
+/// saturates into a single bucket.
+fn cam_y_bucket(cam_y: i32) -> i32 {
+    let bucket = |dy: i64| -> i32 {
+        if dy <= 512 {
+            (dy / i64::from(CAM_Y_STEP_MIN)) as i32 + 1
+        } else {
+            ((dy as f64 / 512.0).ln() * 16.0).floor() as i32 + 17
+        }
+    };
+    let max_y = i64::from(MIN_Y + crate::chunk::HEIGHT);
+    let y = i64::from(cam_y);
+    if y < i64::from(MIN_Y) {
+        -bucket(i64::from(MIN_Y) - y)
+    } else if y > max_y {
+        bucket(y - max_y)
     } else {
-        BASE_ZOOM_BOOST
+        0
     }
 }
 
-/// Where a zoomed view asks for finer far tiles (the `lodZoomDetail` extra).
-///
-/// `Plan::visit`'s falloff keeps a tile's cells roughly the same size on
-/// screen, which silently assumes the field of view never changes. A spyglass
-/// (`SpyglassItem`, a tenth of it) or the zoom mod breaks that: the same tile
-/// covers many times more pixels, so its cells look as coarse as a tile ten
-/// times nearer would. This asks the tiles inside the 3D `yaw + pitch` zoom
-/// cone to split further.
-///
-/// Only those: lifting the whole circle would ask for about a hundred times
-/// the tiles, which is gigabytes of vertices. The cone is the narrowed view's,
-/// and [`zoom_boost_cap`] scales the cap up only as the field of view narrows.
+/// Quantized log-space focal length bin (~9% steps).
+fn focal_bin(focal_px: f32) -> i16 {
+    (focal_px.max(1.0).log2() * 8.0).round() as i16
+}
+
+/// Quantized view state used as part of `Lod`'s replan key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ZoomAim {
-    /// The 3D view direction `(x, y, z)`, in ten-thousandths of a unit vector.
-    dir: [i32; 3],
-    /// The cosine of the cone's half-angle, in ten-thousandths.
-    cos_half: i32,
-    /// How many times further than the unzoomed plan a tile inside the cone
-    /// may split. Two or more; [`ZoomAim::new`] gives `None` for less.
-    boost: i32,
+pub struct LodViewKey {
+    focal_bin: i16,
+    zoomed: bool,
+    cam_y_bucket: i32,
 }
 
-impl ZoomAim {
-    /// `yaw` and `pitch` are the camera angles in degrees (Minecraft's
-    /// convention: yaw 0 looks toward `+z`, pitch `-90` straight up, `+90`
-    /// straight down). `fov_degrees` is the zoomed field of view and
-    /// `magnification` how many times the view is magnified (1 when it is not).
-    /// `None` when the zoom is too slight to be worth replanning for or any
-    /// input is non-finite.
-    pub fn new(yaw: f32, pitch: f32, fov_degrees: f32, magnification: f32) -> Option<Self> {
-        if !yaw.is_finite()
-            || !pitch.is_finite()
-            || !magnification.is_finite()
-            || !fov_degrees.is_finite()
-            || fov_degrees <= 0.0
-        {
-            return None;
-        }
-        let cap = zoom_boost_cap(fov_degrees);
-        // Floor (with a tiny tolerance for float division like `base / (base / k)`)
-        // so the boost never exceeds the actual magnification.
-        let boost = ((magnification + 1e-3).floor() as i64).clamp(1, i64::from(cap)) as i32;
-        if boost < 2 {
-            return None;
-        }
-        // Half the field of view spans the screen's height; three quarters of
-        // it approaches the corners, and the rounding step is added on top.
-        let half = (fov_degrees * 0.75 + ZOOM_ANGLE_STEP).clamp(ZOOM_ANGLE_STEP, 90.0);
-        let yaw_rad = ((yaw / ZOOM_ANGLE_STEP).round() * ZOOM_ANGLE_STEP).to_radians();
-        let pitch_q = ((pitch.clamp(-90.0, 90.0) / ZOOM_ANGLE_STEP).round() * ZOOM_ANGLE_STEP)
-            .clamp(-90.0, 90.0);
-        let pitch_rad = pitch_q.to_radians();
-        let cos_pitch = pitch_rad.cos();
-        // Match `horizon_world::view_direction::view_vector`: yaw 0 -> +z,
-        // yaw -90 -> +x, pitch -90 -> +y, pitch +90 -> -y.
-        let scale = |v: f32| (v * ZOOM_SCALE).round() as i32;
-        Some(Self {
-            dir: [
-                scale(-yaw_rad.sin() * cos_pitch),
-                scale(-pitch_rad.sin()),
-                scale(yaw_rad.cos() * cos_pitch),
-            ],
-            cos_half: scale(half.to_radians().cos()),
-            boost,
-        })
-    }
-    /// Whether the 3D cone reaches `key`'s world-height column relative to
-    /// `camera` (`[x, y, z]` in blocks), so the zoom magnifies it.
-    ///
-    /// Horizontally, the tile's bounding circle widens the horizontal azimuth
-    /// cosine to its conservative maximum (`max_cos_h`). Vertically, the tile
-    /// spans `[MIN_Y, MIN_Y + crate::chunk::HEIGHT]` rather than an inflated
-    /// 3D bounding sphere, and we maximize `(r * h_proj + y * dy) / hypot(r, y)`
-    /// over `[r_min, r_max] × [y0, y1]` (ray-vs-rectangle hit or 4 corners).
-    /// This guarantees no false negatives while culling distant tiles strictly
-    /// above or below the aimed ray.
-    fn covers(&self, key: TileKey, camera: [i32; 3]) -> bool {
-        let [ox, _, oz] = key.origin();
-        let size = key.size();
-        // Widen to i64 before adding `size`: a level 22 tile is 67 million
-        // blocks wide, so the sum at the far edge of the world overflows i32.
-        let (x0, z0, size64) = (i64::from(ox), i64::from(oz), i64::from(size));
-        let (x1, z1) = (x0 + size64, z0 + size64);
-        let (cam_x, cam_y, cam_z) = (
-            i64::from(camera[0]),
-            i64::from(camera[1]),
-            i64::from(camera[2]),
-        );
-        // Widen downward by `ZOOM_Y_STEP` because `Lod::update` floors the
-        // camera Y to a section boundary (`q`), so the true camera Y may lie
-        // anywhere in `[q, q + ZOOM_Y_STEP)`.
-        let (world_min_y, world_max_y) = (
-            i64::from(MIN_Y) - i64::from(ZOOM_Y_STEP),
-            i64::from(MIN_Y + crate::chunk::HEIGHT),
-        );
-        // The camera stands inside the tile's 3D world-height box: it fills the
-        // view whichever way the player faces.
-        if (x0..x1).contains(&cam_x)
-            && (z0..z1).contains(&cam_z)
-            && (world_min_y..=world_max_y).contains(&cam_y)
-        {
-            return true;
-        }
-        let inv = f64::from(ZOOM_SCALE);
-        let (mut dx, mut dy, mut dz) = (
-            f64::from(self.dir[0]) / inv,
-            f64::from(self.dir[1]) / inv,
-            f64::from(self.dir[2]) / inv,
-        );
-        let d_len = (dx * dx + dy * dy + dz * dz).sqrt();
-        if d_len > 0.0 {
-            dx /= d_len;
-            dy /= d_len;
-            dz /= d_len;
-        } else {
-            return true;
-        }
-        let gap_x = (x0 - cam_x).max(cam_x - x1).max(0) as f64;
-        let gap_z = (z0 - cam_z).max(cam_z - z1).max(0) as f64;
-        let r_min = (gap_x * gap_x + gap_z * gap_z).sqrt();
-        let far_x = (x0 - cam_x).abs().max((x1 - cam_x).abs()) as f64;
-        let far_z = (z0 - cam_z).abs().max((z1 - cam_z).abs()) as f64;
-        let r_max = (far_x * far_x + far_z * far_z).sqrt();
-        let y0 = (world_min_y - cam_y) as f64;
-        let y1 = (world_max_y - cam_y) as f64;
+/// Camera pose, focal length, and padded 4-plane frustum driving the 3D
+/// screen-space error far-terrain planner.
+///
+/// Built from Minecraft's angle convention (`horizon_world::view_direction::view_vector`:
+/// yaw 0 looks toward `+z`, yaw `-90` toward `+x`, pitch `-90` toward `+y`,
+/// pitch `+90` toward `-y`) using `right = (-cos(yaw), 0, -sin(yaw))` and
+/// `up = right × forward` so the basis stays orthonormal and gimbal-lock-free
+/// at the poles.
+#[derive(Clone, Copy, Debug)]
+pub struct LodView {
+    forward: [f32; 3],
+    /// Inward unit normals for `(left, right, top, bottom)` frustum planes.
+    /// A zero normal disables culling on that plane (isotropic or >= 180°).
+    planes: [[f32; 3]; 4],
+    focal_px: f32,
+    base_focal_px: f32,
+    angle_step_deg: f32,
+    zoomed: bool,
+    isotropic: bool,
+}
 
-        let d_h = (dx * dx + dz * dz).sqrt();
-        let h_proj = if d_h == 0.0 {
+impl LodView {
+    /// Builds a perspective view from camera angles (degrees), live vertical
+    /// FOV (degrees), unzoomed base FOV (degrees), and drawable surface size.
+    /// Non-finite inputs fall back cleanly and pitch clamps to `[-90, 90]`.
+    pub fn new(
+        yaw: f32,
+        pitch: f32,
+        fov_degrees: f32,
+        base_fov_degrees: f32,
+        surface_size: [u32; 2],
+    ) -> Self {
+        let yaw_deg = if yaw.is_finite() { yaw } else { 0.0 };
+        let pitch_deg = if pitch.is_finite() {
+            pitch.clamp(-90.0, 90.0)
+        } else {
             0.0
+        };
+        let base_fov = if base_fov_degrees.is_finite() {
+            base_fov_degrees.clamp(1.0, 179.0)
         } else {
-            let half = size64 as f64 * 0.5;
-            let cx = (x0 - cam_x) as f64 + half;
-            let cz = (z0 - cam_z) as f64 + half;
-            let distance = (cx * cx + cz * cz).sqrt();
-            let radius = half * std::f64::consts::SQRT_2;
-            let max_cos_h = if distance <= radius {
-                1.0
-            } else {
-                let cos_h = ((cx * dx + cz * dz) / (distance * d_h)).clamp(-1.0, 1.0);
-                let sin_h = (1.0 - cos_h * cos_h).max(0.0).sqrt();
-                let radius_sin = (radius / distance).min(1.0);
-                let radius_cos = (1.0 - radius_sin * radius_sin).max(0.0).sqrt();
-                if cos_h >= radius_cos {
-                    // The horizontal ray passes through the tile's bounding circle.
-                    1.0
-                } else {
-                    cos_h * radius_cos + sin_h * radius_sin
-                }
-            };
-            max_cos_h * d_h
+            DEFAULT_VIEW_FOV_DEG
+        };
+        let fov = if fov_degrees.is_finite() {
+            fov_degrees.clamp(1.0, 179.0)
+        } else {
+            base_fov
+        };
+        let width = surface_size[0].max(1) as f32;
+        let height = surface_size[1].max(1) as f32;
+        let aspect = (width / height).clamp(0.1, 10.0);
+
+        let focal_px = height / (2.0 * (fov.to_radians() * 0.5).tan());
+        let base_focal_px = height / (2.0 * (base_fov.to_radians() * 0.5).tan());
+        let zoomed = focal_px >= base_focal_px * 1.5;
+
+        let angle_step_deg = (fov * 0.25).clamp(2.0, 15.0);
+        let half_v_raw = (fov * 0.5).to_radians();
+        let pad = angle_step_deg.to_radians();
+        let half_v = half_v_raw + pad;
+        let half_h = (half_v_raw.tan() * aspect).atan() + pad;
+
+        let yaw_rad = yaw_deg.to_radians();
+        let pitch_rad = pitch_deg.to_radians();
+        let (sy, cy) = yaw_rad.sin_cos();
+        let (sp, cp) = pitch_rad.sin_cos();
+
+        // Match `horizon_world::view_direction::view_vector`:
+        // yaw 0 -> +z, yaw -90 -> +x, pitch -90 -> +y, pitch +90 -> -y.
+        let forward = [-sy * cp, -sp, cy * cp];
+        // Horizontal right vector stays unit-length at pitch ±90°.
+        let right = [-cy, 0.0, -sy];
+        // `up = right × forward` completes a right-handed orthonormal basis.
+        let up = [
+            right[1] * forward[2] - right[2] * forward[1],
+            right[2] * forward[0] - right[0] * forward[2],
+            right[0] * forward[1] - right[1] * forward[0],
+        ];
+
+        let plane = |a: [f32; 3], s: f32, b: [f32; 3], c: f32| {
+            [
+                a[0] * s + b[0] * c,
+                a[1] * s + b[1] * c,
+                a[2] * s + b[2] * c,
+            ]
+        };
+        let (left, right_plane) = if half_h >= std::f32::consts::FRAC_PI_2 {
+            ([0.0; 3], [0.0; 3])
+        } else {
+            let (sh, ch) = half_h.sin_cos();
+            (
+                plane(forward, sh, right, ch),
+                plane(forward, sh, right, -ch),
+            )
+        };
+        let (top, bottom) = if half_v >= std::f32::consts::FRAC_PI_2 {
+            ([0.0; 3], [0.0; 3])
+        } else {
+            let (sv, cv) = half_v.sin_cos();
+            (plane(forward, sv, up, -cv), plane(forward, sv, up, cv))
         };
 
-        let cos_half = f64::from(self.cos_half) / inv;
-        Self::max_dot_on_rect(r_min, r_max, y0, y1, h_proj, dy) >= cos_half
+        Self {
+            forward,
+            planes: [left, right_plane, top, bottom],
+            focal_px,
+            base_focal_px,
+            angle_step_deg,
+            zoomed,
+            isotropic: false,
+        }
     }
 
-    /// Maximizes `(r * h_proj + y * dy) / hypot(r, y)` over the 2D radial/height
-    /// rectangle `[r_min, r_max] × [y0, y1]` (where `r_min >= 0`).
-    fn max_dot_on_rect(r_min: f64, r_max: f64, y0: f64, y1: f64, h_proj: f64, dy: f64) -> f64 {
-        let v_len = (h_proj * h_proj + dy * dy).sqrt();
-        if v_len == 0.0 {
-            return 0.0;
+    /// Isotropic 1080p / 70° view with no frustum culling, used when
+    /// `Lod::update` receives `None`.
+    pub fn default_isotropic() -> Self {
+        let height = DEFAULT_VIEW_SIZE[1] as f32;
+        let focal_px = height / (2.0 * (DEFAULT_VIEW_FOV_DEG.to_radians() * 0.5).tan());
+        Self {
+            forward: [0.0, 0.0, 1.0],
+            planes: [[0.0; 3]; 4],
+            focal_px,
+            base_focal_px: focal_px,
+            angle_step_deg: (DEFAULT_VIEW_FOV_DEG * 0.25).clamp(2.0, 15.0),
+            zoomed: false,
+            isotropic: true,
         }
-        // Does the ray `t * (h_proj, dy)` (`t >= 0`) hit the rectangle?
-        let (tr0, tr1) = if h_proj > 0.0 {
-            (r_min / h_proj, r_max / h_proj)
-        } else if h_proj == 0.0 && r_min <= 0.0 {
-            (0.0, f64::INFINITY)
-        } else {
-            (1.0, 0.0)
-        };
-        let (ty0, ty1) = if dy > 0.0 {
-            (y0 / dy, y1 / dy)
-        } else if dy < 0.0 {
-            (y1 / dy, y0 / dy)
-        } else if y0 <= 0.0 && 0.0 <= y1 {
-            (0.0, f64::INFINITY)
-        } else {
-            (1.0, 0.0)
-        };
-        if tr0.max(ty0).max(0.0) <= tr1.min(ty1) {
-            return v_len;
+    }
+
+    /// Focal length in pixels for the live field of view.
+    pub fn focal_px(&self) -> f32 {
+        self.focal_px
+    }
+
+    /// Focal length in pixels for the unzoomed base field of view.
+    pub fn base_focal_px(&self) -> f32 {
+        self.base_focal_px
+    }
+
+    /// Whether the view is meaningfully zoomed relative to the base FOV.
+    pub fn is_zoomed(&self) -> bool {
+        self.zoomed
+    }
+
+    /// Quantized key used by `Lod::update` to gate replanning.
+    pub fn key(&self, cam_y: i32) -> LodViewKey {
+        LodViewKey {
+            focal_bin: focal_bin(self.focal_px),
+            zoomed: self.zoomed,
+            cam_y_bucket: cam_y_bucket(cam_y),
         }
-        // Otherwise the maximum angle cosine occurs at one of the four corners.
-        let mut best = -1.0_f64;
-        for r in [r_min, r_max] {
-            for y in [y0, y1] {
-                let norm = (r * r + y * y).sqrt();
-                if norm == 0.0 {
-                    return 1.0;
-                }
-                let dot = (r * h_proj + y * dy) / norm;
-                if dot > best {
-                    best = dot;
-                }
+    }
+
+    /// Whether `next` has turned past the angular deadband (`0.75 * angle_step`).
+    fn angle_exceeds_deadband(&self, next: &Self) -> bool {
+        if self.isotropic && next.isotropic {
+            return false;
+        }
+        if self.isotropic != next.isotropic {
+            return true;
+        }
+        let dot = (self.forward[0] * next.forward[0]
+            + self.forward[1] * next.forward[1]
+            + self.forward[2] * next.forward[2])
+            .clamp(-1.0, 1.0);
+        let deadband_rad = (0.75 * self.angle_step_deg).to_radians();
+        dot < deadband_rad.cos()
+    }
+
+    /// P-vertex 4-plane frustum test against the tile's world-height AABB
+    /// `[ox..ox+size, MIN_Y..MAX_Y, oz..oz+size]` relative to `camera`.
+    fn contains_tile(&self, key: TileKey, camera: [i32; 3]) -> bool {
+        if self.isotropic {
+            return true;
+        }
+        let [ox, _, oz] = key.origin();
+        let size = i64::from(key.size());
+        let x0 = (i64::from(ox) - i64::from(camera[0])) as f64;
+        let x1 = (i64::from(ox) + size - i64::from(camera[0])) as f64;
+        let y0 = (i64::from(MIN_Y) - i64::from(camera[1])) as f64;
+        let y1 = (i64::from(MIN_Y + crate::chunk::HEIGHT) - i64::from(camera[1])) as f64;
+        let z0 = (i64::from(oz) - i64::from(camera[2])) as f64;
+        let z1 = (i64::from(oz) + size - i64::from(camera[2])) as f64;
+
+        // Reject AABBs completely behind the camera so tall world-height
+        // columns cannot trigger a split-corner false positive against the
+        // opposing top/bottom planes.
+        let [fx, fy, fz] = self.forward;
+        let (fx, fy, fz) = (f64::from(fx), f64::from(fy), f64::from(fz));
+        let px = if fx >= 0.0 { x1 } else { x0 };
+        let py = if fy >= 0.0 { y1 } else { y0 };
+        let pz = if fz >= 0.0 { z1 } else { z0 };
+        if px * fx + py * fy + pz * fz < 0.0 {
+            return false;
+        }
+        for [nx, ny, nz] in self.planes {
+            let (nx, ny, nz) = (f64::from(nx), f64::from(ny), f64::from(nz));
+            let px = if nx >= 0.0 { x1 } else { x0 };
+            let py = if ny >= 0.0 { y1 } else { y0 };
+            let pz = if nz >= 0.0 { z1 } else { z0 };
+            if px * nx + py * ny + pz * nz < 0.0 {
+                return false;
             }
         }
-        best
+        true
     }
 }
 
 /// The coarsest tile level: `Plan` roots cover at most `MAX_CHUNKS` chunks
 /// around (a level-22 tile is 67 million blocks wide: the whole world).
 pub(crate) const MAX_LEVEL: u8 = 22;
-/// Tiles this far from the camera (1024 chunks, as far as far terrain went
-/// before it covered the world) are planned with `WORLD_SPLIT`.
-const WORLD_START: i32 = 1024 * 16;
-/// How many tile widths away from the camera a tile of the world-wide terrain
-/// splits (`Plan::visit`: cells then span about 1/48 of the distance).
-const WORLD_SPLIT: i32 = 3;
-/// A split tile stays split until its distance passes the threshold by this
-/// ratio (`Plan::visit`): 1 / 0.95.
+/// A split tile stays split until its distance passes the seam ring bound by
+/// this ratio: 1 / 0.95.
 const RETURN: (i64, i64) = (20, 19);
 /// The farthest `Plan` reaches, in chunks.
 pub const MAX_CHUNKS: u32 = 1 << 22;
@@ -466,8 +490,8 @@ const DETAIL_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
 /// after its last mesh before the next one. Decoration delivers a batch a
 /// chunk at a time: meshed at once, a tile was meshed and uploaded again for
 /// nearly every chunk, 17 meshes a tile over a build at distance 128, a third
-/// of them for nothing. Anything else that changes a tile, or a tile covered
-/// by an active [`ZoomAim`] cone, meshes it at once.
+/// of them for nothing. Anything else that changes a tile, or an in-frustum
+/// tile while zoomed, meshes it at once.
 const REFINE_REMESH: std::time::Duration = std::time::Duration::from_millis(500);
 /// Top solid face and optional fluid face, in absolute block coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2544,6 +2568,27 @@ impl TileKey {
         let gap = |c: i32, lo: i32| i64::from((lo - c).max(c - lo - self.size()).max(0));
         gap(camera[0], x).pow(2) + gap(camera[1], z).pow(2)
     }
+    /// The squared 3D distance from `camera` to the tile's world-height AABB
+    /// `[ox..ox+size, MIN_Y..MAX_Y, oz..oz+size]`. Identical to `reach` when
+    /// `camera[1]` is inside `[MIN_Y, MAX_Y]`.
+    fn reach_3d(self, camera: [i32; 3]) -> i64 {
+        let [x, _, z] = self.origin();
+        let size = i64::from(self.size());
+        let gap = |c: i64, lo: i64, hi: i64| (lo - c).max(c - hi).max(0);
+        let dx = gap(i64::from(camera[0]), i64::from(x), i64::from(x) + size);
+        let dy = gap(
+            i64::from(camera[1]),
+            i64::from(MIN_Y),
+            i64::from(MIN_Y + crate::chunk::HEIGHT),
+        );
+        let dz = gap(i64::from(camera[2]), i64::from(z), i64::from(z) + size);
+        dx * dx + dy * dy + dz * dz
+    }
+    /// Euclidean 3D distance from `camera` to the tile's world-height AABB,
+    /// floored at `1.0` to avoid division by zero.
+    fn distance_3d(self, camera: [i32; 3]) -> f64 {
+        (self.reach_3d(camera) as f64).sqrt().max(1.0)
+    }
     /// Whether the tile covers any of the blocks `[x0, z0, x1, z1)`.
     fn overlaps(self, [x0, z0, x1, z1]: [i32; 4]) -> bool {
         let [ox, _, oz] = self.origin();
@@ -2576,146 +2621,204 @@ struct Plan {
     roots: Vec<TileKey>,
     nodes: Arc<FxHashSet<TileKey>>,
     split: Arc<FxHashSet<TileKey>>,
+    /// Nodes intersecting the padded view frustum at plan time.
+    in_frustum: Arc<FxHashSet<TileKey>>,
     /// `nodes` by level: children (level - 1) come before their parents when
     /// selection is rebuilt, without sorting the whole set.
     by_level: [Vec<TileKey>; MAX_LEVEL as usize + 1],
-    elevation: i32,
     camera: [i32; 2],
-    /// The squared distance within which no coarser tile stands in for
+    camera3: [i32; 3],
+    /// The squared 3D distance within which no coarser tile stands in for
     /// missing detail (`stands_in`): the seam with the near chunks waits
     /// for its own tiles instead of showing broad boxes beside them.
     near: i64,
     /// The squared distance within which planned tiles load before the
     /// coarse backdrop (`wanted_tiles`).
     first: i64,
-    /// Where a zoomed view asks for finer tiles and the camera's Y when it was
-    /// planned ([`ZoomAim`]).
-    aim: Option<(ZoomAim, i32)>,
+    /// Whether the view that built this plan was zoomed relative to base FOV.
+    zoomed: bool,
 }
 /// Chunks past the render distance where only planned tiles are drawn (two
 /// past the last near chunk, `streaming::in_view_distance`), and where they
 /// load first.
 const SEAM_CHUNKS: i32 = 3;
 const FIRST_CHUNKS: i32 = 4;
-struct PlanVisit<'a> {
-    camera: [i32; 2],
-    detail: i32,
-    range: i32,
-    previous: &'a Plan,
-    reduced: bool,
-    nodes: FxHashSet<TileKey>,
-    split: FxHashSet<TileKey>,
+
+/// Best-first queue entry for the 3D screen-space error planner.
+#[derive(Clone, Copy)]
+struct PlanCandidate {
+    key: TileKey,
+    in_seam_ring: bool,
+    effective_px: f32,
 }
+impl PartialEq for PlanCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.in_seam_ring == other.in_seam_ring
+            && self.effective_px.to_bits() == other.effective_px.to_bits()
+            && self.key == other.key
+    }
+}
+impl Eq for PlanCandidate {}
+impl PartialOrd for PlanCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for PlanCandidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.in_seam_ring
+            .cmp(&other.in_seam_ring)
+            .then_with(|| self.effective_px.total_cmp(&other.effective_px))
+            .then_with(|| other.key.cmp(&self.key))
+    }
+}
+
 impl Plan {
     #[cfg(test)]
     fn new(camera: [i32; 2], detail: i32, distance: u32) -> Self {
-        Self::with_previous(camera, detail, distance, &Self::default(), 0, false, None)
+        Self::with_view(
+            [camera[0], 64, camera[1]],
+            detail,
+            distance,
+            &Self::default(),
+            false,
+            &LodView::default_isotropic(),
+            MAX_PLAN_TILES,
+        )
     }
-    /// `reduced`: Reduced far detail (`graphics::FarDetail`), each level from
-    /// half the distance.
-    fn with_previous(
-        camera: [i32; 2],
+    /// Builds a tile plan using a best-first 3D screen-space error heap
+    /// bounded by `max_plan_tiles` leaves.
+    fn with_view(
+        camera3: [i32; 3],
         detail: i32,
         distance: u32,
         previous: &Self,
-        elevation: i32,
         reduced: bool,
-        aim: Option<(ZoomAim, i32)>,
+        view: &LodView,
+        max_plan_tiles: usize,
     ) -> Self {
+        let camera = [camera3[0], camera3[2]];
         let range = distance.min(MAX_CHUNKS) as i32 * 16;
-        let mut level = 0;
-        while (16 << level) < range {
-            level += 1;
+        let range_sq = i64::from(range) * i64::from(range);
+        let mut root_level = 0;
+        while (16 << root_level) < range {
+            root_level += 1;
         }
-        let size = 16 << level;
+        let size = 16 << root_level;
+        let target_px = if reduced {
+            DEFAULT_TARGET_PX_REDUCED
+        } else {
+            DEFAULT_TARGET_PX_FULL
+        };
+        let seam_base = i64::from(detail) * 16 + 16;
+        let eval = |key: TileKey, inside: bool| -> PlanCandidate {
+            let d_3d = key.distance_3d(camera3);
+            let stride = (key.size() / CELLS as i32) as f32;
+            let eff_focal = if inside {
+                view.focal_px
+            } else {
+                view.base_focal_px / OFF_FRUSTUM_SCALE
+            };
+            let cell_px = (stride * eff_focal) / d_3d as f32;
+            let held = previous.split.contains(&key);
+            let effective_px = if held { cell_px * SPLIT_HOLD } else { cell_px };
+            let seam_bound = if held {
+                seam_base * RETURN.0 / RETURN.1
+            } else {
+                seam_base
+            };
+            let in_seam_ring = d_3d < seam_bound as f64;
+            PlanCandidate {
+                key,
+                in_seam_ring,
+                effective_px,
+            }
+        };
+
         let mut result = Self {
-            elevation,
             camera,
+            camera3,
             near: i64::from((detail + SEAM_CHUNKS) * 16).pow(2),
             first: i64::from((detail + FIRST_CHUNKS) * 16).pow(2),
-            aim,
+            zoomed: view.zoomed,
             ..Self::default()
         };
-        let mut visit = PlanVisit {
-            camera,
-            detail,
-            range,
-            previous,
-            reduced,
-            nodes: FxHashSet::default(),
-            split: FxHashSet::default(),
-        };
+        let mut nodes = FxHashSet::default();
+        let mut split = FxHashSet::default();
+        let mut in_frustum = FxHashSet::default();
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut leaf_count = 0usize;
+
         for z in (camera[1] - range).div_euclid(size)..=(camera[1] + range).div_euclid(size) {
             for x in (camera[0] - range).div_euclid(size)..=(camera[0] + range).div_euclid(size) {
-                let key = TileKey { x, z, level };
+                let key = TileKey {
+                    x,
+                    z,
+                    level: root_level,
+                };
                 result.roots.push(key);
-                result.visit(key, &mut visit);
+                if key.reach(camera) > range_sq {
+                    continue;
+                }
+                if nodes.insert(key) {
+                    result.by_level[key.level as usize].push(key);
+                    leaf_count += 1;
+                }
+                let inside = view.contains_tile(key, camera3);
+                if inside {
+                    in_frustum.insert(key);
+                }
+                if key.level > 0 {
+                    let cand = eval(key, inside);
+                    if cand.in_seam_ring || cand.effective_px > target_px {
+                        heap.push(cand);
+                    }
+                }
             }
         }
-        result.nodes = Arc::new(visit.nodes);
-        result.split = Arc::new(visit.split);
+
+        while let Some(cand) = heap.pop() {
+            if leaf_count + 3 > max_plan_tiles {
+                break;
+            }
+            let mut added = 0usize;
+            let mut children = [None; 4];
+            for (slot, child) in children.iter_mut().zip(cand.key.children()) {
+                if child.reach(camera) <= range_sq {
+                    *slot = Some(child);
+                    added += 1;
+                }
+            }
+            if added == 0 {
+                continue;
+            }
+            split.insert(cand.key);
+            leaf_count = leaf_count + added - 1;
+            for child in children.into_iter().flatten() {
+                if nodes.insert(child) {
+                    result.by_level[child.level as usize].push(child);
+                }
+                let inside = view.contains_tile(child, camera3);
+                if inside {
+                    in_frustum.insert(child);
+                }
+                if child.level > 0 {
+                    let child_cand = eval(child, inside);
+                    if child_cand.in_seam_ring || child_cand.effective_px > target_px {
+                        heap.push(child_cand);
+                    }
+                }
+            }
+        }
+
+        result.nodes = Arc::new(nodes);
+        result.split = Arc::new(split);
+        result.in_frustum = Arc::new(in_frustum);
         result
     }
-    fn visit(&mut self, key: TileKey, state: &mut PlanVisit<'_>) {
-        // The range is a circle, as the renderer's: a tile leaves it, and
-        // fades out (gfx/lod.rs), as the player moves.
-        if key.reach(state.camera) > i64::from(state.range) * i64::from(state.range) {
-            return;
-        }
-        if state.nodes.insert(key) {
-            self.by_level[key.level as usize].push(key);
-        }
-        // Keep distant cells small on screen; finest tiles retain individual
-        // blocks. Reduced keeps them twice as large (a quarter of the cells).
-        let held = state.previous.split.contains(&key);
-        let split = if held { 10 } else { 8 };
-        // Beyond the old 1024-chunk limit the cells are as large as `reduced`'s:
-        // the whole world is 22 levels, not all of them worth full cells.
-        let world = key.distance(state.camera) >= WORLD_START;
-        // A zoomed view magnifies the tiles its cone covers, so those split
-        // further; every other tile keeps the plan it would have had
-        // ([`ZoomAim`]). The world-wide threshold is boosted too: the horizon is
-        // where a spyglass shows the coarsest cells of all.
-        let boost = match self.aim {
-            Some((aim, camera_y))
-                if aim.covers(key, [state.camera[0], camera_y, state.camera[1]]) =>
-            {
-                i64::from(aim.boost)
-            }
-            _ => 1,
-        };
-        let threshold = i64::from(key.size())
-            * i64::from(if world {
-                WORLD_SPLIT
-            } else if state.reduced {
-                split / 2
-            } else {
-                split
-            })
-            * boost;
-        // The 8 to 10 band above is wide already. The ring of full detail
-        // around the camera and the world-wide threshold have none: a tile
-        // split last plan stays split until it is 5% past them, or it
-        // flickered between two levels as the camera moved a block to and
-        // fro across the line.
-        let hold = |bound: i64| {
-            if held {
-                bound * RETURN.0 / RETURN.1
-            } else {
-                bound
-            }
-        };
-        let distance = i64::from(key.distance(state.camera));
-        if key.level > 0
-            && (distance < hold(i64::from(state.detail) * 16 + 16)
-                || distance.max(i64::from(self.elevation))
-                    < if world { hold(threshold) } else { threshold })
-        {
-            state.split.insert(key);
-            for child in key.children() {
-                self.visit(child, state);
-            }
-        }
+    /// Whether `key` intersected the padded frustum when this plan was built.
+    fn in_frustum(&self, key: TileKey) -> bool {
+        self.in_frustum.contains(&key)
     }
     #[cfg(test)]
     fn select(
@@ -2751,9 +2854,10 @@ impl Plan {
         }
     }
     /// Whether a split tile may draw for its missing children: only away
-    /// from the near chunks, where its cells are small on screen.
+    /// from the near chunks, where its cells are small on screen. Uses 3D
+    /// distance so high-altitude cameras are not blocked from coarse stand-ins.
     fn stands_in(&self, key: TileKey) -> bool {
-        key.reach(self.camera) >= self.near
+        key.reach_3d(self.camera3) >= self.near
     }
     /// The coarse tile sampled to cover `leaf` while it loads: two levels
     /// up (16 times fewer tiles, each as cheap as a leaf to sample), one
@@ -2822,6 +2926,7 @@ fn wanted_tiles(
     let sampled = |key: &TileKey| ready.contains_key(key) && !stale.contains(key);
     let wanted = |class, key: TileKey| Wanted {
         class,
+        outside_frustum: !plan.in_frustum(key),
         distance: i64::from(key.distance(camera)),
         x: key.x,
         z: key.z,
@@ -3151,10 +3256,11 @@ impl Ord for MeshQueued {
     }
 }
 /// A tile the sampler should produce next: by `class`
-/// (`wanted_tiles`), then nearest first.
+/// (`wanted_tiles`), in-frustum before off-frustum, then nearest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Wanted {
     class: u8,
+    outside_frustum: bool,
     distance: i64,
     x: i32,
     z: i32,
@@ -3330,7 +3436,10 @@ pub struct Lod {
     context: Option<Arc<WorkerContext>>,
     /// A finished mesh job may have changed the selection of its ancestors.
     reselect: bool,
-    area: Option<([i32; 2], i32, u32, i32, bool, Option<(ZoomAim, i32)>)>,
+    area: Option<([i32; 2], i32, u32, bool, LodViewKey)>,
+    last_view: LodView,
+    last_replan_at: std::time::Instant,
+    waiting_samplers: bool,
     plan: Plan,
     /// Reduced far detail (`set_reduced_detail`).
     reduced_detail: bool,
@@ -3770,6 +3879,9 @@ impl Lod {
             context: lod_context,
             reselect: true,
             area: None,
+            last_view: LodView::default_isotropic(),
+            last_replan_at: std::time::Instant::now() - ANGLE_REPLAN_COOLDOWN,
+            waiting_samplers: waiting.is_some(),
             reduced_detail: false,
             plan: Plan::default(),
             pending: FxHashSet::default(),
@@ -3976,14 +4088,9 @@ impl Lod {
     /// An active tile whose columns take generated chunks' detail.
     fn wants_detail(&self, key: &TileKey) -> bool {
         key.level <= DETAIL_LEVEL
+            && key.distance(self.plan.camera) <= DETAIL_MAX_DISTANCE
             && !self.plan.split.contains(key)
             && !(key.level == 0 && self.covered.contains(&(key.x, key.z)))
-    }
-    /// Whether an active [`ZoomAim`] cone covers `key`.
-    fn in_zoom_aim(&self, key: TileKey, camera: [i32; 2]) -> bool {
-        self.plan
-            .aim
-            .is_some_and(|(aim, camera_y)| aim.covers(key, [camera[0], camera_y, camera[1]]))
     }
     pub fn removed(&mut self) -> Vec<TileKey> {
         std::mem::take(&mut self.removed)
@@ -4746,6 +4853,7 @@ impl Lod {
                 };
                 std::cmp::Reverse(Wanted {
                     class,
+                    outside_frustum: !self.plan.in_frustum(key),
                     distance: i64::from(key.distance(camera)),
                     x: key.x,
                     z: key.z,
@@ -4820,12 +4928,10 @@ impl Lod {
             |column| self.summary_on_its_way(column),
             &self.detail_masks,
         ));
-        keys.sort_unstable_by_key(|key| {
-            (!self.in_zoom_aim(*key, camera), key.distance(camera), *key)
-        });
+        keys.sort_unstable_by_key(|key| (!self.plan.in_frustum(*key), key.distance(camera), *key));
         let mut chunks = FxHashMap::default();
         for key in keys {
-            let outside = !self.in_zoom_aim(key, camera);
+            let outside = !self.plan.in_frustum(key);
             let [ox, _, oz] = key.origin();
             let stride = key.size() / 16;
             let mask = self.detail_masks.get(&key).copied().unwrap_or_default();
@@ -4877,44 +4983,53 @@ impl Lod {
         self.detail_request_pending = true;
         self.shared.wake.notify_all();
     }
-    /// `aim` asks the tiles a zoomed view magnifies for finer detail
-    /// ([`ZoomAim`]); `None` plans exactly as before.
+    /// Hard leaf-tile cap for the next plan, scaled by memory pressure and
+    /// reduced for Reduced far detail or remote `lod_net` sources.
+    fn max_plan_tiles(&self) -> usize {
+        let base = if self.reduced_detail || self.waiting_samplers {
+            REDUCED_MAX_PLAN_TILES
+        } else {
+            MAX_PLAN_TILES
+        };
+        horizon_threads::memory_budget::scaled(base, MIN_PLAN_TILES).min(base)
+    }
+    /// `view` supplies camera orientation, FOV, and surface size for 3D
+    /// screen-space error and frustum planning; `None` defaults to an
+    /// isotropic 1080p / 70° view.
     pub fn update(
         &mut self,
         camera: [f64; 3],
         detail: i32,
         distance: u32,
         covered: Option<FxHashSet<(i32, i32)>>,
-        aim: Option<ZoomAim>,
+        view: Option<LodView>,
     ) -> Vec<(TileKey, SectionMesh)> {
-        let elevation =
-            (((camera[1] - f64::from(MIN_Y + crate::chunk::HEIGHT)).clamp(0., 16384.)) as i32 / 32)
-                * 32;
         let camera_y = camera[1].floor() as i32;
-        let camera = [camera[0].floor() as i32, camera[2].floor() as i32];
-        // Quantize the zoom camera height to section boundaries so moving a
-        // block vertically does not rebuild the quadtree while zoomed. When no
-        // zoom is active, keep `aim` as `None` so vertical motion inside the
-        // world height band never triggers extra replans.
-        let aim = aim.map(|aim| (aim, camera_y.div_euclid(ZOOM_Y_STEP) * ZOOM_Y_STEP));
-        // Replan at chunk boundaries, not on every camera movement.
-        // `ZoomAim` rounds its yaw and pitch, so a zoom held still keeps one
-        // area and the quadtree is not rebuilt as the player nudges the mouse.
+        let camera3 = [camera[0].floor() as i32, camera_y, camera[2].floor() as i32];
+        let camera = [camera3[0], camera3[2]];
+        let view = view.unwrap_or_else(LodView::default_isotropic);
         let area = (
             [camera[0].div_euclid(16), camera[1].div_euclid(16)],
             detail,
             distance,
-            elevation,
             self.reduced_detail,
-            aim,
+            view.key(camera_y),
         );
         self.kept
             .set_scale(horizon_threads::memory_budget::pressure().scale());
         self.trim_saved(horizon_threads::memory_budget::scaled(MAX_SAVED, MIN_SAVED));
-        if self.area != Some(area) {
+        let now = std::time::Instant::now();
+        let area_changed = self.area != Some(area);
+        let angle_due = !area_changed
+            && self.last_view.angle_exceeds_deadband(&view)
+            && now.duration_since(self.last_replan_at) >= ANGLE_REPLAN_COOLDOWN;
+        if area_changed || angle_due {
+            let max_tiles = self.max_plan_tiles();
             crate::spans::time("lod_plan", || {
                 self.area = Some(area);
-                self.replan(camera, detail, distance, elevation, aim);
+                self.last_view = view;
+                self.last_replan_at = now;
+                self.replan(camera3, detail, distance, &view, max_tiles);
             });
         } else if self.kept.due() {
             self.kept.trim();
@@ -4938,24 +5053,23 @@ impl Lod {
         self.publish_cutout_if_ready();
         meshes
     }
-    /// Rebuilds the quadtree and the selection it implies. Only runs when the
-    /// planned area changes (a chunk boundary), never per finished sample.
+    /// Rebuilds the quadtree and the selection it implies.
     fn replan(
         &mut self,
-        camera: [i32; 2],
+        camera3: [i32; 3],
         detail: i32,
         distance: u32,
-        elevation: i32,
-        aim: Option<(ZoomAim, i32)>,
+        view: &LodView,
+        max_plan_tiles: usize,
     ) {
-        let plan = Plan::with_previous(
-            camera,
+        let plan = Plan::with_view(
+            camera3,
             detail,
             distance,
             &self.plan,
-            elevation,
             self.reduced_detail,
-            aim,
+            view,
+            max_plan_tiles,
         );
         // A tile that leaves the range before it was drawn stops being
         // unknown to its neighbours (`Snapshot::planned_leaf`): they remesh
@@ -5439,10 +5553,10 @@ impl Lod {
     }
     /// Whether a dirty tile is waiting out [`REFINE_REMESH`].
     ///
-    /// Tiles covered by an active [`ZoomAim`] cone skip the wait so zoomed
-    /// detail lands while the zoom is held; every other tile keeps it.
-    fn waits_to_remesh(&self, key: &TileKey, camera: [i32; 2]) -> bool {
-        if self.in_zoom_aim(*key, camera) {
+    /// In-frustum tiles skip the wait only while zoomed so zoomed detail lands
+    /// immediately without thrashing remeshes on normal camera turns.
+    fn waits_to_remesh(&self, key: &TileKey) -> bool {
+        if self.plan.zoomed && self.plan.in_frustum(*key) {
             return false;
         }
         self.refining.contains_key(key)
@@ -5480,7 +5594,7 @@ impl Lod {
             if !self.active.contains(&key) || !self.ready.contains_key(&key) {
                 continue;
             }
-            if self.waits_to_remesh(&key, camera) {
+            if self.waits_to_remesh(&key) {
                 waiting.push((key, version));
             } else {
                 keys.push((key, version));
@@ -5622,11 +5736,7 @@ impl Lod {
             // One far job at a time; a sampled tile is meshed before the next.
             usize::from(
                 self.far_jobs_in_flight() == 0
-                    && !(self.mesh_turn
-                        && self
-                            .dirty
-                            .keys()
-                            .any(|key| !self.waits_to_remesh(key, camera))),
+                    && !(self.mesh_turn && self.dirty.keys().any(|key| !self.waits_to_remesh(key))),
             )
         } else {
             // `SAMPLE_JOBS` while the near terrain loads, the full queue
@@ -6030,294 +6140,263 @@ mod tests {
         assert_eq!(surface_in(&ready, 5, 5), None, "nothing sampled east");
     }
 
-    /// A spyglass or the zoom mod magnifies only what the narrowed view
-    /// covers, so `ZoomAim` asks for finer tiles there and nowhere else. Without
-    /// that cone the same request would reach the whole circle, which at the
-    /// measured quads a tile is gigabytes of vertices.
+    /// `LodView` matches `horizon_world::view_direction::view_vector` on
+    /// cardinal axes and poles, handles non-finite inputs, and keeps an
+    /// orthonormal gimbal-lock-free basis.
     #[test]
-    fn a_zoomed_view_asks_for_finer_tiles_only_where_it_looks() {
-        // Yaw 0, pitch 0 looks horizontally toward +z (`view_vector`), ten times
-        // magnified.
-        let aim = ZoomAim::new(0.0, 0.0, 7.0, 10.0).expect("a tenth of the field of view zooms");
-        // Narrow spyglass FOV reaches the dynamic ceiling.
-        assert_eq!(aim.boost, MAX_ZOOM_BOOST);
-        let camera = [0, 64, 0];
-        let tile = |x, z, level| TileKey { x, z, level };
-        // Straight ahead, far enough that the direction decides it.
-        assert!(aim.covers(tile(0, 8, 4), camera), "ahead");
-        // Behind, beside, and the opposite diagonal: the zoom does not
-        // magnify these, so they keep the plan they would have had.
-        assert!(!aim.covers(tile(0, -9, 4), camera), "behind");
-        assert!(!aim.covers(tile(8, 0, 4), camera), "beside");
-        assert!(!aim.covers(tile(-9, -9, 4), camera), "diagonally behind");
-        // A tile the camera stands in is in view whichever way it faces.
-        assert!(aim.covers(tile(0, 0, 4), camera), "underfoot");
+    fn lod_view_basis_matches_view_vector_and_handles_bad_inputs() {
+        let cases = [
+            (0.0_f32, 0.0_f32, [0.0, 0.0, 1.0]),
+            (-90.0, 0.0, [1.0, 0.0, 0.0]),
+            (0.0, -90.0, [0.0, 1.0, 0.0]),
+            (0.0, 90.0, [0.0, -1.0, 0.0]),
+            (37.0, -23.0, [0.0, 0.0, 0.0]),
+        ];
+        for (yaw, pitch, expected) in cases {
+            let v = LodView::new(yaw, pitch, 70.0, 70.0, [1920, 1080]);
+            let ref_v = horizon_world::view_direction::view_vector(pitch, yaw);
+            assert!(
+                (v.forward[0] as f64 - ref_v.x).abs() < 1e-4
+                    && (v.forward[1] as f64 - ref_v.y).abs() < 1e-4
+                    && (v.forward[2] as f64 - ref_v.z).abs() < 1e-4,
+                "yaw={yaw} pitch={pitch}: {:?} vs {ref_v:?}",
+                v.forward
+            );
+            if expected != [0.0, 0.0, 0.0] {
+                assert!((v.forward[0] - expected[0]).abs() < 1e-5);
+                assert!((v.forward[1] - expected[1]).abs() < 1e-5);
+                assert!((v.forward[2] - expected[2]).abs() < 1e-5);
+            }
+            for [nx, ny, nz] in v.planes {
+                let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                assert!(
+                    len == 0.0 || (len - 1.0).abs() < 1e-4,
+                    "plane normal not unit/zero: {len}"
+                );
+            }
+        }
+        let bad = LodView::new(f32::NAN, f32::INFINITY, f32::NAN, 0.0, [0, 0]);
+        assert!(bad.focal_px().is_finite() && bad.focal_px() > 0.0);
+        assert!(bad.base_focal_px().is_finite() && bad.base_focal_px() > 0.0);
+        assert!(!bad.is_zoomed());
     }
 
-    /// The 3D cone culls distant tiles strictly below or above the aimed ray
-    /// without dropping tiles that still intersect the cone's vertical span.
+    /// High altitude (`Y=10,121`) looking straight down (`pitch=90°`) selects
+    /// coarse tiles (`L5`/`L6`), never `L0`.
     #[test]
-    fn the_3d_cone_culls_off_pitch_tiles_and_handles_poles() {
-        let camera = [0, 64, 0];
-        let tile = |x, z, level| TileKey { x, z, level };
-        // Pitch -30 looks 30° above the horizon toward +z. A tile at level 4
-        // spans 256 blocks (`z = 8` -> `2048..2304`), whose world top (y = 320,
-        // +256 above camera) sits ~7° above the horizon — well below the cone.
-        let sky = ZoomAim::new(0.0, -30.0, 7.0, 10.0).expect("zoomed");
-        assert!(
-            !sky.covers(tile(0, 8, 4), camera),
-            "distant horizon tile is below an upward spyglass ray"
-        );
-        // A closer tile (`z = 1` -> `256..512`) still reaches y = 320, which
-        // rises 26°–45° above the camera and therefore intersects the cone.
-        assert!(
-            sky.covers(tile(0, 1, 4), camera),
-            "close tile reaches upward into the cone"
-        );
-        // Pitch +45 looks 45° downward toward +z: distant horizon tiles are
-        // strictly above the downward cone.
-        let ground = ZoomAim::new(0.0, 45.0, 7.0, 10.0).expect("zoomed");
-        assert!(
-            !ground.covers(tile(0, 8, 4), camera),
-            "distant horizon tile is above a downward spyglass ray"
-        );
-        // Straight up and straight down (poles) handle `d_h == 0` cleanly.
-        let up = ZoomAim::new(0.0, -90.0, 7.0, 10.0).expect("zoomed");
-        let down = ZoomAim::new(0.0, 90.0, 7.0, 10.0).expect("zoomed");
-        assert!(
-            !up.covers(tile(0, 4, 4), camera),
-            "far tile culled looking up"
-        );
-        assert!(
-            !down.covers(tile(0, 4, 4), camera),
-            "far tile culled looking down"
-        );
-        // Above world top (y = 500 > 320), looking straight up culls the tile
-        // directly below, whereas looking straight down includes it.
-        let high_camera = [0, 500, 0];
-        assert!(
-            !up.covers(tile(0, 0, 4), high_camera),
-            "tile strictly below camera culled when looking straight up"
-        );
-        assert!(
-            down.covers(tile(0, 0, 4), high_camera),
-            "tile directly below camera covered when looking straight down"
-        );
-        // High altitude looking horizontally culls close ground below the cone
-        // while keeping the distant horizon inside it.
-        let horizon = ZoomAim::new(0.0, 0.0, 7.0, 10.0).expect("zoomed");
-        let very_high = [0, 1000, 0];
-        assert!(
-            !horizon.covers(tile(0, 2, 4), very_high),
-            "close ground below high-altitude horizontal ray is culled"
-        );
-        assert!(
-            horizon.covers(tile(0, 20, 4), very_high),
-            "distant horizon stays inside the high-altitude horizontal ray"
-        );
-    }
-
-    /// Close/straddling tiles and world-border level-22 tiles never overflow
-    /// or drop out of coverage.
-    #[test]
-    fn covers_handles_straddling_and_world_border_tiles() {
-        let aim = ZoomAim::new(0.0, 0.0, 7.0, 10.0).expect("zoomed");
-        let tile = |x, z, level| TileKey { x, z, level };
-        // Camera right on the corner edge of tile (0, 0, 4).
-        assert!(aim.covers(tile(0, 0, 4), [0, 64, 0]));
-        assert!(aim.covers(tile(0, 0, 4), [256, 64, 256]));
-        // Tile directly ahead straddling the camera's X midline.
-        assert!(aim.covers(tile(0, 1, 4), [128, 64, 255]));
-        // Level-22 tiles outside the camera's own tile exercise the full i64
-        // coordinate arithmetic without tripping the in-tile early return.
-        let ahead_far = TileKey {
-            x: 0,
-            z: 1,
-            level: MAX_LEVEL,
-        };
-        let behind_far = TileKey {
-            x: 0,
-            z: -1,
-            level: MAX_LEVEL,
-        };
-        let edge_camera = [29_999_984, 64, 29_999_984];
-        assert!(aim.covers(ahead_far, edge_camera));
-        assert!(!aim.covers(behind_far, edge_camera));
-        // Camera-Y quantization slack: a downward-aimed tile visible from
-        // `y = 79` must stay covered when `camera_y` is floored to `64`.
-        let down_slant = ZoomAim::new(0.0, 30.0, 7.0, 10.0).expect("zoomed");
-        let grazed = tile(0, 22, 0);
-        assert!(
-            down_slant.covers(grazed, [0, 79, 0]),
-            "grazed tile is inside downward cone from y=79"
-        );
-        assert!(
-            down_slant.covers(grazed, [0, 64, 0]),
-            "quantizing camera_y down to section floor must not drop covered tile"
-        );
-        // Degenerate zero direction vector yields dot 0 (not -1).
-        assert_eq!(
-            ZoomAim::max_dot_on_rect(10.0, 20.0, -5.0, 5.0, 0.0, 0.0),
-            0.0
-        );
-        // Looking slightly up toward a close tile behind while near zenith.
-        let near_up = ZoomAim::new(0.0, -85.0, 7.0, 10.0).expect("zoomed");
-        assert!(near_up.covers(tile(0, -1, 0), [0, 64, 0]));
-    }
-
-    /// Moderate zooms stay conservative at `BASE_ZOOM_BOOST` while narrower
-    /// fields of view scale smoothly up to `MAX_ZOOM_BOOST`, never exceeding
-    /// the actual magnification.
-    #[test]
-    fn dynamic_boost_scales_only_for_narrow_fovs() {
-        let boost = |fov, mag| ZoomAim::new(0.0, 0.0, fov, mag).map(|a| a.boost);
-        assert_eq!(boost(70.0, 1.0), None);
-        assert_eq!(boost(58.3, 1.2), None);
-        assert_eq!(boost(46.7, 1.5), None);
-        assert_eq!(boost(35.0, 2.0), Some(2));
-        assert_eq!(boost(28.0, 2.5), Some(2));
-        assert_eq!(boost(23.3, 3.0), Some(BASE_ZOOM_BOOST));
-        // Wide FOV remains capped at BASE_ZOOM_BOOST even past 3× magnification.
-        assert_eq!(boost(30.0, 3.5), Some(BASE_ZOOM_BOOST));
-        assert_eq!(boost(22.1, 10.0), Some(BASE_ZOOM_BOOST));
-        // Narrowing FOV unlocks higher boosts up to MAX_ZOOM_BOOST at exact
-        // threshold boundaries.
-        assert_eq!(boost(22.0, 10.0), Some(4));
-        assert_eq!(boost(20.0, 3.5), Some(3));
-        assert_eq!(boost(20.0, 4.0), Some(4));
-        assert_eq!(boost(15.1, 10.0), Some(4));
-        assert_eq!(boost(15.0, 10.0), Some(5));
-        assert_eq!(boost(14.0, 5.0), Some(5));
-        assert_eq!(boost(10.1, 10.0), Some(5));
-        assert_eq!(boost(10.0, 10.0), Some(MAX_ZOOM_BOOST));
-        assert_eq!(boost(7.0, 10.0), Some(MAX_ZOOM_BOOST));
-        assert_eq!(boost(3.5, 20.0), Some(MAX_ZOOM_BOOST));
-        // Never boosts beyond the actual magnification even at narrow FOV.
-        assert_eq!(boost(7.0, 2.0), Some(2));
-        assert_eq!(boost(7.0, 2.5), Some(2));
-    }
-
-    /// A zoom too slight to change which level a tile wants is not worth
-    /// rebuilding the quadtree for, and an unzoomed view must plan exactly as
-    /// it did before this feature.
-    #[test]
-    fn a_slight_zoom_does_not_replan() {
-        assert_eq!(ZoomAim::new(0.0, 0.0, 70.0, 1.0), None, "not zoomed");
-        assert_eq!(
-            ZoomAim::new(0.0, 0.0, 60.0, 1.2),
-            None,
-            "a fifth is under one level"
-        );
-        assert!(
-            ZoomAim::new(0.0, 0.0, 35.0, 2.0).is_some(),
-            "twice is worth it"
-        );
-        // Nothing finite comes of a broken field of view or camera angle.
-        assert_eq!(ZoomAim::new(0.0, 0.0, f32::NAN, 4.0), None);
-        assert_eq!(ZoomAim::new(0.0, 0.0, 0.0, 4.0), None);
-        assert_eq!(ZoomAim::new(0.0, 0.0, 70.0, f32::INFINITY), None);
-        assert_eq!(ZoomAim::new(f32::NAN, 0.0, 7.0, 10.0), None);
-        assert_eq!(ZoomAim::new(0.0, f32::INFINITY, 7.0, 10.0), None);
-    }
-
-    /// The cone turns with the player, and its yaw and pitch are rounded so
-    /// that a mouse-twitch does not rebuild the quadtree: two aims within the
-    /// rounding step compare equal, and `Lod::update` replans on that.
-    #[test]
-    fn the_cone_turns_and_rounds_with_the_view() {
-        let camera = [0, 64, 0];
-        let east = ZoomAim::new(-90.0, 0.0, 7.0, 10.0).expect("zoomed");
-        let tile = |x, z| TileKey { x, z, level: 4 };
-        // Yaw -90 looks toward +x.
-        assert!(east.covers(tile(8, 0), camera), "ahead when facing +x");
-        assert!(!east.covers(tile(0, 8), camera), "+z is no longer ahead");
-        // Within the rounding step on yaw and pitch: the same aim, no replan.
-        assert_eq!(
-            ZoomAim::new(0.0, 0.0, 7.0, 10.0),
-            ZoomAim::new(1.0, 1.0, 7.0, 10.0)
-        );
-        // Past the step on yaw or pitch: a different aim, so the cone follows.
-        assert_ne!(
-            ZoomAim::new(0.0, 0.0, 7.0, 10.0),
-            ZoomAim::new(20.0, 0.0, 7.0, 10.0)
-        );
-        assert_ne!(
-            ZoomAim::new(0.0, 0.0, 7.0, 10.0),
-            ZoomAim::new(0.0, -20.0, 7.0, 10.0)
-        );
-        // Wraparound across ±180° stays identical.
-        assert_eq!(
-            ZoomAim::new(179.5, 0.0, 7.0, 10.0),
-            ZoomAim::new(-179.5, 0.0, 7.0, 10.0)
-        );
-        // Spinning yaw at the poles yields the same aim, and out-of-range
-        // pitches clamp cleanly to ±90°.
-        assert_eq!(
-            ZoomAim::new(0.0, -90.0, 7.0, 10.0),
-            ZoomAim::new(137.0, -90.0, 7.0, 10.0)
-        );
-        assert_eq!(
-            ZoomAim::new(0.0, -90.0, 7.0, 10.0),
-            ZoomAim::new(0.0, -120.0, 7.0, 10.0)
-        );
-        assert_eq!(
-            ZoomAim::new(0.0, 90.0, 7.0, 10.0),
-            ZoomAim::new(0.0, 120.0, 7.0, 10.0)
-        );
-    }
-
-    /// Inside the cone a tile splits further than it would unzoomed, and
-    /// outside it the plan is unchanged, tile for tile.
-    #[test]
-    fn the_plan_is_finer_ahead_and_untouched_behind() {
-        let camera = [0, 0];
-        let plain = Plan::with_previous(camera, 12, 256, &Plan::default(), 0, false, None);
-        let zoomed = Plan::with_previous(
+    fn high_altitude_looking_straight_down_uses_coarse_tiles() {
+        let camera = [0, 10_121, 0];
+        let view = LodView::new(0.0, 90.0, 70.0, 70.0, [1920, 1080]);
+        let plan = Plan::with_view(
             camera,
             12,
-            256,
+            1024,
             &Plan::default(),
-            0,
             false,
-            ZoomAim::new(0.0, 0.0, 7.0, 10.0).map(|aim| (aim, 64)),
+            &view,
+            MAX_PLAN_TILES,
         );
-        let sky = Plan::with_previous(
+        let under = plan.planned_leaf((0, 0)).expect("tile directly below");
+        assert!(
+            (5..=7).contains(&under.level),
+            "expected coarse L5..=L7 straight down from Y=10,121, got L{}",
+            under.level
+        );
+        assert!(
+            !plan
+                .nodes
+                .iter()
+                .any(|k| !plan.split.contains(k) && k.level == 0),
+            "no L0 leaf should be forced straight down from Y=10,121"
+        );
+    }
+
+    /// High altitude past 16,384 blocks refines smoothly via 3D SSE without
+    /// the old `WORLD_START` / `WORLD_SPLIT = 3` cliff.
+    #[test]
+    fn high_altitude_past_16k_has_continuous_sse_refinement() {
+        let camera = [0, 10_121, 0];
+        let view = LodView::new(0.0, 20.0, 70.0, 70.0, [1920, 1080]);
+        let plan = Plan::with_view(
             camera,
             12,
+            2048,
+            &Plan::default(),
+            false,
+            &view,
+            MAX_PLAN_TILES,
+        );
+        let before = plan
+            .planned_leaf((0, 15_000 / 16))
+            .expect("tile before 16k");
+        let after = plan.planned_leaf((0, 17_000 / 16)).expect("tile past 16k");
+        assert!(
+            after.level.abs_diff(before.level) <= 1,
+            "unexpected level jump across 16k: before=L{} after=L{}",
+            before.level,
+            after.level
+        );
+    }
+
+    /// Spyglass (`fov=7°`) looking at 31 km (`pitch=18°`) refines inside the
+    /// narrow frustum while staying strictly within `MAX_PLAN_TILES`.
+    #[test]
+    fn spyglass_at_31km_stays_bounded_and_refines_in_frustum() {
+        let camera = [0, 10_121, 0];
+        let view = LodView::new(0.0, 18.0, 7.0, 70.0, [1920, 1080]);
+        assert!(view.is_zoomed());
+        let started = std::time::Instant::now();
+        let plan = Plan::with_view(
+            camera,
+            12,
+            2048,
+            &Plan::default(),
+            false,
+            &view,
+            MAX_PLAN_TILES,
+        );
+        let elapsed = started.elapsed();
+        let leaves = plan
+            .nodes
+            .iter()
+            .filter(|k| !plan.split.contains(k))
+            .count();
+        assert!(
+            leaves <= MAX_PLAN_TILES,
+            "leaf count {leaves} exceeded MAX_PLAN_TILES {MAX_PLAN_TILES}"
+        );
+        let ahead = plan.planned_leaf((0, 31_000 / 16)).expect("ahead 31km");
+        let behind = plan.planned_leaf((0, -31_000 / 16)).expect("behind 31km");
+        assert!(
+            ahead.level < behind.level,
+            "spyglass ahead L{} should be finer than behind L{}",
+            ahead.level,
+            behind.level
+        );
+        assert!(
+            elapsed.as_millis() < 200,
+            "plan build took unexpectedly long in debug/test: {elapsed:?}"
+        );
+    }
+
+    /// Off-frustum tiles stay roughly 4x coarser than in-frustum tiles at the
+    /// same distance.
+    #[test]
+    fn off_frustum_tiles_are_coarser_than_in_frustum() {
+        let camera = [0, 64, 0];
+        let view = LodView::new(0.0, 0.0, 70.0, 70.0, [1920, 1080]);
+        let plan = Plan::with_view(
+            camera,
+            12,
+            512,
+            &Plan::default(),
+            false,
+            &view,
+            MAX_PLAN_TILES,
+        );
+        let ahead = plan.planned_leaf((0, 2000 / 16)).expect("ahead");
+        let behind = plan.planned_leaf((0, -2000 / 16)).expect("behind");
+        assert!(plan.in_frustum(ahead));
+        assert!(!plan.in_frustum(behind));
+        assert!(
+            behind.level >= ahead.level + 2,
+            "behind L{} should be at least 2 levels (4x) coarser than ahead L{}",
+            behind.level,
+            ahead.level
+        );
+    }
+
+    /// Angular deadband and `cam_y_bucket` keep small camera jitters and
+    /// ground-level vertical movement from triggering replans.
+    #[test]
+    fn view_deadband_and_cam_y_bucket_hysteresis() {
+        for y in [MIN_Y, -32, 0, 64, 200, MIN_Y + crate::chunk::HEIGHT] {
+            assert_eq!(cam_y_bucket(y), 0, "y={y} must stay in bucket 0");
+        }
+        assert_ne!(cam_y_bucket(MIN_Y - 1), 0);
+        assert_ne!(cam_y_bucket(MIN_Y + crate::chunk::HEIGHT + 1), 0);
+        assert_eq!(cam_y_bucket(500), cam_y_bucket(510));
+        // High altitude never saturates into a single bucket.
+        assert!(cam_y_bucket(10_121) > cam_y_bucket(5_000));
+        assert!(cam_y_bucket(5_000) > cam_y_bucket(1_000));
+        assert!(cam_y_bucket(-10_000) < cam_y_bucket(-1_000));
+
+        let base = LodView::new(0.0, 0.0, 70.0, 70.0, [1920, 1080]);
+        let nudge = LodView::new(5.0, 2.0, 70.0, 70.0, [1920, 1080]);
+        let turn = LodView::new(30.0, 0.0, 70.0, 70.0, [1920, 1080]);
+        assert!(!base.angle_exceeds_deadband(&nudge));
+        assert!(base.angle_exceeds_deadband(&turn));
+    }
+
+    /// Ground-level seam preservation: `reach_3d` matches `reach` whenever
+    /// `camera[1]` lies inside `[MIN_Y, MAX_Y]`.
+    #[test]
+    fn ground_level_distance_3d_matches_2d() {
+        let tile = TileKey {
+            x: 10,
+            z: -7,
+            level: 2,
+        };
+        for y in [MIN_Y, 0, 64, MIN_Y + crate::chunk::HEIGHT] {
+            assert_eq!(tile.reach_3d([12, y, -30]), tile.reach([12, -30]));
+        }
+        assert!(tile.reach_3d([12, 500, -30]) > tile.reach([12, -30]));
+    }
+
+    /// `DETAIL_MAX_DISTANCE` prevents distant zoomed `L2` tiles from stalling
+    /// full chunk decoration.
+    #[test]
+    fn wants_detail_respects_max_distance_guard() {
+        let mut lod = Lod::scheduler_for_test();
+        lod.plan.camera = [0, 0];
+        let near = TileKey {
+            x: 10,
+            z: 0,
+            level: DETAIL_LEVEL,
+        };
+        let far = TileKey {
+            x: (DETAIL_MAX_DISTANCE / near.size()) + 4,
+            z: 0,
+            level: DETAIL_LEVEL,
+        };
+        assert!(lod.wants_detail(&near));
+        assert!(!lod.wants_detail(&far));
+    }
+
+    /// `wanted_tiles` prioritizes in-frustum tiles ahead of off-frustum tiles
+    /// within each class.
+    #[test]
+    fn wanted_tiles_prioritize_in_frustum() {
+        let camera = [0, 64, 0];
+        let view = LodView::new(0.0, 0.0, 70.0, 70.0, [1920, 1080]);
+        let plan = Plan::with_view(
+            camera,
+            4,
             256,
             &Plan::default(),
-            0,
             false,
-            ZoomAim::new(0.0, -90.0, 7.0, 10.0).map(|aim| (aim, 64)),
+            &view,
+            MAX_PLAN_TILES,
         );
-        // Finer somewhere: the zoomed plan holds tiles the plain one split
-        // no further, and looking straight up does not refine the horizon.
-        assert!(
-            zoomed.nodes.len() > plain.nodes.len(),
-            "zoomed {} tiles, plain {}",
-            zoomed.nodes.len(),
-            plain.nodes.len()
-        );
-        assert_eq!(
-            sky.nodes.len(),
-            plain.nodes.len(),
-            "looking straight up should leave distant tiles untouched"
-        );
-        // Behind the camera the two agree. Tiles there are the same level in
-        // both, so every plain node well behind is still a node when zoomed.
-        let behind = |key: &&TileKey| {
-            let [_, _, oz] = key.origin();
-            oz + key.size() < -1024
-        };
-        let plain_behind: std::collections::BTreeSet<_> =
-            plain.nodes.iter().filter(behind).copied().collect();
-        let zoomed_behind: std::collections::BTreeSet<_> =
-            zoomed.nodes.iter().filter(behind).copied().collect();
-        assert!(!plain_behind.is_empty(), "nothing behind to compare");
-        assert_eq!(
-            plain_behind, zoomed_behind,
-            "the zoom changed the plan behind the player"
-        );
+        let ready: FxHashMap<TileKey, ()> = FxHashMap::default();
+        let stale = FxHashSet::default();
+        let mut heap: std::collections::BinaryHeap<_> =
+            wanted_tiles(&plan, &ready, &stale, [camera[0], camera[2]])
+                .map(std::cmp::Reverse)
+                .collect();
+        let mut seen_outside_rest = false;
+        while let Some(std::cmp::Reverse(w)) = heap.pop() {
+            if w.class == REST {
+                if w.outside_frustum {
+                    seen_outside_rest = true;
+                } else {
+                    assert!(
+                        !seen_outside_rest,
+                        "in-frustum REST tile popped after off-frustum tile: {w:?}"
+                    );
+                }
+            }
+        }
     }
 
     use super::*;
@@ -6592,7 +6671,8 @@ mod tests {
             })))
         };
         // First visit: cover, leave, summarize, and retire cleanly.
-        lod.replan([16, 0], 2, 32, 0, None);
+        let iso = LodView::default_isotropic();
+        lod.replan([16, 64, 0], 2, 32, &iso, MAX_PLAN_TILES);
         assert!(lod.plan.nodes.contains(&fine));
         lod.cover(Some([column].into_iter().collect()));
         lod.cover(Some(FxHashSet::default()));
@@ -6606,11 +6686,11 @@ mod tests {
 
         // Replan far away and back: the fine tile and its detail mask are
         // discarded while `saved` keeps the summary.
-        lod.replan([10_000, 0], 2, 32, 0, None);
+        lod.replan([10_000, 64, 0], 2, 32, &iso, MAX_PLAN_TILES);
         assert!(!lod.ready.contains_key(&fine));
         assert!(!lod.detail_masks.contains_key(&fine));
         assert!(lod.saved.contains_key(&column));
-        lod.replan([16, 0], 2, 32, 0, None);
+        lod.replan([16, 64, 0], 2, 32, &iso, MAX_PLAN_TILES);
         assert!(lod.plan.nodes.contains(&fine));
 
         // Second visit: entering coverage creates an empty stand-in without a
@@ -6779,14 +6859,21 @@ mod tests {
         for camera in [[0, 0], [100, -40]] {
             for distance in [64, 128, 512, 1024] {
                 let full = Plan::new(camera, 12, distance);
-                let reduced =
-                    Plan::with_previous(camera, 12, distance, &Plan::default(), 0, true, None);
+                let reduced = Plan::with_view(
+                    [camera[0], 64, camera[1]],
+                    12,
+                    distance,
+                    &Plan::default(),
+                    true,
+                    &LodView::default_isotropic(),
+                    REDUCED_MAX_PLAN_TILES,
+                );
                 // Never finer than Full anywhere, and as fine next to the
                 // full-detail area, whose edge the finest tiles match.
                 assert!(reduced.split.is_subset(&full.split));
                 assert_eq!(reduced.roots, full.roots);
                 for key in reduced.nodes.iter().filter(|k| !reduced.split.contains(k)) {
-                    if key.distance(camera) < 12 * 16 + 16 {
+                    if key.distance_3d([camera[0], 64, camera[1]]) < (12 * 16 + 16) as f64 {
                         assert_eq!(key.level, 0, "{key:?}");
                     }
                 }
@@ -6809,7 +6896,9 @@ mod tests {
                 assert!(plan.nodes.len() < 12000, "{} nodes", plan.nodes.len());
                 assert!(plan.roots.iter().all(|key| key.level <= MAX_LEVEL));
                 for key in plan.nodes.iter() {
-                    if !plan.split.contains(key) && key.distance(camera) < 12 * 16 {
+                    if !plan.split.contains(key)
+                        && key.distance_3d([camera[0], 64, camera[1]]) < (12 * 16) as f64
+                    {
                         assert_eq!(key.level, 0);
                     }
                 }
@@ -6840,23 +6929,23 @@ mod tests {
             ([115, 135], 49_000_000),
             ([-30_000_000, 29_999_000], 90),
         ] {
-            let plan = Plan::with_previous(
-                camera,
+            let plan = Plan::with_view(
+                [camera[0], 64 + elevation, camera[1]],
                 12,
                 MAX_CHUNKS,
                 &Plan::default(),
-                elevation,
                 false,
-                None,
+                &LodView::default_isotropic(),
+                MAX_PLAN_TILES,
             );
-            let reduced = Plan::with_previous(
-                camera,
+            let reduced = Plan::with_view(
+                [camera[0], 64 + elevation, camera[1]],
                 12,
                 MAX_CHUNKS,
                 &Plan::default(),
-                elevation,
                 true,
-                None,
+                &LodView::default_isotropic(),
+                REDUCED_MAX_PLAN_TILES,
             );
             let top = plan.nodes.iter().map(|k| k.level).max().unwrap();
             assert_eq!(top, MAX_LEVEL, "{camera:?} y={elevation}: roots stop short");
@@ -6884,11 +6973,21 @@ mod tests {
     #[test]
     fn aerial_distance_avoids_unseen_full_detail_outside_the_near_area() {
         let ground = Plan::new([0, 0], 12, 1024);
-        let high = Plan::with_previous([0, 0], 12, 1024, &Plan::default(), 1024, false, None);
+        let high = Plan::with_view(
+            [0, 1024 + 320, 0],
+            12,
+            1024,
+            &Plan::default(),
+            false,
+            &LodView::default_isotropic(),
+            MAX_PLAN_TILES,
+        );
         assert!(high.nodes.len() < ground.nodes.len());
+        let under = high.planned_leaf((0, 0)).expect("tile directly below");
         assert!(
-            high.nodes.contains(&ORIGIN),
-            "near full-detail footprint stays exact"
+            under.level >= 2,
+            "straight down from high altitude should stay coarse, got L{}",
+            under.level
         );
         assert!(
             !high.nodes.contains(&TileKey {
@@ -6935,7 +7034,15 @@ mod tests {
         // stand-in for a covered column, and only the roots are sampled.
         let camera = [8, 8];
         let before = Plan::new(camera, 64, 64);
-        let after = Plan::with_previous(camera, 8, 64, &before, 0, false, None);
+        let after = Plan::with_view(
+            [camera[0], 64, camera[1]],
+            8,
+            64,
+            &before,
+            false,
+            &LodView::default_isotropic(),
+            MAX_PLAN_TILES,
+        );
         let mut ready: FxHashMap<TileKey, ()> = before
             .nodes
             .iter()
@@ -6974,7 +7081,15 @@ mod tests {
     #[test]
     fn detail_survives_movement_across_a_split_threshold() {
         let before = Plan::new([0, 0], 2, 256);
-        let after = Plan::with_previous([16, 0], 2, 256, &before, 0, false, None);
+        let after = Plan::with_view(
+            [16, 64, 0],
+            2,
+            256,
+            &before,
+            false,
+            &LodView::default_isotropic(),
+            MAX_PLAN_TILES,
+        );
         let mut retained = 0;
         let range = i64::from(256 * 16);
         for key in before.split.iter() {
@@ -6999,12 +7114,28 @@ mod tests {
         let before = Plan::new([0, 0], 40, 256);
         assert!(before.split.contains(&tile));
         // 670 blocks: past the ring, inside 5% of it.
-        let held = Plan::with_previous([-30, 0], 40, 256, &before, 0, false, None);
+        let held = Plan::with_view(
+            [-30, 64, 0],
+            40,
+            256,
+            &before,
+            false,
+            &LodView::default_isotropic(),
+            MAX_PLAN_TILES,
+        );
         assert!(held.split.contains(&tile));
         // Not held without having been split: it was never in the ring.
         assert!(!Plan::new([-30, 0], 40, 256).split.contains(&tile));
         // 700 blocks: past the margin.
-        let gone = Plan::with_previous([-60, 0], 40, 256, &before, 0, false, None);
+        let gone = Plan::with_view(
+            [-60, 64, 0],
+            40,
+            256,
+            &before,
+            false,
+            &LodView::default_isotropic(),
+            MAX_PLAN_TILES,
+        );
         assert!(!gone.split.contains(&tile));
     }
     #[test]
@@ -7703,19 +7834,20 @@ mod tests {
             water: None,
             biome: 0,
         }))));
-        lod.replan([0, 0], 2, 64, 0, None);
+        let iso = LodView::default_isotropic();
+        lod.replan([0, 64, 0], 2, 64, &iso, MAX_PLAN_TILES);
         let home: Vec<_> = lod.plan.nodes.iter().copied().collect();
         for &key in &home {
             lod.ready.insert(key, filled.clone());
         }
-        lod.replan([200_000, 0], 2, 64, 0, None);
+        lod.replan([200_000, 64, 0], 2, 64, &iso, MAX_PLAN_TILES);
         let left: Vec<_> = home
             .iter()
             .copied()
             .filter(|key| !lod.plan.nodes.contains(key))
             .collect();
         assert!(!left.is_empty() && left.iter().all(|key| !lod.ready.contains_key(key)));
-        lod.replan([0, 0], 2, 64, 0, None);
+        lod.replan([0, 64, 0], 2, 64, &iso, MAX_PLAN_TILES);
         // Those at the seam with the near chunks are sampled fresh instead.
         let (wanted, seam): (Vec<_>, Vec<_>) = left
             .iter()
@@ -8397,7 +8529,13 @@ mod tests {
         // Exercise the actual worker/update seam: a parent stays displayed
         // until all four child meshes have arrived, possibly over several updates.
         let camera = [-256.0, 100.0, -256.0];
-        lod.area = Some(([-16, -16], 2, 64, 0, false, None));
+        lod.area = Some((
+            [-16, -16],
+            2,
+            64,
+            false,
+            LodView::default_isotropic().key(100),
+        ));
         lod.plan.roots = vec![key];
         Arc::make_mut(&mut lod.plan.nodes).insert(key);
         // As a replan does (`update` only selects after a change).
@@ -8601,12 +8739,24 @@ mod tests {
         // Leaves' cells: 1 block to 256 blocks out, 2 to 512 (Full); Reduced
         // keeps 1 to the near terrain's edge and 2 to 256.
         for (reduced, [one, two]) in [(false, [256, 512]), (true, [208, 256])] {
-            let plan = Plan::with_previous([8, 8], 12, 128, &Plan::default(), 0, reduced, None);
+            let plan = Plan::with_view(
+                [8, 64, 8],
+                12,
+                128,
+                &Plan::default(),
+                reduced,
+                &LodView::default_isotropic(),
+                if reduced {
+                    REDUCED_MAX_PLAN_TILES
+                } else {
+                    MAX_PLAN_TILES
+                },
+            );
             for key in plan.nodes.iter().filter(|key| !plan.split.contains(key)) {
-                let distance = key.distance([8, 8]);
-                if distance < one {
+                let distance = key.distance_3d([8, 64, 8]);
+                if distance < one as f64 {
                     assert_eq!(key.size() / 16, 1, "{key:?} reduced {reduced}");
-                } else if distance < two {
+                } else if distance < two as f64 {
                     assert!(key.size() / 16 <= 2, "{key:?} reduced {reduced}");
                 }
             }
@@ -8775,7 +8925,13 @@ mod tests {
         lod.finish_sample(a, vec![Column::default(); CELLS * CELLS]);
         lod.dirty.clear();
         // A range of one chunk around (-10, 0) keeps `a` and drops `b`.
-        lod.replan([-10, 0], 0, 1, 0, None);
+        lod.replan(
+            [-10, 64, 0],
+            0,
+            1,
+            &LodView::default_isotropic(),
+            MAX_PLAN_TILES,
+        );
         assert!(lod.plan.nodes.contains(&a) && !lod.plan.nodes.contains(&b));
         assert!(lod.dirty.contains_key(&a), "its east wall is drawn now");
     }
@@ -8933,28 +9089,31 @@ mod tests {
         assert_eq!(jobs(&mut lod), 1);
     }
     /// Inside an active zoom cone, `request_detail` asks for aimed tiles ahead
-    /// of closer or equal-distance peripheral tiles while keeping deterministic
+    /// `request_detail` prioritizes in-frustum tiles ahead of closer or
+    /// equal-distance off-frustum tiles while keeping deterministic
     /// distance+key order within each group and across `DETAIL_REQUEST` cuts.
     #[test]
-    fn request_detail_prioritizes_zoom_cone_tiles() {
+    fn request_detail_prioritizes_in_frustum_tiles() {
         let camera = [8, 8];
         let camera_y = 64;
         let camera3 = [camera[0], camera_y, camera[1]];
-        let aim = ZoomAim::new(0.0, 0.0, 7.0, 10.0).expect("a tenth of the field of view zooms");
+        let view = LodView::new(0.0, 0.0, 7.0, 70.0, [1920, 1080]);
         let tile = |x, z, level| TileKey { x, z, level };
         let mut lod = Lod::scheduler_for_test();
+        lod.plan.camera = camera;
+        lod.plan.camera3 = camera3;
         Arc::make_mut(&mut lod.plan.split).clear();
-        lod.plan.aim = Some((aim, camera_y));
         lod.detail_request_pending = false;
         lod.detail_request_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
 
-        // Aimed tiles are farther from `camera` than every peripheral tile.
+        // In-frustum tiles are farther from `camera` than every off-frustum tile.
         let aimed_near = tile(0, 8, 0);
         let aimed_tie_west = tile(-1, 10, 0);
         let aimed_tie_east = tile(1, 10, 0);
         let periph_near = tile(0, -1, 0);
         let periph_tie_west = tile(-1, -2, 0);
         let periph_tie_east = tile(1, -2, 0);
+        let frustum = Arc::make_mut(&mut lod.plan.in_frustum);
         for key in [
             aimed_near,
             aimed_tie_west,
@@ -8963,8 +9122,11 @@ mod tests {
             periph_tie_west,
             periph_tie_east,
         ] {
-            let expected_aimed = key.z > 0;
-            assert_eq!(aim.covers(key, camera3), expected_aimed, "{key:?}");
+            let expected = key.z > 0;
+            assert_eq!(view.contains_tile(key, camera3), expected, "{key:?}");
+            if expected {
+                frustum.insert(key);
+            }
             lod.active.insert(key);
         }
         lod.request_detail(camera);
@@ -8975,21 +9137,29 @@ mod tests {
         assert_eq!(
             chunks,
             vec![(0, 8), (-1, 10), (1, 10), (0, -1), (-1, -2), (1, -2)],
-            "aimed tiles come first, then deterministic distance+key order within each group"
+            "in-frustum tiles come first, then deterministic distance+key order within each group"
         );
 
-        // Saturation case: 500 farther aimed chunks plus 16 closer peripheral
-        // chunks from one level-2 tile must keep all 500 aimed chunks after
-        // truncating to `DETAIL_REQUEST`.
+        // Saturation case: 500 farther in-frustum chunks (all within
+        // `DETAIL_MAX_DISTANCE`) plus 16 closer off-frustum chunks from one
+        // level-2 tile must keep all 500 in-frustum chunks after truncating
+        // to `DETAIL_REQUEST`.
         lod.active.clear();
+        Arc::make_mut(&mut lod.plan.in_frustum).clear();
         lod.detail_masks.clear();
         lod.detail_request_pending = false;
         lod.detail_request_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        for z in 10..510 {
-            lod.active.insert(tile(0, z, 0));
+        let mut expected_aimed = Vec::with_capacity(500);
+        for x in -2..3 {
+            for z in 10..110 {
+                let key = tile(x, z, 0);
+                lod.active.insert(key);
+                Arc::make_mut(&mut lod.plan.in_frustum).insert(key);
+                expected_aimed.push((x, z));
+            }
         }
         let periph_coarse = tile(0, -2, 2);
-        assert!(!aim.covers(periph_coarse, camera3));
+        assert!(!view.contains_tile(periph_coarse, camera3));
         lod.active.insert(periph_coarse);
         lod.request_detail(camera);
         let Some(Job::RequestDetail { chunks, .. }) = lod.shared.jobs.lock().unwrap().pop_front()
@@ -8997,24 +9167,26 @@ mod tests {
             panic!("saturated detail batch was not requested");
         };
         assert_eq!(chunks.len(), DETAIL_REQUEST);
+        expected_aimed.sort_unstable_by_key(|&(x, z)| {
+            let dx = i64::from(x * 16 + 8 - camera[0]);
+            let dz = i64::from(z * 16 + 8 - camera[1]);
+            (dx * dx + dz * dz, x, z)
+        });
         assert_eq!(
             chunks[..500],
-            (10..510).map(|z| (0, z)).collect::<Vec<_>>(),
-            "closer peripheral chunks must not evict aimed chunks"
+            expected_aimed,
+            "closer off-frustum chunks must not evict in-frustum chunks"
         );
         assert!(
             chunks[500..].iter().all(|&(_, z)| z < 0),
-            "remaining slots fill with peripheral chunks"
+            "remaining slots fill with off-frustum chunks"
         );
     }
-    /// An active `ZoomAim` skips `REFINE_REMESH` for tiles inside the cone
-    /// while preserving the cooldown for peripheral tiles and after zoom ends.
+    /// Only zoomed in-frustum tiles skip `REFINE_REMESH`, keeping the cooldown
+    /// for off-frustum tiles, unzoomed turns, and after zoom ends.
     #[test]
-    fn zoom_aim_bypasses_refine_remesh_only_inside_active_cone() {
+    fn zoomed_in_frustum_bypasses_refine_remesh_only_while_zoomed() {
         let camera = [0, 0];
-        let camera_y = 64;
-        let camera3 = [camera[0], camera_y, camera[1]];
-        let aim = ZoomAim::new(0.0, 0.0, 7.0, 10.0).expect("a tenth of the field of view zooms");
         let aimed = TileKey {
             x: 0,
             z: 8,
@@ -9025,10 +9197,11 @@ mod tests {
             z: -9,
             level: 1,
         };
-        assert!(aim.covers(aimed, camera3));
-        assert!(!aim.covers(peripheral, camera3));
 
         let mut lod = Lod::scheduler_for_test();
+        lod.plan.camera = camera;
+        lod.plan.camera3 = [0, 64, 0];
+        Arc::make_mut(&mut lod.plan.in_frustum).insert(aimed);
         for key in [aimed, peripheral] {
             lod.active.insert(key);
             lod.ready.insert(key, TileColumns::empty());
@@ -9059,30 +9232,29 @@ mod tests {
         lod.shown_version.insert(aimed, 0);
         lod.shown_version.insert(peripheral, 1);
 
-        // With `aim == None`, both tiles obey `REFINE_REMESH`.
+        // When unzoomed, even in-frustum tiles obey `REFINE_REMESH`.
         detail(&mut lod, (0, 16), 71);
         detail(&mut lod, (0, -18), 71);
-        assert!(lod.waits_to_remesh(&aimed, camera));
-        assert!(lod.waits_to_remesh(&peripheral, camera));
+        assert!(lod.waits_to_remesh(&aimed));
+        assert!(lod.waits_to_remesh(&peripheral));
         assert!(dispatch(&mut lod).is_empty());
 
-        // Activating `aim` releases the aimed tile immediately while keeping
-        // the peripheral tile throttled.
-        lod.plan.aim = Some((aim, camera_y));
-        assert!(!lod.waits_to_remesh(&aimed, camera));
-        assert!(lod.waits_to_remesh(&peripheral, camera));
+        // Activating zoom releases the in-frustum tile immediately while
+        // keeping the off-frustum tile throttled.
+        lod.plan.zoomed = true;
+        assert!(!lod.waits_to_remesh(&aimed));
+        assert!(lod.waits_to_remesh(&peripheral));
         assert_eq!(dispatch(&mut lod), vec![aimed]);
 
-        // Subsequent arriving detail inside the cone also bypasses the wait.
+        // Subsequent arriving detail inside the frustum also bypasses the wait.
         detail(&mut lod, (0, 16), 72);
         assert_eq!(dispatch(&mut lod), vec![aimed]);
         assert!(lod.dirty.contains_key(&peripheral));
 
-        // Releasing zoom restores the cooldown for the aimed tile because its
-        // recent mesh timestamp was still recorded while zoomed.
-        lod.plan.aim = None;
+        // Releasing zoom restores the cooldown for the in-frustum tile.
+        lod.plan.zoomed = false;
         detail(&mut lod, (0, 16), 73);
-        assert!(lod.waits_to_remesh(&aimed, camera));
+        assert!(lod.waits_to_remesh(&aimed));
         assert!(dispatch(&mut lod).is_empty());
     }
     /// Neither the cutout nor the removal of a replaced tile waits for a drawn

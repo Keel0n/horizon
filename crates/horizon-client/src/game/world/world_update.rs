@@ -914,15 +914,18 @@ impl Game<'_> {
         let arriving = view_arriving || self.remote_backlog_delays_frame();
         // Whether a smaller view has settled in this call.
         let mut settled = false;
-        // Which far tiles a zoom magnifies (`lod::ZoomAim`), read before
-        // `self.renderer.as_mut()` below borrows self mutably for the rest of
-        // this function. Cheap: trigonometry on one angle, or None when the
-        // view is not zoomed.
-        let lod_aim = self
+        // Live camera view for far-terrain 3D SSE + frustum planning
+        // (`lod::LodView`), read before `self.renderer.as_mut()` below borrows
+        // `self` mutably for the rest of this function.
+        let surface_size = self
+            .renderer
+            .as_ref()
+            .map_or([1920, 1080], |r| r.surface_size());
+        let lod_view = self
             .player
             .as_ref()
             .map(|p| [p.position.x, p.position.y, p.position.z])
-            .and_then(|camera| self.lod_aim(camera));
+            .map(|camera| self.lod_view(camera, surface_size));
         if let Some(renderer) = self.renderer.as_mut() {
             let g = &self.settings.horizon;
             let budgeted = g.chunk_updates > 0 || g.upload_budget_kib > 0;
@@ -1055,7 +1058,7 @@ impl Game<'_> {
                 });
                 let camera = [player.position.x, player.position.y, player.position.z];
                 let meshes = horizon_client::spans::time("lod_update", || {
-                    lod.update(camera, detail, lod_distance, covered, lod_aim)
+                    lod.update(camera, detail, lod_distance, covered, lod_view)
                 });
                 let removed = lod.removed();
                 // Far tiles leaving are this shrink's unload, as a column
