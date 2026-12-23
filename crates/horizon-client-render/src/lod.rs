@@ -189,11 +189,14 @@ const DEFAULT_TARGET_PX_FULL: f32 = 6.0;
 const DEFAULT_TARGET_PX_REDUCED: f32 = 12.0;
 /// Outside the padded frustum, effective focal length shrinks by this factor.
 const OFF_FRUSTUM_SCALE: f32 = 4.0;
+/// While zoomed (e.g. spyglass), shrink off-frustum focal length further so
+/// off-frustum tiles do not steal plan budget from the narrow zoom cone.
+const OFF_FRUSTUM_SCALE_ZOOMED: f32 = 16.0;
 /// Hysteresis multiplier keeping a previously split tile split past `target_px`.
 const SPLIT_HOLD: f32 = 1.15;
 /// Hard cap on leaf tiles in a plan, scaled down toward [`MIN_PLAN_TILES`]
 /// under memory pressure.
-const MAX_PLAN_TILES: usize = 8192;
+const MAX_PLAN_TILES: usize = 16384;
 const MIN_PLAN_TILES: usize = 2048;
 /// Lower cap for Reduced far detail and remote `lod_net` sources.
 const REDUCED_MAX_PLAN_TILES: usize = 4096;
@@ -2714,10 +2717,15 @@ impl Plan {
         let eval = |key: TileKey, inside: bool| -> PlanCandidate {
             let d_3d = key.distance_3d(camera3);
             let stride = (key.size() / CELLS as i32) as f32;
+            let off_frustum_scale = if view.zoomed {
+                OFF_FRUSTUM_SCALE_ZOOMED
+            } else {
+                OFF_FRUSTUM_SCALE
+            };
             let eff_focal = if inside {
                 view.focal_px
             } else {
-                view.base_focal_px / OFF_FRUSTUM_SCALE
+                view.base_focal_px / off_frustum_scale
             };
             let cell_px = (stride * eff_focal) / d_3d as f32;
             let held = previous.split.contains(&key);
@@ -3554,6 +3562,9 @@ pub struct Lod {
     returning: Vec<TileKey>,
     /// When the plan last asked kept tiles back (`RETURN_SEAM_WAIT`).
     returned_at: std::time::Instant,
+    /// Set on angle-only replans (`!area_chunk_changed`) so kept `L0..L4` tiles
+    /// return immediately without `RETURN_SEAM_WAIT` while `covered` is unchanged.
+    skip_seam_wait: bool,
     /// `LodSource::keeps_observed`: tiles sampled without an observed chunk
     /// are sampled again (`resample_over`).
     keeps_observed: bool,
@@ -3942,6 +3953,7 @@ impl Lod {
             ),
             returning: Vec::new(),
             returned_at: std::time::Instant::now(),
+            skip_seam_wait: false,
             keeps_observed,
             counters: Counters::default(),
             mesh_hashes: std::env::var_os("HORIZON_LOD_MESH_DIGEST").map(|_| FxHashMap::default()),
@@ -5019,6 +5031,16 @@ impl Lod {
             .set_scale(horizon_threads::memory_budget::pressure().scale());
         self.trim_saved(horizon_threads::memory_budget::scaled(MAX_SAVED, MIN_SAVED));
         let now = std::time::Instant::now();
+        let area_chunk_changed = match self.area {
+            Some((prev_chunk, prev_detail, prev_distance, prev_reduced, prev_view_key)) => {
+                prev_chunk != area.0
+                    || prev_detail != detail
+                    || prev_distance != distance
+                    || prev_reduced != self.reduced_detail
+                    || prev_view_key.cam_y_bucket != area.4.cam_y_bucket
+            }
+            None => true,
+        };
         let area_changed = self.area != Some(area);
         let angle_due = !area_changed
             && self.last_view.angle_exceeds_deadband(&view)
@@ -5029,7 +5051,14 @@ impl Lod {
                 self.area = Some(area);
                 self.last_view = view;
                 self.last_replan_at = now;
-                self.replan(camera3, detail, distance, &view, max_tiles);
+                self.replan_with_mode(
+                    camera3,
+                    detail,
+                    distance,
+                    &view,
+                    max_tiles,
+                    !area_chunk_changed,
+                );
             });
         } else if self.kept.due() {
             self.kept.trim();
@@ -5054,6 +5083,7 @@ impl Lod {
         meshes
     }
     /// Rebuilds the quadtree and the selection it implies.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn replan(
         &mut self,
         camera3: [i32; 3],
@@ -5061,6 +5091,21 @@ impl Lod {
         distance: u32,
         view: &LodView,
         max_plan_tiles: usize,
+    ) {
+        self.replan_with_mode(camera3, detail, distance, view, max_plan_tiles, false);
+    }
+    /// Rebuilds the quadtree and the selection it implies. When `angle_only` is
+    /// true (same camera chunk, `detail`, `distance`, `reduced_detail`, and
+    /// `cam_y_bucket`), seam kept tiles are preserved and `returned_at` is not
+    /// reset so camera turns return kept tiles immediately without pop-in.
+    fn replan_with_mode(
+        &mut self,
+        camera3: [i32; 3],
+        detail: i32,
+        distance: u32,
+        view: &LodView,
+        max_plan_tiles: usize,
+        angle_only: bool,
     ) {
         let plan = Plan::with_view(
             camera3,
@@ -5102,21 +5147,33 @@ impl Lod {
         }
         self.kept.trim();
         // Those the plan wants again come back (`bring_back`) instead of being
-        // sampled: a level at a time, coarsest first. Not at the seam with the
-        // near chunks (`Plan::stands_in`), sampled first and fresh there: kept
-        // ones drew grey ground and the near chunks' caves until they loaded.
-        let (returning, seam): (Vec<_>, Vec<_>) = self
-            .plan
-            .nodes
-            .iter()
-            .filter(|key| self.kept.contains(key) && !self.ready.contains_key(key))
-            .copied()
-            .partition(|key| self.plan.stands_in(*key));
-        for key in seam {
-            self.kept.take(&key);
+        // sampled: a level at a time, coarsest first. On area changes, tiles at
+        // the seam with the near chunks (`Plan::stands_in`) are sampled fresh
+        // instead; on angle-only turns, keep them and return immediately.
+        if angle_only {
+            self.returning = self
+                .plan
+                .nodes
+                .iter()
+                .filter(|key| self.kept.contains(key) && !self.ready.contains_key(key))
+                .copied()
+                .collect();
+            self.skip_seam_wait = true;
+        } else {
+            let (returning, seam): (Vec<_>, Vec<_>) = self
+                .plan
+                .nodes
+                .iter()
+                .filter(|key| self.kept.contains(key) && !self.ready.contains_key(key))
+                .copied()
+                .partition(|key| self.plan.stands_in(*key));
+            for key in seam {
+                self.kept.take(&key);
+            }
+            self.returning = returning;
+            self.returned_at = std::time::Instant::now();
+            self.skip_seam_wait = false;
         }
-        self.returning = returning;
-        self.returned_at = std::time::Instant::now();
         let nodes = &self.plan.nodes;
         self.mesh_samples.retain(|key| nodes.contains(key));
         // Queued tiles the view left are not sampled; a running one is dropped (`finish_sample`).
@@ -5192,6 +5249,7 @@ impl Lod {
             .max()
             .unwrap_or(0);
         if level <= RETURN_FINE_LEVEL
+            && !self.skip_seam_wait
             && self.returned_at.elapsed() < RETURN_SEAM_WAIT
             && (self.near_loading || self.seam_open())
         {
@@ -5434,6 +5492,7 @@ impl Lod {
         if *self.covered == covered {
             return;
         }
+        self.skip_seam_wait = false;
         let added: Vec<_> = covered.difference(&self.covered).copied().collect();
         let changes: Vec<_> = self
             .covered
@@ -6279,6 +6338,59 @@ mod tests {
         );
     }
 
+    /// With `lodDistance = 64,000` (4,000 chunks) and spyglass (`fov = 7°`),
+    /// a ~1 km ridge in front splits cleanly to `L0..L1` within
+    /// `MAX_PLAN_TILES` while off-frustum tiles stay coarse under
+    /// `OFF_FRUSTUM_SCALE_ZOOMED = 16.0`.
+    #[test]
+    fn spyglass_at_64k_splits_1km_ridge_to_l0_or_l1_within_budget() {
+        let camera = [0, 64, 0];
+        let view = LodView::new(0.0, 0.0, 7.0, 70.0, [1920, 1080]);
+        assert!(view.is_zoomed());
+        let plan = Plan::with_view(
+            camera,
+            12,
+            4000,
+            &Plan::default(),
+            false,
+            &view,
+            MAX_PLAN_TILES,
+        );
+        let leaves = plan
+            .nodes
+            .iter()
+            .filter(|k| !plan.split.contains(k))
+            .count();
+        assert!(
+            leaves <= MAX_PLAN_TILES,
+            "leaf count {leaves} exceeded MAX_PLAN_TILES {MAX_PLAN_TILES}"
+        );
+        let ridge = plan.planned_leaf((0, 1000 / 16)).expect("ahead 1km ridge");
+        let behind = plan.planned_leaf((0, -1000 / 16)).expect("behind 1km");
+        assert!(plan.in_frustum(ridge));
+        assert!(!plan.in_frustum(behind));
+        assert!(
+            ridge.level <= 1,
+            "expected spyglass 1km ridge at L0..L1, got L{}",
+            ridge.level
+        );
+        assert!(
+            leaves > 8192,
+            "expected 64k spyglass plan to use expanded >8192 budget, got {leaves} leaves"
+        );
+        assert!(
+            behind.level >= 5,
+            "off-frustum zoomed behind L{} should stay coarser than 4x scale (expected >=L5)",
+            behind.level
+        );
+        assert!(
+            behind.level >= ridge.level + 4,
+            "off-frustum zoomed behind L{} should stay much coarser than ahead L{}",
+            behind.level,
+            ridge.level
+        );
+    }
+
     /// Off-frustum tiles stay roughly 4x coarser than in-frustum tiles at the
     /// same distance.
     #[test]
@@ -6922,8 +7034,8 @@ mod tests {
     }
     #[test]
     fn world_wide_plans_stay_small_and_cover_every_level() {
-        // About 10 000 nodes at a corner of the world, 9 000 at its centre.
-        const WORLD_PLAN_NODES: usize = 16_384;
+        // Quadtree bound: up to `MAX_PLAN_TILES` leaves yields at most ~4/3 as many total nodes.
+        const WORLD_PLAN_NODES: usize = MAX_PLAN_TILES * 4 / 3 + 128;
         for (camera, elevation) in [
             ([0, 0], 0),
             ([115, 135], 49_000_000),
@@ -7904,6 +8016,81 @@ mod tests {
                 .all(|key| lod.ready.get(key).is_some_and(|s| Arc::ptr_eq(s, &filled)))
         );
         assert!(lod.pending.iter().all(|key| seam.contains(key)));
+    }
+    #[test]
+    fn angle_only_replan_preserves_seam_kept_tiles_and_skips_seam_wait() {
+        let mut lod = Lod::scheduler_for_test();
+        let filled = Arc::new(TileColumns::filled(&Column::from_surface(Some(Surface {
+            height: 70,
+            state: BlockStateId(1),
+            water: None,
+            biome: 0,
+        }))));
+        let camera = [0.0, 64.0, 0.0];
+        let view_fwd = LodView::new(0.0, 0.0, 70.0, 70.0, [1920, 1080]);
+        let view_back = LodView::new(180.0, 0.0, 70.0, 70.0, [1920, 1080]);
+        // Initial area replan via update() looking +Z.
+        lod.update(camera, 2, 64, None, Some(view_fwd));
+        assert!(!lod.skip_seam_wait);
+        let initial_nodes: Vec<_> = lod.plan.nodes.iter().copied().collect();
+        for &key in &initial_nodes {
+            lod.ready.insert(key, filled.clone());
+        }
+        lod.pending.clear();
+        // Pick a seam tile while looking +Z (guaranteed to be in view_fwd's plan).
+        let seam_key = initial_nodes
+            .iter()
+            .copied()
+            .find(|k| !lod.plan.stands_in(*k))
+            .expect("expected at least one seam tile");
+        // Record returned_at far in the past to verify angle-only replan does not reset it.
+        let earlier = std::time::Instant::now() - std::time::Duration::from_secs(30);
+        lod.returned_at = earlier;
+        lod.last_replan_at = std::time::Instant::now() - ANGLE_REPLAN_COOLDOWN;
+        // Turn 180° via update() (angle-only: same chunk, detail, distance, cam_y_bucket).
+        lod.update(camera, 2, 64, None, Some(view_back));
+        // Ensure the seam tile is in kept waiting to return after turning back.
+        lod.ready.remove(&seam_key);
+        lod.kept.keep(seam_key, filled.clone(), None);
+        // Turn back to +Z via update() (angle-only).
+        lod.last_replan_at = std::time::Instant::now() - ANGLE_REPLAN_COOLDOWN;
+        lod.update(camera, 2, 64, None, Some(view_fwd));
+        assert!(
+            lod.plan.nodes.contains(&seam_key),
+            "expected seam_key {seam_key:?} to be back in view_fwd's plan"
+        );
+        assert_eq!(
+            lod.returned_at, earlier,
+            "angle-only replan must not reset returned_at"
+        );
+        assert!(
+            lod.skip_seam_wait,
+            "angle-only update must set skip_seam_wait"
+        );
+        assert!(
+            lod.ready
+                .get(&seam_key)
+                .is_some_and(|s| Arc::ptr_eq(s, &filled))
+                || lod.kept.contains(&seam_key)
+                || lod.returning.contains(&seam_key),
+            "angle-only update must preserve seam kept tile"
+        );
+        // Even with returned_at freshly reset and near_loading=true, bring_back must not stall.
+        lod.returned_at = std::time::Instant::now();
+        lod.near_loading = true;
+        while !lod.returning.is_empty() {
+            lod.unmeshed.clear();
+            lod.bring_back();
+        }
+        assert!(
+            lod.ready
+                .get(&seam_key)
+                .is_some_and(|s| Arc::ptr_eq(s, &filled)),
+            "seam kept tile must return immediately without RETURN_SEAM_WAIT"
+        );
+        // Changing covered clears skip_seam_wait.
+        lod.cover(Some(FxHashSet::from_iter([(0, 0)])));
+        assert!(!lod.skip_seam_wait);
     }
     #[test]
     fn only_detail_a_later_refresh_covers_is_dropped() {

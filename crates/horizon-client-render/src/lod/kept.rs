@@ -4,8 +4,8 @@
 //! noise, biomes and surface rules a second time.
 //!
 //! Bounded in time (`KEPT_FOR`) and in memory (`KEPT_BYTES`); past the bytes
-//! the finest go first, so the coarse shape of every place nearby stays
-//! longest. Nothing is written to disk: the tiles leave with the `Lod`, that
+//! the oldest go first (LRU), so recently-viewed fine tiles survive camera
+//! turns. Nothing is written to disk: the tiles leave with the `Lod`, that
 //! is with the world.
 use super::{TileColumns, TileKey};
 use crate::fast_hash::FxHashMap;
@@ -154,7 +154,7 @@ impl KeptTiles {
     }
 
     /// Drops the tiles kept past their time, then, past the budget, the
-    /// finest and the oldest first.
+    /// oldest first (LRU, breaking ties by finest level).
     pub(super) fn trim(&mut self) {
         self.checked = Instant::now();
         self.tighter = false;
@@ -172,7 +172,7 @@ impl KeptTiles {
         let mut order: Vec<_> = self
             .tiles
             .iter()
-            .map(|(key, kept)| (key.level, kept.at, *key))
+            .map(|(key, kept)| (kept.at, key.level, *key))
             .collect();
         order.sort_unstable();
         for (_, _, key) in order {
@@ -226,7 +226,7 @@ mod tests {
         kept.set_scale(0.2);
         assert_eq!(kept.budget, (full as f64 * 0.2) as usize);
         assert!(kept.due(), "a smaller budget is trimmed at once");
-        // A budget under what is held drops the finest tiles first until it fits.
+        // A budget under what is held drops the oldest tiles first (LRU) until it fits.
         kept.budget = kept.bytes() / 2;
         kept.trim();
         assert!(kept.bytes() <= kept.budget);
@@ -250,15 +250,20 @@ mod tests {
     }
 
     #[test]
-    fn past_the_budget_the_finest_go_first_and_past_the_time_all() {
+    fn past_the_budget_the_oldest_go_first_and_past_the_time_all() {
         let mut kept = KeptTiles::new(KEPT_FOR, usize::MAX);
+        let now = Instant::now();
         kept.keep(key(4), tile(80), None);
         let one = kept.bytes();
         kept.keep(key(0), tile(64), None);
         kept.keep(key(1), tile(70), None);
+        // Make the coarse tile oldest and the fine L0 tile most recent.
+        kept.tiles.get_mut(&key(4)).unwrap().at = now - Duration::from_secs(30);
+        kept.tiles.get_mut(&key(1)).unwrap().at = now - Duration::from_secs(10);
+        kept.tiles.get_mut(&key(0)).unwrap().at = now;
         kept.budget = one * 2;
         kept.trim();
-        assert!(kept.contains(&key(4)) && kept.contains(&key(1)) && !kept.contains(&key(0)));
+        assert!(kept.contains(&key(0)) && kept.contains(&key(1)) && !kept.contains(&key(4)));
         assert_eq!(kept.bytes(), one * 2);
         kept.time = Duration::ZERO;
         kept.trim();
@@ -286,9 +291,13 @@ mod tests {
         assert!(per_empty > empty.heap_bytes());
         kept.keep(key(0), Arc::clone(&empty), None);
         kept.keep(key(1), Arc::clone(&empty), None);
+        let now = Instant::now();
+        kept.tiles.get_mut(&key(4)).unwrap().at = now - Duration::from_secs(30);
+        kept.tiles.get_mut(&key(1)).unwrap().at = now - Duration::from_secs(10);
+        kept.tiles.get_mut(&key(0)).unwrap().at = now;
         kept.budget = per_empty * 2;
         kept.trim();
-        assert!(kept.contains(&key(4)) && kept.contains(&key(1)) && !kept.contains(&key(0)));
+        assert!(kept.contains(&key(0)) && kept.contains(&key(1)) && !kept.contains(&key(4)));
         assert_eq!(kept.bytes(), per_empty * 2);
     }
 
