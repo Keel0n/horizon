@@ -2600,6 +2600,10 @@ impl Game<'_> {
                     .push(ExplosionBlockDrops { pos, state, pieces });
             }
         }
+        // A mod's box that dropped nothing to carry them spills its contents.
+        for stack in self.pending.take_leftover(pos, &name) {
+            self.pop_resource(pos, stack);
+        }
         self.pending.clear(pos);
         self.notify_block_exploded(pos, state, explosion);
         self.level_set(pos, self.world.air)?;

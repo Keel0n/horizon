@@ -341,7 +341,12 @@ impl Game<'_> {
             return;
         };
         let state = self.world.block(pos[0], pos[1], pos[2]);
-        let mut stack = ItemStack::new(&self.res.facts().get(state).item, 1);
+        let item = self.res.facts().get(state).item.clone();
+        // An item that places no shulker box cannot keep them: the break spills them.
+        if !crate::game::spill::places_shulker_box(self.res.items(), &item) {
+            return;
+        }
+        let mut stack = ItemStack::new(&item, 1);
         let patch = block_entity_item::collected_components(&saved);
         (stack.damage, stack.extra) = item_data::decode_components(Some(&Tag::Compound(patch)));
         if self

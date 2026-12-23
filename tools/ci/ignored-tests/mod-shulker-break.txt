@@ -1,0 +1,2 @@
+# A content mod box of another item id needs prepared resources.
+horizon-client game::spill::mod_shulker_break_tests::a_mods_box_of_another_item_id_keeps_its_contents_through_break_and_place lib daily resources
