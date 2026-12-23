@@ -25,6 +25,7 @@ horizon-world level::piston_carry_tests::without_an_answer_a_block_entity_keeps_
 horizon-world level::state_change_tests::a_state_change_is_heard_after_the_neighbours_settled_and_only_when_the_write_held lib daily resources
 horizon-world level::survive_tests::a_soils_answer_comes_before_the_plants_may_place_on lib daily resources
 horizon-world level::survive_tests::declared_growing_plant_pairs_survive_and_pop_in_both_directions lib daily resources
+horizon-world level::removal::spill_tests::pre_remove_matches_vanilla_container_and_entity_classes lib daily resources
 horizon-world level::tests::a_barrel_recounts_its_openers_on_its_scheduled_tick lib daily resources
 horizon-world level::tests::a_bucket_replaces_a_bubble_column_and_breaks_a_flower lib daily resources
 horizon-world level::tests::a_client_keeps_the_head_of_a_piston_the_server_turned lib daily resources

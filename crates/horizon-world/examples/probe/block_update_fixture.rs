@@ -243,8 +243,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|id| {
                 registry
                     .state(BlockStateId(id))
-                    .map_or(PreRemove::Nothing, |s| {
-                        pre_remove(&s.name, behaviours.is_shulker_box(BlockStateId(id)))
+                    .map_or(PreRemove::Nothing, |_| {
+                        pre_remove(&behaviours, BlockStateId(id))
                     })
             })
             .collect(),
