@@ -1,6 +1,6 @@
 //! Horizon's optional extras (minimap, lighting, inventory tools): their
 //! settings, kept in `horizon-extras.txt` next to `options.txt` so that file
-//! stays exactly vanilla's, and the logic behind them. Every extra is off by
+//! stays exactly vanilla's, and the logic behind them. Most extras are off by
 //! default; see `docs/extras.md`. Horizon's own switches outside the Extras page
 //! (No AI, Agent Control) are kept here too.
 use horizon_optifine::better_grass::Mode as BetterGrassMode;
@@ -140,9 +140,9 @@ pub struct Extras {
     /// Divide mouse turning by the zoom.
     pub zoom_sensitivity: bool,
     /// Keep a scoped look's sideways screen speed near the poles: the yaw of a spyglass turn
-    /// is scaled by `1/cos(pitch)`, capped at 8× (`spyglass_polar_look::yaw_scale`). Off by
-    /// default: vanilla turns both axes at the same rate, and the maintainer decides whether
-    /// this should ever be the default.
+    /// is scaled by `1/cos(pitch)`, capped at 8× (`spyglass_polar_look::yaw_scale`). On by
+    /// default, configured via `horizon-extras.txt` only (no Extras page entry); set
+    /// `spyglassPolarLook:false` for vanilla's turn rate.
     pub spyglass_polar_look: bool,
     /// Far terrain a zoom magnifies is planned finer, so a spyglass does not
     /// show the coarse cells it was given for an unzoomed screen
@@ -258,7 +258,7 @@ impl Default for Extras {
             zoom_level: 4,
             zoom_smooth: true,
             zoom_sensitivity: true,
-            spyglass_polar_look: false,
+            spyglass_polar_look: true,
             lod_zoom_detail: true,
             fps: false,
             fps_corner: Corner::TopLeft,
@@ -784,8 +784,6 @@ pub fn rows() -> Vec<Result<Item, &'static str>> {
     // group comes last, from the cosmetics' own section (`pages::Place::Extras`) while they are
     // offered.
     vec![
-        Err("horizon.extras.header.look"),
-        Ok(SpyglassPolarLook),
         // The own name tag's row (horizon-name-tag, a section: `horizon_hooks::pages`).
         Err("horizon.extras.header.third_person"),
         Err("horizon.pages.shader_packs"),
@@ -1561,5 +1559,23 @@ mod tests {
             );
         }
         println!("{table}{forwards_table}");
+    }
+
+    #[test]
+    fn spyglass_polar_look_defaults_on_is_config_only_and_round_trips() {
+        let d = Extras::default();
+        assert!(d.spyglass_polar_look);
+        assert!(Extras::parse("").spyglass_polar_look);
+        assert!(!Extras::parse("spyglassPolarLook:false\n").spyglass_polar_look);
+        assert!(Extras::parse("spyglassPolarLook:true\n").spyglass_polar_look);
+        assert!(d.serialize().contains("spyglassPolarLook:true\n"));
+        let off = Extras {
+            spyglass_polar_look: false,
+            ..d.clone()
+        };
+        assert!(off.serialize().contains("spyglassPolarLook:false\n"));
+        assert!(!Extras::parse(&off.serialize()).spyglass_polar_look);
+        assert!(!rows().contains(&Ok(Item::SpyglassPolarLook)));
+        assert!(!rows().contains(&Err("horizon.extras.header.look")));
     }
 }
