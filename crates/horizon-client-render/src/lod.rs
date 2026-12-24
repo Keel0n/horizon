@@ -595,7 +595,7 @@ trait SpanSink {
 impl SpanSink for Vec<Span> {
     #[inline]
     fn last_mut(&mut self) -> Option<&mut Span> {
-        self.as_mut_slice().last_mut()
+        <[Span]>::last_mut(self)
     }
     #[inline]
     fn push(&mut self, span: Span) {

@@ -1,6 +1,8 @@
 """The pure parts of the shader scene suite: scene files, the camera check, comparing."""
 import json
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 import zlib
@@ -21,7 +23,7 @@ def image(width, height, color):
     return compare.Image(width, height, bytes(color) * (width * height))
 
 
-def png(width, height, color_type, rows):
+def png(width, height, color_type, rows, *, chunks=()):
     """A minimal 8-bit PNG of `color_type`, to check the decoder's paths."""
     raw = b"".join(b"\x00" + row for row in rows)
 
@@ -31,6 +33,7 @@ def png(width, height, color_type, rows):
 
     header = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
     return (compare.SIGNATURE + chunk(b"IHDR", header)
+            + b"".join(chunk(kind, body) for kind, body in chunks)
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
@@ -215,6 +218,30 @@ class PngTests(unittest.TestCase):
             self.assertEqual(compare.read_png(path),
                              compare.Image(2, 1, bytes([0, 0, 0, 255, 255, 255])))
 
+    def test_cli_matches_indexed_transparency_to_rgba(self):
+        rgba = rgba_png(3, 1, [bytes([255, 0, 0, 0, 40, 80, 120, 128, 0, 255, 0, 255])])
+        # The third palette entry has no alpha byte, so it remains fully opaque.
+        indexed = png(3, 1, 3, [b"\x00\x01\x02"], chunks=[
+            (b"PLTE", bytes([255, 0, 0, 40, 80, 120, 0, 255, 0])),
+            (b"tRNS", b"\x00\x80"),
+        ])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            horizon, reference, out = root / "horizon", root / "reference", root / "out"
+            horizon.mkdir()
+            reference.mkdir()
+            for name in ("rgba", "indexed"):
+                (horizon / f"{name}.png").write_bytes(rgba)
+            (reference / "rgba.png").write_bytes(rgba)
+            (reference / "indexed.png").write_bytes(indexed)
+            result = subprocess.run([sys.executable, compare.__file__, horizon, reference,
+                                     "--out", out, "--size", "3x1"], cwd=root,
+                                    capture_output=True, encoding="utf-8", timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            differences = {row["scene"]: row["difference"] for row in report["scenes"]}
+            self.assertEqual(differences, {"rgba": 0.0, "indexed": 0.0})
+
     def test_refuses_what_it_cannot_read(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "a.png"
@@ -224,6 +251,32 @@ class PngTests(unittest.TestCase):
 
 
 class CompareTests(unittest.TestCase):
+    def test_cli_threshold_uses_the_unrounded_difference(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            horizon, reference, out = root / "horizon", root / "reference", root / "out"
+            horizon.mkdir()
+            reference.mkdir()
+            row = bytes([10]) * 30
+            black = png(10, 10, 2, [bytes(30)] * 10)
+            for name in ("equal", "above"):
+                (reference / f"{name}.png").write_bytes(black)
+            (horizon / "equal.png").write_bytes(png(10, 10, 2, [row] * 10))
+            # One extra intensity step across 300 channels raises the score by 1/300.
+            (horizon / "above.png").write_bytes(png(10, 10, 2, [row] * 9 + [row[:-1] + bytes([11])]))
+
+            run = subprocess.run(
+                [sys.executable, str(lab.ROOT / "tools/shader_scenes/compare.py"), str(horizon),
+                 str(reference), "--out", str(out), "--size", "10x10", "--threshold", "10"],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            results = {entry["scene"]: (entry["difference"], entry["over_threshold"]) for entry in report["scenes"]}
+            self.assertEqual(results, {"equal": (10.0, False), "above": (10.0, True)})
+            self.assertIn("| equal | 10.00 |", run.stdout)
+            self.assertIn("| above | 10.00 (over) |", run.stdout)
+
     def test_uniform_downscale_and_identical_difference(self):
         picture = compare.downscale(image(8, 8, (10, 20, 30)))
         self.assertEqual((picture.width, picture.height), (64, 36))

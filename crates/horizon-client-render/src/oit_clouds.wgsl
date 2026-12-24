@@ -21,34 +21,35 @@ struct OitCloudBoundsOut {
 }
 
 @vertex fn vs_oit_cloud_bounds(
-    @location(0) position: vec3<f32>,
-    @location(4) light: vec4<u32>,
+    @location(0) quad: u32,
+    @builtin(vertex_index) corner: u32,
 ) -> OitCloudBoundsOut {
+    let at = cloud_quad(quad, corner);
     return OitCloudBoundsOut(
-        globals.view_proj * vec4(position + cloud.offset.xyz, 1.0),
-        cloud.colors[light.x].a,
+        globals.view_proj * vec4(at.position, 1.0),
+        cloud.colors[at.light].a,
     );
 }
 @vertex fn vs_oit_cloud_transmittance(
-    @location(0) position: vec3<f32>,
-    @location(4) light: vec4<u32>,
+    @location(0) quad: u32,
+    @builtin(vertex_index) corner: u32,
 ) -> OitCloudTransOut {
-    let world = position + cloud.offset.xyz;
+    let at = cloud_quad(quad, corner);
     return OitCloudTransOut(
-        globals.view_proj * vec4(world, 1.0),
-        cloud.colors[light.x].a,
-        length(world),
+        globals.view_proj * vec4(at.position, 1.0),
+        cloud.colors[at.light].a,
+        length(at.position),
     );
 }
 @vertex fn vs_oit_cloud_accumulate(
-    @location(0) position: vec3<f32>,
-    @location(4) light: vec4<u32>,
+    @location(0) quad: u32,
+    @builtin(vertex_index) corner: u32,
 ) -> OitCloudAccOut {
-    let world = position + cloud.offset.xyz;
+    let at = cloud_quad(quad, corner);
     return OitCloudAccOut(
-        globals.view_proj * vec4(world, 1.0),
-        cloud.colors[light.x],
-        length(world),
+        globals.view_proj * vec4(at.position, 1.0),
+        cloud.colors[at.light],
+        length(at.position),
     );
 }
 

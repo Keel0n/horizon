@@ -587,12 +587,6 @@ impl Oit {
                 (super::entity_shader() + include_str!("../oit.wgsl") + &cloud_source).into(),
             ),
         });
-        let cloud_attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Uint32,3=>Unorm8x4,4=>Uint8x4,5=>Snorm8x4,6=>Float32x2];
-        let cloud_buffers = [Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<super::Vertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &cloud_attributes,
-        })];
         let cloud_pipeline = |label, vertex, fragment, stage: Stage| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -611,7 +605,7 @@ impl Oit {
                     module: &cloud_shader,
                     entry_point: Some(vertex),
                     compilation_options: Default::default(),
-                    buffers: &cloud_buffers,
+                    buffers: &crate::clouds::INSTANCES,
                 },
                 primitive: wgpu::PrimitiveState {
                     cull_mode: Some(wgpu::Face::Back),

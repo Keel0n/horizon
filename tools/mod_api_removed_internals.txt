@@ -914,3 +914,8 @@ horizon_client::entry::CodeRuntime::initialize  #27537
 horizon_client::entry::initialize_code  #27537
 # The DualSense's audio thread ends by itself; what joined it on drop is gone.
 horizon_dualsense::haptics::Stream  #27792
+# The clouds' entity vertices and their indices: a quad is one instance in `cloud_instances` now.
+horizon_client_render::gfx::Renderer::cloud_buffer  #27879
+horizon_client_render::gfx::Renderer::cloud_capacity  #27879
+horizon_client_render::gfx::Renderer::cloud_index_buffer  #27879
+horizon_client_render::gfx::Renderer::cloud_index_capacity  #27879

@@ -380,12 +380,22 @@ def run_harness(label, script, base_environment, out, timeout, fingerprint_hex, 
     if resume and record_path.is_file():
         try:
             saved = json.loads(record_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            saved = None
-        if saved and saved.get("fingerprint") == fingerprint_hex and saved.get("status") == "pass" \
-                and all((out / "exec" / folder / name).is_file() for name in saved.get("exec_files", [])):
-            saved["resumed"] = True
-            return saved
+            if isinstance(saved, dict):
+                seconds = saved.get("seconds")
+                exec_files = saved.get("exec_files")
+                exec_dir = out / "exec" / folder
+                if (saved.get("label") == label
+                        and saved.get("fingerprint") == fingerprint_hex
+                        and saved.get("status") == "pass"
+                        and type(seconds) in (int, float)
+                        and isinstance(exec_files, list)
+                        and all(isinstance(name, str) and Path(name).name == name and (exec_dir / name).is_file()
+                                for name in exec_files)):
+                    format(seconds, ".0f")  # The progress line uses this format.
+                    saved["resumed"] = True
+                    return saved
+        except (OSError, OverflowError, ValueError):
+            pass
     shard = parity_tool.SHARDS.get(label)
     record = run_one(label, script, shard, base_environment, out, timeout, wiped=False)
     record["retried"] = False

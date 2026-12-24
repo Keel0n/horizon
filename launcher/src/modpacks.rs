@@ -591,7 +591,7 @@ fn matching_import(ports: &Path, base: &str, pack: &Pack) -> Option<PathBuf> {
         .filter(|dir| {
             dir.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(&belongs)
+                .is_some_and(belongs)
         })
         .filter(|dir| {
             pipeline::read_json::<Pack>(&dir.join("pack.json"))

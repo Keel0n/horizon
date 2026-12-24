@@ -147,6 +147,19 @@ class StateDigestCompareTests(unittest.TestCase):
         self.assertNotIn('(only in B)', out)
         self.assertNotIn('p guest:0001', out)
 
+    def test_one_sided_detail_names_the_component_when_the_other_group_is_empty(self):
+        empty = _digest_line(1, seats='0:0000000000000001')
+        occupied = _digest_line(1, seats='1:0000000000000002') + '  s player_seat:guest:0001 vehicle=20 order=1\n'
+        for side, left, right in (('A', occupied, empty), ('B', empty, occupied)):
+            with self.subTest(side=side):
+                pa, pb = self._write_pair(left, right)
+                result = subprocess.run(
+                    [sys.executable, TOOLS_DIR / 'state_digest_compare.py', pa, pb],
+                    capture_output=True, encoding='utf-8', timeout=15,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f'first differing component: s player_seat:guest:0001 (only in {side})', result.stdout)
+
 
 class PlayerDigestCompareCliTests(unittest.TestCase):
     def compare_runs(self, left, right):

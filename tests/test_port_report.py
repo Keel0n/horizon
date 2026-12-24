@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -213,6 +214,33 @@ class PortReportTests(unittest.TestCase):
             "items": {"added": [], "removed": [], "changed": {}, "components": {}},
             "classes": {"added": [], "removed": [], "moved": {}, "changed": {}, "horizon": {}},
         }
+
+    def test_command_changes_in_cli_report(self):
+        baseline = {"help": {"type": "literal", "executable": True}}
+        cases = {
+            "unchanged": (baseline, True),
+            "added": ({**baseline, "time": {"type": "literal"}}, False),
+            "removed": ({}, False),
+            "changed": ({"help": {"type": "literal", "executable": False}}, False),
+        }
+        with tempfile.TemporaryDirectory() as store:
+            facts = Path(store) / port.pinned() / "facts.json"
+            facts.parent.mkdir()
+            facts.write_text("{}", encoding="utf-8")
+            directory = Path(store) / "diff-26.3-26.4"
+            directory.mkdir()
+            (directory / "vanilla_map.json").write_text('{"classes": {}, "harnesses": {}}', encoding="utf-8")
+            command = [sys.executable, str(ROOT / "tools/version_port.py"), "report", "26.3", "26.4"]
+            for name, (children, unchanged) in cases.items():
+                with self.subTest(case=name):
+                    delta = self._empty_diff()
+                    delta["commands"] = port.diff_commands({"children": baseline}, {"children": children})
+                    (directory / "diff.json").write_text(json.dumps(delta), encoding="utf-8")
+                    result = subprocess.run(command, env={**os.environ, "HORIZON_VERSIONS": store},
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    built = json.loads((directory / "report.json").read_text(encoding="utf-8"))
+                    self.assertEqual("commands" in built["clean"], unchanged, result.stdout)
 
     def test_block_state_id_shift_produces_item_and_not_clean(self):
         d = self._empty_diff()

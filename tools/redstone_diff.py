@@ -23,6 +23,7 @@ real-builds suite of #4187 proposes, whose lever and button inputs are a player'
 """
 import argparse
 import gzip
+from itertools import zip_longest
 import json
 import math
 import os
@@ -805,7 +806,12 @@ MISSING_TICK = '<no tick>'
 
 def diff_frames(a, b):
     """The first tick where two timelines differ: (tick, [(pos, a state, b state)]), or None."""
-    for fa, fb in zip(a, b):
+    for fa, fb in zip_longest(a, b):
+        # A gap can occur between snapshots or after the last one.
+        if fb is None or (fa is not None and fa['tick'] < fb['tick']):
+            return fa['tick'], [(pos, state, MISSING_TICK) for pos, state in sorted(fa['blocks'].items())]
+        if fa is None or fb['tick'] < fa['tick']:
+            return fb['tick'], [(pos, MISSING_TICK, state) for pos, state in sorted(fb['blocks'].items())]
         ba, bb = fa['blocks'], fb['blocks']
         if ba != bb:
             rows = []
@@ -813,16 +819,6 @@ def diff_frames(a, b):
                 if ba.get(pos) != bb.get(pos):
                     rows.append((pos, ba.get(pos, 'air'), bb.get(pos, 'air')))
             return fa['tick'], rows
-    # zip() stops at the shorter timeline. A run that stops early is not identical to one that kept
-    # ticking: report the first tick the other timeline never reached as a difference.
-    if len(a) != len(b):
-        a_is_longer = len(a) > len(b)
-        extra = (a if a_is_longer else b)[min(len(a), len(b))]
-        if a_is_longer:
-            rows = [(pos, state, MISSING_TICK) for pos, state in sorted(extra['blocks'].items())]
-        else:
-            rows = [(pos, MISSING_TICK, state) for pos, state in sorted(extra['blocks'].items())]
-        return extra['tick'], rows
     return None
 
 

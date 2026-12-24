@@ -1402,6 +1402,8 @@ impl Game<'_> {
             return;
         }
         let layers = format.light_slices(&p.light);
+        self.streaming
+            .light_backlog_first(&mut self.world, [(p.x, p.z)]);
         let Some(changed) = self.world.chunks.mutate_chunk((p.x, p.z), |chunk| {
             horizon_client::light::update_light_layers(
                 Arc::make_mut(chunk),

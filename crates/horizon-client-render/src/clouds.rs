@@ -203,6 +203,8 @@ struct MeshKey {
 pub(crate) struct Uniform {
     offset: [f32; 4],
     colors: [[f32; 4]; 4],
+    /// [`FACE_BITS`].
+    faces: [[u32; 4]; 4],
 }
 
 impl Uniform {
@@ -289,6 +291,7 @@ impl Input<'_> {
                     0.0,
                 ],
                 colors,
+                faces: FACE_BITS,
             },
         )
     }
@@ -379,7 +382,7 @@ impl CloudMask {
 /// culling ~70–75% of cloud vertices outside the camera's field of view.
 const SECTOR_COUNT: usize = 16;
 
-/// A contiguous index range in [`Mesh::tile_indices`] for one angular sector of the cloud slab.
+/// A contiguous range of the sector-ordered quads: one angular sector of the cloud slab.
 /// Bounds are in mesh-local coordinates; add [`Uniform::offset`] per frame for camera-relative AABB.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CloudTile {
@@ -387,8 +390,8 @@ pub(crate) struct CloudTile {
     pub max_x: f32,
     pub min_z: f32,
     pub max_z: f32,
-    pub first_index: u32,
-    pub index_count: u32,
+    pub first_quad: u32,
+    pub quad_count: u32,
 }
 
 /// The cloud cells around a snapped origin, rebuilt when the key changes: once every
@@ -405,14 +408,15 @@ pub(crate) struct Mesh {
     wrap_z: Vec<usize>,
     quads: Vec<Quad>,
     uv: [f32; 2],
-    pub tile_indices: Vec<u32>,
+    /// The quads again, sector by sector: what [`CloudTile`]s count in.
+    sorted: Vec<Quad>,
     tiles: Vec<CloudTile>,
     quad_tile: Vec<u8>,
 }
 
 /// One quad of the mesh: the cell it is in, from the snapped origin, and which of
-/// [`FACES`] it is. [`Quad::vertices`] writes out the four vertices at upload, so the
-/// mesh keeps 6 bytes a quad on the CPU instead of the 176 the GPU holds.
+/// [`FACES`] it is. The GPU holds it as one instance ([`Quad::packed`]) and makes the
+/// corners in the vertex shader; [`Quad::vertices`] writes them out for a shader pack.
 #[derive(Clone, Copy)]
 pub(crate) struct Quad {
     x: i16,
@@ -450,7 +454,47 @@ const FACES: [Face; 14] = {
 const INWARD: u8 = 6;
 const FLAT: u8 = 12;
 
+/// [`FACES`] as the vertex shader reads them (`cloud_quad`, `entity.wgsl`): three bits a
+/// corner (is it at the far X, Y, Z of the cell), then the colour index in bits 12 and 13.
+const FACE_BITS: [[u32; 4]; 4] = {
+    let mut bits = [[0; 4]; 4];
+    let mut face = 0;
+    while face < FACES.len() {
+        let (corners, light, _) = FACES[face];
+        let mut word = light << 12;
+        let mut corner = 0;
+        while corner < 4 {
+            let mut axis = 0;
+            while axis < 3 {
+                if corners[corner][axis] != 0.0 {
+                    word |= 1 << (corner * 3 + axis);
+                }
+                axis += 1;
+            }
+            corner += 1;
+        }
+        bits[face / 4][face % 4] = word;
+        face += 1;
+    }
+    bits
+};
+
+/// The cloud pipelines' only vertex buffer: one [`Quad::packed`] an instance, drawn with the
+/// six indices of one quad.
+pub(crate) const INSTANCES: [Option<wgpu::VertexBufferLayout<'static>>; 1] =
+    [Some(wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<u32>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![0=>Uint32],
+    })];
+
 impl Quad {
+    /// X in the top 14 bits, Z in the next 14, the face in the low 4.
+    #[inline(always)]
+    fn packed(self) -> u32 {
+        ((self.x as u32) << 18) | ((self.z as u32 & 0x3fff) << 4) | u32::from(self.face)
+    }
+
     #[inline(always)]
     fn vertices(self, uv: [f32; 2]) -> [crate::mesher::Vertex; 4] {
         let (corners, light, normal) = FACES[usize::from(self.face)];
@@ -522,12 +566,17 @@ impl Mesh {
         self.key = None;
     }
 
-    /// How many vertices [`Self::write_vertices`] writes.
-    pub fn vertex_count(&self) -> usize {
-        self.quads.len() * 4
+    /// How many quads the mesh has.
+    pub fn quad_count(&self) -> usize {
+        self.quads.len()
     }
 
-    /// Each quad's four vertices, in the order [`Self::tile_indices`] counts them.
+    /// The instances: every quad in drawing order, then again sector by sector.
+    fn instances(&self) -> impl Iterator<Item = u32> + '_ {
+        self.quads.iter().chain(&self.sorted).map(|q| q.packed())
+    }
+
+    /// Each quad's four vertices, in drawing order.
     pub fn write_vertices(&self, mut out: impl FnMut(&[crate::mesher::Vertex; 4])) {
         for quad in &self.quads {
             out(&quad.vertices(self.uv));
@@ -536,12 +585,12 @@ impl Mesh {
 
     #[cfg(test)]
     fn vertices(&self) -> Vec<crate::mesher::Vertex> {
-        let mut out = Vec::with_capacity(self.vertex_count());
+        let mut out = Vec::with_capacity(self.quad_count() * 4);
         self.write_vertices(|quad| out.extend_from_slice(quad));
         out
     }
 
-    /// Spatial tiles partitioning [`Self::tile_indices`], ordered nearest-first from the slab center.
+    /// Spatial tiles partitioning the sector-ordered quads, ordered nearest-first from the slab center.
     pub fn tiles(&self) -> &[CloudTile] {
         &self.tiles
     }
@@ -557,10 +606,10 @@ impl Mesh {
 
     fn rebuild_tiles(&mut self, _radius: i32) {
         self.tiles.clear();
-        self.tile_indices.clear();
+        self.sorted.clear();
         let quads = self.quads.len();
         if quads == 0 {
-            self.tile_indices.shrink_to_fit();
+            self.sorted.shrink_to_fit();
             self.quad_tile.clear();
             self.quad_tile.shrink_to_fit();
             return;
@@ -573,19 +622,19 @@ impl Mesh {
         let mut max_z = [f32::NEG_INFINITY; SECTOR_COUNT];
         self.quad_tile.clear();
         self.quad_tile.reserve(quads);
+        // A cell's quads follow each other, so its sector is found once.
+        let (mut cell, mut s) = (None, 0);
         for quad in &self.quads {
-            let v = quad.vertices([0.0; 2]);
-            let [qmin_x, qmin_z] =
-                [0, 2].map(|a| v.iter().map(|v| v.pos[a]).fold(f32::INFINITY, f32::min));
-            let [qmax_x, qmax_z] =
-                [0, 2].map(|a| v.iter().map(|v| v.pos[a]).fold(f32::NEG_INFINITY, f32::max));
-            let cx = 0.5 * (qmin_x + qmax_x);
-            let cz = 0.5 * (qmin_z + qmax_z);
-            // Map angle in [-PI, PI] into clockwise sector 0..SECTOR_COUNT so
-            // frustum-visible sectors form a single contiguous arc (at most 2
-            // ranges across the wrap boundary).
-            let angle = cz.atan2(cx) + std::f32::consts::PI;
-            let s = ((angle * inv_tau) as usize).min(SECTOR_COUNT - 1);
+            let (qmin_x, qmin_z) = (f32::from(quad.x) * 12.0, f32::from(quad.z) * 12.0);
+            let (qmax_x, qmax_z) = (qmin_x + 12.0, qmin_z + 12.0);
+            if cell != Some((quad.x, quad.z)) {
+                cell = Some((quad.x, quad.z));
+                // Map angle in [-PI, PI] into clockwise sector 0..SECTOR_COUNT so
+                // frustum-visible sectors form a single contiguous arc (at most 2
+                // ranges across the wrap boundary).
+                let angle = (qmin_z + 6.0).atan2(qmin_x + 6.0) + std::f32::consts::PI;
+                s = ((angle * inv_tau) as usize).min(SECTOR_COUNT - 1);
+            }
             self.quad_tile.push(s as u8);
             counts[s] += 1;
             min_x[s] = min_x[s].min(qmin_x);
@@ -599,29 +648,32 @@ impl Mesh {
             if counts[s] == 0 {
                 continue;
             }
-            let idx_count = counts[s] * 6;
             write_pos[s] = cursor as usize;
             self.tiles.push(CloudTile {
                 min_x: min_x[s],
                 max_x: max_x[s],
                 min_z: min_z[s],
                 max_z: max_z[s],
-                first_index: cursor,
-                index_count: idx_count,
+                first_quad: cursor,
+                quad_count: counts[s],
             });
-            cursor += idx_count;
+            cursor += counts[s];
         }
-        self.tile_indices.resize(quads * 6, 0);
-        for (q, &sector) in self.quad_tile.iter().enumerate() {
-            let s = sector as usize;
-            let dst = write_pos[s];
-            let b = (q as u32) * 4;
-            self.tile_indices[dst..dst + 6].copy_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
-            write_pos[s] = dst + 6;
+        self.sorted.resize(
+            quads,
+            Quad {
+                x: 0,
+                z: 0,
+                face: 0,
+            },
+        );
+        for (&quad, &sector) in self.quads.iter().zip(&self.quad_tile) {
+            let at = &mut write_pos[sector as usize];
+            self.sorted[*at] = quad;
+            *at += 1;
         }
-        let needed = quads * 6;
-        if self.tile_indices.capacity() > (needed + needed / 2).max(6144) {
-            self.tile_indices.shrink_to(needed + needed / 4);
+        if self.sorted.capacity() > (quads + quads / 2).max(1024) {
+            self.sorted.shrink_to(quads + quads / 4);
         }
     }
 
@@ -794,6 +846,8 @@ impl Mesh {
 /// What the GPU holds of a [`Mesh`], and what drawing it needs.
 struct Drawn {
     key: MeshKey,
+    /// Whether it has the entity vertices a shader pack reads.
+    full: bool,
     quads: u32,
     tiles: Vec<CloudTile>,
     top: f32,
@@ -824,8 +878,8 @@ impl Drawn {
 /// A mesh built and handed to the GPU.
 struct Built {
     mesh: Mesh,
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
+    instances: wgpu::Buffer,
+    vertices: Option<wgpu::Buffer>,
     drawn: Drawn,
 }
 
@@ -840,6 +894,7 @@ struct Job {
     range: i32,
     fast: bool,
     color: [f32; 4],
+    full: bool,
 }
 
 impl Job {
@@ -890,58 +945,63 @@ impl Job {
                 Some(made)
             })?
         };
-        let vertices = buffer(
-            "Cloud vertices",
-            mesh.vertex_count() * std::mem::size_of::<Vertex>(),
+        let instances = buffer(
+            "Cloud quads",
+            mesh.quad_count() * 2 * std::mem::size_of::<u32>(),
             wgpu::BufferUsages::VERTEX,
             &|view| {
-                let mut at = 0;
-                mesh.write_vertices(|quad| {
-                    let quad: &[u8] = bytemuck::cast_slice(quad);
-                    view.slice(at..at + quad.len()).copy_from_slice(quad);
-                    at += quad.len();
-                });
+                for (i, quad) in mesh.instances().enumerate() {
+                    let at = i * 4;
+                    view.slice(at..at + 4).copy_from_slice(&quad.to_le_bytes());
+                }
             },
         )?;
-        let indices: &[u8] = bytemuck::cast_slice(&mesh.tile_indices);
-        let indices = buffer(
-            "Cloud tile indices",
-            indices.len(),
-            wgpu::BufferUsages::INDEX,
-            &|view| view.slice(..).copy_from_slice(indices),
-        )?;
+        let vertices = if self.full {
+            Some(buffer(
+                "Cloud vertices",
+                mesh.quad_count() * 4 * std::mem::size_of::<Vertex>(),
+                wgpu::BufferUsages::VERTEX,
+                &|view| {
+                    let mut at = 0;
+                    mesh.write_vertices(|quad| {
+                        let quad: &[u8] = bytemuck::cast_slice(quad);
+                        view.slice(at..at + quad.len()).copy_from_slice(quad);
+                        at += quad.len();
+                    });
+                },
+            )?)
+        } else {
+            None
+        };
         let drawn = Drawn {
             key: mesh.key?,
-            quads: (mesh.vertex_count() / 4) as u32,
+            full: self.full,
+            quads: mesh.quad_count() as u32,
             tiles: mesh.tiles().to_vec(),
             top: mesh.tile_top(),
         };
         Some(Built {
             mesh,
+            instances,
             vertices,
-            indices,
             drawn,
         })
     }
 }
 
-/// Where the renderer keeps the mesh it draws: its builder and the GPU buffers, with their
-/// sizes in vertices and indices.
+/// Where the renderer keeps the mesh it draws: its builder and the GPU buffers, the quads'
+/// instances and, while a shader pack draws the clouds, their vertices.
 pub(crate) struct Target<'a> {
     pub mesh: &'a mut Mesh,
-    pub vertices: &'a mut wgpu::Buffer,
-    pub capacity: &'a mut u64,
-    pub indices: &'a mut wgpu::Buffer,
-    pub index_capacity: &'a mut u64,
+    pub instances: &'a mut wgpu::Buffer,
+    pub vertices: &'a mut Option<wgpu::Buffer>,
 }
 
 impl Target<'_> {
     fn take(&mut self, built: Built) -> Drawn {
         *self.mesh = built.mesh;
+        *self.instances = built.instances;
         *self.vertices = built.vertices;
-        *self.capacity = built.drawn.quads.max(1) as u64 * 4;
-        *self.indices = built.indices;
-        *self.index_capacity = built.drawn.quads.max(1) as u64 * 6;
         built.drawn
     }
 }
@@ -982,12 +1042,14 @@ impl Rebuild {
     }
 
     /// This frame's quads and uniform; `None` where there was no video memory for the mesh.
+    /// `full`: a shader pack draws them, from entity vertices.
     pub fn prepare(
         &mut self,
         mut target: Target<'_>,
         device: &wgpu::Device,
         queue: &submit::Queue,
         input: &Input<'_>,
+        full: bool,
     ) -> Option<(u32, Uniform)> {
         if self.pending.as_ref().is_some_and(|p| p.is_finished()) {
             let built = self.pending.take().expect("checked above").join();
@@ -999,7 +1061,7 @@ impl Rebuild {
         }
         let (key, uniform) = input.state();
         let size = (input.texture.0, input.texture.1);
-        if let Some(drawn) = &self.drawn {
+        if let Some(drawn) = self.drawn.as_ref().filter(|d| d.full == full) {
             if drawn.key == key {
                 return Some((drawn.quads, uniform));
             }
@@ -1012,14 +1074,16 @@ impl Rebuild {
                 // (`MARGIN_CELLS`). The offset is the camera's position from it, negated.
                 let reach = -(SNAP_CELLS as f32 * 12.0 + STAND_IN_SLACK)..=STAND_IN_SLACK;
                 let near = [0, 2].iter().all(|&a| reach.contains(&stood.offset[a]));
-                if near && (self.pending.is_some() || self.start(target.mesh, device, queue, input))
+                if near
+                    && (self.pending.is_some()
+                        || self.start(target.mesh, device, queue, input, full))
                 {
                     return Some((quads, stood));
                 }
             }
         }
         self.pending = None;
-        let job = self.job(input);
+        let job = self.job(input, full);
         let mesh = std::mem::take(target.mesh);
         let built = job.build(mesh, device, &queue.unordered(), true)?;
         let drawn = target.take(built);
@@ -1035,8 +1099,9 @@ impl Rebuild {
         device: &wgpu::Device,
         queue: &submit::Queue,
         input: &Input<'_>,
+        full: bool,
     ) -> bool {
-        let job = self.job(input);
+        let job = self.job(input, full);
         let mesh = std::mem::take(mesh);
         let (device, queue) = (device.clone(), queue.unordered());
         let spawned = std::thread::Builder::new()
@@ -1046,7 +1111,7 @@ impl Rebuild {
         self.pending.is_some()
     }
 
-    fn job(&mut self, input: &Input<'_>) -> Job {
+    fn job(&mut self, input: &Input<'_>, full: bool) -> Job {
         let of = input.texture.2.as_ptr() as usize;
         let texture = match &self.texture {
             Some((at, texture)) if *at == of => Arc::clone(texture),
@@ -1066,6 +1131,7 @@ impl Rebuild {
             range: input.range,
             fast: input.fast,
             color: input.color,
+            full,
         }
     }
 }
@@ -1081,16 +1147,13 @@ mod tests {
             return;
         };
         let queue = submit::Queue::new(queue, false);
-        let quad = || {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: 4 * std::mem::size_of::<Vertex>() as u64,
-                usage: wgpu::BufferUsages::VERTEX,
-                mapped_at_creation: false,
-            })
-        };
-        let (mut mesh, mut vertices, mut indices) = (Mesh::default(), quad(), quad());
-        let (mut capacity, mut index_capacity) = (4, 4);
+        let mut instances = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        });
+        let (mut mesh, mut vertices) = (Mesh::default(), None);
         let mut rebuild = Rebuild::default();
         // Every cell filled, on a texture 256 cells wide: the camera starts in cell 0.
         let texture = (256, 256, vec![true; 256 * 256]);
@@ -1108,13 +1171,11 @@ mod tests {
         let mut prepare = |rebuild: &mut Rebuild, input: &Input<'_>| {
             let target = Target {
                 mesh: &mut mesh,
+                instances: &mut instances,
                 vertices: &mut vertices,
-                capacity: &mut capacity,
-                indices: &mut indices,
-                index_capacity: &mut index_capacity,
             };
             rebuild
-                .prepare(target, &device, &queue, input)
+                .prepare(target, &device, &queue, input, false)
                 .expect("room")
         };
         let (quads, first) = prepare(&mut rebuild, &input);
@@ -1667,30 +1728,53 @@ mod tests {
         let vertices = mesh.vertices();
         let quads = vertices.len() / 4;
         assert!(quads > 0);
-        assert_eq!(mesh.tile_indices.len(), quads * 6);
-        let mut seen = vec![false; quads];
-        let mut total_indices = 0u32;
+        let instances: Vec<u32> = mesh.instances().collect();
+        let (ordered, sorted) = instances.split_at(quads);
+        // The sector-ordered copy holds each quad once, inside its tile's bounds.
+        let mut left = ordered.to_vec();
+        let mut again = sorted.to_vec();
+        left.sort_unstable();
+        again.sort_unstable();
+        assert_eq!(left, again);
+        let mut total = 0u32;
         for tile in mesh.tiles() {
-            assert_eq!(tile.first_index, total_indices);
-            assert!(tile.index_count > 0 && tile.index_count % 6 == 0);
-            total_indices += tile.index_count;
-            let slice = &mesh.tile_indices
-                [tile.first_index as usize..(tile.first_index + tile.index_count) as usize];
-            for tri in slice.as_chunks::<6>().0 {
-                let b = tri[0];
-                assert_eq!(b % 4, 0);
-                assert_eq!(tri, &[b, b + 1, b + 2, b, b + 2, b + 3]);
-                let q = (b / 4) as usize;
-                assert!(!seen[q], "quad {q} emitted twice");
-                seen[q] = true;
+            assert_eq!(tile.first_quad, total);
+            assert!(tile.quad_count > 0);
+            total += tile.quad_count;
+            for &quad in &sorted[tile.first_quad as usize..total as usize] {
+                let q = ordered.iter().position(|&o| o == quad).expect("drawn");
                 for v in &vertices[q * 4..q * 4 + 4] {
                     assert!(v.pos[0] >= tile.min_x && v.pos[0] <= tile.max_x);
                     assert!(v.pos[2] >= tile.min_z && v.pos[2] <= tile.max_z);
                 }
             }
         }
-        assert_eq!(total_indices as usize, quads * 6);
-        assert!(seen.into_iter().all(|s| s));
+        assert_eq!(total as usize, quads);
+    }
+
+    /// The instance and [`FACE_BITS`], read as `cloud_quad` (`entity.wgsl`) reads them, give the
+    /// entity vertices' corners and colour for every face.
+    #[test]
+    fn an_instance_gives_its_vertices_corners() {
+        for face in 0..FACES.len() as u8 {
+            for (x, z) in [(0, 0), (-177, 176), (8191, -8192)] {
+                let quad = Quad { x, z, face };
+                let (packed, expected) = (quad.packed(), quad.vertices([0.0; 2]));
+                let face = (packed & 15) as usize;
+                let bits = FACE_BITS[face >> 2][face & 3];
+                let cell = [(packed as i32) >> 18, ((packed << 14) as i32) >> 18];
+                for (corner, vertex) in expected.iter().enumerate() {
+                    let far = [0, 1, 2].map(|axis| ((bits >> (corner * 3 + axis)) & 1) as f32);
+                    let position = [
+                        cell[0] as f32 * 12.0 + far[0] * 12.0,
+                        far[1] * 4.0,
+                        cell[1] as f32 * 12.0 + far[2] * 12.0,
+                    ];
+                    assert_eq!(position, vertex.pos);
+                    assert_eq!((bits >> 12) & 3, vertex.light);
+                }
+            }
+        }
     }
 
     #[test]

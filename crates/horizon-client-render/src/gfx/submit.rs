@@ -42,6 +42,8 @@ pub type AfterSubmit = Box<dyn FnOnce() + Send>;
 
 /// A frame for the submit thread: its commands and, in a window, the surface to present.
 pub struct Job {
+    /// Command buffers submitted with the frame, ahead of `encoder`'s.
+    pub head: Vec<wgpu::CommandBuffer>,
     pub encoder: wgpu::CommandEncoder,
     pub surface: Option<wgpu::SurfaceTexture>,
     pub after: Option<AfterSubmit>,
@@ -128,8 +130,13 @@ impl Queue {
                     // commands may hold what failed: its readbacks (`after`) still start, as one
                     // never started would hold its slot for good, its image is presented as wgpu
                     // clears an image nothing drew to, and the renderer is told (`take_lost`).
-                    let commands = lost.is_none().then_some(commands);
-                    let (submission, failed) = out_of_memory(device, || queue.submit(commands));
+                    let commands = lost.is_none().then(|| {
+                        let mut all = job.head;
+                        all.push(commands);
+                        all
+                    });
+                    let (submission, failed) =
+                        out_of_memory(device, || queue.submit(commands.into_iter().flatten()));
                     if ahead.is_some() {
                         lost_copies.store(true, Ordering::Release);
                     }
@@ -331,6 +338,7 @@ mod tests {
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(&middle, 0, &read, 0, 4);
         let job = Job {
+            head: Vec::new(),
             encoder,
             surface: None,
             after: None,
@@ -363,6 +371,7 @@ mod tests {
             let mut encoder = device.create_command_encoder(&Default::default());
             encoder.copy_buffer_to_buffer(&source, 0, &copy, 0, 4);
             let job = Job {
+                head: Vec::new(),
                 encoder,
                 surface: None,
                 after: None,

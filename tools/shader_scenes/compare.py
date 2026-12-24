@@ -55,6 +55,7 @@ def read_png(path):
     if not data.startswith(SIGNATURE):
         raise PngError(f"{path}: not a PNG")
     at, header, palette = len(SIGNATURE), None, None
+    palette_alpha = b""
     compressed = bytearray()
     while at + 8 <= len(data):
         length = int.from_bytes(data[at:at + 4], "big")
@@ -67,6 +68,8 @@ def read_png(path):
             compressed += body
         elif kind == b"PLTE":
             palette = body
+        elif kind == b"tRNS":
+            palette_alpha = body
         elif kind == b"IEND":
             break
     if header is None:
@@ -129,7 +132,9 @@ def read_png(path):
             for index in line:
                 if (index + 1) * 3 > len(palette):
                     raise PngError(f"{path}: palette index out of range")
-                pixels += palette[index * 3:index * 3 + 3]
+                r, g, b = palette[index * 3:index * 3 + 3]
+                alpha = palette_alpha[index] if index < len(palette_alpha) else 255
+                pixels += bytes((r * alpha // 255, g * alpha // 255, b * alpha // 255))
         elif color == 4:  # grey+alpha, over black
             for i in range(width):
                 value = line[i * 2] * line[i * 2 + 1] // 255
@@ -253,8 +258,9 @@ def compare_dirs(horizon_dir, reference_dir, scenes=None, size=(64, 36), thresho
         if second is not None:
             entry["reference_flags"] = flags(second)
         if first is not None and second is not None:
-            entry["difference"] = round(mean_difference(first, second), 2)
-            entry["over_threshold"] = entry["difference"] > threshold
+            difference = mean_difference(first, second)
+            entry["difference"] = round(difference, 2)
+            entry["over_threshold"] = difference > threshold
         entries.append(entry)
     ranked = sorted((entry for entry in entries if entry["difference"] is not None),
                     key=lambda entry: -entry["difference"])

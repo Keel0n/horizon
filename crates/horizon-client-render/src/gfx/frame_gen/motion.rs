@@ -169,15 +169,18 @@ impl ObjectMotion {
                 continue;
             };
             // Id 0 is never tracked: it has no last frame. One that jumped farther than a camera
-            // cut (an enderman, an entity respawned with its id) has none either.
-            let jump = crate::gfx::world_post::CAMERA_CUT as f32;
+            // cut (an enderman, an entity respawned with its id) has none either, unless it goes
+            // with a camera that moved that far (a fast boat).
+            let cut = crate::gfx::world_post::CAMERA_CUT as f32;
+            let near = |then: Vec3, now: Vec3| then.distance(now) <= cut;
             let then = self.tracked.remove(&id).filter(|then| {
                 then.len() == now.len()
                     && then
                         .iter()
                         .zip(now)
                         .all(|(a, b)| a.uv == b.uv && a.layer == b.layer)
-                    && (Vec3::from(then[0].pos) + shift).distance(Vec3::from(now[0].pos)) <= jump
+                    && (near(Vec3::from(then[0].pos) + shift, now[0].pos.into())
+                        || shift.length() > cut && near(then[0].pos.into(), now[0].pos.into()))
             });
             if then.is_some() || self.new_runs {
                 let new = if then.is_some() { 0 } else { NEW };
@@ -410,6 +413,12 @@ mod tests {
         // Entity 7 jumps 30 blocks (an enderman): no last frame, so not staged here.
         motion.track(&quad(29.0, 0.0), &[(0, 7)], DVec3::new(2.0, 0.0, 0.0));
         assert!(motion.staged.is_empty());
+        // It carries the camera 12 blocks in one frame (a fast boat): it keeps its last frame.
+        motion.track(&quad(29.0, 0.0), &[(0, 7)], DVec3::new(14.0, 0.0, 0.0));
+        assert_eq!(motion.staged[0].previous, [17.0, 0.0, -5.0]);
+        // It jumps 9 blocks the way the camera walks 1: 8 from the camera, still a jump.
+        motion.track(&quad(37.0, 0.0), &[(0, 7)], DVec3::new(15.0, 0.0, 0.0));
+        assert!(motion.staged.is_empty());
     }
 
     use super::super::super::entity_batch::{SHADOW_OVERLAY, TRANSLUCENT_ITEM_OVERLAY};
@@ -604,7 +613,7 @@ mod tests {
             // The view bob moves the camera too: the sky must not see it.
             let bob = Mat4::from_translation(Vec3::new(0.03, -0.05, 0.0));
             let sky_view_proj = projection * bob * Mat4::from_rotation_y(turn);
-            guide.track(&[], &[], DVec3::ZERO);
+            guide.track(&[], &[], DVec3::ZERO, false);
             let mut encoder = device.create_command_encoder(&Default::default());
             let frame = GuideFrame {
                 depth: &sky,
@@ -655,10 +664,10 @@ mod tests {
         );
         // A camera cut: an entity that stayed in place has no last frame on the cut frame, and
         // that frame is the last one of the next.
-        let mut new = |x: f64| -> bool {
+        let mut new = |(x, cut): (f64, bool)| -> bool {
             let camera = DVec3::new(x, 0.0, 0.0);
             let entity = quad(-x as f32, 0.0);
-            guide.track(&entity, &[(0, 7)], camera);
+            guide.track(&entity, &[(0, 7)], camera, cut);
             let mut encoder = device.create_command_encoder(&Default::default());
             let frame = GuideFrame {
                 depth: &sky,
@@ -673,7 +682,7 @@ mod tests {
             assert_eq!(guide.objects.staged.len(), 6);
             guide.objects.staged.iter().all(|v| v.flags & NEW != 0)
         };
-        let seen = [0.0, 0.5, 9.5, 9.5].map(&mut new);
+        let seen = [(0.0, false), (0.5, false), (9.5, true), (9.5, false)].map(&mut new);
         assert_eq!(seen, [true, false, true, false]);
     }
     /// The upscaler's motion field (`gfx::motion_field`): the guide's vector on an entity and

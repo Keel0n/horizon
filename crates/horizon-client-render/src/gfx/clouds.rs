@@ -6,7 +6,7 @@ use super::*;
 pub(super) struct PreparedClouds {
     pub(super) quads: u32,
     pub(super) alpha: f32,
-    /// The index ranges of the sectors in view: the first `range_count`.
+    /// The sector-ordered quads of the sectors in view: the first `range_count`.
     pub(super) ranges: [std::ops::Range<u32>; 16],
     pub(super) range_count: usize,
 }
@@ -20,6 +20,7 @@ impl Renderer {
         frame: &Frame,
         view: &Frustum,
         mod_clouds: bool,
+        pack_draws_clouds: bool,
     ) -> Option<PreparedClouds> {
         let native_clouds = self.executor.is_none_or(|c| !c.hides_clouds) && !mod_clouds;
         let (cloud_quads, cloud_offset, cloud_alpha) =
@@ -27,13 +28,16 @@ impl Renderer {
                 let prepared = crate::spans::time("clouds", || {
                     let target = crate::clouds::Target {
                         mesh: &mut self.cloud_mesh,
-                        vertices: &mut self.cloud_buffer,
-                        capacity: &mut self.cloud_capacity,
-                        indices: &mut self.cloud_index_buffer,
-                        index_capacity: &mut self.cloud_index_capacity,
+                        instances: &mut self.cloud_instances,
+                        vertices: &mut self.cloud_vertices,
                     };
-                    self.cloud_rebuild
-                        .prepare(target, &self.device, &self.queue, input)
+                    self.cloud_rebuild.prepare(
+                        target,
+                        &self.device,
+                        &self.queue,
+                        input,
+                        pack_draws_clouds,
+                    )
                 });
                 let Some((quads, uniform)) = prepared else {
                     // The mesh is built again once there is room.
@@ -91,8 +95,8 @@ impl Renderer {
                     let i = m.trailing_zeros() as usize;
                     m &= m - 1;
                     let tile = &tiles[i];
-                    let start = tile.first_index;
-                    let end = start + tile.index_count;
+                    let start = tile.first_quad;
+                    let end = start + tile.quad_count;
                     if cloud_range_count > 0 && cloud_range_buf[cloud_range_count - 1].end == start
                     {
                         cloud_range_buf[cloud_range_count - 1].end = end;
@@ -107,8 +111,8 @@ impl Renderer {
                     let min = Vec3::new(ox + tile.min_x, oy, oz + tile.min_z) - pad;
                     let max = Vec3::new(ox + tile.max_x, oy + top_y, oz + tile.max_z) + pad;
                     if view.intersects(min, max) {
-                        let start = tile.first_index;
-                        let end = start + tile.index_count;
+                        let start = tile.first_quad;
+                        let end = start + tile.quad_count;
                         if cloud_range_count > 0
                             && cloud_range_buf[cloud_range_count - 1].end == start
                         {

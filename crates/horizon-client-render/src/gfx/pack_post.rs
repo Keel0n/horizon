@@ -285,8 +285,9 @@ struct Sky {
 }
 
 /// Which part of the entity passes runs at a frame step: opaque/early before deferred (`Early`),
-/// `PreWater` (`gbuffers_beaconbeam`) after deferred but before `gbuffers_water` so underwater
-/// beams are not occluded by water depth writes, and `Late` after `gbuffers_water`.
+/// `PreWater` (`gbuffers_beaconbeam`, `gbuffers_entities_translucent`) after deferred but before
+/// `gbuffers_water` so underwater beams and entities are not occluded by water depth writes, and
+/// `Late` after `gbuffers_water`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EntityPhase {
     Early,
@@ -5516,10 +5517,13 @@ impl PackPost {
     }
 
     fn entity_in_phase(program: usize, late: bool, phase: EntityPhase) -> bool {
+        use super::pack_entities::{BEAM, TRANSLUCENT};
+        // `LevelRenderer.executeClassicTransparency`: translucent entities, then terrain.
+        let pre_water = matches!(program, BEAM | TRANSLUCENT);
         match phase {
             EntityPhase::Early => !late,
-            EntityPhase::PreWater => late && program == super::pack_entities::BEAM,
-            EntityPhase::Late => late && program != super::pack_entities::BEAM,
+            EntityPhase::PreWater => late && pre_water,
+            EntityPhase::Late => late && !pre_water,
         }
     }
 
@@ -6111,8 +6115,8 @@ impl PackPost {
         self.cloud_draw = clouds.filter(|c| c.quads > 0);
     }
 
-    /// Beacon beams (before water depth writes), translucent terrain, then the remaining late
-    /// entity parts.
+    /// Beacon beams and translucent entities (before water depth writes), translucent terrain,
+    /// then the remaining late entity parts.
     fn draw_translucent(
         &mut self,
         device: &wgpu::Device,
@@ -8079,6 +8083,19 @@ mod tests {
             true,
             EntityPhase::Late
         ));
+    }
+
+    /// `separateEntityDraws` moves translucent entities after deferred, still before the water
+    /// that would hide a swimming player.
+    #[test]
+    fn late_translucent_entities_draw_before_water() {
+        use super::super::pack_entities::TRANSLUCENT;
+        let phases = |late| {
+            [EntityPhase::Early, EntityPhase::PreWater, EntityPhase::Late]
+                .map(|phase| PackPost::entity_in_phase(TRANSLUCENT, late, phase))
+        };
+        assert_eq!(phases(false), [true, false, false]);
+        assert_eq!(phases(true), [false, true, false]);
     }
 
     #[test]

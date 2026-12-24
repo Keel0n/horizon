@@ -44,10 +44,12 @@ impl VillagerType {
     }
 
     pub fn of(mob: &Mob) -> Self {
-        mob.extra.villager_type.as_ref().map_or_else(
-            || Self::Vanilla(mob.extra.variant),
-            |id| Self::Custom(id.clone()),
-        )
+        mob.extra
+            .villager_type
+            .as_ref()
+            .map_or(Self::Vanilla(mob.extra.variant), |id| {
+                Self::Custom(id.clone())
+            })
     }
 }
 

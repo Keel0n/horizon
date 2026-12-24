@@ -2379,9 +2379,10 @@ var<private> params: ReferenceParams;
         blur.blur(&device, &queue, &mut encoder, &view, size, 3.0, None);
         hdr.hud_backdrop(&mut encoder, None);
         let hud = hdr.hud().unwrap().clone();
-        // The blurred world keeps its light, and the HUD's backdrop starts again from it.
+        // The blurred world keeps its light, and the HUD's backdrop starts again from it. Each of
+        // the six passes may lose one step of the half floats, which AMD's cards cut down to.
         let [r, ..] = texel(&device, &queue, encoder, &frame);
-        assert!((r - 4.0).abs() < 0.01, "{r}");
+        assert!((r - 4.0).abs() <= 6.0 / 512.0, "{r}");
         let encoder = device.create_command_encoder(&Default::default());
         assert_eq!(texel(&device, &queue, encoder, &hud), [1.0, 1.0, 1.0, 0.0]);
     }

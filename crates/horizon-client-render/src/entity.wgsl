@@ -215,11 +215,44 @@ fn world_vertex(bent: bool, position: vec3<f32>, uv: vec2<f32>,
 struct CloudInfo {
     offset: vec4<f32>,
     colors: array<vec4<f32>, 4>,
+    faces: array<vec4<u32>, 4>,
 }
 @group(1) @binding(0) var<uniform> cloud: CloudInfo;
-@vertex fn vs_cloud(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
-    @location(2) overlay: u32, @location(3) color: vec4<f32>, @location(4) light: vec4<u32>, @location(5) normal: vec4<f32>) -> Out {
-    return entity_vertex(position + cloud.offset.xyz, uv, overlay, cloud.colors[light.x], light, normal);
+struct CloudCorner {
+    position: vec3<f32>,
+    light: u32,
+}
+// One corner of the quad an instance holds (`clouds::Quad::packed`): the cell's X and Z from
+// the snapped origin, and the face, whose corners and colour `clouds::FACE_BITS` gives.
+fn cloud_quad(quad: u32, corner: u32) -> CloudCorner {
+    let face = quad & 15u;
+    let bits = cloud.faces[face >> 2u][face & 3u];
+    let at = bits >> (3u * corner);
+    let cell = vec2(f32(bitcast<i32>(quad) >> 18u), f32(bitcast<i32>(quad << 14u) >> 18u));
+    let far = vec3(f32(at & 1u), f32((at >> 1u) & 1u), f32((at >> 2u) & 1u));
+    let position = vec3(cell.x * 12.0, 0.0, cell.y * 12.0) + far * vec3(12.0, 4.0, 12.0);
+    return CloudCorner(position + cloud.offset.xyz, (bits >> 12u) & 3u);
+}
+// `clouds.vsh` and `clouds.fsh`: unlit and untextured (their sprite is opaque white), so they
+// pass on only the colour and the distance the fog fades them by, not `entity_vertex`'s `Out`.
+struct CloudOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+    @location(1) fog_dist: f32,
+}
+@vertex fn vs_cloud(@location(0) quad: u32, @builtin(vertex_index) corner: u32) -> CloudOut {
+    let at = cloud_quad(quad, corner);
+    return CloudOut(globals.view_proj * vec4(world_warp_point(at.position), 1.0),
+        cloud.colors[at.light], length(at.position));
+}
+@fragment fn fs_cloud(in: CloudOut) -> @location(0) vec4<f32> {
+    // Alpha fades out towards the cloud fog end.
+    let color = vec4(in.color.rgb,
+        in.color.a * (1.0 - linear_fog(in.fog_dist, 0.0, globals.fog_ends.y)));
+    if HDR_WRITE_LIGHT && globals.hdr_light.w != 0.0 {
+        return vec4(hdr_written(color.rgb, 1.0, globals.hdr_settings), color.a);
+    }
+    return frame_stored(color);
 }
 // rendertype_end_portal.fsh: the layer colours.
 // Switch instead of a dynamically indexed constant array: older OpenGL drivers

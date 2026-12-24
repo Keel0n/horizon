@@ -952,6 +952,13 @@ impl RayScene {
                 + retained_count
                 <= self.tlas.get().len()
         );
+        // Frames that only traced the last TLAS may still run, and wgpu keeps its BLAS for none of
+        // them once it is built again: freed under their rays, they lose the device.
+        let last = 0..self.tlas.get().len();
+        let traced: Vec<_> = (self.tlas.get_mut_slice(last).into_iter().flatten())
+            .map_while(Option::take)
+            .collect();
+        encoder.on_submitted_work_done(move || drop(traced));
         let min_y = sections.min_y();
         let mut n = 0;
         // The solid layer's instances first: a hit tells its layer by its instance's index.

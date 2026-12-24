@@ -1993,7 +1993,7 @@ impl ArgType {
                 let mut axes = String::new();
                 while reader.can_read() && reader.peek() != ' ' {
                     let c = reader.read();
-                    if !matches!(c, 'x' | 'y' | 'z') || axes.contains(c) {
+                    if !matches!(c, 'x'..='z') || axes.contains(c) {
                         return Err(CommandError::tr_at(
                             "arguments.swizzle.invalid",
                             &[],

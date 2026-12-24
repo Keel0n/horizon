@@ -264,7 +264,10 @@ impl Casters {
     /// Whether the shadow pass draws `span`'s run, of kind `program`.
     pub fn cast(&self, span: &EntitySpan, program: usize) -> bool {
         match program {
-            ENTITY => self.entities && (!self.only_player || span.player),
+            // An entity's blended layers cast as the rest of it does; name tags and shadows don't.
+            ENTITY | TRANSLUCENT => {
+                !span.translucent && self.entities && (!self.only_player || span.player)
+            }
             BLOCK | BLOCK_TRANSLUCENT => self.blocks && (!self.only_lit || span.emissive),
             _ => false,
         }
@@ -869,17 +872,20 @@ pub const BLOCK_TRANSLUCENT: usize = 6;
 pub const PARTICLE_TRANSLUCENT: usize = 7;
 pub const PROGRAMS: usize = 8;
 
-/// Translucent blocks retain the ordinary block shadow program and blockEntityId.
+/// Translucent entities and blocks retain the ordinary shadow program and their id.
 pub fn shadow_program(program: usize) -> usize {
-    if program == BLOCK_TRANSLUCENT {
-        BLOCK
-    } else {
-        program
+    match program {
+        TRANSLUCENT => ENTITY,
+        BLOCK_TRANSLUCENT => BLOCK,
+        program => program,
     }
 }
 
 fn material_program(span: &EntitySpan, layer: u32, drawn: [bool; PROGRAMS]) -> Option<usize> {
     Some(match program_of(span)? {
+        // A layer whose render type blends (`RenderTypes.entityTranslucent`...): a slime's outer
+        // cube, a horse's markings, a player.
+        ENTITY if drawn[TRANSLUCENT] && layer & super::OIT_ENTITY != 0 => TRANSLUCENT,
         BLOCK
             if drawn[BLOCK_TRANSLUCENT]
                 && (span.translucent
@@ -918,6 +924,7 @@ fn material_runs<'a>(
 ) -> impl Iterator<Item = (EntitySpan, Range<usize>, Option<usize>)> + 'a {
     runs(vertices.len(), spans).flat_map(move |(span, range)| {
         let split = match program_of(&span) {
+            Some(ENTITY) => drawn[TRANSLUCENT],
             Some(BLOCK) => drawn[BLOCK_TRANSLUCENT] || drawn[BLOCK],
             Some(PARTICLE) => drawn[PARTICLE_TRANSLUCENT],
             _ => false,

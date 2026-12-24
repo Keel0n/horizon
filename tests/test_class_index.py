@@ -1,5 +1,11 @@
+import json
 import struct
+import subprocess
+import sys
+import tempfile
 import unittest
+import zipfile
+from pathlib import Path
 
 from tools import class_index, vanilla_map
 
@@ -19,7 +25,7 @@ class Pool:
         return self.index[key]
 
     def utf8(self, text):
-        raw = text.encode()
+        raw = text if isinstance(text, bytes) else text.encode()
         return self.add(("u", text), b"\x01" + struct.pack(">H", len(raw)) + raw)
 
     def cls(self, name):
@@ -37,12 +43,16 @@ class Pool:
         return struct.pack(">H", len(self.entries) + 1) + b"".join(self.entries)
 
 
-def class_file(methods, name="a/B", pad=0, wide=False):
+def class_file(methods, name="a/B", pad=0, wide=False, string_constant=None):
     """A class with the given methods: {name: (descriptor, [instructions])}, each instruction
     ("ldc", text) | ("call", owner, name, descriptor) | ("ifnull", +instructions) | (opcode,)."""
     pool = Pool(pad)
     this, parent = pool.cls(name), pool.cls("java/lang/Object")
     code_name = pool.utf8("Code")
+    fields = b""
+    if string_constant is not None:
+        fields = struct.pack(">HHHH", 0x0019, pool.utf8("TEXT"), pool.utf8("Ljava/lang/String;"), 1)
+        fields += struct.pack(">HIH", pool.utf8("ConstantValue"), 2, pool.string(string_constant))
     encoded = []
     for method, (descriptor, instructions) in methods.items():
         sizes = [3 if i[0] in ("call", "ifnull") or (i[0] == "ldc" and wide) else 2 if i[0] == "ldc" else 1
@@ -63,7 +73,7 @@ def class_file(methods, name="a/B", pad=0, wide=False):
         encoded.append(struct.pack(">HHHH", 0x0009, pool.utf8(method), pool.utf8(descriptor), 1)
                        + struct.pack(">HI", code_name, len(code)) + code)
     return (b"\xca\xfe\xba\xbe" + struct.pack(">HH", 0, 69) + pool.bytes()
-            + struct.pack(">HHHH", 0x0021, this, parent, 0) + struct.pack(">H", 0)
+            + struct.pack(">HHHH", 0x0021, this, parent, 0) + struct.pack(">H", bool(fields)) + fields
             + struct.pack(">H", len(encoded)) + b"".join(encoded) + struct.pack(">H", 0))
 
 
@@ -75,6 +85,34 @@ GREET = {"greet": ("()Ljava/lang/String;", [("ldc", "hi"), ("ifnull", 2), (1,), 
 
 
 class ClassIndexTests(unittest.TestCase):
+    def test_cli_preserves_modified_utf8_constants(self):
+        fixtures = {
+            "Ascii": (b"plain", "plain"),
+            "Supplementary": (bytes.fromhex("41 c0 80 ed a0 bd ed b8 80"), "A\0\U0001f600"),
+            "LoneHigh": (bytes.fromhex("ed a0 80"), "\ud800"),
+            "LoneLow": (bytes.fromhex("ed b0 80"), "\udc00"),
+        }
+        method_type = "()Ljava/lang/String;"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            jar, output = root / "fixture.jar", root / "classes.json"
+            with zipfile.ZipFile(jar, "w") as archive:
+                for suffix, (payload, _) in fixtures.items():
+                    name = f"net/minecraft/testfixture/{suffix}"
+                    method = {"literal": (method_type, [("ldc", payload), (176,)])}
+                    archive.writestr(f"{name}.class", class_file(method, name=name, string_constant=payload))
+            result = subprocess.run([sys.executable, class_index.__file__, jar, "-j", "1", "-o", output],
+                                    cwd=root, capture_output=True, encoding="utf-8", timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            classes = json.loads(output.read_text(encoding="utf-8"))
+
+        method_signatures = set()
+        for suffix, (_, expected) in fixtures.items():
+            entry = classes[f"net/minecraft/testfixture/{suffix}"]
+            self.assertEqual(entry["fields"]["TEXT Ljava/lang/String;"][1], f"s:{expected}")
+            method_signatures.add(entry["methods"][f"literal{method_type}"])
+        self.assertEqual(len(method_signatures), len(fixtures))
+
     def test_constant_pool_layout_and_ldc_width_do_not_change_hashes(self):
         plain = index(GREET)
         self.assertEqual(index(GREET, pad=3), plain)

@@ -15,14 +15,36 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def read_tree(path, *, ordered):
+    tree = json.loads(path.read_text(encoding="utf-8"))
+
+    def validate(node, names):
+        location = f"{path}: {' '.join(names) or '<root>'}"
+        if not isinstance(node, dict):
+            raise SystemExit(f"{location}: expected a command node object")
+        children = node.get("children", {})
+        if not isinstance(children, dict) or (not names and "children" not in node and node.get("type") != "root"):
+            raise SystemExit(f"{location}: expected a children object")
+        if ordered and (children or not names or "order" in node):
+            order = node.get("order")
+            if (not isinstance(order, list) or not all(isinstance(name, str) for name in order)
+                    or len(order) != len(children) or set(order) != children.keys()):
+                raise SystemExit(f"{location}: order must list each child name exactly once")
+        for name, child in children.items():
+            validate(child, [*names, name])
+
+    validate(tree, [])
+    return tree
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("vanilla", type=Path)
     parser.add_argument("rust", type=Path)
     parser.add_argument("--out", type=Path, default=ROOT / "crates/horizon-command/src/vanilla_order.rs")
     args = parser.parse_args()
-    vanilla = json.loads(args.vanilla.read_text())
-    rust = json.loads(args.rust.read_text())
+    vanilla = read_tree(args.vanilla, ordered=False)
+    rust = read_tree(args.rust, ordered=True)
     rows = []
 
     def walk(v, r, path):
@@ -40,8 +62,6 @@ def main():
                 walk(v["children"][n], r["children"][n], path + [n])
 
     walk(vanilla, rust, [])
-    if not rows or rows[0][0] != "":
-        raise SystemExit("expected the root's order to differ")
     lines = [
         "//! The order of node children in vanilla's command tree, for the nodes",
         "//! where Horizon's tree registers them differently (path of node names",

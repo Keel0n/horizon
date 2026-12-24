@@ -960,13 +960,14 @@ impl Renderer {
         // and a fresh mesh, whose vertex, cell and mask room starts empty.
         self.cloud_mesh = Default::default();
         self.cloud_rebuild.release();
-        let cloud_usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
-        let cloud_size = 4 * std::mem::size_of::<Vertex>() as u64;
-        if let Some(buffer) =
-            frame_targets::buffer(&self.device, "Cloud vertices", cloud_size, cloud_usage)
-        {
-            self.cloud_buffer = buffer;
-            self.cloud_capacity = 4;
+        self.cloud_vertices = None;
+        if let Some(buffer) = frame_targets::buffer(
+            &self.device,
+            "Cloud quads",
+            4,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        ) {
+            self.cloud_instances = buffer;
         }
         // The Hi-Z pyramid and the depth it bound are the window's: the next world's
         // first `bind_depth` makes them again. The test and phase 2 buffers the world

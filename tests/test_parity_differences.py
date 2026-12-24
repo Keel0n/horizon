@@ -1,5 +1,7 @@
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -218,6 +220,27 @@ class FlakyStaleTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_registry_path_must_be_a_directory(self):
+        script = Path(__file__).resolve().parents[1] / "tools" / "parity_differences.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            results = root / "results.json"
+            results.write_text('{"synthetic": "fail"}', encoding="utf-8")
+            empty_registry = root / "empty"
+            empty_registry.mkdir()
+            for registry, status in ((root / "missing", 1), (results, 1), (empty_registry, 0)):
+                with self.subTest(registry=registry.name):
+                    result = subprocess.run(
+                        [sys.executable, "-B", str(script), "--registry", str(registry), "--results", str(results)],
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    if status:
+                        self.assertIn(f"differences registry: {registry}: not a directory", result.stderr)
+                    else:
+                        self.assertEqual(result.stderr, "")
+
     def test_report_mode_lists_every_entry_and_the_stale_ones(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as folder:
             results = Path(folder) / "results.json"

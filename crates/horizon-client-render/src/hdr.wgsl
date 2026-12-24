@@ -109,6 +109,14 @@ fn calibration_nits(p: vec2<f32>, size: vec2<f32>) -> f32 {
     }
 }
 
+// The PQ signal `e` as the swapchain takes it: each channel's nearest 10-bit code, rounded here and
+// not by the GPU. An AMD card first cuts a colour down to a half float, which is up to half a code
+// too dark in the upper half of the signal, and others round a little off the half. The quarter
+// code on top keeps the value clear of both.
+fn hdr10(e: vec3<f32>) -> vec4<f32> {
+    return vec4((floor(e * 1023.0 + 0.5) + 0.25) / 1023.0, 1.0);
+}
+
 @vertex fn vs_hdr(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     return vec4(p * 2.0 - 1.0, 0.0, 1.0);
@@ -124,7 +132,7 @@ fn calibrating(pos: vec4<f32>) -> bool {
 fn calibration_picture(pos: vec4<f32>) -> vec4<f32> {
     let nits = vec3(calibration_nits(pos.xy, vec2<f32>(textureDimensions(frame))));
     if params.pq > 0.5 {
-        return vec4(pq(nits), 1.0);
+        return hdr10(pq(nits));
     }
     return vec4(nits / 80.0 * params.scrgb_gain, 1.0);
 }
@@ -176,9 +184,9 @@ fn display(light: vec3<f32>, pos: vec4<f32>) -> vec4<f32> {
         let e = pq(BT709_TO_BT2020 * scrgb * 80.0);
         let lifted = select(e, lift_black(e), params.black > 0.0);
         if pq_dither {
-            return vec4(dithered(lifted, pos.xy), 1.0);
+            return hdr10(dithered(lifted, pos.xy));
         }
-        return vec4(lifted, 1.0);
+        return hdr10(lifted);
     }
     if params.black > 0.0 {
         let lifted = pq_nits(lift_black(pq(BT709_TO_BT2020 * scrgb * 80.0)));
@@ -196,9 +204,9 @@ fn display_boosted(light: vec3<f32>, pos: vec4<f32>) -> vec4<f32> {
         let e = pq(nits);
         let lifted = select(e, lift_black(e), params.black > 0.0);
         if pq_dither {
-            return vec4(dithered(lifted, pos.xy), 1.0);
+            return hdr10(dithered(lifted, pos.xy));
         }
-        return vec4(lifted, 1.0);
+        return hdr10(lifted);
     }
     let lifted = select(nits, pq_nits(lift_black(pq(nits))), params.black > 0.0);
     return vec4(BT2020_TO_BT709 * lifted / 80.0 * params.scrgb_gain, 1.0);

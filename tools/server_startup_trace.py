@@ -138,6 +138,8 @@ def main():
             for name, s in step_stats([r[0] for r in runs]).items():
                 print(f"{name:<40} {s['n']:3} {s['median_ms']:8.1f} {s['p95_ms']:8.1f} {s['total_ms']:8.1f}")
 
+    return 0 if all(results.values()) else 1
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

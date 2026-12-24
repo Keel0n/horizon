@@ -106,6 +106,8 @@ def load(directory=None):
     """Every entry in the registry (tools/differences by default), validated, sorted by id. A file's name is
     its entry's id, so an entry can't hide behind a different file name."""
     folder = Path(directory) if directory is not None else REGISTRY
+    if not folder.is_dir():
+        raise ValueError(f"{folder}: not a directory")
     entries = []
     for path in sorted(folder.glob("*.json")):
         entry = json.loads(path.read_text(encoding="utf-8"))

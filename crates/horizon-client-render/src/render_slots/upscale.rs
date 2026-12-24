@@ -3,7 +3,8 @@
 //!
 //! Dispatched only when Horizon's TAA pass is active (not on the title screen, under `shaders/`
 //! packs, or under native packs with `engine_resolve = false`). Listeners must only record GPU
-//! work onto [`NativeUpscale::encoder`] and must not call `queue.submit` mid-frame.
+//! work onto [`NativeUpscale::encoder`], or hand over buffers of their own with
+//! [`NativeUpscale::insert`], and must not call `queue.submit` mid-frame.
 
 use std::sync::OnceLock;
 
@@ -20,6 +21,7 @@ pub struct NativeUpscale<'a> {
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
     pub encoder: &'a mut wgpu::CommandEncoder,
+    head: &'a mut Vec<wgpu::CommandBuffer>,
     /// The jittered low-resolution world colour texture (`render_size`, `color_format`).
     pub color: &'a wgpu::Texture,
     pub color_view: &'a wgpu::TextureView,
@@ -65,6 +67,7 @@ impl<'a> NativeUpscale<'a> {
         device: &'a wgpu::Device,
         queue: &'a wgpu::Queue,
         encoder: &'a mut wgpu::CommandEncoder,
+        head: &'a mut Vec<wgpu::CommandBuffer>,
         color: &'a wgpu::Texture,
         color_view: &'a wgpu::TextureView,
         depth: &'a wgpu::Texture,
@@ -87,6 +90,7 @@ impl<'a> NativeUpscale<'a> {
             device,
             queue,
             encoder,
+            head,
             color,
             color_view,
             depth,
@@ -107,6 +111,23 @@ impl<'a> NativeUpscale<'a> {
             handled: false,
             skip_sharpen: false,
         }
+    }
+
+    /// Run command buffers of the mod's own here: after what the frame recorded so far, before
+    /// what follows. [`Self::encoder`] is then a new, empty one.
+    ///
+    /// For an upscaler that records raw backend commands (`CommandEncoder::as_hal_mut`, as
+    /// vendor SDKs need): wgpu refuses them on an encoder that holds its own commands, so
+    /// they go into an encoder of the mod's, finished and handed over here.
+    pub fn insert(&mut self, buffers: impl IntoIterator<Item = wgpu::CommandBuffer>) {
+        let rest = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Horizon frame after native upscale"),
+            });
+        self.head
+            .push(std::mem::replace(self.encoder, rest).finish());
+        self.head.extend(buffers);
     }
 
     /// Claim this frame as upscaled into [`Self::output`]. If not called, Horizon falls back to

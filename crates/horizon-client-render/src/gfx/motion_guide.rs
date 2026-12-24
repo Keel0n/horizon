@@ -84,16 +84,14 @@ impl MotionGuide {
     }
 
     /// This frame's entity vertices (relative to `camera`) and their spans
-    /// (`Frame::entity_motion`), matched to last frame's; a camera cut leaves none to match.
+    /// (`Frame::entity_motion`), matched to last frame's; a camera `cut` leaves none to match.
     pub(super) fn track(
         &mut self,
         entities: &[crate::mesher::Vertex],
         spans: &[(u32, u64)],
         camera: DVec3,
+        cut: bool,
     ) {
-        let cut = self
-            .previous
-            .is_some_and(|(_, last, _)| super::world_post::camera_cut(last, camera));
         if cut {
             self.forget();
         }

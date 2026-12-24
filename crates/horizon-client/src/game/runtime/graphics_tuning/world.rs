@@ -108,7 +108,7 @@ impl Cache {
                     build: self.build.clone(),
                     radius: generation.radius,
                     chunks_per_second: (generation.chunks > 0 && generation.seconds > 0.0)
-                        .then(|| generation.chunks as f64 / generation.seconds),
+                        .then_some(generation.chunks as f64 / generation.seconds),
                 },
             )?;
         }

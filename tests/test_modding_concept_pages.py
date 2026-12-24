@@ -1,8 +1,13 @@
 """Focused discovery, nesting and link-check regressions for the modding book."""
 import copy
+import json
+import os
 from pathlib import Path
+import shlex
+import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -29,6 +34,31 @@ class ConceptPages(unittest.TestCase):
 
     def expand(self, book=None):
         return pages.expand(copy.deepcopy(book or self.book), self.src)
+
+    def test_book_command_reads_utf8_transport_under_a_legacy_pipe_encoding(self):
+        root = Path(__file__).resolve().parents[1]
+        config = tomllib.loads((root / "docs/modding/book.toml").read_text(encoding="utf-8"))
+        command = shlex.split(config["preprocessor"]["concept-pages"]["command"])
+        command[0] = sys.executable
+        env = {**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"}
+        for folder in ("plain", "résumé"):
+            with self.subTest(folder=folder):
+                project = self.src / folder
+                tools = project / "tools"
+                tools.mkdir(parents=True)
+                (tools / "modding_concept_pages.py").write_bytes(Path(pages.__file__).read_bytes())
+                book_root = project / "docs/modding"
+                concepts = book_root / "src/concepts"
+                concepts.mkdir(parents=True)
+                (concepts / "guide.md").write_text("# Guide\n", encoding="utf-8")
+                context = {"root": str(book_root), "config": {"book": {"src": "src"}}}
+                book = {"sections": [{"PartTitle": "Concepts"}, {"PartTitle": "How-to"}]}
+                protocol = json.dumps([context, book], ensure_ascii=False).encode("utf-8")
+                result = subprocess.run(command, cwd=book_root, env=env, input=protocol,
+                                        capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr.decode("cp1252", errors="replace"))
+                chapter = json.loads(result.stdout)["sections"][1]["Chapter"]
+                self.assertEqual(chapter["path"], "concepts/guide.md")
 
     def test_a_folder_beside_a_page_gives_its_sub_chapters_in_file_name_order(self):
         parts = self.expand()["sections"][1]["Chapter"]

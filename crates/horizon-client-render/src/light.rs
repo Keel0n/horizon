@@ -2924,14 +2924,19 @@ pub(crate) mod tests {
                 let state = [TORCH, SLAB, AIR, STONE][next(4)];
                 Arc::make_mut(w.get_mut(&(x >> 4, z >> 4)).unwrap()).set(x & 15, y, z & 15, state);
             }
-            relight(
-                &mut w,
-                &tables,
-                true,
-                &positions,
-                false,
-                &mut LightChanges::default(),
-            );
+            // Every block of a batch is changed before any is relit, and the positions
+            // are relit in two parts, as a client spreads them over frames.
+            let (first, rest) = positions.split_at(next(positions.len()));
+            for part in [first, rest] {
+                relight(
+                    &mut w,
+                    &tables,
+                    true,
+                    part,
+                    false,
+                    &mut LightChanges::default(),
+                );
+            }
         }
         // Every chunk, the outer ring lit as `world` lit it (no neighbours
         // past the 3x3).

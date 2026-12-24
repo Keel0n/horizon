@@ -165,7 +165,7 @@ impl PrepassTune {
                 } else {
                     (first, second)
                 };
-                (current > 0.0).then(|| tried / current)
+                (current > 0.0).then_some(tried / current)
             })
             .collect();
         let pairs = ratios.len();

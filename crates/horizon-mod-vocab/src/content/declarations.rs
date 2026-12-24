@@ -93,6 +93,17 @@ impl RuleSchema<'_> {
     }
 }
 
+/// A declared block entity type and the block identifiers it supports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct BlockEntityTypeDecl {
+    /// Namespaced type identifier validated during registration.
+    pub id: String,
+    /// Supported block identifiers, in declaration order.
+    pub blocks: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,15 +154,4 @@ mod tests {
         assert!(errors[1].contains("UnknownCategory") && errors[1].contains("mod first"));
         assert!(errors[2].contains("Duplicate"));
     }
-}
-
-/// A declared block entity type and the block identifiers it supports.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct BlockEntityTypeDecl {
-    /// Namespaced type identifier validated during registration.
-    pub id: String,
-    /// Supported block identifiers, in declaration order.
-    pub blocks: Vec<String>,
 }

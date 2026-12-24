@@ -134,7 +134,7 @@ pub(super) fn parse_cgroup_cpu(text: &str) -> Option<f32> {
     let mut words = text.split_whitespace();
     let quota: f64 = words.next()?.parse().ok()?;
     let period: f64 = words.next()?.parse().ok()?;
-    (period > 0.0).then(|| (quota / period) as f32)
+    (period > 0.0).then_some((quota / period) as f32)
 }
 
 /// The cgroup v2 `memory.max` in MB; "max" is no limit.

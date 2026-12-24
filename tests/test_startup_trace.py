@@ -1,6 +1,9 @@
+import os
+import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
-import pathlib
 from tools import startup_trace
 
 
@@ -45,6 +48,37 @@ class StartupTraceTests(unittest.TestCase):
                 "rest.recipes": {"n": 2, "median_ms": 5.0, "p95_ms": 6.0, "total_ms": 10.0},
             },
         )
+
+
+class ServerStartupTraceTests(unittest.TestCase):
+    def test_cli_fails_when_an_arm_has_no_sample(self):
+        tool = pathlib.Path(startup_trace.__file__).with_name("server_startup_trace.py")
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp).resolve()
+            if os.name == "nt":
+                good, bad = root / "good.cmd", root / "bad.cmd"
+                good.write_text("@echo off\necho Done ^(0.125s^)\nset /p STOP=\n", encoding="ascii")
+                bad.write_text("@echo off\nexit /b 17\n", encoding="ascii")
+            else:
+                good, bad = root / "good.sh", root / "bad.sh"
+                good.write_text("#!/bin/sh\necho 'Done (0.125s)'\nread stop\n", encoding="ascii")
+                bad.write_text("#!/bin/sh\nexit 17\n", encoding="ascii")
+                good.chmod(0o755)
+                bad.chmod(0o755)
+
+            for binaries, expected_status in (([good], 0), ([bad], 1), ([good, bad], 1)):
+                with self.subTest(binaries=[binary.name for binary in binaries]):
+                    command = [sys.executable, str(tool), "--runs", "1", "--timeout", "10",
+                               "--resources", str(root)]
+                    for binary in binaries:
+                        command.extend(["--bin", str(binary)])
+                    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "TMPDIR": str(root),
+                           "TEMP": str(root), "TMP": str(root)}
+                    run = subprocess.run(command, cwd=root, env=env, encoding="utf-8",
+                                         capture_output=True, timeout=30)
+                    self.assertEqual("server says 0.125 s (n=1)" in run.stdout, good in binaries, run.stdout)
+                    self.assertEqual("no run reached Done" in run.stdout, bad in binaries, run.stdout)
+                    self.assertEqual(run.returncode, expected_status, run.stdout + run.stderr)
 
 
 if __name__ == "__main__":

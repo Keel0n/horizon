@@ -261,11 +261,19 @@ impl Game<'_> {
     pub(super) fn falling_block_hit(&self, reach: f64) -> Option<(&super::FallingBlock, f64)> {
         let (eye, direction) = self.aim()?;
         let in_chain = self.camera_chain();
+        // Only `entity_size` resizes the client's copy. Without a listener, don't
+        // look each of them up: several picks a frame visit every falling block.
+        let resized = mod_api::__private::listened(mod_api::HookId::EntitySize);
         self.falling
             .iter()
             .filter(|f| f.id != 0 && !in_chain(f.id))
             .filter_map(|f| {
-                let distance = ray_box(eye, direction, reach, self.client_falling_block_bounds(f))?;
+                let bounds = if resized {
+                    self.client_falling_block_bounds(f)
+                } else {
+                    f.bounds()
+                };
+                let distance = ray_box(eye, direction, reach, bounds)?;
                 (distance < reach).then_some((f, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))

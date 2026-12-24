@@ -20,16 +20,6 @@ impl KeyConflictContext {
         self == Self::Universal || other == Self::Universal || self == other
     }
 }
-#[cfg(test)]
-mod context_tests {
-    use super::KeyConflictContext::*;
-    #[test]
-    fn key_context_case_order() {
-        assert_eq!([Universal as u8, InGame as u8, Gui as u8], [0, 1, 2]);
-        assert!(Universal.conflicts(Gui));
-        assert!(!InGame.conflicts(Gui));
-    }
-}
 
 /// A key a mod registers through `Registrar::register_key_mapping`: it is listed under the mod's name on
 /// Options > Controls, and the player's binding and reset are kept by mod id in `horizon-mods.txt`.
@@ -114,4 +104,14 @@ pub struct RegisteredKeyBind {
     pub default_modifiers: u32,
     /// Conflict scene declared for this binding (`Universal`, `InGame`, `Gui`).
     pub context: KeyConflictContext,
+}
+#[cfg(test)]
+mod context_tests {
+    use super::KeyConflictContext::*;
+    #[test]
+    fn key_context_case_order() {
+        assert_eq!([Universal as u8, InGame as u8, Gui as u8], [0, 1, 2]);
+        assert!(Universal.conflicts(Gui));
+        assert!(!InGame.conflicts(Gui));
+    }
 }

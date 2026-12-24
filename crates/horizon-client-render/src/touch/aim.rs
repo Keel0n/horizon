@@ -113,7 +113,7 @@ pub fn screen_direction(
 pub fn hotbar_slot(width: f32, height: f32, point: [f32; 2]) -> Option<usize> {
     let x = point[0] - (width / 2.0 - 90.0);
     (point[1] >= height - 22.0 && point[1] < height && (0.0..180.0).contains(&x))
-        .then(|| (x / 20.0) as usize)
+        .then_some((x / 20.0) as usize)
 }
 
 #[cfg(test)]

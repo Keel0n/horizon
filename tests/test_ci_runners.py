@@ -851,12 +851,21 @@ class HostedParityTests(unittest.TestCase):
             # Run again: this attempt's report says how it ended; its first log is kept beside the rerun's result.
             (runner / "batch-logs").mkdir()
             (runner / "batch-logs/light.log").write_text("the batch's")
+            (runner / "batch-logs/light.first-run.log").write_text("batch initial error")
             records["light"] = {"status": "pass", "finished": at(9)}
             tries = {"harnesses": {"light": [{"try": "batch", "result": "fail"},
                                              {"try": "rerun at HEAD", "result": "pass"}]}}
             (runner / "verdict-7-1.json").write_text(json.dumps(tries))
             self.assertEqual(report()["light"], {"status": "pass", "retried": False, "rerun": "pass"})
             self.assertEqual((kept / "light.batch.log").read_text(), "the batch's")
+            self.assertEqual((kept / "light.first-run.log").read_text(), "batch initial error")
+            self.assertFalse((kept / "light.batch.first-run.log").exists())
+            (runner / "logs/light.first-run.log").write_text("verdict initial error")
+            self.assertEqual(report()["light"], {"status": "pass", "retried": False, "rerun": "pass"})
+            self.assertEqual({log.name: log.read_text() for log in kept.glob("light*.log")},
+                             {"light.batch.log": "the batch's",
+                              "light.first-run.log": "verdict initial error",
+                              "light.batch.first-run.log": "batch initial error"})
             tries["harnesses"]["light"][1]["result"] = "fail"
             (runner / "verdict-7-1.json").write_text(json.dumps(tries))
             self.assertEqual(report()["light"]["status"], "fail")

@@ -477,13 +477,15 @@ fn even_bilinear_and_odd_box_preserve_exact_mean_across_formats() {
     };
     // For floating-point targets, 2 lit texels out of 240 (1/120) scaled by 60 -> 0.5 (128).
     // For 8-bit unorm (`RGBA8`), 1/120 quantizes to 2/255 before scaling, so light 30 texels
-    // (3x10 block = 1/8 of 240) and scale by 4 -> 0.5 (128) across both even and odd levels.
+    // (3x10 block = 1/8 of 240) and scale by 4 -> 0.5 (128) across both even and odd levels. The
+    // last number is how far red may be off: for `RGBA8` one step of the last level, times 4.
     let cases = [
         (
             "RGBA16F",
             "(p == ivec2(11, 19) || p == ivec2(0, 0))",
             "60.0",
             wgpu::TextureFormat::Rgba16Float,
+            3,
         ),
         (
             "R11F_G11F_B10F",
@@ -494,15 +496,17 @@ fn even_bilinear_and_odd_box_preserve_exact_mean_across_formats() {
             } else {
                 wgpu::TextureFormat::Rgba16Float
             },
+            3,
         ),
         (
             "RGBA8",
             "(p.x < 3 && p.y < 10)",
             "4.0",
             wgpu::TextureFormat::Rgba8Unorm,
+            4,
         ),
     ];
-    for (format_decl, red_cond, red_scale, expected_format) in cases {
+    for (format_decl, red_cond, red_scale, expected_format, red_off) in cases {
         let comp = format!(
             "#version 330 compatibility\n\
              /*\nconst int colortex1Format = {format_decl};\n*/\n\
@@ -541,7 +545,7 @@ fn even_bilinear_and_odd_box_preserve_exact_mean_across_formats() {
         let pixels = gpu.render(&mut pack, [12, 20]);
         let [r, g, b, _] = pixels[0];
         assert!(
-            r.abs_diff(128) <= 3 && g.abs_diff(128) <= 2 && b.abs_diff(128) <= 2,
+            r.abs_diff(128) <= red_off && g.abs_diff(128) <= 2 && b.abs_diff(128) <= 2,
             "{format_decl} at 12x20 -> 1x1: got ({r}, {g}, {b}), expected (128, 128, 128)"
         );
     }

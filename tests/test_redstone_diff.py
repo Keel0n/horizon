@@ -35,6 +35,16 @@ class DiffFramesTest(unittest.TestCase):
         b = [dict(f, blocks=dict(f['blocks'])) for f in a]
         self.assertIsNone(rd.diff_frames(a, b))
 
+    def test_equal_length_timelines_report_the_first_unmatched_tick(self):
+        complete = [frame(tick, pos='minecraft:stone') for tick in (0, 1, 2)]
+        shifted = [frame(tick, pos='minecraft:stone') for tick in (0, 2, 3)]
+        for side, left, right, expected in (
+            ('horizon', complete, shifted, ('pos', 'minecraft:stone', '<no tick>')),
+            ('vanilla', shifted, complete, ('pos', '<no tick>', 'minecraft:stone')),
+        ):
+            with self.subTest(missing_side=side):
+                self.assertEqual(rd.diff_frames(left, right), (1, [expected]))
+
     def test_both_empty_are_identical(self):
         self.assertIsNone(rd.diff_frames([], []))
 

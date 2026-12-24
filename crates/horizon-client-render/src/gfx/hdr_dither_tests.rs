@@ -179,8 +179,8 @@ fn a_slow_gradient_gets_grain_instead_of_bands_on_hdr10() {
     let span = ramp_code(SIZE[1] - 1) - ramp_code(0);
     assert!((2.9..3.2).contains(&span), "{span}");
     // Without dither, as a screenshot's copy stays: each row its nearest code, in bands hundreds
-    // of rows tall. A GPU need not round at exactly half a code: an NVIDIA one rounds up from
-    // 0.55 here, which shows as 0.05 of a code less, so the bounds below leave a quarter code.
+    // of rows tall. The shader rounds to the code (`hdr10`): the quarter code the bounds below
+    // leave is for a GPU's own `pow`.
     let plain = codes(&shown(&gpu, &mut hdr, true, ramp));
     let dithered = codes(&shown(&gpu, &mut hdr, false, ramp));
     let want = |i: usize| ramp_code(i as u32 / SIZE[0]);
@@ -258,8 +258,8 @@ fn hdr10s_dither_keeps_both_ends_exact_and_leans_to_them_in_their_last_code() {
     // the end, the signal plus that noise passes half a code only where the noise is over half
     // its range, an eighth of a triangle: so the picture's mean is an eighth of a code from the
     // end, not a third. That lean to the end, in the last code alone, is the price of keeping
-    // the end itself exact. Bound: a GPU that rounds a tenth of a code off the half (as above)
-    // shows between 0.02 and 0.32 of a code, always short of the third.
+    // the end itself exact. The bounds are for a GPU's own `pow`: a signal 0.06 of a code low shows
+    // as 0.015, as the noise shrinks with it, and one 0.08 high as 0.31, still short of the third.
     let leans = |mean: f64| (0.015..0.325).contains(&mean);
 
     // Black gets no noise: every pixel stays off.

@@ -2,6 +2,7 @@
 selection, and the per-side tallies. The JaCoCo merge/report itself needs the
 prepared game jars and a JDK, so it stays with the manual harness runs."""
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -147,6 +148,58 @@ class RunnerErrorRecord(unittest.TestCase):
         self.assertEqual(record["status"], "fail")
         self.assertEqual(record["exec_files"], [])
         self.assertIn("FileExistsError", record["runner_error"])
+
+
+class HarnessResume(unittest.TestCase):
+    def test_bad_cache_records_rerun_the_harness(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            script = write(root, "synthetic.py",
+                           'import os\nfrom pathlib import Path\n'
+                           'Path("ran").touch()\n'
+                           'Path(os.environ["VANILLA_COVERAGE_EXEC_DIR"], "sample.exec").touch()\n')
+            output, ran = root / "report", root / "ran"
+            args = ("synthetic", script, dict(os.environ), output, 10, "same inputs", True, {})
+            unreadable = output / "exec" / "synthetic" / "unreadable.exec"
+            is_file = Path.is_file
+
+            def check_file(path):
+                if path == unreadable:
+                    raise PermissionError("cached exec file is inaccessible")
+                return is_file(path)
+
+            with unittest.mock.patch.object(coverage, "ROOT", root), \
+                    unittest.mock.patch.object(Path, "is_file", check_file):
+                original = coverage.run_harness(*args)
+                self.assertEqual(original["status"], "pass")
+                self.assertEqual(original["exec_files"], ["sample.exec"])
+                ran.unlink()
+                self.assertTrue(coverage.run_harness(*args)["resumed"])
+                self.assertFalse(ran.exists())
+
+                cache = output / "harness" / "synthetic.json"
+                cache.write_text(json.dumps(dict(original, exec_files=[])), encoding="utf-8")
+                self.assertTrue(coverage.run_harness(*args)["resumed"])
+                self.assertFalse(ran.exists())
+
+                for case, contents in (
+                    ("unreadable JSON", "{"),
+                    ("array", "[{}]"),
+                    ("missing file list", json.dumps({k: v for k, v in original.items() if k != "exec_files"})),
+                    ("null file list", json.dumps(dict(original, exec_files=None))),
+                    ("numeric filename", json.dumps(dict(original, exec_files=[1]))),
+                    ("unusable timing", json.dumps(dict(original, seconds="missing"))),
+                    ("unformattable timing", json.dumps(dict(original, seconds=10 ** 400))),
+                    ("unreadable exec file", json.dumps(dict(original, exec_files=[unreadable.name]))),
+                    ("wrong harness", json.dumps(dict(original, label="other"))),
+                ):
+                    with self.subTest(case=case):
+                        ran.unlink(missing_ok=True)
+                        cache.write_text(contents, encoding="utf-8")
+                        record = coverage.run_harness(*args)
+                        self.assertTrue(ran.exists())
+                        self.assertEqual(record["status"], "pass")
+                        self.assertEqual(record["exec_files"], ["sample.exec"])
 
 
 if __name__ == "__main__":

@@ -110,6 +110,7 @@ struct ExternalUpscaler<'a> {
     depth_texture: &'a wgpu::Texture,
     color_format: wgpu::TextureFormat,
     listener: crate::render_slots::upscale::Draw,
+    head: &'a std::sync::Mutex<Vec<wgpu::CommandBuffer>>,
     handled: Cell<bool>,
     skip_sharpen: Cell<bool>,
 }
@@ -133,10 +134,15 @@ impl UpscalerBackend for ExternalUpscaler<'_> {
             .external
             .as_ref()
             .expect("external output allocated when hooked");
+        let mut head = self
+            .head
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut hook_frame = crate::render_slots::upscale::NativeUpscale::new(
             self.device,
             self.queue,
             encoder,
+            &mut head,
             self.color_texture,
             frame.color,
             self.depth_texture,
@@ -267,10 +273,15 @@ pub struct Post {
     taa_frame: u32,
     /// The last TAA frame's unjittered `view_proj` and camera, `None` once a frame ran without it.
     taa_previous: Option<(DMat4, DVec3, Option<WorldWarp>)>,
+    /// Last frame's camera and how far it had moved, and whether this frame's has cut.
+    camera_step: Option<(DVec3, DVec3)>,
+    camera_cut: bool,
     taa_this_frame: TaaUniform,
     light_key: Option<LightKey>,
     /// Whether the previous upscaled frame was handled by an external native mod.
     external_was_active: Cell<bool>,
+    /// What an external upscaler has run ahead of the rest of the frame (`NativeUpscale::insert`).
+    head: std::sync::Mutex<Vec<wgpu::CommandBuffer>>,
     /// This frame's per-pixel motion (`resolve_motion`), and the pass that writes it.
     motion: Option<wgpu::TextureView>,
     motion_field: Option<super::motion_field::MotionField>,
@@ -477,9 +488,12 @@ impl Post {
             taa_resources,
             taa_frame: 0,
             taa_previous: None,
+            camera_step: None,
+            camera_cut: false,
             taa_this_frame: bytemuck::Zeroable::zeroed(),
             light_key: None,
             external_was_active: Cell::new(false),
+            head: std::sync::Mutex::default(),
             motion: None,
             motion_field: None,
         }
@@ -576,6 +590,9 @@ impl Post {
         camera: DVec3,
         warp: Option<WorldWarp>,
     ) -> Mat4 {
+        let step = self.camera_step.map_or(DVec3::ZERO, |(c, _)| camera - c);
+        self.camera_cut = self.camera_step.is_some_and(|(_, s)| camera_cut(s, step));
+        self.camera_step = Some((camera, step));
         self.taa_on = on && self.taa && self.taa_resources.is_some();
         self.motion = None;
         self.jitter_on = self.taa_on || pack;
@@ -603,9 +620,7 @@ impl Post {
         }
         let current = view_proj.as_dmat4();
         let warp = warp.filter(WorldWarp::is_valid);
-        let previous = self
-            .taa_previous
-            .filter(|&(_, c, _)| !camera_cut(c, camera));
+        let previous = self.taa_previous.filter(|_| !self.camera_cut);
         let (reproject, motion, reset) = match previous {
             Some((previous, previous_camera, previous_warp)) => (
                 reprojection(previous, previous_camera, current, camera),
@@ -1004,6 +1019,7 @@ impl Post {
                 depth_texture: &target.depth_texture,
                 color_format: self.format,
                 listener,
+                head: &self.head,
                 handled: Cell::new(false),
                 skip_sharpen: Cell::new(false),
             };
@@ -1018,6 +1034,16 @@ impl Post {
         }
         let shown = res.resolve(uploads, encoder, &frame, taa, timing);
         (shown, false, false)
+    }
+
+    /// The command buffers to submit ahead of the frame's encoder, in order.
+    pub(super) fn take_head(&self) -> Vec<wgpu::CommandBuffer> {
+        std::mem::take(
+            &mut *self
+                .head
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// Draw the scaled world onto `screen`, through an external upscaler or TAA when this frame's
@@ -1135,6 +1161,11 @@ impl Post {
         Some((res, frame, taa))
     }
 
+    /// Whether the camera has cut this frame (`camera_cut`), from `jitter` on.
+    pub(super) fn has_camera_cut(&self) -> bool {
+        self.camera_cut
+    }
+
     /// Whether this frame's upscaler reads per-pixel motion (a hooked `native_upscale`): the game
     /// then poses entities on the CPU and draws the motion guide and field.
     pub(super) fn upscaler_wants_motion(&self) -> bool {
@@ -1143,7 +1174,9 @@ impl Post {
 
     /// A frame was given up: its motion target may be one that failed to be made, and what it
     /// wrote to the history (TAA's or a hooked upscaler's) never ran, so the next one starts again.
+    /// Its command buffers must not run with the next frame's either.
     pub(super) fn drop_motion(&mut self) {
+        drop(self.take_head());
         self.forget_history();
         self.motion = None;
         self.motion_field = None;
@@ -1298,8 +1331,10 @@ fn halton(mut i: u32, base: u32) -> f32 {
 /// rockets moves under 2 blocks a frame even at 20 fps.
 pub(super) const CAMERA_CUT: f64 = 8.0;
 
-pub(super) fn camera_cut(previous: DVec3, camera: DVec3) -> bool {
-    previous.distance_squared(camera) > CAMERA_CUT * CAMERA_CUT
+/// Whether a camera that moved by `last` the frame before and by `step` this one has cut. A
+/// steady ride (a boat on blue ice at 8 fps) moves about as far each frame and keeps its history.
+fn camera_cut(last: DVec3, step: DVec3) -> bool {
+    step.length() > CAMERA_CUT && step.distance(last) > step.length() / 2.0
 }
 
 #[cfg(test)]
@@ -1581,7 +1616,8 @@ mod tests {
             post.jitter([32, 32], true, false, Mat4::IDENTITY, DVec3::ZERO, None);
             assert_eq!(post.taa_this_frame.jitter[2], reset, "{key:?}");
         }
-        // A camera cut (a teleport, a respawn) drops the history; walking keeps it.
+        // A camera cut (a teleport, a respawn) drops the history; walking keeps it, and so
+        // does a ride that gathers speed to 12 blocks a frame and stops.
         let key = LightKey::engine(false, [0.0; 4]);
         for (camera, reset) in [
             (1.0, 0.0),
@@ -1589,6 +1625,10 @@ mod tests {
             (2.0 + CAMERA_CUT + 0.1, 1.0),
             (1000.0, 1.0),
             (1001.0, 0.0),
+            (1007.0, 0.0),
+            (1019.0, 0.0),
+            (1031.0, 0.0),
+            (1031.0, 0.0),
         ] {
             post.baked_light(key);
             post.jitter(
@@ -1603,7 +1643,7 @@ mod tests {
         }
         // A frame given up wrote no history.
         post.drop_motion();
-        let camera = DVec3::new(1001.0, 0.0, 0.0);
+        let camera = DVec3::new(1031.0, 0.0, 0.0);
         post.jitter([32, 32], true, false, Mat4::IDENTITY, camera, None);
         assert_eq!(post.taa_this_frame.jitter[2], 1.0, "after a frame given up");
         eprintln!(
@@ -1676,6 +1716,41 @@ mod tests {
         }
     }
 
+    /// The external upscaler's output, as `prepare` allocates it while a hook is installed.
+    fn add_external_output(device: &wgpu::Device, post: &mut Post) {
+        let external = {
+            let target = post.target.as_ref().unwrap();
+            let taa = target.taa.as_ref().unwrap();
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: taa.size[0],
+                    height: taa.size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HISTORY_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = texture.create_view(&Default::default());
+            let show = post.bind(device, &view);
+            ExternalOutput {
+                texture,
+                view,
+                show,
+            }
+        };
+        post.target.as_mut().unwrap().taa.as_mut().unwrap().external = Some(external);
+    }
+
     #[test]
     fn unhooked_external_upscaler_allocates_nothing_and_handoff_resets_history() {
         let _gpu = crate::gfx::test_gpu::lock();
@@ -1702,37 +1777,7 @@ mod tests {
         // Exercise ExternalUpscaler via UpscalerBackend with a recording listener: the
         // dispatch must report the TAA target's true gamma encoding, and the listener's
         // handled/skip_sharpen choices must reach the caller.
-        let external = {
-            let target = post.target.as_ref().unwrap();
-            let taa = target.taa.as_ref().unwrap();
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: taa.size[0],
-                    height: taa.size[1],
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: HISTORY_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            let view = texture.create_view(&Default::default());
-            let show = post.bind(&device, &view);
-            ExternalOutput {
-                texture,
-                view,
-                show,
-            }
-        };
-        post.target.as_mut().unwrap().taa.as_mut().unwrap().external = Some(external);
+        add_external_output(&device, &mut post);
         EXTERNAL_SEEN_LINEAR_LIGHT.store(true, std::sync::atomic::Ordering::SeqCst);
         EXTERNAL_SEEN_RESET.store(false, std::sync::atomic::Ordering::SeqCst);
         EXTERNAL_SHOULD_HANDLE.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1903,5 +1948,90 @@ mod tests {
         post.external_was_active.set(true);
         post.forget_history();
         assert!(!post.external_was_active.get());
+    }
+
+    /// Mid and destination of the copy [`inserting_upscale_listener`] inserts.
+    static INSERTED: std::sync::OnceLock<(wgpu::Buffer, wgpu::Buffer)> = std::sync::OnceLock::new();
+
+    fn inserting_upscale_listener(frame: &mut crate::render_slots::upscale::NativeUpscale<'_>) {
+        let (from, to) = INSERTED.get().expect("set by the test");
+        let mut own = frame.device.create_command_encoder(&Default::default());
+        own.copy_buffer_to_buffer(from, 0, to, 0, 4);
+        frame.insert([own.finish()]);
+        frame.mark_handled();
+    }
+
+    #[test]
+    fn a_hooks_own_command_buffers_run_between_the_frame_s_before_and_after() {
+        use wgpu::BufferUsages as Usage;
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut post = Post::new(&device, wgpu::TextureFormat::Rgba16Float);
+        if !post.supports_taa() {
+            return;
+        }
+        let buffer = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 4,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let copied = Usage::COPY_SRC | Usage::COPY_DST;
+        let (source, mid, inserted) = (buffer(copied), buffer(copied), buffer(copied));
+        let end = buffer(Usage::MAP_READ | Usage::COPY_DST);
+        queue.write_buffer(&source, 0, &[1, 2, 3, 4]);
+        INSERTED
+            .set((mid.clone(), inserted.clone()))
+            .expect("set once");
+
+        let window = [64, 36];
+        post.taa = true;
+        post.upscale = 2.0;
+        post.jitter(window, true, false, Mat4::IDENTITY, DVec3::ZERO, None);
+        let _ = post.prepare(&device, window, true, false);
+        add_external_output(&device, &mut post);
+        post.jitter(window, true, false, Mat4::IDENTITY, DVec3::ZERO, None);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        // Before the hook: in the frame's own commands.
+        encoder.copy_buffer_to_buffer(&source, 0, &mid, 0, 4);
+        {
+            let (taa_res, frame, taa) = post.taa_frame().expect("TAA frame");
+            let target = post.target.as_ref().unwrap();
+            let mut uploads = crate::gfx::upload::Uploads::new(&device);
+            let (_, handled, _) = post.resolve_upscaler_with(
+                &device,
+                &queue,
+                &mut uploads,
+                &mut encoder,
+                target,
+                taa_res,
+                frame,
+                taa,
+                None,
+                Some(inserting_upscale_listener),
+            );
+            assert!(handled);
+            uploads.finish(&encoder);
+        }
+        // After it: in the encoder the hook left.
+        encoder.copy_buffer_to_buffer(&inserted, 0, &end, 0, 4);
+        let mut commands = post.take_head();
+        assert_eq!(commands.len(), 2, "the frame so far, then the hook's");
+        commands.push(encoder.finish());
+        queue.submit(commands);
+        end.map_async(wgpu::MapMode::Read, .., |mapped| mapped.expect("mapped"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("polled");
+        assert_eq!(*end.get_mapped_range(..).unwrap(), [1, 2, 3, 4]);
+        // A frame given up runs none of them.
+        let left = device.create_command_encoder(&Default::default()).finish();
+        post.head.lock().unwrap().push(left);
+        post.drop_motion();
+        assert!(post.take_head().is_empty());
     }
 }

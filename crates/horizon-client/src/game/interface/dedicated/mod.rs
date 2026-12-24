@@ -751,6 +751,15 @@ fn load_chat_filter() -> Option<Box<dyn horizon_server_files::chat_guard::ChatGu
     loaded.guard
 }
 
+fn take_dedicated_worker_limit() -> Option<horizon_threads::server_core::WorkerQuota> {
+    let quota = horizon_threads::server_core::take_worker_quota()?;
+    log::info!(
+        "Horizon: dedicated region workers are constrained to CPUs {:?}",
+        quota.cpus()
+    );
+    Some(quota)
+}
+
 /// `server.toml`'s `[antidupe]`: none without the file or with anti-dupe off. Enabled but unable to
 /// run (the section doesn't parse, the ledger doesn't open, no loader) stops the start: running on
 /// without it would leave the server unguarded while its operator believes it guarded.
@@ -2544,6 +2553,11 @@ impl Game<'_> {
         // Multiple hosted servers would otherwise all select the same core.
         let _core = horizon_threads::server_core::dedicated_enabled()
             .then(super::integrated::take_server_core)
+            .flatten();
+        // Under a Linux CPU quota with a wide affinity mask, keep region workers within the
+        // process's available parallelism (distinct allowed cores before SMT siblings).
+        let _worker_quota = horizon_threads::server_core::dedicated_worker_limit_enabled()
+            .then(take_dedicated_worker_limit)
             .flatten();
         use horizon_client::spans::startup;
         startup::time("server.wait_rest", || self.join_world_rest())?;

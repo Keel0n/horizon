@@ -36,7 +36,8 @@ struct Globals {
     // the views reach it, else 0 (`rotated_grid`), w: log2(y) for `rotated_grid` and `sample_nearest`.
     filtering: vec4<f32>,
     // HDR output: z 1 with it on, which nothing here reads; w: apply the no-pack HDR gain;
-    // HDR_WRITE_LIGHT independently keeps float alpha as coverage. x and y are unused.
+    // HDR_WRITE_LIGHT independently keeps float alpha as coverage. y is unused.
+    // x: not HDR's: the sprite sampler's anisotropy (1 unless Texture Filtering is Anisotropic).
     hdr_light: vec4<f32>,
     // What `hdr_written` reads (hdr_light.wgsl): the display's headroom, the look and debug.
     hdr_settings: vec4<f32>,
@@ -116,25 +117,56 @@ fn sprite_level(uv: vec2<f32>, layer: u32, lod: f32) -> vec4<f32> {
         default: { return textureSampleLevel(sprites_7, sprite_sampler, uv, l, lod); }
     }
 }
+// Snap a sprite UV in [0, 1] so texels stay crisp when magnified and blend across one screen
+// pixel where two meet (texture_sampling.glsl's sampleNearest).
+fn snap_nearest_uv(uv: vec2<f32>, pixel: vec2<f32>, texel_screen: vec2<f32>) -> vec2<f32> {
+    let texel_coords = uv * globals.filtering.y;
+    let center = round(texel_coords) - 0.5;
+    var offset = texel_coords - center;
+    offset = (offset - 0.5) * pixel / max(texel_screen, vec2(1e-12)) + 0.5;
+    offset = clamp(offset, vec2(0.0), vec2(1.0));
+    return (center + offset) * pixel;
+}
 // texture_sampling.glsl's sampleNearest: the sprite's texels stay square pixels, blending only
 // across the one screen pixel where two meet, so a linear (and anisotropic) sampler keeps them crisp.
 // `tiled`: a distant tile's face takes its sprite again per block, so its gradients span many
 // sprites while `uv` stays inside one (see `tile_uv` below).
 fn sample_nearest(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>, dv: vec2<f32>,
                   texel_screen: vec2<f32>, tiled: bool) -> vec4<f32> {
-    let texel_coords = uv * globals.filtering.y;
-    let center = round(texel_coords) - 0.5;
-    var offset = texel_coords - center;
-    offset = (offset - 0.5) * pixel / max(texel_screen, vec2(1e-12)) + 0.5;
-    offset = clamp(offset, vec2(0.0), vec2(1.0));
-    let at = (center + offset) * pixel;
+    let at = snap_nearest_uv(uv, pixel, texel_screen);
     if tiled {
         // An anisotropic sampler lays its taps along those gradients, past the sprite's edge,
         // where the clamped sampler reads that edge texel again: long streaks on the far tiles.
-        // Asking for the level the gradients give takes the one tap an anisotropy of 1 would.
-        let max_grad_sq = max(dot(du, du), dot(dv, dv));
-        return sprite_level(at, layer,
-            max(0.0, 0.5 * log2(max(max_grad_sq, 1e-36)) + globals.filtering.w));
+        // Instead, filter explicitly along the major axis and wrap each tap inside the sprite
+        // with `fract` so grazing distant terrain keeps its texture detail without edge streaks.
+        let du_sq = dot(du, du);
+        let dv_sq = dot(dv, dv);
+        let max_sq = max(du_sq, dv_sq);
+        let min_sq = min(du_sq, dv_sq);
+        let iso_lod = max(0.0, 0.5 * log2(max(max_sq, 1e-36)) + globals.filtering.w);
+        // The player's Max Anisotropy, at most 8 taps.
+        let max_aniso = min(globals.hdr_light.x, 8.0);
+        // Keep a single tap on None/RGSS, near-isotropic faces (1.25^2 = 1.5625), and mip 0.
+        if max_aniso <= 1.0 || iso_lod <= 0.0 || max_sq <= min_sq * 1.5625 {
+            return sprite_level(at, layer, iso_lod);
+        }
+        let ratio = sqrt(max_sq / max(min_sq, 1e-36));
+        let eff_min_sq = max(min_sq, max_sq / (max_aniso * max_aniso));
+        let lod = max(0.0, 0.5 * log2(max(eff_min_sq, 1e-36)) + globals.filtering.w);
+        let single = globals.filtering.z;
+        if single > 0.0 && floor(lod) >= single {
+            return sprite_level(at, layer, floor(lod));
+        }
+        let taps = u32(clamp(round(ratio), 2.0, max_aniso));
+        let major = select(dv, du, du_sq >= dv_sq);
+        let inv_taps = 1.0 / f32(taps);
+        var sum = vec4(0.0);
+        for (var i = 0u; i < taps; i++) {
+            let t = (f32(i) + 0.5) * inv_taps - 0.5;
+            let tap_uv = snap_nearest_uv(fract(uv + major * t), pixel, texel_screen);
+            sum += sprite_level(tap_uv, layer, lod);
+        }
+        return sum * inv_taps;
     }
     return sprite_grad(at, layer, du, dv);
 }

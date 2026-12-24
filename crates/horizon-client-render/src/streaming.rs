@@ -1476,6 +1476,8 @@ pub struct Streaming {
     /// Applied edits by sequence: a light job snapshotted before one near it is out of date.
     light_log: Vec<(u64, (i32, i32, i32))>,
     light_edit_sequence: u64,
+    /// A client's block changes not relit yet (`relight_arrivals`).
+    light_backlog: light_backlog::LightBacklog,
     /// Edit sequence at each in-flight light job's snapshot.
     light_snapshots: FxHashMap<(i32, i32), u64>,
     /// Columns whose last light job came back out of date (`apply_lit`).
@@ -2136,6 +2138,7 @@ mod forced_cover;
 mod forced_ring;
 pub mod immediate_mesh;
 pub use deferred::NEAR_CHUNKS;
+mod light_backlog;
 mod mesh_job;
 mod regenerate;
 mod relight_now;
@@ -2328,6 +2331,7 @@ impl Streaming {
             light_tables,
             light_log: Vec::new(),
             light_edit_sequence: 0,
+            light_backlog: Default::default(),
             light_snapshots: Default::default(),
             light_raced: Default::default(),
             generated_total: 0,
@@ -2531,6 +2535,10 @@ impl Streaming {
     /// relit, and it and its neighbours remesh (`enableChunkLight`).
     pub fn insert_remote(&mut self, world: &mut World, chunk: Chunk) {
         let key = (chunk.x, chunk.z);
+        // A column not here yet has no light to overwrite.
+        if world.chunks.contains_key(&key) {
+            self.light_backlog_first(world, [key]);
+        }
         self.lighting.remove(&key);
         self.light_snapshots.remove(&key);
         world.chunks.insert(key, Arc::new(chunk));
@@ -2564,6 +2572,7 @@ impl Streaming {
         if !self.lit.contains(&key) {
             return self.insert_remote(world, chunk);
         }
+        self.light_backlog_first(world, [key]);
         take_resent_column(world, key, &old, chunk, self.relight_resent);
     }
     /// A server's light update for a resident column: the sections whose
@@ -2609,6 +2618,8 @@ impl Streaming {
         // Every column held (a far teleport): no pending section is left to keep, and a
         // pass over them all (80,000 at render distance 32) took 1.7 ms of the frame.
         if world.chunks.is_empty() {
+            // Nothing is left to light either (a far teleport).
+            self.light_backlog.take();
             self.meshing.clear();
             self.compile_started.clear();
             self.waiting.clear();
@@ -3233,7 +3244,11 @@ impl Streaming {
             self.scan_age = self.scan_age.saturating_add(1);
         }
         self.requeue();
-        self.relight_edits(world);
+        if self.remote && self.mesh {
+            self.relight_arrivals(world);
+        } else {
+            self.relight_edits(world);
+        }
         hz_laps.lap("st_relight_edits");
         let deferred = std::mem::take(&mut self.deferred).into_iter();
         let mut received = std::mem::take(&mut self.received_scratch);
@@ -3301,8 +3316,7 @@ impl Streaming {
                         continue;
                     }
                     self.lighting.remove(&(x, z));
-                    let snapshot = self.light_snapshots.remove(&(x, z)).unwrap_or(u64::MAX);
-                    self.apply_lit(world, x, z, sections, snapshot);
+                    self.apply_lit(world, x, z, sections);
                 }
                 Done::Meshed(x, sy, z, mesh, seq) => {
                     if self.meshing.get(&(x, sy, z)) != Some(&seq) {
@@ -3886,6 +3900,11 @@ impl Streaming {
                 // in `dirty_light` here can't be lit yet (a neighbour of theirs is
                 // missing): waiting for them could last until the player comes
                 // back.
+                // Nor mesh light that block changes left for a later frame will
+                // still move (`relight_arrivals`).
+                if self.light_backlog.holds((x, z)) {
+                    continue;
+                }
                 let ready = (-1..=1).all(|dz| {
                     (-1..=1).all(|dx| {
                         let n = world.chunks.canonical((x + dx, z + dz));
@@ -4027,32 +4046,35 @@ impl Streaming {
         }
     }
     /// Relight block edits on lit chunks in place (vanilla's incremental light
-    /// engine) instead of recomputing the 3x3 chunks around each edit.
+    /// engine) instead of recomputing the 3x3 chunks around each edit: all of
+    /// them, and those a client had left over.
     fn relight_edits(&mut self, world: &mut World) {
-        if world.light_edits.is_empty() {
-            return;
-        }
-        let edits = std::mem::take(&mut world.light_edits);
-        let positions: Vec<(i32, i32, i32)> = edits
+        let mut positions = self.light_backlog.take();
+        positions.extend(self.take_edits(world));
+        self.relight_positions(world, &positions);
+    }
+    /// The positions edited since the last relight, taken: a big batch hands most
+    /// of them to the workers.
+    fn take_edits(&mut self, world: &mut World) -> Vec<(i32, i32, i32)> {
+        let positions: Vec<_> = std::mem::take(&mut world.light_edits)
             .iter()
             .filter(|(_, old, new)| self.light_tables.differs(*old, *new))
             .map(|(p, _, _)| *p)
             .collect();
-        if positions.is_empty() {
-            return;
-        }
-        let positions = if positions.len() > INLINE_RELIGHT_MAX {
+        if positions.len() > INLINE_RELIGHT_MAX {
             self.relight_on_workers(world, positions)
         } else {
             positions
-        };
+        }
+    }
+    fn relight_positions(&mut self, world: &mut World, positions: &[(i32, i32, i32)]) {
         if positions.is_empty() {
             return;
         }
         // A region's world holds its own chunks and no others: light an edit sent towards a chunk it lacks is
         // worked out again when that chunk is in the world ([`World::seam_light`]).
         if self.own.is_some() {
-            for p in &positions {
+            for p in positions {
                 let (cx, cz) = (p.0 >> 4, p.2 >> 4);
                 let beside_gap = (-1..=1)
                     .any(|dz| (-1..=1).any(|dx| !world.chunks.contains_key(&(cx + dx, cz + dz))));
@@ -4066,14 +4088,14 @@ impl Streaming {
             &mut world.chunks,
             &self.light_tables,
             self.sky_light,
-            &positions,
+            positions,
             false,
             &mut changed,
         );
         Self::mark_light_changes(world, &changed);
         Self::relight_beside_unlit(world, &changed);
         if !self.light_snapshots.is_empty() {
-            for p in positions {
+            for &p in positions {
                 self.light_edit_sequence += 1;
                 self.light_log.push((self.light_edit_sequence, p));
             }
@@ -4204,6 +4226,7 @@ impl Streaming {
         self.waiting.shrink_to_fit();
         self.written.shrink_to_fit();
         self.light_snapshots.shrink_to_fit();
+        self.light_backlog.shrink_to_fit();
         self.light_raced.shrink_to_fit();
         self.deferred.shrink_to_fit();
         self.received_scratch.shrink_to_fit();

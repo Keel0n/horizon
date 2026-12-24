@@ -9,6 +9,8 @@
 //! inherited mask from a chosen one, and what it can't know about threads that other
 //! code pins with its own calls: `os::Keeper`.
 //! `HORIZON_SERVER_CORE=0` disables this; dedicated servers require `=1`.
+//! `HORIZON_SERVER_QUOTA_CPUS=1` (Linux, dedicated servers) constrains cooperating region workers
+//! to the process's available parallelism, preferring distinct allowed cores before SMT siblings.
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -81,6 +83,65 @@ pub fn plan(cores: &[Core], allowed: &[usize]) -> Option<Plan> {
     (!others.is_empty()).then_some(Plan { reserved, others })
 }
 
+/// Which `limit` CPUs from `allowed` dedicated workers may run on: one allowed CPU per distinct
+/// core first (fastest cores first, lowest CPU id on ties), then remaining allowed SMT siblings
+/// in the same core order. Returns `None` when `limit == 0` or `allowed` already fits within it.
+pub fn quota_worker_set(cores: &[Core], allowed: &[usize], limit: usize) -> Option<Vec<usize>> {
+    let allowed: BTreeSet<usize> = allowed.iter().copied().collect();
+    if limit == 0 || allowed.len() <= limit {
+        return None;
+    }
+    let mut ranked: Vec<(u64, Vec<usize>)> = Vec::new();
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
+    for core in cores {
+        let mut cpus: Vec<usize> = core
+            .cpus
+            .iter()
+            .copied()
+            .filter(|cpu| allowed.contains(cpu))
+            .collect();
+        if cpus.is_empty() {
+            continue;
+        }
+        cpus.sort_unstable();
+        cpus.dedup();
+        seen.extend(&cpus);
+        ranked.push((core.rank, cpus));
+    }
+    for &cpu in &allowed {
+        if !seen.contains(&cpu) {
+            ranked.push((0, vec![cpu]));
+        }
+    }
+    ranked.sort_by_key(|(rank, cpus)| (std::cmp::Reverse(*rank), cpus[0]));
+    let mut picked: BTreeSet<usize> = BTreeSet::new();
+    let mut covered: BTreeSet<usize> = BTreeSet::new();
+    for (_, cpus) in &ranked {
+        if picked.len() == limit {
+            break;
+        }
+        if cpus.iter().any(|cpu| covered.contains(cpu)) {
+            continue;
+        }
+        if let Some(&cpu) = cpus.first() {
+            picked.insert(cpu);
+            covered.extend(cpus);
+        }
+    }
+    for (_, cpus) in &ranked {
+        if picked.len() == limit {
+            break;
+        }
+        for &cpu in cpus {
+            if picked.len() == limit {
+                break;
+            }
+            picked.insert(cpu);
+        }
+    }
+    Some(picked.into_iter().collect())
+}
+
 /// `HORIZON_SERVER_CORE=0` (or `off`, `false`) turns the reservation off.
 fn switched_off(value: Option<&str>) -> bool {
     matches!(value.map(str::trim), Some("0" | "off" | "false"))
@@ -91,14 +152,34 @@ pub fn dedicated_enabled() -> bool {
     dedicated_enabled_value(std::env::var("HORIZON_SERVER_CORE").ok().as_deref())
 }
 
+/// Hosted servers opt in explicitly to constrain region workers to `available_parallelism()`.
+pub fn dedicated_worker_limit_enabled() -> bool {
+    dedicated_enabled_value(std::env::var("HORIZON_SERVER_QUOTA_CPUS").ok().as_deref())
+}
+
 fn dedicated_enabled_value(value: Option<&str>) -> bool {
     value == Some("1")
+}
+
+#[derive(Clone)]
+struct ActiveQuota {
+    id: u64,
+    /// `None` while an active `ServerCore` narrows `others` enough that no cap is needed.
+    cpus: Option<Vec<usize>>,
+    restore: Vec<usize>,
+    /// Original mask/cores saved when `ServerCore::take()` adjusts a quota-first guard.
+    saved_before_core: Option<(Option<Vec<usize>>, Vec<usize>)>,
+    limit: usize,
 }
 
 // The lock serializes publication with self-applied changes. The generation makes the
 // common worker path one relaxed load; workers reconcile when they next run a job.
 static ACTIVE: Mutex<Option<Plan>> = Mutex::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+// Optional dedicated worker CPU mask under a Linux CPU quota (0: never configured).
+static WORKER_LIMIT: Mutex<Option<ActiveQuota>> = Mutex::new(None);
+static WORKER_LIMIT_GEN: AtomicU64 = AtomicU64::new(0);
+static NEXT_QUOTA_ID: AtomicU64 = AtomicU64::new(1);
 // How many CPUs the active plan was taken from (0: none).
 static WHOLE: AtomicUsize = AtomicUsize::new(0);
 
@@ -135,9 +216,149 @@ impl Drop for WorkerState {
     }
 }
 
+struct WorkerLimitState {
+    generation: u64,
+    previous: Option<os::QuotaState>,
+}
+
+impl Drop for WorkerLimitState {
+    fn drop(&mut self) {
+        if let Some(state) = self.previous.take() {
+            os::unpin_quota(&state);
+        }
+    }
+}
+
 thread_local! {
     static WORKER: std::cell::RefCell<WorkerState> = const { std::cell::RefCell::new(WorkerState { generation: u64::MAX, previous: None }) };
+    static WORKER_LIMIT_STATE: std::cell::RefCell<WorkerLimitState> = const { std::cell::RefCell::new(WorkerLimitState { generation: 0, previous: None }) };
     static SERVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A dedicated worker CPU-set constraint, released when dropped.
+pub struct WorkerQuota {
+    id: u64,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl WorkerQuota {
+    /// The CPUs dedicated region workers are currently constrained to run on (empty while
+    /// suspended by a `ServerCore` reservation that already fits within the quota limit).
+    pub fn cpus(&self) -> Vec<usize> {
+        WORKER_LIMIT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|quota| quota.id == self.id)
+            .and_then(|quota| quota.cpus.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for WorkerQuota {
+    fn drop(&mut self) {
+        let mut limit = WORKER_LIMIT.lock().unwrap_or_else(|e| e.into_inner());
+        if limit.as_ref().is_some_and(|quota| quota.id == self.id) {
+            *limit = None;
+            WORKER_LIMIT_GEN.fetch_add(1, Ordering::Relaxed);
+            os::restore_all_quota_pinned();
+        }
+    }
+}
+
+/// Compute and publish the dedicated worker CPU set from the current process topology (excluding
+/// the server thread's reserved core when one is active) and `available_parallelism()`.
+/// Returns `None` outside Linux, when another quota guard is active, or when the allowed set
+/// already fits within `available_parallelism()`.
+pub fn take_worker_quota() -> Option<WorkerQuota> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let limit = crate::available_parallelism().ok()?.get();
+    take_worker_quota_for(limit)
+}
+
+fn take_worker_quota_for(limit: usize) -> Option<WorkerQuota> {
+    let mut active_limit = WORKER_LIMIT.lock().unwrap_or_else(|e| e.into_inner());
+    if active_limit.is_some() {
+        return None;
+    }
+    let active_plan = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (cores, allowed) = match active_plan {
+        Some(plan) => {
+            let cores = os::cores_for(&plan.others)?;
+            (cores, plan.others)
+        }
+        None => {
+            let allowed = os::affinity(0)?;
+            let cores = os::cores_for(&allowed)?;
+            (cores, allowed)
+        }
+    };
+    let cpus = quota_worker_set(&cores, &allowed, limit)?;
+    let id = NEXT_QUOTA_ID.fetch_add(1, Ordering::Relaxed);
+    *active_limit = Some(ActiveQuota {
+        id,
+        cpus: Some(cpus),
+        restore: allowed,
+        saved_before_core: None,
+        limit,
+    });
+    WORKER_LIMIT_GEN.fetch_add(1, Ordering::Relaxed);
+    Some(WorkerQuota {
+        id,
+        _thread: std::marker::PhantomData,
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+type BeforePinHook = fn();
+#[cfg(all(test, target_os = "linux"))]
+static BEFORE_PIN_HOOK: Mutex<Option<BeforePinHook>> = Mutex::new(None);
+
+/// Pin this dedicated region worker to the active [`WorkerQuota`] set, or restore its previous
+/// mask once the quota ends. When no quota has ever been published, this is a single relaxed load.
+pub fn apply_dedicated_worker_limit() {
+    let generation = WORKER_LIMIT_GEN.load(Ordering::Relaxed);
+    if SERVER.with(|server| server.get()) {
+        return;
+    }
+    WORKER_LIMIT_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.generation == generation {
+            return;
+        }
+        let limit = WORKER_LIMIT.lock().unwrap_or_else(|e| e.into_inner());
+        let next_gen = WORKER_LIMIT_GEN.load(Ordering::Relaxed);
+        let target = limit
+            .as_ref()
+            .and_then(|quota| Some((quota.cpus.as_deref()?, quota.restore.as_slice())));
+        match target {
+            Some((cpus, restore)) => match &mut state.previous {
+                None => {
+                    #[cfg(all(test, target_os = "linux"))]
+                    let hook = *BEFORE_PIN_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+                    #[cfg(all(test, target_os = "linux"))]
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                    state.previous = os::pin_quota(cpus, restore);
+                }
+                Some(prev) => {
+                    os::repin_quota(prev, cpus);
+                }
+            },
+            None => {
+                if let Some(previous) = state.previous.as_ref() {
+                    if !os::unpin_quota(previous) {
+                        return;
+                    }
+                    state.previous = None;
+                }
+            }
+        }
+        state.generation = next_gen;
+    });
 }
 
 /// A thread-bound reservation, released by the server thread itself.
@@ -157,6 +378,7 @@ impl ServerCore {
 
 impl Drop for ServerCore {
     fn drop(&mut self) {
+        let mut active_limit = WORKER_LIMIT.lock().unwrap_or_else(|e| e.into_inner());
         let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         self.keeper.stop();
         os::restore(&self.state);
@@ -164,6 +386,13 @@ impl Drop for ServerCore {
         WHOLE.store(0, Ordering::Relaxed);
         *active = None;
         GENERATION.fetch_add(1, Ordering::Relaxed);
+        if let Some(quota) = active_limit.as_mut()
+            && let Some((cpus, restore)) = quota.saved_before_core.take()
+        {
+            quota.cpus = cpus;
+            quota.restore = restore;
+            WORKER_LIMIT_GEN.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -172,6 +401,7 @@ pub fn take() -> Option<ServerCore> {
     if switched_off(std::env::var("HORIZON_SERVER_CORE").ok().as_deref()) {
         return None;
     }
+    let mut active_limit = WORKER_LIMIT.lock().unwrap_or_else(|e| e.into_inner());
     let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     if active.is_some() {
         return None;
@@ -181,6 +411,16 @@ pub fn take() -> Option<ServerCore> {
     // A lazily initialized pool must not size itself from the server's temporary pin.
     let _ = crate::worker_count();
     let core = begin(plan)?;
+    if let Some(quota) = active_limit.as_mut() {
+        if quota.saved_before_core.is_none() {
+            quota.saved_before_core = Some((quota.cpus.clone(), quota.restore.clone()));
+        }
+        let updated = os::cores_for(&core.plan.others)
+            .and_then(|c| quota_worker_set(&c, &core.plan.others, quota.limit));
+        quota.cpus = updated;
+        quota.restore = core.plan.others.clone();
+        WORKER_LIMIT_GEN.fetch_add(1, Ordering::Relaxed);
+    }
     *active = Some(core.plan.clone());
     GENERATION.fetch_add(1, Ordering::Relaxed);
     Some(core)
@@ -303,16 +543,10 @@ mod os {
         }
     }
 
-    /// The cores of the CPUs this thread may use, from sysfs, and those CPUs.
-    pub fn topology() -> Option<(Vec<Core>, Vec<usize>)> {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        let allowed = super::parse_cpu_list(
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?,
-        );
+    /// The cores of `allowed` from sysfs.
+    pub fn cores_for(allowed: &[usize]) -> Option<Vec<Core>> {
         let mut cores: Vec<Core> = Vec::new();
-        for &cpu in &allowed {
+        for &cpu in allowed {
             let base = format!("/sys/devices/system/cpu/cpu{cpu}");
             let cpus = read(format!("{base}/topology/thread_siblings_list"))
                 .map(|s| super::parse_cpu_list(&s))
@@ -327,6 +561,18 @@ mod os {
                 .unwrap_or(0);
             cores.push(Core { cpus, rank });
         }
+        Some(cores)
+    }
+
+    /// The cores of the CPUs this thread may use, from sysfs, and those CPUs.
+    pub fn topology() -> Option<(Vec<Core>, Vec<usize>)> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let allowed = super::parse_cpu_list(
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?,
+        );
+        let cores = cores_for(&allowed)?;
         Some((cores, allowed))
     }
 
@@ -423,9 +669,19 @@ mod os {
         }
     }
 
+    struct QuotaMoved {
+        id: Id,
+        original: Vec<usize>,
+        given: Vec<usize>,
+    }
+
     struct Book {
-        /// Threads pinned through `pin`: no reservation moves them or gives them anything.
+        /// Threads pinned through `pin` or `pin_quota`: no reservation moves them or gives them anything.
         pinned: BTreeSet<Id>,
+        /// Subset of `pinned` owned by `WorkerQuota`; explicit `pin` removes an entry so
+        /// `repin_quota`, `unpin_quota`, and `restore_all_quota_pinned` leave it alone even if
+        /// its affinity bits match.
+        quota_pinned: BTreeMap<i32, QuotaMoved>,
         /// The reservation held, if any.
         ledger: Option<Ledger>,
     }
@@ -434,6 +690,7 @@ mod os {
     /// land between the keeper reading a thread's mask and setting it.
     static BOOK: Mutex<Book> = Mutex::new(Book {
         pinned: BTreeSet::new(),
+        quota_pinned: BTreeMap::new(),
         ledger: None,
     });
 
@@ -447,6 +704,157 @@ mod os {
         book()
     }
 
+    pub struct QuotaState {
+        original: Vec<usize>,
+        given: Vec<usize>,
+    }
+
+    pub fn pin_quota(cpus: &[usize], restore: &[usize]) -> Option<QuotaState> {
+        let id = id(tid())?;
+        let mut book = book();
+        let owned_by_quota = book.quota_pinned.get(&id.0).is_some_and(|m| m.id == id);
+        if book.pinned.contains(&id) && !owned_by_quota {
+            return None;
+        }
+        let mask = affinity(0)?;
+        let original = match &book.ledger {
+            Some(ledger) => ledger
+                .moved
+                .get(&id.0)
+                .filter(|moved| moved.id == id && moved.given == mask)
+                .map(|moved| moved.before.clone())
+                .or_else(|| ledger.before(id, &mask))
+                .unwrap_or_else(|| {
+                    if mask == cpus {
+                        ledger.whole.clone()
+                    } else {
+                        mask.clone()
+                    }
+                }),
+            None if mask == cpus => restore.to_vec(),
+            None => mask,
+        };
+        if !set_affinity(0, cpus) {
+            return None;
+        }
+        book.pinned.insert(id);
+        book.quota_pinned.insert(
+            id.0,
+            QuotaMoved {
+                id,
+                original: original.clone(),
+                given: cpus.to_vec(),
+            },
+        );
+        if let Some(ledger) = &mut book.ledger {
+            ledger.moved.remove(&id.0);
+        }
+        Some(QuotaState {
+            original,
+            given: cpus.to_vec(),
+        })
+    }
+
+    pub fn repin_quota(state: &mut QuotaState, cpus: &[usize]) {
+        let Some(id) = id(tid()) else {
+            return;
+        };
+        let mut book = book();
+        if !book.quota_pinned.get(&id.0).is_some_and(|m| m.id == id)
+            || affinity(0).as_ref() != Some(&state.given)
+        {
+            return;
+        }
+        if set_affinity(0, cpus) {
+            state.given = cpus.to_vec();
+            if let Some(moved) = book.quota_pinned.get_mut(&id.0) {
+                moved.given = cpus.to_vec();
+            }
+        }
+    }
+
+    fn restore_quota_entry(
+        entry: &QuotaMoved,
+        pinned: &mut BTreeSet<Id>,
+        ledger: &mut Option<Ledger>,
+    ) -> bool {
+        let tid = entry.id.0;
+        if id(tid) != Some(entry.id) {
+            pinned.remove(&entry.id);
+            return true;
+        }
+        if affinity(tid).as_ref() != Some(&entry.given) {
+            return true;
+        }
+        match ledger {
+            Some(ledger) => {
+                let target = super::narrowed(&entry.original, &ledger.reserved)
+                    .unwrap_or_else(|| entry.original.clone());
+                if set_affinity(tid, &target) {
+                    pinned.remove(&entry.id);
+                    if target != entry.original {
+                        ledger.record(entry.id, entry.original.clone(), target);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                if set_affinity(tid, &entry.original) {
+                    pinned.remove(&entry.id);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn restore_all_quota_pinned() {
+        let mut book = book();
+        let Book {
+            pinned,
+            quota_pinned,
+            ledger,
+        } = &mut *book;
+        let entries: Vec<QuotaMoved> = std::mem::take(quota_pinned).into_values().collect();
+        for entry in entries {
+            if !restore_quota_entry(&entry, pinned, ledger) {
+                quota_pinned.insert(entry.id.0, entry);
+            }
+        }
+    }
+
+    pub fn unpin_quota(state: &QuotaState) -> bool {
+        let Some(id) = id(tid()) else {
+            return true;
+        };
+        let mut book = book();
+        let Book {
+            pinned,
+            quota_pinned,
+            ledger,
+        } = &mut *book;
+        if !quota_pinned.get(&id.0).is_some_and(|m| m.id == id) {
+            return true;
+        }
+        if affinity(0).as_ref() != Some(&state.given) {
+            return true;
+        }
+        let entry = QuotaMoved {
+            id,
+            original: state.original.clone(),
+            given: state.given.clone(),
+        };
+        if restore_quota_entry(&entry, pinned, ledger) {
+            quota_pinned.remove(&id.0);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn pin(cpus: &[usize]) -> bool {
         let Some(id) = id(tid()) else {
             return false;
@@ -456,6 +864,7 @@ mod os {
             return false;
         }
         book.pinned.insert(id);
+        book.quota_pinned.remove(&id.0);
         if let Some(ledger) = &mut book.ledger {
             ledger.moved.remove(&id.0);
         }
@@ -479,7 +888,7 @@ mod os {
     pub fn leave(_plan: &Plan) -> Option<State> {
         let id = id(tid())?;
         let mut book = book();
-        let Book { pinned, ledger } = &mut *book;
+        let Book { pinned, ledger, .. } = &mut *book;
         let ledger = ledger.as_mut()?;
         if pinned.contains(&id) || ledger.moved.get(&id.0).is_some_and(|m| m.id == id) {
             return None;
@@ -502,13 +911,18 @@ mod os {
     /// that chose since they were moved.
     pub(super) fn scan() {
         let mut book = book();
-        let Book { pinned, ledger } = &mut *book;
+        let Book {
+            pinned,
+            quota_pinned,
+            ledger,
+        } = &mut *book;
         let Some(ledger) = ledger else {
             return;
         };
         let alive: BTreeSet<i32> = threads().into_iter().collect();
         ledger.moved.retain(|tid, _| alive.contains(tid));
         pinned.retain(|(tid, _)| alive.contains(tid));
+        quota_pinned.retain(|tid, _| alive.contains(tid));
         for &tid in &alive {
             if tid == ledger.server || Some(tid) == ledger.keeper {
                 continue;
@@ -668,6 +1082,10 @@ mod os {
         cpus.iter()
             .filter_map(|cpu| ids.iter().find(|(c, _)| c == cpu).map(|&(_, id)| id))
             .collect()
+    }
+
+    pub fn cores_for(_allowed: &[usize]) -> Option<Vec<Core>> {
+        None
     }
 
     /// The cores from the system's CPU sets (siblings share a core index) and the logical
@@ -832,6 +1250,18 @@ mod os {
         let mask = thread_mask()?;
         select(&super::narrowed(&mask, &plan.reserved)?)
     }
+    pub fn affinity(_tid: i32) -> Option<Vec<usize>> {
+        None
+    }
+    pub struct QuotaState;
+    pub fn pin_quota(_cpus: &[usize], _restore: &[usize]) -> Option<QuotaState> {
+        None
+    }
+    pub fn repin_quota(_state: &mut QuotaState, _cpus: &[usize]) {}
+    pub fn unpin_quota(_state: &QuotaState) -> bool {
+        true
+    }
+    pub fn restore_all_quota_pinned() {}
     /// Not on Windows yet.
     pub fn pin(_cpus: &[usize]) -> bool {
         false
@@ -865,10 +1295,25 @@ mod os {
 
     pub struct State;
 
+    pub fn cores_for(_allowed: &[usize]) -> Option<Vec<Core>> {
+        None
+    }
     /// No hard affinity here (macOS's affinity tags are hints the scheduler may ignore).
     pub fn topology() -> Option<(Vec<Core>, Vec<usize>)> {
         None
     }
+    pub fn affinity(_tid: i32) -> Option<Vec<usize>> {
+        None
+    }
+    pub struct QuotaState;
+    pub fn pin_quota(_cpus: &[usize], _restore: &[usize]) -> Option<QuotaState> {
+        None
+    }
+    pub fn repin_quota(_state: &mut QuotaState, _cpus: &[usize]) {}
+    pub fn unpin_quota(_state: &QuotaState) -> bool {
+        true
+    }
+    pub fn restore_all_quota_pinned() {}
     pub fn reserve(_plan: &Plan) -> Option<State> {
         None
     }
@@ -919,6 +1364,337 @@ mod tests {
         assert_eq!(parse_cpu_list(""), Vec::<usize>::new());
         assert_eq!(parse_cpu_list("x,2"), vec![2]);
         assert_eq!(parse_cpu_list(&usize::MAX.to_string()), vec![usize::MAX]);
+    }
+
+    #[test]
+    fn quota_worker_set_picks_distinct_allowed_cores_before_siblings() {
+        let cores = machine(8, 2);
+        let all_cpus = all(&cores);
+        // Zero limit or already within limit returns None.
+        assert_eq!(quota_worker_set(&cores, &all_cpus, 0), None);
+        assert_eq!(quota_worker_set(&cores, &all_cpus, 16), None);
+        assert_eq!(quota_worker_set(&cores, &all_cpus, 32), None);
+        // Four CPUs on an 8-core SMT host takes four distinct physical cores.
+        assert_eq!(
+            quota_worker_set(&cores, &all_cpus, 4),
+            Some(vec![0, 1, 2, 3])
+        );
+        // Ten CPUs takes all eight distinct cores before adding two siblings.
+        assert_eq!(
+            quota_worker_set(&cores, &all_cpus, 10),
+            Some(vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+        );
+        // Restricted mask: only sibling 8 of core 0, plus cores 1 and 2 in full.
+        let allowed = vec![1, 2, 8, 9, 10];
+        assert_eq!(quota_worker_set(&cores, &allowed, 3), Some(vec![1, 2, 8]));
+        assert_eq!(
+            quota_worker_set(&cores, &allowed, 4),
+            Some(vec![1, 2, 8, 9])
+        );
+    }
+
+    #[test]
+    fn quota_worker_set_prefers_higher_ranked_cores_and_handles_missing_topology() {
+        let cores = vec![
+            Core {
+                cpus: vec![0, 1],
+                rank: 5_000_000,
+            },
+            Core {
+                cpus: vec![2, 3],
+                rank: 4_500_000,
+            },
+            Core {
+                cpus: vec![4],
+                rank: 3_500_000,
+            },
+        ];
+        // Overlapping/duplicate core entries do not pick a sibling before a distinct core.
+        let overlapping = vec![
+            Core {
+                cpus: vec![0, 1],
+                rank: 5_000_000,
+            },
+            Core {
+                cpus: vec![1, 2],
+                rank: 4_800_000,
+            },
+            Core {
+                cpus: vec![3, 4],
+                rank: 4_500_000,
+            },
+        ];
+        assert_eq!(
+            quota_worker_set(&overlapping, &[0, 1, 2, 3, 4], 2),
+            Some(vec![0, 3])
+        );
+        // CPU 5 has no topology entry and acts as a singleton of rank 0.
+        let allowed = vec![0, 1, 2, 3, 4, 5];
+        assert_eq!(quota_worker_set(&cores, &allowed, 2), Some(vec![0, 2]));
+        assert_eq!(
+            quota_worker_set(&cores, &allowed, 4),
+            Some(vec![0, 2, 4, 5])
+        );
+        assert_eq!(
+            quota_worker_set(&cores, &allowed, 5),
+            Some(vec![0, 1, 2, 4, 5])
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_quota_pins_workers_and_restores_after_drop() {
+        use std::sync::mpsc::channel;
+        let _test = RESERVATION_TEST.lock().unwrap();
+        let _ = crate::worker_count();
+        let original = os::affinity(0).unwrap();
+        if original.len() < 4 {
+            return;
+        }
+        let (go, receive) = channel::<Option<usize>>();
+        let (send, result) = channel();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Some(cpu) = receive.recv().unwrap() {
+                    assert!(pin_current(&[cpu]));
+                }
+                apply_dedicated_worker_limit();
+                send.send(os::affinity(0).unwrap()).unwrap();
+            }
+        });
+        let (cgo, creceive) = channel::<()>();
+        let (csend, cresult) = channel();
+        let custom_cpu = original[original.len() - 1];
+        let custom_worker = std::thread::spawn(move || {
+            for _ in 0..2 {
+                creceive.recv().unwrap();
+                apply_dedicated_worker_limit();
+                csend.send(os::affinity(0).unwrap()).unwrap();
+            }
+            creceive.recv().unwrap();
+            let custom = vec![custom_cpu];
+            assert!(pin_current(&custom));
+            csend.send(os::affinity(0).unwrap()).unwrap();
+            creceive.recv().unwrap();
+            apply_dedicated_worker_limit();
+            csend.send(os::affinity(0).unwrap()).unwrap();
+        });
+        let (same_go, same_recv) = channel::<()>();
+        let (same_send, same_res) = channel();
+        let same_pin_worker = std::thread::spawn(move || {
+            same_recv.recv().unwrap();
+            apply_dedicated_worker_limit();
+            let active = os::affinity(0).unwrap();
+            // Explicitly pinning to the exact same mask takes ownership from the quota.
+            assert!(pin_current(&active));
+            same_send.send(active).unwrap();
+            same_recv.recv().unwrap();
+            apply_dedicated_worker_limit();
+            same_send.send(os::affinity(0).unwrap()).unwrap();
+        });
+        let quota = take_worker_quota_for(2).unwrap();
+        let expected = quota.cpus().to_vec();
+        assert_eq!(expected.len(), 2);
+        assert!(
+            expected.iter().all(|cpu| original.contains(cpu)),
+            "expected={expected:?} original={original:?}"
+        );
+        // A second concurrent quota guard is refused.
+        assert!(take_worker_quota_for(2).is_none());
+        go.send(None).unwrap();
+        assert_eq!(result.recv().unwrap(), expected);
+        same_go.send(()).unwrap();
+        assert_eq!(same_res.recv().unwrap(), expected);
+        // Custom pin applied while quota is active survives quota drop.
+        cgo.send(()).unwrap();
+        assert_eq!(cresult.recv().unwrap(), expected);
+        cgo.send(()).unwrap();
+        assert_eq!(cresult.recv().unwrap(), expected);
+        cgo.send(()).unwrap();
+        let custom_mask = cresult.recv().unwrap();
+        assert_eq!(custom_mask.len(), 1);
+        drop(quota);
+        go.send(None).unwrap();
+        assert_eq!(result.recv().unwrap(), original);
+        same_go.send(()).unwrap();
+        assert_eq!(same_res.recv().unwrap(), expected);
+        cgo.send(()).unwrap();
+        assert_eq!(cresult.recv().unwrap(), custom_mask);
+        worker.join().unwrap();
+        same_pin_worker.join().unwrap();
+        custom_worker.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_quota_excludes_active_server_core() {
+        use std::sync::mpsc::channel;
+        let _test = RESERVATION_TEST.lock().unwrap();
+        let _ = crate::worker_count();
+        std::thread::spawn(|| {
+            let original = os::affinity(0).unwrap();
+            if original.len() < 4 {
+                return;
+            }
+            let plan = Plan {
+                reserved: original[..1].to_vec(),
+                others: original[1..].to_vec(),
+            };
+            // Pre-existing worker born before ServerCore begins (moved by keeper to `plan.others`).
+            let (pre_go, pre_recv) = channel::<()>();
+            let (pre_send, pre_res) = channel();
+            let pre_worker = std::thread::spawn(move || {
+                pre_recv.recv().unwrap();
+                apply_dedicated_worker_limit();
+                pre_send.send(os::affinity(0).unwrap()).unwrap();
+                pre_recv.recv().unwrap();
+                apply_dedicated_worker_limit();
+                pre_send.send(os::affinity(0).unwrap()).unwrap();
+                pre_recv.recv().unwrap();
+                pre_send.send(os::affinity(0).unwrap()).unwrap();
+            });
+            let core = begin(plan.clone()).unwrap();
+            *ACTIVE.lock().unwrap() = Some(plan.clone());
+            GENERATION.fetch_add(1, Ordering::Relaxed);
+            os::scan();
+            let quota = take_worker_quota_for(2).unwrap();
+            let expected = quota.cpus().to_vec();
+            assert_eq!(expected.len(), 2);
+            assert!(expected.iter().all(|cpu| plan.others.contains(cpu)));
+            assert!(expected.iter().all(|cpu| !plan.reserved.contains(cpu)));
+
+            // Spawned on the pinned server thread: inherits `plan.reserved`.
+            let (go, receive) = channel::<()>();
+            let (send, result) = channel();
+            let (child_go, child_recv) = channel::<()>();
+            let (child_send, child_res) = channel();
+            let worker = std::thread::spawn(move || {
+                receive.recv().unwrap();
+                apply_dedicated_worker_limit();
+                send.send(os::affinity(0).unwrap()).unwrap();
+                // Spawn a child inheriting the quota mask.
+                let child = std::thread::spawn(move || {
+                    child_recv.recv().unwrap();
+                    apply_dedicated_worker_limit();
+                    child_send.send(os::affinity(0).unwrap()).unwrap();
+                    child_recv.recv().unwrap();
+                    apply_dedicated_worker_limit();
+                    child_send.send(os::affinity(0).unwrap()).unwrap();
+                });
+                receive.recv().unwrap();
+                apply_dedicated_worker_limit();
+                send.send(os::affinity(0).unwrap()).unwrap();
+                receive.recv().unwrap();
+                send.send(os::affinity(0).unwrap()).unwrap();
+                child.join().unwrap();
+            });
+
+            go.send(()).unwrap();
+            assert_eq!(result.recv().unwrap(), expected);
+            pre_go.send(()).unwrap();
+            assert_eq!(pre_res.recv().unwrap(), expected);
+            child_go.send(()).unwrap();
+            assert_eq!(child_res.recv().unwrap(), expected);
+
+            // Dropping quota while ServerCore is active restores workers to `plan.others`,
+            // never back onto `plan.reserved`.
+            drop(quota);
+            go.send(()).unwrap();
+            assert_eq!(result.recv().unwrap(), plan.others);
+            pre_go.send(()).unwrap();
+            assert_eq!(pre_res.recv().unwrap(), plan.others);
+            child_go.send(()).unwrap();
+            assert_eq!(child_res.recv().unwrap(), plan.others);
+
+            // Dropping ServerCore restores the worker back to the full original mask.
+            drop(core);
+            go.send(()).unwrap();
+            assert_eq!(result.recv().unwrap(), original);
+            pre_go.send(()).unwrap();
+            assert_eq!(pre_res.recv().unwrap(), original);
+            worker.join().unwrap();
+            pre_worker.join().unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_quota_drop_serializes_with_apply() {
+        use std::sync::{
+            OnceLock,
+            mpsc::{Receiver, Sender, channel},
+        };
+        struct HookState {
+            entered: Mutex<Sender<()>>,
+            release: Mutex<Receiver<()>>,
+        }
+        static HOOK: OnceLock<HookState> = OnceLock::new();
+        fn pause_before_pin() {
+            let Some(state) = HOOK.get() else {
+                return;
+            };
+            let _ = state.entered.lock().unwrap().send(());
+            let _ = state.release.lock().unwrap().recv();
+        }
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                *BEFORE_PIN_HOOK.lock().unwrap() = None;
+            }
+        }
+
+        let _test = RESERVATION_TEST.lock().unwrap();
+        let _ = crate::worker_count();
+        let original = os::affinity(0).unwrap();
+        if original.len() < 3 {
+            return;
+        }
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let _ = HOOK.set(HookState {
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        });
+        *BEFORE_PIN_HOOK.lock().unwrap() = Some(pause_before_pin);
+        let _reset = ResetHook;
+
+        let (ready_tx, ready_rx) = channel();
+        let (drop_go_tx, drop_go_rx) = channel();
+        let (drop_done_tx, drop_done_rx) = channel();
+        let owner = std::thread::spawn(move || {
+            let quota = take_worker_quota_for(2).unwrap();
+            ready_tx.send(()).unwrap();
+            drop_go_rx.recv().unwrap();
+            drop(quota);
+            drop_done_tx.send(()).unwrap();
+        });
+        ready_rx.recv().unwrap();
+
+        let (check_tx, check_rx) = channel();
+        let (mask_tx, mask_rx) = channel();
+        let worker = std::thread::spawn(move || {
+            apply_dedicated_worker_limit();
+            check_rx.recv().unwrap();
+            mask_tx.send(os::affinity(0).unwrap()).unwrap();
+        });
+        // Worker has read the active quota and is paused immediately before calling `pin_quota`.
+        entered_rx.recv().unwrap();
+        drop_go_tx.send(()).unwrap();
+        // With `WORKER_LIMIT` held across `pin_quota`, drop must wait instead of returning early.
+        assert!(
+            drop_done_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
+        release_tx.send(()).unwrap();
+        drop_done_rx.recv().unwrap();
+        owner.join().unwrap();
+        // Once drop finishes, the worker's mask must already be restored to `original`.
+        check_tx.send(()).unwrap();
+        assert_eq!(mask_rx.recv().unwrap(), original);
+        worker.join().unwrap();
     }
 
     #[test]

@@ -15,7 +15,7 @@ command = """python3 -c '
 import json, pathlib, sys
 if sys.argv[1:2] == ["supports"]:
     sys.exit(0)
-context, book = json.load(sys.stdin)
+context, book = json.load(sys.stdin.buffer)
 sys.path.insert(0, str(pathlib.Path(context["root"]).resolve().parents[1] / "tools"))
 import modding_hook_notes as notes
 print(json.dumps(notes.preprocess(context, book)))
@@ -27,7 +27,7 @@ command = """python3 -c '
 import json, pathlib, sys
 if sys.argv[1:2] == ["supports"]:
     sys.exit(0)
-context, book = json.load(sys.stdin)
+context, book = json.load(sys.stdin.buffer)
 sys.path.insert(0, str(pathlib.Path(context["root"]).resolve().parents[1] / "tools"))
 import neoforge_counterparts as counterparts
 print(json.dumps(counterparts.preprocess(context, book)))
@@ -39,7 +39,7 @@ command = """python3 -c '
 import json, pathlib, sys
 if sys.argv[1:2] == ["supports"]:
     sys.exit(0)
-context, book = json.load(sys.stdin)
+context, book = json.load(sys.stdin.buffer)
 root = pathlib.Path(context["root"])
 sys.path.insert(0, str(root.parents[1] / "tools"))
 import modding_concept_pages as pages
@@ -54,7 +54,7 @@ command = """python3 -c '
 import json, pathlib, sys
 if sys.argv[1:2] == ["supports"]:
     sys.exit(0)
-context, book = json.load(sys.stdin)
+context, book = json.load(sys.stdin.buffer)
 sys.path.insert(0, str(pathlib.Path(context["root"]).resolve().parents[1] / "tools"))
 import modding_sdk_tables as tables
 print(json.dumps(tables.preprocess(context, book)))

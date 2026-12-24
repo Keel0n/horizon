@@ -433,6 +433,8 @@ impl Game<'_> {
         if self.release_when_settled && !freed_at.is_empty() {
             self.release_last_unload = Some(std::time::Instant::now());
         }
+        self.streaming
+            .light_backlog_first(&mut self.world, gone.iter().copied());
         let freed =
             horizon_client::streaming::Streaming::take_remote_columns(&mut self.world, gone);
         self.streaming.forget_columns(&mut self.world, gone);

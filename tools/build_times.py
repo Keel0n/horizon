@@ -744,11 +744,30 @@ def seconds(value):
     return "-" if value is None else f"{value:.1f}"
 
 
+TABLE_CELL_MARKUP = re.compile(r"""
+    (?P<slashes>\\*)\|
+    | \\[\\`]  # Escaped backslash or backtick
+    | (?P<code>(?P<fence>`+)(?!`).*?(?<!`)(?P=fence)(?!`))
+    | `+  # Unmatched backtick run
+""", re.VERBOSE)
+
+
+def escape_table_cell(cell):
+    def escape(match):
+        if match["code"] is not None:
+            return re.sub(r"(?<!\\)\|", r"\\|", match[0])
+        # GFM consumes one backslash before a pipe before parsing the remaining inline text.
+        if match["slashes"] is not None and len(match["slashes"]) % 2 == 0:
+            return "\\" + match[0]
+        return match[0]
+
+    return TABLE_CELL_MARKUP.sub(escape, str(cell))
+
+
 def table(header, rows):
     out = ["| " + " | ".join(header) + " |", "|" + "|".join("---" for _ in header) + "|"]
     for row in rows:
-        cells = [str(cell).replace("|", r"\|") for cell in row]
-        out.append("| " + " | ".join(cells) + " |")
+        out.append("| " + " | ".join(escape_table_cell(cell) for cell in row) + " |")
     return out
 
 

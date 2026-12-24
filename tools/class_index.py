@@ -19,6 +19,11 @@ import struct
 import sys
 import zipfile
 
+if __package__:
+    from .modified_utf8 import decode_mutf8
+else:
+    from modified_utf8 import decode_mutf8
+
 LAMBDA = re.compile(r"^lambda\$(.*)\$\d+$")
 
 # Operand bytes per opcode, for the fixed-length instructions. None: tableswitch, lookupswitch, wide.
@@ -71,7 +76,7 @@ class ClassFile:
         while index < count:
             tag = self.u(1)
             if tag == 1:
-                entry = (1, self.raw(self.u(2)).decode("utf-8", errors="replace"))
+                entry = (1, decode_mutf8(self.raw(self.u(2))))
             elif tag in (3, 4):
                 entry = (tag, self.raw(4))
             elif tag in (5, 6):
@@ -221,7 +226,9 @@ class ClassFile:
         methods, lambdas = {}, {}
         for access, name, descriptor, code in self.methods:
             tokens = [str(access & 0x0FFF)] + (self.code_tokens(code) if code else ["abstract"])
-            digest = hashlib.sha1("\n".join(tokens).encode()).hexdigest()[:16]
+            # Java strings may contain unpaired UTF-16 surrogate units.
+            token_bytes = "\n".join(tokens).encode("utf-8", errors="surrogatepass")
+            digest = hashlib.sha1(token_bytes).hexdigest()[:16]
             owner = lambda_owner(name)
             if owner != name:
                 lambdas.setdefault(owner, []).append(digest)

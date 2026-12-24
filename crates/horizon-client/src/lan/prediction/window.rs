@@ -1288,94 +1288,6 @@ pub trait Scene {
     fn run(&mut self, body: &mut PlayerMotion, keys: Keys, sprinting: bool) -> crate::Result<()>;
 }
 
-/// A [`Scene`] of the test data's blocks and movement code, with no block but the window's.
-#[cfg(test)]
-pub(crate) mod test_scene {
-    use super::{BlockName, Scene};
-    use crate::motion::{MotionWorld, PlayerMotion};
-    use crate::sprint::Keys;
-    use crate::test_fixtures::Vanilla;
-    use crate::{chunk::Chunk, world::World};
-    use horizon_core::geometry::Vec3;
-    use horizon_world::registry::BlockStateId;
-
-    pub struct FixtureScene {
-        pub f: &'static Vanilla,
-        pub world: World,
-    }
-
-    impl FixtureScene {
-        pub fn new(f: &'static Vanilla) -> Self {
-            let air = f
-                .assets
-                .registry
-                .default_state("minecraft:air")
-                .expect("air");
-            Self {
-                f,
-                world: World::new(air, 0),
-            }
-        }
-    }
-
-    impl Scene for FixtureScene {
-        fn body(&self, at: Vec3) -> PlayerMotion {
-            PlayerMotion::new(&self.f.motion, at).expect("a new body")
-        }
-
-        fn state(&self, (name, properties): &BlockName) -> Option<u32> {
-            let p: Vec<(&str, &str)> = properties
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            let registry = &self.f.assets.registry;
-            registry
-                .id_by_properties(name, &p)
-                .or_else(|| p.is_empty().then(|| registry.default_state(name)).flatten())
-                .map(|s| s.0)
-        }
-
-        fn set(&mut self, [x, y, z]: [i32; 3], state: u32) {
-            if !self.world.loaded(x, z) {
-                let mut chunk = Chunk::empty(x >> 4, z >> 4);
-                chunk.lit = true;
-                self.world
-                    .chunks
-                    .insert((x >> 4, z >> 4), std::sync::Arc::new(chunk));
-            }
-            let _ = self.world.set(x, y, z, BlockStateId(state as _));
-        }
-
-        fn run(
-            &mut self,
-            body: &mut PlayerMotion,
-            keys: Keys,
-            sprinting: bool,
-        ) -> crate::Result<()> {
-            let f = self.f;
-            body.nudge = crate::motion::closest_space::closest_space_nudge(
-                body,
-                &self.world,
-                &f.suffocation,
-            );
-            MotionWorld {
-                entities: &[],
-                player: body,
-                scene: &mut self.world,
-                assets: &f.assets,
-                collision_binding: &f.collision,
-                resources: &f.motion,
-                health: &f.motion.health,
-                tag_items: None,
-                block_registries: None,
-                loop_context: crate::test_resources::server_loop_context(),
-                damage_hooks: &crate::health::DamageHooks::NONE,
-            }
-            .replayed_tick(keys, sprinting)
-        }
-    }
-}
-
 /// One turn played again: what it made live and what it makes now.
 #[derive(Clone, Debug)]
 pub struct Again {
@@ -1534,4 +1446,92 @@ pub fn play(
         });
     }
     Ok(again)
+}
+
+/// A [`Scene`] of the test data's blocks and movement code, with no block but the window's.
+#[cfg(test)]
+pub(crate) mod test_scene {
+    use super::{BlockName, Scene};
+    use crate::motion::{MotionWorld, PlayerMotion};
+    use crate::sprint::Keys;
+    use crate::test_fixtures::Vanilla;
+    use crate::{chunk::Chunk, world::World};
+    use horizon_core::geometry::Vec3;
+    use horizon_world::registry::BlockStateId;
+
+    pub struct FixtureScene {
+        pub f: &'static Vanilla,
+        pub world: World,
+    }
+
+    impl FixtureScene {
+        pub fn new(f: &'static Vanilla) -> Self {
+            let air = f
+                .assets
+                .registry
+                .default_state("minecraft:air")
+                .expect("air");
+            Self {
+                f,
+                world: World::new(air, 0),
+            }
+        }
+    }
+
+    impl Scene for FixtureScene {
+        fn body(&self, at: Vec3) -> PlayerMotion {
+            PlayerMotion::new(&self.f.motion, at).expect("a new body")
+        }
+
+        fn state(&self, (name, properties): &BlockName) -> Option<u32> {
+            let p: Vec<(&str, &str)> = properties
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let registry = &self.f.assets.registry;
+            registry
+                .id_by_properties(name, &p)
+                .or_else(|| p.is_empty().then(|| registry.default_state(name)).flatten())
+                .map(|s| s.0)
+        }
+
+        fn set(&mut self, [x, y, z]: [i32; 3], state: u32) {
+            if !self.world.loaded(x, z) {
+                let mut chunk = Chunk::empty(x >> 4, z >> 4);
+                chunk.lit = true;
+                self.world
+                    .chunks
+                    .insert((x >> 4, z >> 4), std::sync::Arc::new(chunk));
+            }
+            let _ = self.world.set(x, y, z, BlockStateId(state as _));
+        }
+
+        fn run(
+            &mut self,
+            body: &mut PlayerMotion,
+            keys: Keys,
+            sprinting: bool,
+        ) -> crate::Result<()> {
+            let f = self.f;
+            body.nudge = crate::motion::closest_space::closest_space_nudge(
+                body,
+                &self.world,
+                &f.suffocation,
+            );
+            MotionWorld {
+                entities: &[],
+                player: body,
+                scene: &mut self.world,
+                assets: &f.assets,
+                collision_binding: &f.collision,
+                resources: &f.motion,
+                health: &f.motion.health,
+                tag_items: None,
+                block_registries: None,
+                loop_context: crate::test_resources::server_loop_context(),
+                damage_hooks: &crate::health::DamageHooks::NONE,
+            }
+            .replayed_tick(keys, sprinting)
+        }
+    }
 }

@@ -41,23 +41,6 @@ impl FireworkShape {
         }
     }
 }
-#[cfg(test)]
-mod shape_tests {
-    use super::FireworkShape::*;
-    #[test]
-    fn firework_shape_case_order() {
-        assert_eq!(
-            [
-                SmallBall as u8,
-                LargeBall as u8,
-                Star as u8,
-                Creeper as u8,
-                Burst as u8
-            ],
-            [0, 1, 2, 3, 4]
-        );
-    }
-}
 
 /// An `ItemStackTemplate` in a crafting rule, not an assembled result.
 /// The rule decides which input supplies inherited components and, when
@@ -332,5 +315,22 @@ pub enum RecipeJsonError {
 impl From<crate::StackWriteError> for RecipeJsonError {
     fn from(error: crate::StackWriteError) -> Self {
         Self::InvalidStack(error)
+    }
+}
+#[cfg(test)]
+mod shape_tests {
+    use super::FireworkShape::*;
+    #[test]
+    fn firework_shape_case_order() {
+        assert_eq!(
+            [
+                SmallBall as u8,
+                LargeBall as u8,
+                Star as u8,
+                Creeper as u8,
+                Burst as u8
+            ],
+            [0, 1, 2, 3, 4]
+        );
     }
 }

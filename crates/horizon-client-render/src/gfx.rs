@@ -203,7 +203,7 @@ struct EntityPipelineOptions<'a> {
     bias: wgpu::DepthBiasState,
     blend: wgpu::BlendState,
     clouds: bool,
-    /// `vs_entity` for the entity vertex layout. Clouds still enter at `vs_cloud`.
+    /// `vs_entity` for the entity vertex layout. Clouds enter at `vs_cloud` and `fs_cloud`.
     vertex: &'a str,
     fragment: &'a str,
     write_mask: wgpu::ColorWrites,
@@ -239,7 +239,11 @@ fn entity_pipeline_factory<'a>(
                 module: entity_shader,
                 entry_point: Some(if clouds { "vs_cloud" } else { vertex }),
                 compilation_options: Default::default(),
-                buffers: entity_vertex,
+                buffers: if clouds {
+                    &crate::clouds::INSTANCES
+                } else {
+                    entity_vertex
+                },
             },
             primitive: wgpu::PrimitiveState {
                 cull_mode,
@@ -255,7 +259,7 @@ fn entity_pipeline_factory<'a>(
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
                 module: entity_shader,
-                entry_point: Some(fragment),
+                entry_point: Some(if clouds { "fs_cloud" } else { fragment }),
                 compilation_options: wgpu::PipelineCompilationOptions {
                     constants: &linear_blend::frame_constants(frame_format, linear),
                     ..Default::default()
@@ -2284,10 +2288,9 @@ pub struct Renderer {
     water_mask_pipeline: wgpu::RenderPipeline,
     cloud_pipeline: wgpu::RenderPipeline,
     cloud_mesh: crate::clouds::Mesh,
-    cloud_buffer: wgpu::Buffer,
-    cloud_capacity: u64,
-    cloud_index_buffer: wgpu::Buffer,
-    cloud_index_capacity: u64,
+    cloud_instances: wgpu::Buffer,
+    /// The clouds' entity vertices, while a shader pack draws them.
+    cloud_vertices: Option<wgpu::Buffer>,
     cloud_rebuild: crate::clouds::Rebuild,
     cloud_uniform: wgpu::Buffer,
     cloud_group: wgpu::BindGroup,
@@ -4159,7 +4162,7 @@ impl Renderer {
             (frame_format, linear_light),
             &sprite_constants,
         );
-        let buffered = (!flat_wanted).then(&buffered_solids);
+        let buffered = (!flat_wanted).then(buffered_solids);
         let translucent_flipped = front("Terrain translucent (flipped)", "fs_translucent", alpha);
         let translucent = pipeline(
             "Terrain translucent",
@@ -4842,14 +4845,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&entity_bindings), Some(&cloud_bindings)],
             ..Default::default()
         });
-        let cloud_buffer =
-            vertex_buffer("Cloud vertices", 4 * std::mem::size_of::<Vertex>() as u64);
-        let cloud_index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Cloud tile indices"),
-            size: 6 * std::mem::size_of::<u32>() as u64,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let cloud_instances = vertex_buffer("Cloud quads", 4);
         let entity_vertex = [Some(wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -5601,6 +5597,10 @@ impl Renderer {
                     solid_in(layout, label, vertex, fragment, &[], cull)
                 },
             )
+            .map(|mut flat| {
+                flat.direct = flat::draws_direct(&info, indirect_execution);
+                flat
+            })
         } else {
             None
         };
@@ -6007,10 +6007,8 @@ impl Renderer {
             water_mask_pipeline,
             cloud_pipeline,
             cloud_mesh: Default::default(),
-            cloud_buffer,
-            cloud_capacity: 4,
-            cloud_index_buffer,
-            cloud_index_capacity: 6,
+            cloud_instances,
+            cloud_vertices: None,
             cloud_rebuild: Default::default(),
             cloud_uniform,
             cloud_group,
@@ -8721,7 +8719,8 @@ impl Renderer {
                 self.mipmaps,
             ),
             hdr_light: [
-                0.0,
+                // Not HDR's: the anisotropy terrain.wgsl filters distant tiles with.
+                f32::from(self.max_anisotropy),
                 0.0,
                 // HDR output is on.
                 if self.hdr.is_some() { 1.0 } else { 0.0 },
@@ -10434,7 +10433,7 @@ impl Renderer {
             alpha: cloud_alpha,
             ranges: cloud_range_buf,
             range_count: cloud_range_count,
-        }) = self.prepare_clouds(&mut encoder, frame, &view, mod_clouds)
+        }) = self.prepare_clouds(&mut encoder, frame, &view, mod_clouds, pack_draws_clouds)
         else {
             return self.abandon_frame(frame_targets::Abandoned::grown(
                 encoder,
@@ -10483,7 +10482,12 @@ impl Renderer {
             (self
                 .motion_guide
                 .get_or_insert_with(|| motion_guide::MotionGuide::new(device, atlas)))
-            .track(frame.entities, frame.entity_motion, frame.camera);
+            .track(
+                frame.entities,
+                frame.entity_motion,
+                frame.camera,
+                self.world_post.has_camera_cut(),
+            );
         }
         let hand_quads = (frame.hand.len() / 4) as u32;
         let additive_quads = (frame.additive.len() / 4) as u32 - self.entity_batch.moved_additive;
@@ -11031,6 +11035,8 @@ impl Renderer {
                                 Some((id, lod::instance(v.origin, v.fade)))
                             })),
                         |page| sorted.buffer(page).clone(),
+                        &self.indices,
+                        pack_terrain || shadow_view.is_some(),
                         self.own_timing.as_mut(),
                     )
                 })
@@ -12941,12 +12947,15 @@ impl Renderer {
                                 pass.set_bind_group(0, &self.entity_group, &[]);
                                 pass.set_bind_group(1, &self.cloud_group, &[]);
                                 pass.set_index_buffer(
-                                    self.cloud_index_buffer.slice(..),
+                                    self.indices.slice(..),
                                     wgpu::IndexFormat::Uint32,
                                 );
-                                pass.set_vertex_buffer(0, self.cloud_buffer.slice(..));
+                                // The sector-ordered quads follow the drawing order's. Each
+                                // range is bound at its start: no base instance on OpenGL.
                                 for range in cloud_ranges {
-                                    pass.draw_indexed(range.clone(), 0, 0..1);
+                                    let at = u64::from(cloud_quads + range.start) * 4;
+                                    pass.set_vertex_buffer(0, self.cloud_instances.slice(at..));
+                                    pass.draw_indexed(0..6, 0, 0..range.end - range.start);
                                 }
                             };
                         // Both draw closures borrow all of `self`.
@@ -13341,8 +13350,8 @@ impl Renderer {
                 // stage blends commutatively; here off-screen sectors are
                 // clipped by the rasterizer instead.
                 pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.set_vertex_buffer(0, self.cloud_buffer.slice(..));
-                pass.draw_indexed(0..cloud_quads * 6, 0, 0..1);
+                pass.set_vertex_buffer(0, self.cloud_instances.slice(..));
+                pass.draw_indexed(0..6, 0, 0..cloud_quads);
             }
             // LevelRenderer.executeClassicTransparency: weather after translucent
             // terrain and clouds, so the water behind the rain is drawn first.
@@ -13727,8 +13736,9 @@ impl Renderer {
                 edges: self.outline.clone(),
                 count: outline_edges as u32 * if frame.outline_high_contrast { 2 } else { 1 },
             }));
-            post.set_clouds(pack_draws_clouds.then(|| pack_post::Clouds {
-                vertices: self.cloud_buffer.clone(),
+            let pack_clouds = self.cloud_vertices.clone().filter(|_| pack_draws_clouds);
+            post.set_clouds(pack_clouds.map(|vertices| pack_post::Clouds {
+                vertices,
                 group: self.cloud_group.clone(),
                 indices: self.indices.clone(),
                 quads: cloud_quads,
@@ -14192,6 +14202,8 @@ impl Renderer {
         if self.screenshot_result.is_none() {
             self.screenshot_result = self.screenshot_readbacks.poll();
         }
+        // What an external upscaler runs ahead of the encoder's rest.
+        let mut head = self.world_post.take_head();
         let (encoder, surface_frame, after) = if !exporting
             && readback.is_none()
             && !self.cube.has_drawn()
@@ -14223,6 +14235,7 @@ impl Renderer {
                 }) as submit::AfterSubmit
             });
             let job = submit::Job {
+                head: std::mem::take(&mut head),
                 encoder,
                 surface: surface_frame,
                 after,
@@ -14246,6 +14259,7 @@ impl Renderer {
                 }
                 Err((back, first)) => {
                     copies = first;
+                    head = back.head;
                     (back.encoder, back.surface, back.after)
                 }
             }
@@ -14280,7 +14294,8 @@ impl Renderer {
             self.first_frame = FirstFrame::Drawn;
         }
         let submission = crate::spans::time("submit", || {
-            self.queue.submit(copies.into_iter().chain([commands]))
+            self.queue
+                .submit(copies.into_iter().chain(head).chain([commands]))
         });
         if exporting && export_result.is_ok() {
             export_result = self

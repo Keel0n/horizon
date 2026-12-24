@@ -454,7 +454,8 @@ pub fn celestial_sky(sky: &mut CelestialSky<'_>) {
 ///
 /// Runs only when Horizon's TAA pass is active (not on the title screen, under `shaders/` packs,
 /// or under native packs with `engine_resolve = false`). Record GPU commands onto
-/// [`NativeUpscale::encoder`] without calling `queue.submit` mid-frame.
+/// [`NativeUpscale::encoder`] without calling `queue.submit` mid-frame; raw backend commands go in
+/// an encoder of the mod's own, handed over with [`NativeUpscale::insert`].
 /// Call [`NativeUpscale::mark_handled`] when the mod wrote [`NativeUpscale::output`] (and
 /// optionally [`NativeUpscale::skip_sharpen`] to suppress Horizon's post-upscale sharpen pass);
 /// leave it unmarked to fall back to Horizon's built-in upscaler for that frame.

@@ -94,6 +94,47 @@ pub struct Call {
     pub count: u32,
 }
 
+/// One section draw drawn directly (`Flat::direct`) in place of its part of the index list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Direct {
+    /// Where its indices would start in the list: `Call::first` counts from there.
+    at: u32,
+    count: u32,
+    /// Its sorted index page, or none for the shared quad indices.
+    sorted: Option<u32>,
+    first: u32,
+    base: u32,
+}
+
+/// The draws `flatten` would copy, in draw order, each reading its own indices. Phase 2's
+/// are left out: they are drawn indirectly from the list `flatten_seen` makes.
+fn direct_plan(ranges: &[Range], segments: &[(Source, u64, u64)], direct: &mut Vec<Direct>) {
+    direct.clear();
+    for &(source, first, count) in segments {
+        let sorted = match source {
+            Source::Quads => None,
+            Source::Sorted(page) => Some(page),
+            Source::Seen => continue,
+        };
+        let ranges = &ranges[first as usize..(first + count) as usize];
+        direct.extend(ranges.iter().map(|&[count, first, base, at]| Direct {
+            at,
+            count,
+            sorted,
+            first: if sorted.is_some() { first } else { 0 },
+            base,
+        }));
+    }
+    direct.sort_unstable_by_key(|d| d.at);
+}
+
+/// The draws of `direct` that make up `call`.
+fn direct_draws<'a>(direct: &'a [Direct], call: &Call) -> &'a [Direct] {
+    let from = direct.partition_point(|d| d.at < call.first);
+    let to = direct.partition_point(|d| d.at < call.first + call.count);
+    &direct[from..to]
+}
+
 struct CachedGroup<const N: usize> {
     key: BindingKey<wgpu::Buffer, N>,
     group: wgpu::BindGroup,
@@ -184,6 +225,14 @@ pub struct Flat {
     /// the visibility buffer's ID pass (`visbuffer`) reads it. The other flat pipelines
     /// have no instance-rate inputs.
     pub page_instances: bool,
+    /// Draw each section's range straight from the quad or sorted indices, with its base
+    /// vertex, rather than from the list the compute pass writes (`draws_direct`).
+    pub direct: bool,
+    /// This frame's direct draws (`direct_plan`), when it draws so.
+    direct_data: Vec<Direct>,
+    /// The index buffers they read: the shared quads, then each sorted page in use.
+    direct_quads: Option<wgpu::Buffer>,
+    direct_sorted: Vec<(u32, wgpu::Buffer)>,
 }
 
 /// Sections in view (and distant tiles) from which a frame is drawn flat.
@@ -212,6 +261,20 @@ pub fn for_vanilla(info: &wgpu::AdapterInfo) -> bool {
         || info.backend == wgpu::Backend::Metal
         || is_broken_intel_vulkan(info)
         || is_adreno_dx12(info)
+}
+
+/// Whether flat frames skip the compute-written index list and draw each section's range
+/// directly: on Metal without indirect draws, which is wgpu-hal's path for Intel Macs without
+/// Metal 3. Terrain there shows quads torn across the sky in some frames (#27150, #23303), as
+/// a list only partly rewritten for the frame would draw. The per-section pipelines are no way
+/// out: they lose cutout leaves on Intel Macs (#12071). `HORIZON_FLAT_DIRECT=1` or `=0`
+/// decides instead, on any GPU.
+pub fn draws_direct(info: &wgpu::AdapterInfo, indirect_execution: bool) -> bool {
+    match std::env::var("HORIZON_FLAT_DIRECT").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => info.backend == wgpu::Backend::Metal && !indirect_execution,
+    }
 }
 
 /// Qualcomm's Adreno under DirectX 12 (Windows on Snapdragon, where Auto picks DirectX 12),
@@ -733,6 +796,10 @@ impl Flat {
             range_align: (u64::from(device.limits().min_storage_buffer_offset_alignment) / 16)
                 .max(1),
             page_instances: false,
+            direct: false,
+            direct_data: Vec::new(),
+            direct_quads: None,
+            direct_sorted: Vec::new(),
         })
     }
     /// A section uploaded to `vertices` vertices from `start` of the page keyed `page`:
@@ -814,6 +881,8 @@ impl Flat {
         self.free_ids.push(id);
     }
     pub fn clear(&mut self) {
+        // The sorted pages go with the arenas': nothing here may keep them.
+        self.drop_direct();
         self.pages.clear();
         self.looks.clear();
         self.looks_state = None;
@@ -848,6 +917,8 @@ impl Flat {
         }
         self.by_source_scratch.shrink_to_fit();
         self.block_ids_scratch.shrink_to_fit();
+        self.direct_data.shrink_to_fit();
+        self.direct_sorted.shrink_to_fit();
         let storage = wgpu::BufferUsages::STORAGE;
         if let Some(origins) = grown(device, "Section origins by id", 16, storage) {
             self.origins = origins;
@@ -940,8 +1011,15 @@ impl Flat {
         }
         true
     }
+    /// Lets go of the frame's direct draws and the index buffers they read.
+    fn drop_direct(&mut self) {
+        self.direct_data.clear();
+        self.direct_quads = None;
+        self.direct_sorted.clear();
+    }
     /// Lets go of the frame's flat bindings and calls: it draws section by section.
     fn unbind(&mut self) {
+        self.drop_direct();
         self.phase2_group = None;
         self.groups.clear();
         self.calls.clear();
@@ -966,6 +1044,8 @@ impl Flat {
     /// draws `skip`, drawn indirectly, are left out. `mirror`: the water mirror draws this
     /// frame, and gets phase 2's draws whole in `mirror_calls`, but those of the sections it
     /// turns down by the draw's first instance (wholly below the water, which it cuts away).
+    /// `quads`: the shared quad indices. `reads_list`: something may read the index list itself
+    /// (a shader pack's geometry stage), so it is made even where the draws are direct.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -983,6 +1063,8 @@ impl Flat {
         translucent_arena: bool,
         origins: impl Iterator<Item = (u32, [f32; 4])>,
         sorted_page: impl Fn(u32) -> wgpu::Buffer,
+        quads: &wgpu::Buffer,
+        reads_list: bool,
         timing: Option<&mut super::pack_timing::PassTiming>,
     ) -> bool {
         let phase2 = phase2.filter(|_| self.indirect_execution);
@@ -1046,6 +1128,18 @@ impl Flat {
             self.unbind();
             return false;
         }
+        self.drop_direct();
+        if self.direct {
+            direct_plan(&self.range_data, &self.segments, &mut self.direct_data);
+            self.direct_quads = Some(quads.clone());
+            self.direct_sorted.extend(self.segments.iter().filter_map(
+                |&(source, ..)| match source {
+                    Source::Sorted(page) => Some((page, sorted_page(page))),
+                    _ => None,
+                },
+            ));
+        }
+        let list = !self.direct || reads_list || phase2.is_some();
         // Each table that has to grow is made before any is kept: without the room for one
         // (#13624) the frame draws section by section, and the old ones stay.
         let ranges = self.range_data.len() as u64;
@@ -1072,7 +1166,7 @@ impl Flat {
                 wgpu::BufferUsages::STORAGE,
             ),
             grow(
-                total,
+                if list { total } else { 0 },
                 self.index_capacity,
                 "Flat section indices",
                 4,
@@ -1097,6 +1191,11 @@ impl Flat {
         }
         if let Some((capacity, buffer)) = new_calls {
             (self.phase2_call_capacity, self.phase2_calls) = (capacity, buffer);
+        }
+        if !list {
+            self.phase2_group = None;
+            self.groups.clear();
+            return true;
         }
         uploads.buffer(
             encoder,
@@ -1361,7 +1460,31 @@ impl Flat {
         for call in calls {
             self.bind_page(pass, call.page, &vertices);
             page(pass, call.page);
-            pass.draw_indexed(call.first..call.first + call.count, 0, 0..1);
+            self.draw_call(pass, call, 0..1);
+        }
+    }
+    /// Draws one call: its run of the index list or, drawing directly, its sections' ranges.
+    fn draw_call(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        call: &Call,
+        instances: std::ops::Range<u32>,
+    ) {
+        let Some(quads) = &self.direct_quads else {
+            pass.draw_indexed(call.first..call.first + call.count, 0, instances);
+            return;
+        };
+        let mut bound = None;
+        for d in direct_draws(&self.direct_data, call) {
+            if bound != Some(d.sorted) {
+                let indices = d.sorted.map_or(quads, |page| {
+                    let sorted = self.direct_sorted.iter().find(|(p, _)| *p == page);
+                    &sorted.expect("a sorted page of this frame").1
+                });
+                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                bound = Some(d.sorted);
+            }
+            pass.draw_indexed(d.first..d.first + d.count, d.base as i32, instances.clone());
         }
     }
     /// `draw`, each call as the instance its page key names: the visibility buffer's ID
@@ -1375,11 +1498,7 @@ impl Flat {
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
         for call in calls {
             self.bind_page(pass, call.page, &vertices);
-            pass.draw_indexed(
-                call.first..call.first + call.count,
-                0,
-                call.page..call.page + 1,
-            );
+            self.draw_call(pass, call, call.page..call.page + 1);
         }
     }
     /// Bytes of its buffers: the index list, ranges, origins and block tables.
@@ -2050,6 +2169,70 @@ mod tests {
         assert_eq!((kept, total), (vec![call(1, 78, 6)], 78 + 6));
     }
 
+    /// Direct draws read the indices `flatten` would have copied, in the same order: each
+    /// call's draws cover its run of the list exactly.
+    #[test]
+    fn direct_draws_read_the_indices_of_the_list() {
+        let (draws, pages, solid) = sample();
+        let (mut calls, mut ranges, mut segments, mut by_source) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for phase1 in [solid, 2] {
+            let plan = plan(
+                &draws,
+                &pages,
+                phase1,
+                solid,
+                [draws.len(); MARKS],
+                [draws.len(), 0, solid],
+                0..0,
+                4,
+                |page, _| page,
+                &mut calls,
+                &mut ranges,
+                &mut segments,
+                &mut by_source,
+            );
+            let mut direct = Vec::new();
+            direct_plan(&ranges, &segments, &mut direct);
+            let mut drawn = Vec::new();
+            for (c, call) in calls.iter().enumerate() {
+                if (plan.phase1_calls..plan.solid_calls).contains(&c) {
+                    // Phase 2 is drawn from the list alone.
+                    assert!(direct_draws(&direct, call).is_empty());
+                    continue;
+                }
+                let mut at = call.first;
+                for d in direct_draws(&direct, call) {
+                    assert_eq!(d.at, at);
+                    at += d.count;
+                    drawn.push((d.count, d.sorted, d.first, d.base));
+                }
+                assert_eq!(at, call.first + call.count);
+            }
+            let expected: Vec<_> = (0..draws.len())
+                .filter(|i| !(phase1..solid).contains(i))
+                .map(|i| {
+                    let (d, sorted) = (draws[i], pages[i].1);
+                    (d[0], sorted, if sorted.is_some() { d[2] } else { 0 }, d[3])
+                })
+                .collect();
+            assert_eq!(drawn, expected);
+        }
+    }
+
+    #[test]
+    fn only_metal_without_indirect_draws_draws_directly() {
+        if std::env::var_os("HORIZON_FLAT_DIRECT").is_some() {
+            return;
+        }
+        let mut info =
+            wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Metal);
+        assert!(draws_direct(&info, false));
+        assert!(!draws_direct(&info, true));
+        info.backend = wgpu::Backend::Vulkan;
+        assert!(!draws_direct(&info, false));
+    }
+
     #[test]
     fn terrain_uses_per_section_draws_when_flatten_pipelines_are_refused() {
         let _gpu = crate::gfx::test_gpu::lock();
@@ -2539,6 +2722,8 @@ mod tests {
                 // second world starts from the empty store and writes its own.
                 origins[..if grow { 4 } else { 2 }].iter().copied(),
                 |_| sorted.clone(),
+                &sorted,
+                false,
                 None,
             );
             uploads.finish(&encoder);
@@ -2597,5 +2782,23 @@ mod tests {
         assert!(flat.range_capacity > 1);
         assert_eq!(flat.phase2_call_capacity, 4);
         assert!(flat.phase2_group.is_some());
+        // Direct draws let go of their index buffers when the arenas do, on a dimension change
+        // (`clear`) too, and give their room back with the world.
+        flat.direct = true;
+        for leaves in [false, true] {
+            assert!(frame(&mut flat, &mut uploads, false));
+            assert!(flat.direct_quads.is_some() && !flat.direct_data.is_empty());
+            flat.direct_sorted.push((0, sorted.clone()));
+            if leaves {
+                flat.release(&device);
+                assert_eq!(
+                    (flat.direct_data.capacity(), flat.direct_sorted.capacity()),
+                    (0, 0)
+                );
+            } else {
+                flat.clear();
+            }
+            assert!(flat.direct_quads.is_none() && flat.direct_sorted.is_empty());
+        }
     }
 }

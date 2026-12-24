@@ -176,139 +176,6 @@ fn step(window: &mut Window, cx: &mut App) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{motion, Rubber, Run};
-    use gpui::{point, px, Pixels, Point};
-    use std::time::{Duration, Instant};
-
-    fn down(y: f32) -> Point<f32> {
-        point(0., y)
-    }
-
-    /// Where the pointer was for a run's first notch.
-    fn here() -> Point<Pixels> {
-        point(px(400.), px(300.))
-    }
-
-    #[test]
-    fn a_drag_back_gives_back_the_pull_before_the_page_moves() {
-        use gpui::TouchPhase::{Moved, Started};
-        let mut r = Rubber::default();
-        let (top, max) = (0., 500.);
-        r.scrolled(0., Started, true, top, max);
-        // Pulled 100 px past the top: nothing for the page to give back yet.
-        r.scrolled(100., Moved, true, top, max);
-        assert_eq!(r.take_held(), 0.);
-        // 20 px back all goes to the pull.
-        r.scrolled(-20., Moved, true, top, max);
-        assert_eq!(r.take_held(), -20.);
-        // 100 px more: the 80 left of the pull, and the other 20 move the page.
-        r.scrolled(-100., Moved, true, top, max);
-        assert_eq!(r.take_held(), -80.);
-        r.scrolled(-10., Moved, true, -20., max);
-        assert_eq!(
-            r.take_held(),
-            0.,
-            "the pull is gone: the page scrolls on its own"
-        );
-    }
-
-    #[test]
-    fn a_glide_stays_where_its_first_notch_was() {
-        let t0 = Instant::now();
-        let mut run = Run::add(None, down(-3.), here(), t0);
-        run.step(t0 + Duration::from_millis(32));
-        // The pointer moved on to another list and the wheel turned again: the rest, and this
-        // notch, still scroll the first one.
-        let elsewhere = point(px(900.), px(120.));
-        let then = t0 + Duration::from_millis(32);
-        let run = Run::add(Some(run), down(-3.), elsewhere, then);
-        assert_eq!(run.at, here());
-        // Once the run is over, the next notch begins one where the pointer is.
-        assert_eq!(Run::add(None, down(-3.), elsewhere, then).at, elsewhere);
-    }
-
-    /// Steps add up to their run in floats: equal to within a thousandth of a line.
-    fn close(a: f32, b: f32) -> bool {
-        (a - b).abs() < 1e-3
-    }
-
-    #[test]
-    fn a_notch_glides_its_whole_distance_and_ends_on_time() {
-        let t0 = Instant::now();
-        let mut run = Run::add(None, down(-3.), here(), t0);
-        let mut scrolled = 0.;
-        let mut steps = 0;
-        let mut at = t0;
-        loop {
-            at += Duration::from_millis(16);
-            let (by, over) = run.step(at);
-            assert!(by.y <= 0., "every step goes the notch's way");
-            scrolled += by.y;
-            steps += 1;
-            if over {
-                break;
-            }
-        }
-        assert!(close(scrolled, -3.), "{scrolled}");
-        assert!(
-            steps <= motion::GLIDE.ms as usize / 16 + 1,
-            "{steps} frames"
-        );
-    }
-
-    #[test]
-    fn a_notch_moves_most_of_the_way_early() {
-        let t0 = Instant::now();
-        let mut run = Run::add(None, down(-3.), here(), t0);
-        let (first, _) = run.step(t0 + motion::GLIDE.duration() / 4);
-        assert!(
-            first.y < -1.5,
-            "ease-out: half the way in a quarter of the time"
-        );
-    }
-
-    #[test]
-    fn a_notch_during_a_glide_adds_to_what_is_left() {
-        let t0 = Instant::now();
-        let mut run = Run::add(None, down(-3.), here(), t0);
-        let (moved, over) = run.step(t0 + Duration::from_millis(48));
-        assert!(!over);
-        let then = t0 + Duration::from_millis(48);
-        let mut run = Run::add(Some(run), down(-3.), here(), then);
-        assert!(close(run.whole.y, -6. - moved.y));
-        let (rest, over) = run.step(then + motion::GLIDE.duration());
-        assert!(over);
-        assert!(close(moved.y + rest.y, -6.));
-    }
-
-    #[test]
-    fn a_notch_the_other_way_turns_the_glide() {
-        let t0 = Instant::now();
-        let mut run = Run::add(None, down(-3.), here(), t0);
-        let (moved, _) = run.step(t0 + Duration::from_millis(16));
-        let then = t0 + Duration::from_millis(16);
-        let mut run = Run::add(Some(run), down(3.), here(), then);
-        let (by, _) = run.step(then + Duration::from_millis(16));
-        assert!(by.y > 0., "the next step already goes back");
-        let (rest, over) = run.step(then + motion::GLIDE.duration());
-        assert!(over);
-        assert!(close(moved.y + by.y + rest.y, 0.));
-    }
-
-    #[test]
-    fn a_late_frame_scrolls_all_that_is_left() {
-        let t0 = Instant::now();
-        let mut run = Run::add(None, point(-1., -3.), here(), t0);
-        let (by, over) = run.step(t0 + Duration::from_secs(2));
-        assert!(over);
-        assert_eq!(by, point(-1., -3.));
-        let (none, _) = run.step(t0 + Duration::from_secs(3));
-        assert_eq!(none, Point::default());
-    }
-}
-
 /// The page's elastic edge, as macOS scrolls it. A finger dragging past the top or the end pulls
 /// the page with growing resistance and lets it spring back when lifted; a flick or a wheel that
 /// reaches the edge carries its speed into a spring, which overshoots further the faster it came,
@@ -543,5 +410,138 @@ impl Rubber {
         }
         window.request_animation_frame();
         self.x
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{motion, Rubber, Run};
+    use gpui::{point, px, Pixels, Point};
+    use std::time::{Duration, Instant};
+
+    fn down(y: f32) -> Point<f32> {
+        point(0., y)
+    }
+
+    /// Where the pointer was for a run's first notch.
+    fn here() -> Point<Pixels> {
+        point(px(400.), px(300.))
+    }
+
+    #[test]
+    fn a_drag_back_gives_back_the_pull_before_the_page_moves() {
+        use gpui::TouchPhase::{Moved, Started};
+        let mut r = Rubber::default();
+        let (top, max) = (0., 500.);
+        r.scrolled(0., Started, true, top, max);
+        // Pulled 100 px past the top: nothing for the page to give back yet.
+        r.scrolled(100., Moved, true, top, max);
+        assert_eq!(r.take_held(), 0.);
+        // 20 px back all goes to the pull.
+        r.scrolled(-20., Moved, true, top, max);
+        assert_eq!(r.take_held(), -20.);
+        // 100 px more: the 80 left of the pull, and the other 20 move the page.
+        r.scrolled(-100., Moved, true, top, max);
+        assert_eq!(r.take_held(), -80.);
+        r.scrolled(-10., Moved, true, -20., max);
+        assert_eq!(
+            r.take_held(),
+            0.,
+            "the pull is gone: the page scrolls on its own"
+        );
+    }
+
+    #[test]
+    fn a_glide_stays_where_its_first_notch_was() {
+        let t0 = Instant::now();
+        let mut run = Run::add(None, down(-3.), here(), t0);
+        run.step(t0 + Duration::from_millis(32));
+        // The pointer moved on to another list and the wheel turned again: the rest, and this
+        // notch, still scroll the first one.
+        let elsewhere = point(px(900.), px(120.));
+        let then = t0 + Duration::from_millis(32);
+        let run = Run::add(Some(run), down(-3.), elsewhere, then);
+        assert_eq!(run.at, here());
+        // Once the run is over, the next notch begins one where the pointer is.
+        assert_eq!(Run::add(None, down(-3.), elsewhere, then).at, elsewhere);
+    }
+
+    /// Steps add up to their run in floats: equal to within a thousandth of a line.
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn a_notch_glides_its_whole_distance_and_ends_on_time() {
+        let t0 = Instant::now();
+        let mut run = Run::add(None, down(-3.), here(), t0);
+        let mut scrolled = 0.;
+        let mut steps = 0;
+        let mut at = t0;
+        loop {
+            at += Duration::from_millis(16);
+            let (by, over) = run.step(at);
+            assert!(by.y <= 0., "every step goes the notch's way");
+            scrolled += by.y;
+            steps += 1;
+            if over {
+                break;
+            }
+        }
+        assert!(close(scrolled, -3.), "{scrolled}");
+        assert!(
+            steps <= motion::GLIDE.ms as usize / 16 + 1,
+            "{steps} frames"
+        );
+    }
+
+    #[test]
+    fn a_notch_moves_most_of_the_way_early() {
+        let t0 = Instant::now();
+        let mut run = Run::add(None, down(-3.), here(), t0);
+        let (first, _) = run.step(t0 + motion::GLIDE.duration() / 4);
+        assert!(
+            first.y < -1.5,
+            "ease-out: half the way in a quarter of the time"
+        );
+    }
+
+    #[test]
+    fn a_notch_during_a_glide_adds_to_what_is_left() {
+        let t0 = Instant::now();
+        let mut run = Run::add(None, down(-3.), here(), t0);
+        let (moved, over) = run.step(t0 + Duration::from_millis(48));
+        assert!(!over);
+        let then = t0 + Duration::from_millis(48);
+        let mut run = Run::add(Some(run), down(-3.), here(), then);
+        assert!(close(run.whole.y, -6. - moved.y));
+        let (rest, over) = run.step(then + motion::GLIDE.duration());
+        assert!(over);
+        assert!(close(moved.y + rest.y, -6.));
+    }
+
+    #[test]
+    fn a_notch_the_other_way_turns_the_glide() {
+        let t0 = Instant::now();
+        let mut run = Run::add(None, down(-3.), here(), t0);
+        let (moved, _) = run.step(t0 + Duration::from_millis(16));
+        let then = t0 + Duration::from_millis(16);
+        let mut run = Run::add(Some(run), down(3.), here(), then);
+        let (by, _) = run.step(then + Duration::from_millis(16));
+        assert!(by.y > 0., "the next step already goes back");
+        let (rest, over) = run.step(then + motion::GLIDE.duration());
+        assert!(over);
+        assert!(close(moved.y + by.y + rest.y, 0.));
+    }
+
+    #[test]
+    fn a_late_frame_scrolls_all_that_is_left() {
+        let t0 = Instant::now();
+        let mut run = Run::add(None, point(-1., -3.), here(), t0);
+        let (by, over) = run.step(t0 + Duration::from_secs(2));
+        assert!(over);
+        assert_eq!(by, point(-1., -3.));
+        let (none, _) = run.step(t0 + Duration::from_secs(3));
+        assert_eq!(none, Point::default());
     }
 }

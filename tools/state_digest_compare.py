@@ -74,14 +74,14 @@ def _parse_fields(line):
     return [(m.group(1), m.group(2)) for m in _FIELD_RE.finditer(line)]
 
 
-def first_differing_component(group, details_a, details_b):
+def first_differing_component(group, details_a, details_b, *, empty_a=False, empty_b=False):
     """Return a human-readable description of the first differing detail entry/field for `group`."""
     tag = DETAIL_PREFIX.get(group)
     if tag is None:
         return None
     lines_a = details_a.get(tag, [])
     lines_b = details_b.get(tag, [])
-    if not lines_a or not lines_b:
+    if (not lines_a and not empty_a) or (not lines_b and not empty_b):
         return None
 
     for idx in range(max(len(lines_a), len(lines_b))):
@@ -138,14 +138,22 @@ def compare_digests(a, b, ignore_groups=()):
         if diff:
             same = False
             t = diff[0]
-            comp = first_differing_component(group, a[t]['details'], b[t]['details'])
+            value_a = a[t]['fields'].get(group)
+            value_b = b[t]['fields'].get(group)
+            # Randoms detail rows include entities that have no random state.
+            count_matches_details = group != 'randoms'
+            comp = first_differing_component(
+                group, a[t]['details'], b[t]['details'],
+                empty_a=count_matches_details and (value_a or '').startswith('0:'),
+                empty_b=count_matches_details and (value_b or '').startswith('0:'),
+            )
             info = {
                 'group': group,
                 'count': len(diff),
                 'step': t + 1,
                 'tick': a[t]['fields']['tick'],
-                'a': a[t]['fields'].get(group),
-                'b': b[t]['fields'].get(group),
+                'a': value_a,
+                'b': value_b,
                 'component': comp,
             }
             per_group.append(info)

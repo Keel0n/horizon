@@ -3172,7 +3172,7 @@ fn decode_component_patch(
                     let Some(slot) = entry.get("slot").and_then(int) else {
                         continue;
                     };
-                    let Some(item) = entry.get("item").and_then(&template) else {
+                    let Some(item) = entry.get("item").and_then(template) else {
                         continue;
                     };
                     let slot = slot.clamp(0, 255) as u8;
@@ -3235,7 +3235,7 @@ fn decode_component_patch(
                             list.iter()
                                 .filter(|entry| {
                                     entry.get("slot").and_then(int).is_none()
-                                        || entry.get("item").and_then(&template).is_none()
+                                        || entry.get("item").and_then(template).is_none()
                                 })
                                 .cloned()
                                 .collect(),

@@ -665,8 +665,8 @@ class CompareTests(unittest.TestCase):
         timings = {"cold": 10.0, "noop": 1.0, "items": 2.0, "world": 3.0}
         before = sample(timings)
         after = sample(timings, commit="bbbbbbbbb")
-        before["commit"]["subject"] = "keep sky scale 0.5 | 0.25"
-        after["commit"]["subject"] = "measure build time"
+        before["commit"]["subject"] = r"keep sky scale 0.5 | 0.25, x \| y and x \\| y"
+        after["commit"]["subject"] = r"run `x \| y` and `x \\| y`"
 
         with tempfile.TemporaryDirectory() as tmp:
             old_path = Path(tmp, "before.json")
@@ -678,7 +678,8 @@ class CompareTests(unittest.TestCase):
                 result = bt.main(["compare", str(old_path), str(new_path), "--output", str(output_path)])
             self.assertEqual(result, 0)
             self.assertIn(
-                r"| Commit | `aaaaaaaaa` keep sky scale 0.5 \| 0.25 | `bbbbbbbbb` measure build time |",
+                r"| Commit | `aaaaaaaaa` keep sky scale 0.5 \| 0.25, x \| y and x \\\| y | "
+                r"`bbbbbbbbb` run `x \| y` and `x \\| y` |",
                 output_path.read_text(encoding="utf-8").splitlines(),
             )
 

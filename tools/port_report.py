@@ -29,6 +29,13 @@ except ImportError:
 ROOT = Path(__file__).resolve().parents[1]
 PROTOCOL = "net/minecraft/network/protocol/"
 DATAFIX = "net/minecraft/util/datafix/"
+
+
+def commands_changed(diff):
+    commands = diff["commands"]
+    return bool(commands["added"] or commands["removed"] or commands["changed"])
+
+
 # Generated tables, what makes them stale, and how to regenerate them (docs/version-ports.md, "Regenerate").
 GENERATORS = [
     ("crates/horizon-core/src/version.rs", "python3 tools/gen_version_consts.py", lambda d: bool(d["facts"])),
@@ -38,7 +45,7 @@ GENERATORS = [
      lambda d: "minecraft:entity_type" in d["registries"]["changed"]
      or "net/minecraft/world/entity/EntityType" in d["classes"]["changed"]),
     ("crates/horizon-client/src/lan/command_suggestions.rs", "python3 tools/generate_command_suggestions.py",
-     lambda d: bool(d["commands"]["added"] or d["commands"]["removed"] or d["commands"]["changed"])),
+     commands_changed),
     ("crates/horizon-client/src/lan/command_order.rs", "python3 tools/generate_lan_command_order.py",
      lambda d: bool(d["commands"]["added"] or d["commands"]["removed"])),
     ("crates/horizon-command/src/vanilla_order.rs", "python3 tools/generate_command_order.py",
@@ -316,7 +323,9 @@ def build(diff, mapping, old, new, pinned_facts, results=None, root=ROOT, regen=
     items.sort(key=lambda i: (i["rank"], -i.get("score", 0), i["title"]))
     for number, entry in enumerate(items, 1):
         entry["id"] = number
-    clean = [kind for kind in ("packets", "commands") if not diff[kind]]
+    clean = ["packets"] if not diff["packets"] else []
+    if not commands_changed(diff):
+        clean.append("commands")
     blocks_changed = (diff["blocks"]["added"] or diff["blocks"]["removed"] or diff["blocks"]["changed"]
                       or diff["blocks"].get("format") or diff["blocks"].get("state_ids_shifted")
                       or (isinstance(diff["blocks"].get("state_count"), (list, tuple))

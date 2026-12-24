@@ -18,8 +18,8 @@ fn light_reaches((x, z): (i32, i32), key: (i32, i32)) -> bool {
 }
 
 impl Streaming {
-    /// Takes a lit column's light into its chunk (`Done::Lit`), `snapshot` being
-    /// the edit sequence the blocks it was lit from had reached.
+    /// Takes a lit column's light into its chunk (`Done::Lit`). Its snapshot is the edit
+    /// sequence the blocks it was lit from had reached.
     ///
     /// Light from before an edit near the column is not taken: the edit is already lit in the
     /// columns around it, and what it took away from this one can't be found from there again
@@ -32,8 +32,10 @@ impl Streaming {
         x: i32,
         z: i32,
         mut sections: Vec<Light>,
-        snapshot: u64,
     ) {
+        // Before the snapshot goes: edits are logged only while a job has one.
+        self.light_backlog_first(world, [(x, z)]);
+        let snapshot = self.light_snapshots.remove(&(x, z)).unwrap_or(u64::MAX);
         let raced = self
             .light_log
             .iter()
@@ -103,7 +105,7 @@ impl Streaming {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         chunk::Chunk,
@@ -138,20 +140,21 @@ mod tests {
     }
 
     /// A light job that was handed out, and what it made of the blocks of that moment.
-    struct InFlight {
+    pub(in crate::streaming) struct InFlight {
         key: Column,
         light: Vec<Light>,
     }
 
-    struct Level {
-        streaming: Streaming,
-        world: World,
+    /// Also [`super::super::light_backlog`]'s.
+    pub(in crate::streaming) struct Level {
+        pub(in crate::streaming) streaming: Streaming,
+        pub(in crate::streaming) world: World,
     }
 
     impl Level {
         /// Stone below y 0 and a stone roof at `ROOF` over 5x5 columns, changed by `blocks`,
         /// with the light of the inner 3x3 worked out except for `unlit`.
-        fn new(blocks: &[(Cell, u32)], unlit: Option<Column>) -> Self {
+        pub(in crate::streaming) fn new(blocks: &[(Cell, u32)], unlit: Option<Column>) -> Self {
             horizon_threads::jobs::configure(1);
             let (_scratch, assets, render, meshes, biomes) = crate::mesher::source_tests::fixture();
             let context = Arc::new(WorkerContext {
@@ -192,7 +195,7 @@ mod tests {
         }
 
         /// What `complete_commit` does for a column in `World::dirty_light`.
-        fn hand_out(&mut self, key: Column) -> InFlight {
+        pub(in crate::streaming) fn hand_out(&mut self, key: Column) -> InFlight {
             self.world.dirty_light.remove(&key);
             let light = self.light_from_blocks(key);
             let streaming = &mut self.streaming;
@@ -205,11 +208,11 @@ mod tests {
         }
 
         /// What an update does with `Done::Lit`.
-        fn land(&mut self, InFlight { key, light }: InFlight) {
+        pub(in crate::streaming) fn land(&mut self, InFlight { key, light }: InFlight) {
             self.streaming.lighting.remove(&key);
-            let snapshot = self.streaming.light_snapshots.remove(&key).unwrap();
+            assert!(self.streaming.light_snapshots.contains_key(&key));
             self.streaming
-                .apply_lit(&mut self.world, key.0, key.1, light, snapshot);
+                .apply_lit(&mut self.world, key.0, key.1, light);
         }
 
         /// A block changes in a tick, and the next update lights the edit.
@@ -219,7 +222,7 @@ mod tests {
         }
 
         /// Lights the columns still asked for, with no more edits in between.
-        fn settle(&mut self) {
+        pub(in crate::streaming) fn settle(&mut self) {
             while let Some(key) = inner().find(|key| self.world.dirty_light.contains(key)) {
                 let job = self.hand_out(key);
                 self.land(job);
@@ -237,7 +240,7 @@ mod tests {
         }
 
         /// Every lit column holds the light its blocks and its neighbours' give.
-        fn assert_light_follows_blocks(&self) {
+        pub(in crate::streaming) fn assert_light_follows_blocks(&self) {
             for key in inner() {
                 let chunk = &self.world.chunks[&key];
                 assert!(chunk.lit, "{key:?} is lit");

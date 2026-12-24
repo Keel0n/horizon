@@ -56,13 +56,21 @@ def report(shard, kept, started, names):
             results[name] = {"status": "pass" if passed else "fail", "retried": bool(record.get("retried")),
                              "rerun": again.get(name)}
         # The batch's log of a harness that ran again was moved aside first (the workflow's rerun step).
-        logs = [RUNNER / "batch-logs" / f"{name}.first-run.log", RUNNER / "batch-logs" / f"{name}.log",
-                RUNNER / "logs" / f"{name}.first-run.log"]
+        batch, live = RUNNER / "batch-logs", RUNNER / "logs"
+        first_name = f"{name}.first-run.log"
+        latest_first = live / first_name
+        # Both the batch and the verdict can retry the same harness.
+        batch_first_name = f"{name}.batch.first-run.log" if latest_first.exists() else first_name
+        logs = [
+            (batch / first_name, batch_first_name),
+            (batch / f"{name}.log", f"{name}.batch.log"),
+            (latest_first, first_name),
+        ]
         if results.get(name, {}).get("status") != "pass":
-            logs.append(RUNNER / "logs" / f"{name}.log")
-        for log in logs:
+            logs.append((live / f"{name}.log", f"{name}.log"))
+        for log, artifact_name in logs:
             if log.exists():
-                shutil.copy(log, kept / (f"{name}.batch.log" if log == logs[1] else log.name))
+                shutil.copy(log, kept / artifact_name)
     (kept / f"results-{shard}.json").write_text(json.dumps(results), encoding="utf-8")
 
 

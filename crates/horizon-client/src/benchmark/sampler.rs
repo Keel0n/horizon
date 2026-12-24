@@ -12,7 +12,7 @@ use horizon_system::power::Thermal;
 pub(super) fn throttled_pct(samples: &[Thermal]) -> Option<f64> {
     let known = samples.iter().filter(|&&t| t != Thermal::Unknown).count();
     let limited = samples.iter().filter(|t| t.limited()).count();
-    (known > 0).then(|| 100.0 * limited as f64 / known as f64)
+    (known > 0).then_some(100.0 * limited as f64 / known as f64)
 }
 
 /// What [`Sampler`] saw over the run.

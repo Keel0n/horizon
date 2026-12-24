@@ -72,6 +72,7 @@ impl Pool {
         // The first call only registers the thread.
         horizon_threads::release_if_asked();
         loop {
+            horizon_threads::server_core::apply_dedicated_worker_limit();
             job();
             horizon_threads::release_free_memory();
             match self.next() {
