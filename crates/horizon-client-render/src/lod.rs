@@ -206,17 +206,17 @@ const DETAIL_MAX_DISTANCE: i32 = 2048;
 /// Minimum cooldown between angle-only replans when the camera chunk and zoom
 /// state did not change.
 const ANGLE_REPLAN_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(100);
-/// Minimum vertical quantization step (blocks) inside `[MIN_Y, MAX_Y]` and
+/// Minimum vertical quantization step (blocks) inside `[layout.min_y(), layout.max_y()]` and
 /// within 512 blocks outside world height.
 const CAM_Y_STEP_MIN: i32 = 32;
 
-/// Quantized vertical camera bucket: step `32` blocks inside `[MIN_Y, MAX_Y]`
-/// and for `dy <= 512` outside world height, then logarithmic relative step
-/// `~dy / 16` (`Δ ln(dy) = 1/16`) beyond `512` so high-altitude flight never
-/// saturates into a single bucket.
-fn cam_y_bucket(cam_y: i32) -> i32 {
-    let min_y = i64::from(MIN_Y);
-    let max_y = i64::from(MIN_Y + crate::chunk::HEIGHT);
+/// Quantized vertical camera bucket: step `32` blocks inside
+/// `[layout.min_y(), layout.max_y()]` and for `dy <= 512` outside world height,
+/// then logarithmic relative step `~dy / 16` (`Δ ln(dy) = 1/16`) beyond `512`
+/// so high-altitude flight never saturates into a single bucket.
+fn cam_y_bucket(cam_y: i32, layout: crate::chunk::ColumnLayout) -> i32 {
+    let min_y = i64::from(layout.min_y());
+    let max_y = i64::from(layout.max_y());
     let step = i64::from(CAM_Y_STEP_MIN);
     let outside = |dy: i64| -> i64 {
         if dy <= 512 {
@@ -402,11 +402,16 @@ impl LodView {
 
     /// Quantized key used by `Lod::update` to gate replanning.
     pub fn key(&self, cam_y: i32) -> LodViewKey {
+        self.key_in(cam_y, crate::chunk::ColumnLayout::VANILLA)
+    }
+
+    /// Quantized key for an explicit dimension vertical layout.
+    pub fn key_in(&self, cam_y: i32, layout: crate::chunk::ColumnLayout) -> LodViewKey {
         LodViewKey {
             focal_bin: focal_bin(self.focal_px),
             aspect_tenths: self.aspect_tenths,
             zoomed: self.zoomed,
-            cam_y_bucket: cam_y_bucket(cam_y),
+            cam_y_bucket: cam_y_bucket(cam_y, layout),
         }
     }
 
@@ -432,9 +437,14 @@ impl LodView {
         forward_dot < threshold || right_dot < threshold
     }
 
-    /// P-vertex 4-plane frustum test against the tile's world-height AABB
-    /// `[ox..ox+size, MIN_Y..MAX_Y, oz..oz+size]` relative to `camera`.
-    fn contains_tile(&self, key: TileKey, camera: [i32; 3]) -> bool {
+    /// P-vertex 4-plane frustum test against the tile's dimension-height AABB
+    /// `[ox..ox+size, layout.min_y()..layout.max_y(), oz..oz+size]` relative to `camera`.
+    fn contains_tile(
+        &self,
+        key: TileKey,
+        camera: [i32; 3],
+        layout: crate::chunk::ColumnLayout,
+    ) -> bool {
         if self.isotropic {
             return true;
         }
@@ -442,8 +452,8 @@ impl LodView {
         let size = i64::from(key.size());
         let x0 = (i64::from(ox) - i64::from(camera[0])) as f64;
         let x1 = (i64::from(ox) + size - i64::from(camera[0])) as f64;
-        let y0 = (i64::from(MIN_Y) - i64::from(camera[1])) as f64;
-        let y1 = (i64::from(MIN_Y + crate::chunk::HEIGHT) - i64::from(camera[1])) as f64;
+        let y0 = (i64::from(layout.min_y()) - i64::from(camera[1])) as f64;
+        let y1 = (i64::from(layout.max_y()) - i64::from(camera[1])) as f64;
         let z0 = (i64::from(oz) - i64::from(camera[2])) as f64;
         let z1 = (i64::from(oz) + size - i64::from(camera[2])) as f64;
 
@@ -2588,26 +2598,26 @@ impl TileKey {
         let gap = |c: i32, lo: i32| i64::from((lo - c).max(c - lo - self.size()).max(0));
         gap(camera[0], x).pow(2) + gap(camera[1], z).pow(2)
     }
-    /// The squared 3D distance from `camera` to the tile's world-height AABB
-    /// `[ox..ox+size, MIN_Y..MAX_Y, oz..oz+size]`. Identical to `reach` when
-    /// `camera[1]` is inside `[MIN_Y, MAX_Y]`.
-    fn reach_3d(self, camera: [i32; 3]) -> i64 {
+    /// The squared 3D distance from `camera` to the tile's dimension-height AABB
+    /// `[ox..ox+size, layout.min_y()..layout.max_y(), oz..oz+size]`. Identical
+    /// to `reach` when `camera[1]` is inside `[layout.min_y(), layout.max_y()]`.
+    fn reach_3d(self, camera: [i32; 3], layout: crate::chunk::ColumnLayout) -> i64 {
         let [x, _, z] = self.origin();
         let size = i64::from(self.size());
         let gap = |c: i64, lo: i64, hi: i64| (lo - c).max(c - hi).max(0);
         let dx = gap(i64::from(camera[0]), i64::from(x), i64::from(x) + size);
         let dy = gap(
             i64::from(camera[1]),
-            i64::from(MIN_Y),
-            i64::from(MIN_Y + crate::chunk::HEIGHT),
+            i64::from(layout.min_y()),
+            i64::from(layout.max_y()),
         );
         let dz = gap(i64::from(camera[2]), i64::from(z), i64::from(z) + size);
         dx * dx + dy * dy + dz * dz
     }
-    /// Euclidean 3D distance from `camera` to the tile's world-height AABB,
+    /// Euclidean 3D distance from `camera` to the tile's dimension-height AABB,
     /// floored at `1.0` to avoid division by zero.
-    fn distance_3d(self, camera: [i32; 3]) -> f64 {
-        (self.reach_3d(camera) as f64).sqrt().max(1.0)
+    fn distance_3d(self, camera: [i32; 3], layout: crate::chunk::ColumnLayout) -> f64 {
+        (self.reach_3d(camera, layout) as f64).sqrt().max(1.0)
     }
     /// Whether the tile covers any of the blocks `[x0, z0, x1, z1)`.
     fn overlaps(self, [x0, z0, x1, z1]: [i32; 4]) -> bool {
@@ -2648,6 +2658,9 @@ struct Plan {
     by_level: [Vec<TileKey>; MAX_LEVEL as usize + 1],
     camera: [i32; 2],
     camera3: [i32; 3],
+    /// Vertical column bounds of the active dimension used for 3D distances
+    /// and frustum culling.
+    layout: crate::chunk::ColumnLayout,
     /// The squared 3D distance within which no coarser tile stands in for
     /// missing detail (`stands_in`): the seam with the near chunks waits
     /// for its own tiles instead of showing broad boxes beside them.
@@ -2707,7 +2720,8 @@ impl Plan {
         )
     }
     /// Builds a tile plan using a best-first 3D screen-space error heap
-    /// bounded by `max_plan_tiles` leaves.
+    /// bounded by `max_plan_tiles` leaves with the default Overworld vertical bounds.
+    #[cfg(test)]
     fn with_view(
         camera3: [i32; 3],
         detail: i32,
@@ -2716,6 +2730,30 @@ impl Plan {
         reduced: bool,
         view: &LodView,
         max_plan_tiles: usize,
+    ) -> Self {
+        Self::with_view_in(
+            camera3,
+            detail,
+            distance,
+            previous,
+            reduced,
+            view,
+            max_plan_tiles,
+            crate::chunk::ColumnLayout::VANILLA,
+        )
+    }
+    /// Builds a tile plan using a best-first 3D screen-space error heap
+    /// bounded by `max_plan_tiles` leaves for `layout`'s vertical bounds.
+    #[allow(clippy::too_many_arguments)]
+    fn with_view_in(
+        camera3: [i32; 3],
+        detail: i32,
+        distance: u32,
+        previous: &Self,
+        reduced: bool,
+        view: &LodView,
+        max_plan_tiles: usize,
+        layout: crate::chunk::ColumnLayout,
     ) -> Self {
         let camera = [camera3[0], camera3[2]];
         let range = distance.min(MAX_CHUNKS) as i32 * 16;
@@ -2732,7 +2770,7 @@ impl Plan {
         };
         let seam_base = i64::from(detail) * 16 + 16;
         let eval = |key: TileKey, inside: bool| -> PlanCandidate {
-            let d_3d = key.distance_3d(camera3);
+            let d_3d = key.distance_3d(camera3, layout);
             let stride = (key.size() / CELLS as i32) as f32;
             let off_frustum_scale = if view.zoomed {
                 OFF_FRUSTUM_SCALE_ZOOMED
@@ -2763,6 +2801,7 @@ impl Plan {
         let mut result = Self {
             camera,
             camera3,
+            layout,
             near: i64::from((detail + SEAM_CHUNKS) * 16).pow(2),
             first: i64::from((detail + FIRST_CHUNKS) * 16).pow(2),
             zoomed: view.zoomed,
@@ -2789,7 +2828,7 @@ impl Plan {
                     result.by_level[key.level as usize].push(key);
                     leaf_count += 1;
                 }
-                let inside = view.contains_tile(key, camera3);
+                let inside = view.contains_tile(key, camera3, layout);
                 if inside {
                     in_frustum.insert(key);
                 }
@@ -2823,7 +2862,7 @@ impl Plan {
                 if nodes.insert(child) {
                     result.by_level[child.level as usize].push(child);
                 }
-                let inside = view.contains_tile(child, camera3);
+                let inside = view.contains_tile(child, camera3, layout);
                 if inside {
                     in_frustum.insert(child);
                 }
@@ -2882,7 +2921,7 @@ impl Plan {
     /// from the near chunks, where its cells are small on screen. Uses 3D
     /// distance so high-altitude cameras are not blocked from coarse stand-ins.
     fn stands_in(&self, key: TileKey) -> bool {
-        key.reach_3d(self.camera3) >= self.near
+        key.reach_3d(self.camera3, self.layout) >= self.near
     }
     /// The coarse tile sampled to cover `leaf` while it loads: two levels
     /// up (16 times fewer tiles, each as cheap as a leaf to sample), one
@@ -3466,7 +3505,16 @@ pub struct Lod {
     context: Option<Arc<WorkerContext>>,
     /// A finished mesh job may have changed the selection of its ancestors.
     reselect: bool,
-    area: Option<([i32; 2], i32, u32, bool, LodViewKey)>,
+    area: Option<(
+        [i32; 2],
+        i32,
+        u32,
+        bool,
+        LodViewKey,
+        usize,
+        crate::chunk::ColumnLayout,
+    )>,
+    layout: crate::chunk::ColumnLayout,
     last_view: LodView,
     last_replan_at: std::time::Instant,
     waiting_samplers: bool,
@@ -3633,6 +3681,13 @@ impl Lod {
     /// Tiles meshed from now on are for a `shaders/` pack (`Mesher::shader_pack`).
     pub fn set_shader_pack(&self, on: bool) {
         self.shared.shader_pack.store(on, Ordering::Relaxed);
+    }
+    /// Sets the active dimension's vertical column bounds for 3D SSE and
+    /// frustum planning.
+    pub fn set_layout(&mut self, layout: crate::chunk::ColumnLayout) {
+        if self.layout != layout {
+            self.layout = layout;
+        }
     }
     pub fn new(source: Arc<dyn LodSource>, context: Arc<WorkerContext>) -> Self {
         Self::assemble(Some(source), Some(context), true)
@@ -3912,6 +3967,7 @@ impl Lod {
             context: lod_context,
             reselect: true,
             area: None,
+            layout: crate::chunk::ColumnLayout::VANILLA,
             last_view: LodView::default_isotropic(),
             last_replan_at: std::time::Instant::now() - ANGLE_REPLAN_COOLDOWN,
             waiting_samplers: waiting.is_some(),
@@ -5021,12 +5077,15 @@ impl Lod {
     /// Hard leaf-tile cap for the next plan, scaled by memory pressure and
     /// reduced for Reduced far detail or remote `lod_net` sources.
     fn max_plan_tiles(&self) -> usize {
+        self.max_plan_tiles_for(horizon_threads::memory_budget::pressure())
+    }
+    fn max_plan_tiles_for(&self, pressure: horizon_threads::memory_budget::Pressure) -> usize {
         let base = if self.reduced_detail || self.waiting_samplers {
             REDUCED_MAX_PLAN_TILES
         } else {
             MAX_PLAN_TILES
         };
-        horizon_threads::memory_budget::scaled(base, MIN_PLAN_TILES).min(base)
+        horizon_threads::memory_budget::scaled_by(base, MIN_PLAN_TILES, pressure).min(base)
     }
     /// `view` supplies camera orientation, FOV, and surface size for 3D
     /// screen-space error and frustum planning; `None` defaults to an
@@ -5039,6 +5098,21 @@ impl Lod {
         covered: Option<FxHashSet<(i32, i32)>>,
         view: Option<LodView>,
     ) -> Vec<(TileKey, SectionMesh)> {
+        self.kept
+            .set_scale(horizon_threads::memory_budget::pressure().scale());
+        self.trim_saved(horizon_threads::memory_budget::scaled(MAX_SAVED, MIN_SAVED));
+        let max_tiles = self.max_plan_tiles();
+        self.update_with_max_tiles(camera, detail, distance, covered, view, max_tiles)
+    }
+    fn update_with_max_tiles(
+        &mut self,
+        camera: [f64; 3],
+        detail: i32,
+        distance: u32,
+        covered: Option<FxHashSet<(i32, i32)>>,
+        view: Option<LodView>,
+        max_tiles: usize,
+    ) -> Vec<(TileKey, SectionMesh)> {
         let camera_y = camera[1].floor() as i32;
         let camera3 = [camera[0].floor() as i32, camera_y, camera[2].floor() as i32];
         let camera = [camera3[0], camera3[2]];
@@ -5048,19 +5122,27 @@ impl Lod {
             detail,
             distance,
             self.reduced_detail,
-            view.key(camera_y),
+            view.key_in(camera_y, self.layout),
+            max_tiles,
+            self.layout,
         );
-        self.kept
-            .set_scale(horizon_threads::memory_budget::pressure().scale());
-        self.trim_saved(horizon_threads::memory_budget::scaled(MAX_SAVED, MIN_SAVED));
         let now = std::time::Instant::now();
         let area_chunk_changed = match self.area {
-            Some((prev_chunk, prev_detail, prev_distance, prev_reduced, prev_view_key)) => {
+            Some((
+                prev_chunk,
+                prev_detail,
+                prev_distance,
+                prev_reduced,
+                prev_view_key,
+                _prev_max_tiles,
+                prev_layout,
+            )) => {
                 prev_chunk != area.0
                     || prev_detail != detail
                     || prev_distance != distance
                     || prev_reduced != self.reduced_detail
                     || prev_view_key.cam_y_bucket != area.4.cam_y_bucket
+                    || prev_layout != self.layout
             }
             None => true,
         };
@@ -5069,7 +5151,6 @@ impl Lod {
             && self.last_view.angle_exceeds_deadband(&view)
             && now.duration_since(self.last_replan_at) >= ANGLE_REPLAN_COOLDOWN;
         if area_changed || angle_due {
-            let max_tiles = self.max_plan_tiles();
             crate::spans::time("lod_plan", || {
                 self.area = Some(area);
                 self.last_view = view;
@@ -5130,7 +5211,7 @@ impl Lod {
         max_plan_tiles: usize,
         angle_only: bool,
     ) {
-        let plan = Plan::with_view(
+        let plan = Plan::with_view_in(
             camera3,
             detail,
             distance,
@@ -5138,6 +5219,7 @@ impl Lod {
             self.reduced_detail,
             view,
             max_plan_tiles,
+            self.layout,
         );
         // A tile that leaves the range before it was drawn stops being
         // unknown to its neighbours (`Snapshot::planned_leaf`): they remesh
@@ -6515,22 +6597,45 @@ mod tests {
     /// height, window resizing, and pole turns.
     #[test]
     fn view_deadband_and_cam_y_bucket_hysteresis() {
-        assert_eq!(cam_y_bucket(64), cam_y_bucket(80));
+        assert_eq!(
+            cam_y_bucket(64, crate::chunk::ColumnLayout::VANILLA),
+            cam_y_bucket(80, crate::chunk::ColumnLayout::VANILLA)
+        );
         assert_ne!(
-            cam_y_bucket(64),
-            cam_y_bucket(300),
+            cam_y_bucket(64, crate::chunk::ColumnLayout::VANILLA),
+            cam_y_bucket(300, crate::chunk::ColumnLayout::VANILLA),
             "climbing inside world bounds must update the view key"
         );
-        assert!(cam_y_bucket(MIN_Y - 1) < cam_y_bucket(MIN_Y));
         assert!(
-            cam_y_bucket(MIN_Y + crate::chunk::HEIGHT + 1)
-                > cam_y_bucket(MIN_Y + crate::chunk::HEIGHT)
+            cam_y_bucket(MIN_Y - 1, crate::chunk::ColumnLayout::VANILLA)
+                < cam_y_bucket(MIN_Y, crate::chunk::ColumnLayout::VANILLA)
         );
-        assert_eq!(cam_y_bucket(500), cam_y_bucket(510));
+        assert!(
+            cam_y_bucket(
+                MIN_Y + crate::chunk::HEIGHT + 1,
+                crate::chunk::ColumnLayout::VANILLA
+            ) > cam_y_bucket(
+                MIN_Y + crate::chunk::HEIGHT,
+                crate::chunk::ColumnLayout::VANILLA
+            )
+        );
+        assert_eq!(
+            cam_y_bucket(500, crate::chunk::ColumnLayout::VANILLA),
+            cam_y_bucket(510, crate::chunk::ColumnLayout::VANILLA)
+        );
         // High altitude never saturates into a single bucket.
-        assert!(cam_y_bucket(10_121) > cam_y_bucket(5_000));
-        assert!(cam_y_bucket(5_000) > cam_y_bucket(1_000));
-        assert!(cam_y_bucket(-10_000) < cam_y_bucket(-1_000));
+        assert!(
+            cam_y_bucket(10_121, crate::chunk::ColumnLayout::VANILLA)
+                > cam_y_bucket(5_000, crate::chunk::ColumnLayout::VANILLA)
+        );
+        assert!(
+            cam_y_bucket(5_000, crate::chunk::ColumnLayout::VANILLA)
+                > cam_y_bucket(1_000, crate::chunk::ColumnLayout::VANILLA)
+        );
+        assert!(
+            cam_y_bucket(-10_000, crate::chunk::ColumnLayout::VANILLA)
+                < cam_y_bucket(-1_000, crate::chunk::ColumnLayout::VANILLA)
+        );
 
         let base = LodView::new(0.0, 0.0, 70.0, 70.0, [1920, 1080]);
         let wide = LodView::new(0.0, 0.0, 70.0, 70.0, [3440, 1080]);
@@ -6566,10 +6671,126 @@ mod tests {
             z: -7,
             level: 2,
         };
+        let vanilla = crate::chunk::ColumnLayout::VANILLA;
         for y in [MIN_Y, 0, 64, MIN_Y + crate::chunk::HEIGHT] {
-            assert_eq!(tile.reach_3d([12, y, -30]), tile.reach([12, -30]));
+            assert_eq!(tile.reach_3d([12, y, -30], vanilla), tile.reach([12, -30]));
         }
-        assert!(tile.reach_3d([12, 500, -30]) > tile.reach([12, -30]));
+        assert!(tile.reach_3d([12, 500, -30], vanilla) > tile.reach([12, -30]));
+    }
+
+    /// Custom dimension vertical bounds above Y=320 keep tiles inside the
+    /// frustum and measure zero vertical gap when the camera is inside the
+    /// dimension's build height.
+    #[test]
+    fn custom_dimension_vertical_bounds_drive_frustum_and_reach_3d() {
+        let vanilla = crate::chunk::ColumnLayout::VANILLA;
+        let tall = crate::chunk::ColumnLayout::new(-64, 704).unwrap(); // [-64, 640)
+        assert_eq!(tall.min_y(), -64);
+        assert_eq!(tall.max_y(), 640);
+
+        let tile = TileKey {
+            x: 0,
+            z: 1,
+            level: 2, // 64×64 blocks at z = 64..128
+        };
+        let camera3 = [32, 500, 0];
+        let view = LodView::new(0.0, 0.0, 70.0, 70.0, [1920, 1080]);
+
+        // Under Overworld bounds [-64, 320), looking horizontally at y=500
+        // puts the tile entirely below the view and adds 180 blocks of dy.
+        assert!(!view.contains_tile(tile, camera3, vanilla));
+        assert_eq!(
+            tile.reach_3d(camera3, vanilla),
+            tile.reach([32, 0]) + 180 * 180
+        );
+
+        // Under the tall dimension [-64, 640), the tile spans camera Y=500.
+        assert!(view.contains_tile(tile, camera3, tall));
+        assert_eq!(tile.reach_3d(camera3, tall), tile.reach([32, 0]));
+
+        // Full planner honors the dimension layout for frustum membership.
+        let plan_vanilla = Plan::with_view_in(
+            camera3,
+            4,
+            128,
+            &Plan::default(),
+            false,
+            &view,
+            MAX_PLAN_TILES,
+            vanilla,
+        );
+        let plan_tall = Plan::with_view_in(
+            camera3,
+            4,
+            128,
+            &Plan::default(),
+            false,
+            &view,
+            MAX_PLAN_TILES,
+            tall,
+        );
+        assert!(
+            plan_tall
+                .in_frustum
+                .iter()
+                .any(|k| k.level <= 2 && k.overlaps([0, 64, 64, 128]))
+        );
+        assert!(
+            !plan_vanilla
+                .in_frustum
+                .iter()
+                .any(|k| k.level <= 2 && k.overlaps([0, 64, 64, 128]))
+        );
+        // Inside the tall dimension, cam_y_bucket stays linear at 32-block steps.
+        assert_eq!(cam_y_bucket(500, tall), 500_i32.div_euclid(CAM_Y_STEP_MIN));
+    }
+
+    /// Changing only the effective leaf-tile cap rebuilds the plan once while
+    /// a stationary player with a stable cap does not replan.
+    #[test]
+    fn stationary_player_replans_when_effective_max_plan_tiles_changes() {
+        let mut lod = Lod::scheduler_for_test();
+        let high_cap = lod.max_plan_tiles_for(horizon_threads::memory_budget::Pressure::Normal);
+        let low_cap = lod.max_plan_tiles_for(horizon_threads::memory_budget::Pressure::Critical);
+        assert_ne!(high_cap, low_cap);
+        let camera = [8.0, 64.0, 8.0];
+        // Zoomed 4K view saturates `high_cap` so shrinking to `low_cap`
+        // strictly reduces the plan leaf count.
+        let view = Some(LodView::new(0.0, 0.0, 7.0, 70.0, [3840, 2160]));
+        let count_leaves = |plan: &Plan| {
+            plan.nodes
+                .iter()
+                .filter(|k| !plan.split.contains(k))
+                .count()
+        };
+
+        let _ = lod.update_with_max_tiles(camera, 4, 1024, None, view, high_cap);
+        let nodes_full = Arc::clone(&lod.plan.nodes);
+        let leaves_full = count_leaves(&lod.plan);
+        assert!(
+            leaves_full > low_cap,
+            "expected full plan above {low_cap} leaves, got {leaves_full}"
+        );
+
+        // Same cap while stationary: no replan.
+        let _ = lod.update_with_max_tiles(camera, 4, 1024, None, view, high_cap);
+        assert!(Arc::ptr_eq(&nodes_full, &lod.plan.nodes));
+
+        // Pressure lowers effective cap: replans once to fit the new cap.
+        let _ = lod.update_with_max_tiles(camera, 4, 1024, None, view, low_cap);
+        let nodes_reduced = Arc::clone(&lod.plan.nodes);
+        let leaves_reduced = count_leaves(&lod.plan);
+        assert!(!Arc::ptr_eq(&nodes_full, &nodes_reduced));
+        assert!(leaves_reduced <= low_cap);
+
+        // Stable reduced cap: no replan.
+        let _ = lod.update_with_max_tiles(camera, 4, 1024, None, view, low_cap);
+        assert!(Arc::ptr_eq(&nodes_reduced, &lod.plan.nodes));
+
+        // Recovery raises effective cap: replans once back to full detail.
+        let _ = lod.update_with_max_tiles(camera, 4, 1024, None, view, high_cap);
+        assert!(!Arc::ptr_eq(&nodes_reduced, &lod.plan.nodes));
+        assert!(count_leaves(&lod.plan) > low_cap);
     }
 
     /// `DETAIL_MAX_DISTANCE` prevents distant zoomed `L2` tiles from stalling
@@ -7108,7 +7329,11 @@ mod tests {
                 assert!(reduced.split.is_subset(&full.split));
                 assert_eq!(reduced.roots, full.roots);
                 for key in reduced.nodes.iter().filter(|k| !reduced.split.contains(k)) {
-                    if key.distance_3d([camera[0], 64, camera[1]]) < (12 * 16 + 16) as f64 {
+                    if key.distance_3d(
+                        [camera[0], 64, camera[1]],
+                        crate::chunk::ColumnLayout::VANILLA,
+                    ) < (12 * 16 + 16) as f64
+                    {
                         assert_eq!(key.level, 0, "{key:?}");
                     }
                 }
@@ -7132,7 +7357,10 @@ mod tests {
                 assert!(plan.roots.iter().all(|key| key.level <= MAX_LEVEL));
                 for key in plan.nodes.iter() {
                     if !plan.split.contains(key)
-                        && key.distance_3d([camera[0], 64, camera[1]]) < (12 * 16) as f64
+                        && key.distance_3d(
+                            [camera[0], 64, camera[1]],
+                            crate::chunk::ColumnLayout::VANILLA,
+                        ) < (12 * 16) as f64
                     {
                         assert_eq!(key.level, 0);
                     }
@@ -8959,6 +9187,8 @@ mod tests {
             64,
             false,
             LodView::default_isotropic().key(100),
+            lod.max_plan_tiles(),
+            lod.layout,
         ));
         lod.plan.roots = vec![key];
         Arc::make_mut(&mut lod.plan.nodes).insert(key);
@@ -9177,7 +9407,7 @@ mod tests {
                 },
             );
             for key in plan.nodes.iter().filter(|key| !plan.split.contains(key)) {
-                let distance = key.distance_3d([8, 64, 8]);
+                let distance = key.distance_3d([8, 64, 8], crate::chunk::ColumnLayout::VANILLA);
                 if distance < one as f64 {
                     assert_eq!(key.size() / 16, 1, "{key:?} reduced {reduced}");
                 } else if distance < two as f64 {
@@ -9547,7 +9777,11 @@ mod tests {
             periph_tie_east,
         ] {
             let expected = key.z > 0;
-            assert_eq!(view.contains_tile(key, camera3), expected, "{key:?}");
+            assert_eq!(
+                view.contains_tile(key, camera3, crate::chunk::ColumnLayout::VANILLA),
+                expected,
+                "{key:?}"
+            );
             if expected {
                 frustum.insert(key);
             }
@@ -9583,7 +9817,7 @@ mod tests {
             }
         }
         let periph_coarse = tile(0, -2, 2);
-        assert!(!view.contains_tile(periph_coarse, camera3));
+        assert!(!view.contains_tile(periph_coarse, camera3, crate::chunk::ColumnLayout::VANILLA));
         lod.active.insert(periph_coarse);
         lod.request_detail(camera);
         let Some(Job::RequestDetail { chunks, .. }) = lod.shared.jobs.lock().unwrap().pop_front()

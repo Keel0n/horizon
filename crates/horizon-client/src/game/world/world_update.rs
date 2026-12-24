@@ -337,6 +337,7 @@ impl Game<'_> {
         let arm_first_load = std::mem::take(&mut self.lod_first_load);
         if let Some(source) = source {
             let mut lod = horizon_client::lod::Lod::new(source, self.worker_context());
+            lod.set_layout(self.world.layout());
             if arm_first_load {
                 lod.arm_first_load();
             }
@@ -1029,6 +1030,7 @@ impl Game<'_> {
             }
             if let (Some(lod), Some(player)) = (&mut self.lod, &self.player) {
                 let lod_distance = far_distance.min(horizon_client::lod::MAX_CHUNKS);
+                lod.set_layout(self.world.layout());
                 lod.set_near_loading(self.streaming.terrain_loading());
                 lod.set_reduced_detail(far_reduced);
                 // The covered columns change only with the complete ones and
