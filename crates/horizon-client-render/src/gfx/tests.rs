@@ -1147,6 +1147,69 @@ fn distant_tiles_repeat_their_sprite_under_the_clamped_sampler() {
     assert_eq!(tile_uv(1023.5, 3.75), [0.5, 0.75]);
 }
 #[test]
+fn tiled_anisotropic_sampling_preserves_minor_axis_lod_and_clamps_safely() {
+    let source = super::terrain_shader();
+    let sample_nearest_src = source
+        .split("fn sample_nearest(")
+        .nth(1)
+        .and_then(|s| s.split("fn sample_rgss(").next())
+        .expect("sample_nearest function present in terrain.wgsl");
+    assert!(
+        sample_nearest_src.contains("u32(globals.filtering.x) != 2u"),
+        "software aniso must stay gated to Options.textureFiltering == 2"
+    );
+    assert!(
+        sample_nearest_src.contains("fract(uv + major * t)"),
+        "each anisotropic tap must wrap inside [0, 1) with fract"
+    );
+    const MAX_ANISO: f32 = 8.0;
+    let log2_size = 16.0_f32.log2();
+    let dot2 = |v: [f32; 2]| v[0] * v[0] + v[1] * v[1];
+    let eval = |filtering: u32, du: [f32; 2], dv: [f32; 2]| -> (bool, f32, u32) {
+        let du_sq = dot2(du);
+        let dv_sq = dot2(dv);
+        let max_sq = du_sq.max(dv_sq);
+        let min_sq = du_sq.min(dv_sq);
+        let iso_lod = (0.5 * max_sq.max(1e-36).log2() + log2_size).max(0.0);
+        if filtering != 2 || iso_lod <= 0.0 || max_sq <= min_sq * 1.5625 {
+            return (false, iso_lod, 1);
+        }
+        let ratio = (max_sq / min_sq.max(1e-36)).sqrt();
+        let eff_min_sq = min_sq.max(max_sq / (MAX_ANISO * MAX_ANISO));
+        let lod = (0.5 * eff_min_sq.max(1e-36).log2() + log2_size).max(0.0);
+        // WGSL `round` uses ties-to-even.
+        let taps = ratio.min(MAX_ANISO).round_ties_even().clamp(2.0, MAX_ANISO) as u32;
+        (true, lod, taps)
+    };
+    // None (0) and RGSS (1) modes keep the single isotropic tap.
+    assert_eq!(eval(0, [0.0625, 0.0], [0.0, 0.25]), (false, 2.0, 1));
+    assert_eq!(eval(1, [0.0625, 0.0], [0.0, 0.25]), (false, 2.0, 1));
+    // Head-on / vertical wall: single tap fast path.
+    let (aniso, lod, taps) = eval(2, [0.1, 0.0], [0.0, 0.09]);
+    assert!(!aniso);
+    assert!((lod - 0.6780719).abs() < 1e-5, "lod={lod}");
+    assert_eq!(taps, 1);
+    // Magnified even along major axis: single tap at mip 0.
+    assert_eq!(eval(2, [0.01, 0.0], [0.0, 0.05]), (false, 0.0, 1));
+    // Grazing grass plain (4:1 ratio): keeps mip 0 with 4 taps instead of blurred mip 2.
+    let (aniso, lod, taps) = eval(2, [0.0625, 0.0], [0.0, 0.25]);
+    assert!(aniso);
+    assert_eq!(lod, 0.0);
+    assert_eq!(taps, 4);
+    // Extreme grazing with degenerate minor gradient: clamps to 8 taps and mip 1 (no gaps).
+    let (aniso, lod, taps) = eval(2, [0.0, 0.0], [0.0, 1.0]);
+    assert!(aniso);
+    assert!((lod - 1.0).abs() < 1e-5, "lod={lod}");
+    assert_eq!(taps, 8);
+    // Zero gradients stay finite on the single-tap path.
+    assert_eq!(eval(2, [0.0, 0.0], [0.0, 0.0]), (false, 0.0, 1));
+    // Wrapping negative offsets around a sprite edge keeps every tap in [0, 1).
+    let wgsl_fract = |x: f32| x - x.floor();
+    let wrapped = wgsl_fract(0.02_f32 - 0.15_f32);
+    assert!((0.0..1.0).contains(&wrapped));
+    assert!((wrapped - 0.87).abs() < 1e-5);
+}
+#[test]
 fn shader_globals_match_the_rust_layout() {
     // terrain.wgsl and entity.wgsl bind the same buffer: same fields, same order.
     let fields = |source: &str| -> Vec<String> {
