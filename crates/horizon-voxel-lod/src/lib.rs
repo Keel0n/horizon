@@ -12,6 +12,7 @@ pub mod ingest;
 pub mod mesh;
 pub mod pyramid;
 pub mod store;
+pub mod surface;
 pub mod voxel;
 
 pub use brick::{Brick32, BrickError, StorageKind};
@@ -26,4 +27,5 @@ pub use mesh::{
 };
 pub use pyramid::downsample_2x2x2;
 pub use store::VoxelLodStore;
+pub use surface::{SurfaceFilterStats, extract_surface_shell, extract_surface_shell_with_lava};
 pub use voxel::{OpacityClass, PackedVoxel, ShapeHint};

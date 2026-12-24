@@ -9,6 +9,7 @@ use crate::coords::{BRICK_SIZE, BrickKey, LEVEL_COUNT, MAX_LEVEL};
 use crate::mesh::{BrickMesh, BrickNeighbors, mesh_brick};
 use crate::pyramid::downsample_2x2x2;
 use crate::store::VoxelLodStore;
+use crate::surface::{SurfaceFilterStats, extract_surface_shell, extract_surface_shell_with_lava};
 use crate::voxel::PackedVoxel;
 
 /// Edge length of a standard Minecraft section in blocks.
@@ -83,6 +84,7 @@ pub struct VoxelLodWorld {
     dirty_pyramid: [HashSet<BrickKey>; LEVEL_COUNT],
     dirty_mesh_queue: VecDeque<BrickKey>,
     dirty_mesh_set: HashSet<BrickKey>,
+    surface_stats: SurfaceFilterStats,
 }
 
 impl VoxelLodWorld {
@@ -97,6 +99,7 @@ impl VoxelLodWorld {
             dirty_pyramid: Default::default(),
             dirty_mesh_queue: VecDeque::new(),
             dirty_mesh_set: HashSet::new(),
+            surface_stats: SurfaceFilterStats::default(),
         }
     }
 
@@ -122,6 +125,47 @@ impl VoxelLodWorld {
     /// Returns the total number of dirty ancestor bricks awaiting pyramid rebuild.
     pub fn dirty_pyramid_len(&self) -> usize {
         self.dirty_pyramid.iter().map(HashSet::len).sum()
+    }
+
+    /// Returns accumulated surface-shell compression statistics.
+    #[inline]
+    pub fn surface_stats(&self) -> SurfaceFilterStats {
+        self.surface_stats
+    }
+
+    /// Applies [`extract_surface_shell`] to `section`, records compression stats,
+    /// and ingests the filtered section into its `L0` brick.
+    pub fn ingest_section_surface<S: SectionInput + ?Sized>(
+        &mut self,
+        chunk_x: i32,
+        section_y: i32,
+        chunk_z: i32,
+        section: &S,
+    ) -> SurfaceFilterStats {
+        let (shell, stats) = extract_surface_shell(section);
+        self.surface_stats.merge(stats);
+        self.ingest_section(chunk_x, section_y, chunk_z, &shell);
+        stats
+    }
+
+    /// Applies [`extract_surface_shell_with_lava`] to `section`, records compression stats,
+    /// and ingests the filtered section into its `L0` brick.
+    pub fn ingest_section_surface_with_lava<S, F>(
+        &mut self,
+        chunk_x: i32,
+        section_y: i32,
+        chunk_z: i32,
+        section: &S,
+        is_lava: F,
+    ) -> SurfaceFilterStats
+    where
+        S: SectionInput + ?Sized,
+        F: Fn(PackedVoxel) -> bool,
+    {
+        let (shell, stats) = extract_surface_shell_with_lava(section, is_lava);
+        self.surface_stats.merge(stats);
+        self.ingest_section(chunk_x, section_y, chunk_z, &shell);
+        stats
     }
 
     /// Returns a reference to a brick if it is resident in memory.

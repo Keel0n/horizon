@@ -15390,6 +15390,13 @@ impl Renderer {
             .as_ref()
             .map_or(0, voxel_lod::VoxelLodRenderer::brick_count)
     }
+
+    /// Returns the number of 8-byte quads currently allocated in the GPU voxel LOD slab.
+    pub fn voxel_lod_quad_count(&self) -> u32 {
+        self.voxel_lod
+            .as_ref()
+            .map_or(0, voxel_lod::VoxelLodRenderer::allocated_quads)
+    }
 }
 
 #[cfg(test)]

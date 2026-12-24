@@ -1,23 +1,52 @@
-//! Live chunk ingestion bridge connecting `horizon-client` worlds to the
+//! Async background worker bridge connecting `horizon-client` worlds to the
 //! GPU-driven `horizon-voxel-lod` 3D brick pyramid renderer.
+//!
+//! All section surface-shell extraction, `L0..=L4` pyramid downsampling, greedy
+//! meshing, disk cache I/O, and background Anvil `.mca` scanning run on a
+//! dedicated `horizon-voxel-lod` thread over bounded channels so the render
+//! thread never stalls (strict `< 0.5 ms/frame` upload & enqueue budget).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use super::*;
 use horizon_client::gfx::voxel_lod::{
     MAT_FLAG_CUTOUT, MAT_FLAG_EMISSIVE, MAT_FLAG_TINT_FOLIAGE, MAT_FLAG_TINT_GRASS,
     MAT_FLAG_TINT_WATER, MAT_FLAG_TRANSLUCENT, MaterialEntry,
 };
+use horizon_core::nbt::Tag;
+use horizon_core::position::ChunkPos;
 use horizon_voxel_lod::{
-    BrickKey, OpacityClass, PackedVoxel, SECTION_SIZE, SectionInput, ShapeHint, VoxelLodStore,
-    VoxelLodWorld,
+    BrickKey, BrickMesh, DenseSection, OpacityClass, PackedVoxel, SECTION_SIZE, ShapeHint,
+    VoxelLodStore, VoxelLodWorld,
 };
+use horizon_world::region::RegionFile;
 
-/// Maximum resident bricks kept in CPU RAM for the live 3D voxel LOD pyramid.
+/// Maximum resident bricks kept in CPU RAM on the worker thread.
 const MAX_CACHED_BRICKS: usize = 4096;
 
-/// Per-frame non-blocking ingestion & upload budgets.
-const MAX_CHUNKS_PER_FRAME: usize = 4;
-const MAX_PYRAMID_REBUILDS_PER_FRAME: usize = 8;
-const MAX_MESH_UPLOADS_PER_FRAME: usize = 4;
+/// Bounded channel capacities (non-blocking backpressure in both directions).
+const CMD_CHANNEL_CAP: usize = 128;
+const OUT_CHANNEL_CAP: usize = 256;
+
+/// Strict per-frame render-thread limits.
+const MAX_CHUNKS_ENQUEUED_PER_FRAME: usize = 2;
+const FRAME_BUDGET: Duration = Duration::from_micros(500);
+
+/// Worker processing batch sizes per loop tick.
+const WORKER_PYRAMID_REBUILDS_PER_TICK: usize = 16;
+const WORKER_MESH_BRICKS_PER_TICK: usize = 8;
+
+/// Periodic telemetry log interval.
+const STATS_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Maximum Anvil region chunks decoded per worker tick before yielding.
+const ANVIL_CHUNKS_PER_TICK: usize = 1;
 
 /// Compact per-block-state classification cached once when the material LUT builds.
 #[derive(Clone, Copy, Default)]
@@ -25,76 +54,119 @@ struct BlockLodClass {
     mat_id: u16,
     opacity: OpacityClass,
     shape: ShapeHint,
+    is_lava: bool,
 }
 
-/// Zero-allocation `SectionInput` view over a live Horizon `16^3` chunk section.
-struct LiveSectionAdapter<'a> {
-    section: &'a horizon_client::chunk::Section,
-    classes: &'a [BlockLodClass],
+/// Shared lookup tables sent to the background worker for live & Anvil ingestion.
+struct MaterialLut {
+    name_to_class: HashMap<String, BlockLodClass>,
+    lava_mat_ids: HashSet<u16>,
 }
 
-impl SectionInput for LiveSectionAdapter<'_> {
+impl MaterialLut {
     #[inline]
-    fn get_voxel(&self, x: usize, y: usize, z: usize) -> PackedVoxel {
-        let idx = (y << 8) | (z << 4) | x;
-        let state = self.section.blocks.get(idx) as usize;
-        let class = self.classes.get(state).copied().unwrap_or_default();
-        if class.mat_id == 0 || class.opacity == OpacityClass::Air {
-            let light = self.section.light.get(idx);
-            return PackedVoxel::air_with_light(light >> 4, light & 0x0F);
-        }
-        let light = self.section.light.get(idx);
-        let biome = self.section.biome_at_block(idx).min(u16::MAX as u32) as u16;
-        PackedVoxel::new(
-            u32::from(class.mat_id),
-            biome,
-            light >> 4,
-            light & 0x0F,
-            class.opacity,
-            class.shape,
-        )
+    fn is_lava_mat(&self, mat_id: u32) -> bool {
+        mat_id <= u16::MAX as u32 && self.lava_mat_ids.contains(&(mat_id as u16))
     }
 }
 
-/// Coordinates real-chunk ingestion, bottom-up pyramid rebuilds, greedy meshing,
-/// disk persistence, and GPU uploads for the 3D voxel LOD renderer.
-pub(super) struct VoxelLodBridge {
+/// Live telemetry snapshot exposed by [`VoxelLodBridge`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct VoxelLodStats {
+    pub(super) bricks_gpu: usize,
+    pub(super) quads_gpu: u32,
+    pub(super) ingested_chunks: u64,
+    pub(super) surface_kept_pct: f32,
+    pub(super) upload_us_last: u64,
+    pub(super) worker_queue_len: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WorkerTelemetry {
+    ingested_chunks: u64,
+    surface_kept_pct: f32,
+    anvil_regions_done: u64,
+    anvil_regions_total: u64,
+}
+
+enum WorkerCmd {
+    OpenStore(PathBuf),
+    SetMaterialLut(Arc<MaterialLut>),
+    SetCenter {
+        chunk_x: i32,
+        chunk_z: i32,
+    },
+    IngestChunk {
+        chunk_x: i32,
+        chunk_z: i32,
+        sections: Vec<(i32, DenseSection)>,
+    },
+    RemoveChunk {
+        chunk_x: i32,
+        chunk_z: i32,
+    },
+    Flush,
+    Clear,
+    Shutdown,
+}
+
+enum WorkerOut {
+    Upsert {
+        epoch: u64,
+        key: BrickKey,
+        mesh: Box<BrickMesh>,
+        child_mask: u32,
+    },
+    ChildMask {
+        epoch: u64,
+        key: BrickKey,
+        mask: u32,
+    },
+    Remove {
+        epoch: u64,
+        key: BrickKey,
+    },
+    Stats(WorkerTelemetry),
+}
+
+struct WorkerState {
     world: VoxelLodWorld,
-    ingested_chunks: horizon_client::fast_hash::FxHashSet<(i32, i32)>,
-    classes: Vec<BlockLodClass>,
-    materials_uploaded: bool,
-    store_dir: Option<std::path::PathBuf>,
+    lut: Option<Arc<MaterialLut>>,
+    store_dir: Option<PathBuf>,
+    ingested_chunks: HashSet<(i32, i32)>,
+    ingested_count: u64,
+    center: (i32, i32),
+    anvil_scanner: Option<AnvilScanner>,
+    last_stats_emit: Instant,
+    pending_out: VecDeque<WorkerOut>,
 }
 
-impl Default for VoxelLodBridge {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl VoxelLodBridge {
-    /// Creates an empty in-memory bridge.
-    pub(super) fn new() -> Self {
+impl WorkerState {
+    fn new() -> Self {
         Self {
             world: VoxelLodWorld::new(MAX_CACHED_BRICKS),
-            ingested_chunks: Default::default(),
-            classes: Vec::new(),
-            materials_uploaded: false,
+            lut: None,
             store_dir: None,
+            ingested_chunks: HashSet::new(),
+            ingested_count: 0,
+            center: (0, 0),
+            anvil_scanner: None,
+            last_stats_emit: Instant::now(),
+            pending_out: VecDeque::new(),
         }
     }
 
-    /// Opens or switches the backing disk store at `<world_dir>/horizon_voxel_lod`.
-    pub(super) fn ensure_store(&mut self, world_dir: &std::path::Path) {
+    fn open_store(&mut self, world_dir: PathBuf) {
         let dir = world_dir.join("horizon_voxel_lod");
         if self.store_dir.as_deref() == Some(dir.as_path()) {
             return;
         }
         let _ = self.world.flush_store();
-        match VoxelLodStore::open(&dir) {
+        match VoxelLodStore::open(&world_dir) {
             Ok(store) => {
                 self.world = VoxelLodWorld::with_store(MAX_CACHED_BRICKS, store);
                 self.store_dir = Some(dir);
+                self.anvil_scanner = AnvilScanner::discover(&world_dir, self.center);
             }
             Err(err) => {
                 log::warn!(
@@ -105,25 +177,663 @@ impl VoxelLodBridge {
         }
     }
 
-    /// Flushes dirty bricks to disk without discarding in-memory state.
-    pub(super) fn flush(&mut self) {
-        if let Err(err) = self.world.flush_store() {
-            log::warn!("voxel-lod: failed to flush disk store: {err}");
+    fn clear(&mut self) {
+        let _ = self.world.flush_store();
+        self.world = VoxelLodWorld::new(MAX_CACHED_BRICKS);
+        self.store_dir = None;
+        self.ingested_chunks.clear();
+        self.ingested_count = 0;
+        self.anvil_scanner = None;
+        self.pending_out.clear();
+    }
+
+    fn ingest_chunk_sections(
+        &mut self,
+        chunk_x: i32,
+        chunk_z: i32,
+        sections: &[(i32, DenseSection)],
+    ) {
+        if sections.is_empty() {
+            return;
+        }
+        let lut = self.lut.clone();
+        let is_lava = |v: PackedVoxel| lut.as_deref().is_some_and(|l| l.is_lava_mat(v.block_id()));
+        for (section_y, sec) in sections {
+            self.world
+                .ingest_section_surface_with_lava(chunk_x, *section_y, chunk_z, sec, is_lava);
+        }
+        if self.ingested_chunks.insert((chunk_x, chunk_z)) {
+            self.ingested_count = self.ingested_count.saturating_add(1);
         }
     }
 
-    /// Flushes and clears all cached bricks, ingested tracking, and GPU state.
+    fn children_mask(&self, key: BrickKey) -> u32 {
+        let Some(children) = key.children() else {
+            return 0;
+        };
+        let mut mask = 0u32;
+        for (i, ck) in children.iter().enumerate() {
+            if self.world.get_brick(*ck).is_some() {
+                mask |= 1u32 << i;
+            }
+        }
+        mask
+    }
+
+    fn step_work(&mut self, epoch: u64) -> bool {
+        let mut did_work = false;
+
+        // Rebuild dirty L1..=L4 pyramid bricks bottom-up.
+        let rebuilt = self.world.rebuild_dirty(WORKER_PYRAMID_REBUILDS_PER_TICK);
+        if !rebuilt.is_empty() {
+            did_work = true;
+        }
+
+        // Mesh dirty bricks and enqueue GPU uploads.
+        let dirty_keys = self.world.take_dirty_mesh(WORKER_MESH_BRICKS_PER_TICK);
+        if !dirty_keys.is_empty() {
+            did_work = true;
+            for key in dirty_keys {
+                if let Some(mesh) = self.world.mesh_brick(key) {
+                    let child_mask = self.children_mask(key);
+                    self.pending_out.push_back(WorkerOut::Upsert {
+                        epoch,
+                        key,
+                        mesh: Box::new(mesh),
+                        child_mask,
+                    });
+                } else {
+                    self.pending_out.push_back(WorkerOut::Remove { epoch, key });
+                }
+                if let Some(parent) = key.parent() {
+                    let mask = self.children_mask(parent);
+                    self.pending_out.push_back(WorkerOut::ChildMask {
+                        epoch,
+                        key: parent,
+                        mask,
+                    });
+                }
+            }
+        }
+
+        did_work
+    }
+
+    fn step_anvil(&mut self, stop: &AtomicBool, clear_pending: &AtomicBool) -> bool {
+        if stop.load(Ordering::Acquire) || clear_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        // Let live chunk work and queued GPU outputs drain before scanning disk.
+        if self.pending_out.len() > OUT_CHANNEL_CAP / 2 {
+            return false;
+        }
+        let Some(lut) = self.lut.clone() else {
+            return false;
+        };
+        let Some(mut scanner) = self.anvil_scanner.take() else {
+            return false;
+        };
+        let mut ingested_any = false;
+        for _ in 0..ANVIL_CHUNKS_PER_TICK {
+            if stop.load(Ordering::Acquire) || clear_pending.load(Ordering::Acquire) {
+                break;
+            }
+            match scanner.next_chunk(&lut, &self.ingested_chunks, stop, clear_pending) {
+                Some((cx, cz, sections)) => {
+                    self.ingest_chunk_sections(cx, cz, &sections);
+                    ingested_any = true;
+                }
+                None => break,
+            }
+        }
+        if !scanner.is_finished() {
+            self.anvil_scanner = Some(scanner);
+        } else {
+            log::info!(
+                "voxel-lod: background Anvil scan finished ({} regions examined)",
+                scanner.regions_done
+            );
+        }
+        ingested_any
+    }
+
+    fn flush_pending_out(&mut self, out_tx: &SyncSender<WorkerOut>) -> bool {
+        while let Some(msg) = self.pending_out.pop_front() {
+            match out_tx.try_send(msg) {
+                Ok(()) => {}
+                Err(TrySendError::Full(back)) => {
+                    self.pending_out.push_front(back);
+                    return true;
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        true
+    }
+
+    fn maybe_emit_stats(&mut self, out_tx: &SyncSender<WorkerOut>) {
+        if self.last_stats_emit.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_stats_emit = Instant::now();
+        let surf = self.world.surface_stats();
+        let (anvil_done, anvil_total) = self
+            .anvil_scanner
+            .as_ref()
+            .map_or((0, 0), |s| (s.regions_done, s.regions_total));
+        let _ = out_tx.try_send(WorkerOut::Stats(WorkerTelemetry {
+            ingested_chunks: self.ingested_count,
+            surface_kept_pct: surf.kept_pct(),
+            anvil_regions_done: anvil_done,
+            anvil_regions_total: anvil_total,
+        }));
+    }
+
+    fn has_pending_work(&self) -> bool {
+        self.world.dirty_pyramid_len() > 0
+            || self.world.dirty_mesh_len() > 0
+            || !self.pending_out.is_empty()
+            || self.anvil_scanner.is_some()
+    }
+}
+
+/// Read-only throttled scanner for existing `region/r.*.mca` files in SP worlds.
+struct AnvilScanner {
+    pending_files: VecDeque<(i32, i32, PathBuf)>,
+    current: Option<OpenRegionCursor>,
+    regions_done: u64,
+    regions_total: u64,
+}
+
+struct OpenRegionCursor {
+    rx: i32,
+    rz: i32,
+    file: RegionFile,
+    slot_idx: usize,
+}
+
+impl AnvilScanner {
+    fn discover(world_dir: &Path, center_chunk: (i32, i32)) -> Option<Self> {
+        let region_dir = world_dir.join("region");
+        let entries = std::fs::read_dir(&region_dir).ok()?;
+        let mut files = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("mca") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some((rx, rz)) = parse_mca_coords(stem) else {
+                continue;
+            };
+            files.push((rx, rz, path));
+        }
+        if files.is_empty() {
+            return None;
+        }
+        let crx = center_chunk.0.div_euclid(32);
+        let crz = center_chunk.1.div_euclid(32);
+        files.sort_by_key(|(rx, rz, _)| {
+            let dx = (*rx - crx) as i64;
+            let dz = (*rz - crz) as i64;
+            dx * dx + dz * dz
+        });
+        let total = files.len() as u64;
+        log::info!(
+            "voxel-lod: discovered {total} Anvil region file(s) in {} for background ingest",
+            region_dir.display()
+        );
+        Some(Self {
+            pending_files: files.into(),
+            current: None,
+            regions_done: 0,
+            regions_total: total,
+        })
+    }
+
+    fn is_finished(&self) -> bool {
+        self.current.is_none() && self.pending_files.is_empty()
+    }
+
+    fn next_chunk(
+        &mut self,
+        lut: &MaterialLut,
+        already_ingested: &HashSet<(i32, i32)>,
+        stop: &AtomicBool,
+        clear_pending: &AtomicBool,
+    ) -> Option<(i32, i32, Vec<(i32, DenseSection)>)> {
+        loop {
+            if stop.load(Ordering::Acquire) || clear_pending.load(Ordering::Acquire) {
+                return None;
+            }
+            if self.current.is_none() {
+                let (rx, rz, path) = self.pending_files.pop_front()?;
+                match RegionFile::open(&path) {
+                    Ok(file) => {
+                        self.current = Some(OpenRegionCursor {
+                            rx,
+                            rz,
+                            file,
+                            slot_idx: 0,
+                        });
+                    }
+                    Err(_) => {
+                        self.regions_done = self.regions_done.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
+
+            let cur = self.current.as_mut()?;
+            while cur.slot_idx < 1024 {
+                if stop.load(Ordering::Acquire) || clear_pending.load(Ordering::Acquire) {
+                    return None;
+                }
+                let slot = cur.slot_idx;
+                cur.slot_idx += 1;
+                let lx = (slot & 31) as i32;
+                let lz = (slot >> 5) as i32;
+                let cx = cur.rx * 32 + lx;
+                let cz = cur.rz * 32 + lz;
+                if already_ingested.contains(&(cx, cz)) {
+                    continue;
+                }
+                let Ok(Some(root)) = cur.file.read_nbt(ChunkPos::new(cx, cz)) else {
+                    continue;
+                };
+                let sections = decode_anvil_sections(&root.tag, lut);
+                if !sections.is_empty() {
+                    return Some((cx, cz, sections));
+                }
+            }
+
+            // Finished this region file.
+            self.current = None;
+            self.regions_done = self.regions_done.saturating_add(1);
+        }
+    }
+}
+
+fn parse_mca_coords(stem: &str) -> Option<(i32, i32)> {
+    let mut parts = stem.split('.');
+    if parts.next()? != "r" {
+        return None;
+    }
+    let rx = parts.next()?.parse::<i32>().ok()?;
+    let rz = parts.next()?.parse::<i32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((rx, rz))
+}
+
+/// Decodes `sections[*].block_states` from a chunk root NBT compound without
+/// allocating a full gameplay `Chunk` or touching world state.
+fn decode_anvil_sections(root: &Tag, lut: &MaterialLut) -> Vec<(i32, DenseSection)> {
+    let Some(Tag::List(sec_list)) = root.get("sections") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for sec_tag in sec_list {
+        let Some(Tag::Byte(sy)) = sec_tag.get("Y") else {
+            continue;
+        };
+        let Some(bs) = sec_tag.get("block_states") else {
+            continue;
+        };
+        let Some(Tag::List(palette_tags)) = bs.get("palette") else {
+            continue;
+        };
+        if palette_tags.is_empty() {
+            continue;
+        }
+        let mut palette = Vec::with_capacity(palette_tags.len());
+        let mut any_solid = false;
+        for entry in palette_tags {
+            let class = match entry.get("Name") {
+                Some(Tag::String(name)) => {
+                    let s = name.to_string_lossy();
+                    lut.name_to_class.get(&s).copied().unwrap_or_default()
+                }
+                _ => BlockLodClass::default(),
+            };
+            if class.mat_id != 0 && class.opacity != OpacityClass::Air {
+                any_solid = true;
+            }
+            palette.push(class);
+        }
+        if !any_solid {
+            continue;
+        }
+
+        let mut dense = DenseSection::empty();
+        if palette.len() == 1 {
+            let c = palette[0];
+            let block_light = if c.is_lava { 15 } else { 0 };
+            let v = PackedVoxel::new(u32::from(c.mat_id), 0, 15, block_light, c.opacity, c.shape);
+            dense = DenseSection::filled(v);
+            out.push((i32::from(*sy), dense));
+            continue;
+        }
+
+        let Some(Tag::LongArray(data)) = bs.get("data") else {
+            continue;
+        };
+        let bits = (usize::BITS - (palette.len() - 1).leading_zeros()).max(4) as usize;
+        let per_long = 64 / bits;
+        if per_long == 0 {
+            continue;
+        }
+        let mask = (1u64 << bits) - 1;
+        for idx in 0..(SECTION_SIZE * SECTION_SIZE * SECTION_SIZE) {
+            let long_idx = idx / per_long;
+            let bit_off = (idx % per_long) * bits;
+            let Some(&raw_long) = data.get(long_idx) else {
+                break;
+            };
+            let pal_idx = ((raw_long as u64 >> bit_off) & mask) as usize;
+            let c = palette.get(pal_idx).copied().unwrap_or_default();
+            if c.mat_id == 0 || c.opacity == OpacityClass::Air {
+                continue;
+            }
+            let x = idx & 15;
+            let z = (idx >> 4) & 15;
+            let y = idx >> 8;
+            let block_light = if c.is_lava { 15 } else { 0 };
+            dense.set(
+                x,
+                y,
+                z,
+                PackedVoxel::new(u32::from(c.mat_id), 0, 15, block_light, c.opacity, c.shape),
+            );
+        }
+        out.push((i32::from(*sy), dense));
+    }
+    out
+}
+
+fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd) -> bool {
+    match cmd {
+        WorkerCmd::OpenStore(dir) => state.open_store(dir),
+        WorkerCmd::SetMaterialLut(lut) => state.lut = Some(lut),
+        WorkerCmd::SetCenter { chunk_x, chunk_z } => {
+            state.center = (chunk_x, chunk_z);
+        }
+        WorkerCmd::IngestChunk {
+            chunk_x,
+            chunk_z,
+            sections,
+        } => {
+            state.ingest_chunk_sections(chunk_x, chunk_z, &sections);
+        }
+        WorkerCmd::RemoveChunk { chunk_x, chunk_z } => {
+            // Allow re-ingestion if the chunk is later reloaded.
+            state.ingested_chunks.remove(&(chunk_x, chunk_z));
+        }
+        WorkerCmd::Flush => {
+            if let Err(err) = state.world.flush_store() {
+                log::warn!("voxel-lod: failed to flush disk store: {err}");
+            }
+        }
+        WorkerCmd::Clear => state.clear(),
+        WorkerCmd::Shutdown => return true,
+    }
+    false
+}
+
+fn worker_main(
+    cmd_rx: Receiver<WorkerCmd>,
+    out_tx: SyncSender<WorkerOut>,
+    queue_len: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    clear_pending: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+) {
+    let mut state = WorkerState::new();
+    let mut shutting_down = false;
+
+    loop {
+        if stop.load(Ordering::Acquire) {
+            shutting_down = true;
+        }
+        if clear_pending.swap(false, Ordering::AcqRel) {
+            state.clear();
+        }
+
+        // Drain all immediately available commands first (live updates take priority).
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(cmd) => {
+                    queue_len.fetch_sub(1, Ordering::Relaxed);
+                    if handle_cmd(&mut state, cmd) {
+                        shutting_down = true;
+                        break;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    shutting_down = true;
+                    break;
+                }
+            }
+        }
+
+        if shutting_down {
+            let _ = state.world.flush_store();
+            break;
+        }
+
+        let out_alive = state.flush_pending_out(&out_tx);
+        if !out_alive {
+            let _ = state.world.flush_store();
+            break;
+        }
+
+        // Respect output backpressure: pause meshing and disk scanning while output buffer is full.
+        if state.pending_out.len() >= OUT_CHANNEL_CAP {
+            thread::sleep(Duration::from_millis(4));
+            continue;
+        }
+
+        let current_gen = generation.load(Ordering::Acquire);
+        let did_work = state.step_work(current_gen);
+        let _ = state.flush_pending_out(&out_tx);
+
+        let did_anvil = if !did_work && state.pending_out.len() < OUT_CHANNEL_CAP {
+            state.step_anvil(&stop, &clear_pending)
+        } else {
+            false
+        };
+
+        state.maybe_emit_stats(&out_tx);
+
+        if did_work || did_anvil {
+            if did_anvil && !did_work {
+                // Yield gently so background disk scanning never starves game/server threads.
+                thread::yield_now();
+            }
+            continue;
+        }
+
+        if state.has_pending_work() {
+            thread::sleep(Duration::from_millis(4));
+            continue;
+        }
+
+        // Idle: block cleanly until the next command arrives.
+        match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(cmd) => {
+                queue_len.fetch_sub(1, Ordering::Relaxed);
+                if handle_cmd(&mut state, cmd) {
+                    let _ = state.world.flush_store();
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = state.world.flush_store();
+                break;
+            }
+        }
+    }
+}
+
+/// Non-blocking render-thread handle to the `horizon-voxel-lod` background worker.
+pub(super) struct VoxelLodBridge {
+    cmd_tx: Option<SyncSender<WorkerCmd>>,
+    out_rx: Receiver<WorkerOut>,
+    worker: Option<JoinHandle<()>>,
+    queue_len: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    clear_pending: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    ingested_chunks: horizon_client::fast_hash::FxHashSet<(i32, i32)>,
+    classes: Vec<BlockLodClass>,
+    materials_uploaded: bool,
+    store_dir: Option<PathBuf>,
+    last_center: Option<(i32, i32)>,
+    telemetry: WorkerTelemetry,
+    last_stats: VoxelLodStats,
+    last_stats_log: Instant,
+}
+
+impl Default for VoxelLodBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for VoxelLodBridge {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.try_send(WorkerCmd::Shutdown);
+        }
+        // Detach cleanly if busy so closing a world never stalls the UI thread;
+        // `stop` cancels Anvil scanning immediately and the worker flushes and exits.
+        let _ = self.worker.take();
+    }
+}
+
+impl VoxelLodBridge {
+    /// Spawns the dedicated `horizon-voxel-lod` background worker thread.
+    pub(super) fn new() -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel(CMD_CHANNEL_CAP);
+        let (out_tx, out_rx) = mpsc::sync_channel(OUT_CHANNEL_CAP);
+        let queue_len = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let clear_pending = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(0));
+        let worker_queue = Arc::clone(&queue_len);
+        let worker_stop = Arc::clone(&stop);
+        let worker_clear = Arc::clone(&clear_pending);
+        let worker_gen = Arc::clone(&generation);
+
+        let worker = thread::Builder::new()
+            .name("horizon-voxel-lod".into())
+            .spawn(move || {
+                worker_main(
+                    cmd_rx,
+                    out_tx,
+                    worker_queue,
+                    worker_stop,
+                    worker_clear,
+                    worker_gen,
+                )
+            })
+            .ok();
+
+        if worker.is_none() {
+            log::warn!("voxel-lod: failed to spawn background worker thread");
+        }
+
+        Self {
+            cmd_tx: Some(cmd_tx),
+            out_rx,
+            worker,
+            queue_len,
+            stop,
+            clear_pending,
+            generation,
+            ingested_chunks: Default::default(),
+            classes: Vec::new(),
+            materials_uploaded: false,
+            store_dir: None,
+            last_center: None,
+            telemetry: WorkerTelemetry::default(),
+            last_stats: VoxelLodStats::default(),
+            last_stats_log: Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn try_send_cmd(&self, cmd: WorkerCmd) -> bool {
+        let Some(tx) = &self.cmd_tx else {
+            return false;
+        };
+        match tx.try_send(cmd) {
+            Ok(()) => {
+                self.queue_len.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    /// Returns the most recent live telemetry snapshot.
+    #[inline]
+    #[allow(dead_code)]
+    pub(super) fn stats(&self) -> VoxelLodStats {
+        self.last_stats
+    }
+
+    /// Requests the worker to open or switch its backing disk store at `<world_dir>/horizon_voxel_lod`.
+    pub(super) fn ensure_store(&mut self, world_dir: &Path) {
+        let dir = world_dir.join("horizon_voxel_lod");
+        if self.store_dir.as_deref() == Some(dir.as_path()) {
+            return;
+        }
+        if self.try_send_cmd(WorkerCmd::OpenStore(world_dir.to_path_buf())) {
+            self.store_dir = Some(dir);
+        }
+    }
+
+    /// Marks a chunk as eligible for re-ingestion if it is reloaded later.
+    #[allow(dead_code)]
+    pub(super) fn remove_chunk(&mut self, chunk_x: i32, chunk_z: i32) {
+        self.ingested_chunks.remove(&(chunk_x, chunk_z));
+        let _ = self.try_send_cmd(WorkerCmd::RemoveChunk { chunk_x, chunk_z });
+    }
+
+    /// Requests an asynchronous flush of dirty bricks to disk.
+    #[allow(dead_code)]
+    pub(super) fn flush(&mut self) {
+        let _ = self.try_send_cmd(WorkerCmd::Flush);
+    }
+
+    /// Clears all worker state, ingested tracking, and GPU bricks asynchronously.
     pub(super) fn clear(&mut self, renderer: Option<&mut horizon_client::gfx::Renderer>) {
-        self.flush();
-        self.world = VoxelLodWorld::new(MAX_CACHED_BRICKS);
+        // Bump generation and set atomic clear flag so clearing succeeds even when
+        // the bounded command channel is temporarily full, and stale in-flight outputs
+        // from the previous world/dimension are discarded immediately.
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.clear_pending.store(true, Ordering::Release);
+        let _ = self.try_send_cmd(WorkerCmd::Clear);
         self.ingested_chunks.clear();
         self.store_dir = None;
+        self.last_center = None;
+        self.telemetry = WorkerTelemetry::default();
+        self.last_stats = VoxelLodStats::default();
+        while self.out_rx.try_recv().is_ok() {}
         if let Some(r) = renderer {
             r.clear_voxel_lod();
         }
     }
 
-    /// Lazily constructs and uploads the GPU material LUT from Horizon's sprite lookup.
+    /// Lazily constructs and uploads the GPU material LUT from Horizon's sprite lookup,
+    /// and forwards the block-name classification map to the background worker.
     pub(super) fn ensure_materials(
         &mut self,
         pack: &PackResources,
@@ -140,6 +850,8 @@ impl VoxelLodBridge {
         );
         let state_count = registry.len();
         let mut classes = vec![BlockLodClass::default(); state_count];
+        let mut name_to_class: HashMap<String, BlockLodClass> = HashMap::new();
+        let mut lava_mat_ids: HashSet<u16> = HashSet::new();
         // Material index 0 is reserved for air/empty.
         let mut materials = vec![MaterialEntry::default()];
         let mut key_to_mat: HashMap<([u32; 6], u32, [u32; 4]), u16> = HashMap::new();
@@ -179,6 +891,7 @@ impl VoxelLodBridge {
             }
 
             let is_water = name.contains("water");
+            let is_lava = name.contains("lava");
             let is_glass = name.contains("glass") || name.contains("ice");
             let is_leaves = name.contains("leaves");
             let is_cross = name.contains("grass") && !name.contains("grass_block")
@@ -193,7 +906,7 @@ impl VoxelLodBridge {
                 || name.contains("allium")
                 || name.contains("mushroom");
             let is_emissive = name.contains("glowstone")
-                || name.contains("lava")
+                || is_lava
                 || name.contains("sea_lantern")
                 || name.contains("shroomlight")
                 || name.contains("torch")
@@ -221,7 +934,6 @@ impl VoxelLodBridge {
                 flags |= MAT_FLAG_EMISSIVE;
             }
 
-            // Representative base biome tint colors matching vanilla plains look.
             let tint = if name == "minecraft:grass_block"
                 || name.contains("tall_grass")
                 || name.contains("short_grass")
@@ -259,18 +971,29 @@ impl VoxelLodBridge {
                 key_to_mat.insert((face_layers, flags, tint_bits), id);
                 id
             } else {
-                // Clamp gracefully if a modded instance exceeds 65535 unique LOD materials.
                 (materials.len() - 1) as u16
             };
 
-            classes[raw_id] = BlockLodClass {
+            if is_lava {
+                lava_mat_ids.insert(mat_id);
+            }
+
+            let class = BlockLodClass {
                 mat_id,
                 opacity,
                 shape,
+                is_lava,
             };
+            classes[raw_id] = class;
+            name_to_class.entry(name.to_owned()).or_insert(class);
         }
 
         renderer.set_voxel_lod_materials(&materials);
+        let lut = Arc::new(MaterialLut {
+            name_to_class,
+            lava_mat_ids,
+        });
+        let _ = self.try_send_cmd(WorkerCmd::SetMaterialLut(lut));
         self.classes = classes;
         self.materials_uploaded = true;
         log::info!(
@@ -280,8 +1003,8 @@ impl VoxelLodBridge {
         );
     }
 
-    /// Feeds newly loaded live chunks into `L0`, rebuilds dirty pyramid levels,
-    /// greedy-meshes dirty bricks, and uploads compact 8-byte quads to the GPU.
+    /// Enqueues at most 2 newly loaded chunks via non-blocking `try_send` and
+    /// drains ready worker outputs within a strict `500 µs` (`0.5 ms`) frame budget.
     pub(super) fn update(
         &mut self,
         world: &World,
@@ -291,6 +1014,8 @@ impl VoxelLodBridge {
         renderer: &mut horizon_client::gfx::Renderer,
     ) {
         self.ensure_materials(pack, renderer);
+
+        let frame_start = Instant::now();
 
         // Update live-chunk cutout box so L0 voxel bricks don't z-fight with live chunks.
         let r_blocks = (radius.max(1) * SECTION_SIZE as i32) as f32;
@@ -303,61 +1028,157 @@ impl VoxelLodBridge {
             cz + r_blocks + SECTION_SIZE as f32,
         ]));
 
-        // Ingest up to MAX_CHUNKS_PER_FRAME newly loaded chunks.
+        if self.last_center != Some(center)
+            && self.try_send_cmd(WorkerCmd::SetCenter {
+                chunk_x: center.0,
+                chunk_z: center.1,
+            })
+        {
+            self.last_center = Some(center);
+        }
+
+        // Enqueue up to MAX_CHUNKS_ENQUEUED_PER_FRAME newly loaded chunks via try_send.
         let bottom_section_y = world.bottom_y().div_euclid(SECTION_SIZE as i32);
-        let mut ingested = 0usize;
-        for (&(chunk_x, chunk_z), chunk) in &world.chunks {
-            if ingested >= MAX_CHUNKS_PER_FRAME {
-                break;
-            }
-            if !self.ingested_chunks.insert((chunk_x, chunk_z)) {
-                continue;
-            }
-            for (sy_idx, section) in chunk.sections.iter().enumerate() {
-                let adapter = LiveSectionAdapter {
-                    section,
-                    classes: &self.classes,
-                };
-                self.world.ingest_section(
+        let mut enqueued = 0usize;
+        if self.queue_len.load(Ordering::Relaxed) < CMD_CHANNEL_CAP {
+            for (&(chunk_x, chunk_z), chunk) in &world.chunks {
+                if enqueued >= MAX_CHUNKS_ENQUEUED_PER_FRAME
+                    || frame_start.elapsed() >= FRAME_BUDGET
+                    || self.queue_len.load(Ordering::Relaxed) >= CMD_CHANNEL_CAP
+                {
+                    break;
+                }
+                if self.ingested_chunks.contains(&(chunk_x, chunk_z)) {
+                    continue;
+                }
+                let sections = extract_chunk_sections(chunk, bottom_section_y, &self.classes);
+                if self.try_send_cmd(WorkerCmd::IngestChunk {
                     chunk_x,
-                    bottom_section_y + sy_idx as i32,
                     chunk_z,
-                    &adapter,
-                );
-            }
-            ingested += 1;
-        }
-
-        // Rebuild dirty L1..=L4 pyramid bricks bottom-up.
-        let _rebuilt = self.world.rebuild_dirty(MAX_PYRAMID_REBUILDS_PER_FRAME);
-
-        // Mesh and upload dirty bricks.
-        let dirty_keys = self.world.take_dirty_mesh(MAX_MESH_UPLOADS_PER_FRAME);
-        for key in dirty_keys {
-            if let Some(mesh) = self.world.mesh_brick(key) {
-                let child_mask = self.children_mask(key);
-                renderer.upsert_voxel_lod_brick(key, &mesh, child_mask);
-            } else {
-                renderer.remove_voxel_lod_brick(key);
-            }
-            // Refresh parent's child mask when a finer brick changes residency.
-            if let Some(parent) = key.parent() {
-                let mask = self.children_mask(parent);
-                renderer.set_voxel_lod_children_mask(parent, mask);
+                    sections,
+                }) {
+                    self.ingested_chunks.insert((chunk_x, chunk_z));
+                    enqueued += 1;
+                } else {
+                    // Bounded command channel full: skip immediately, never block render thread.
+                    break;
+                }
             }
         }
-    }
 
-    fn children_mask(&self, key: BrickKey) -> u32 {
-        let Some(children) = key.children() else {
-            return 0;
+        // Drain ready GPU uploads within the strict 500 µs frame budget.
+        let active_epoch = self.generation.load(Ordering::Acquire);
+        let upload_start = Instant::now();
+        while upload_start.elapsed() < FRAME_BUDGET && frame_start.elapsed() < FRAME_BUDGET {
+            match self.out_rx.try_recv() {
+                Ok(WorkerOut::Upsert {
+                    epoch,
+                    key,
+                    mesh,
+                    child_mask,
+                }) => {
+                    if epoch == active_epoch {
+                        renderer.upsert_voxel_lod_brick(key, &mesh, child_mask);
+                    }
+                }
+                Ok(WorkerOut::ChildMask { epoch, key, mask }) => {
+                    if epoch == active_epoch {
+                        renderer.set_voxel_lod_children_mask(key, mask);
+                    }
+                }
+                Ok(WorkerOut::Remove { epoch, key }) => {
+                    if epoch == active_epoch {
+                        renderer.remove_voxel_lod_brick(key);
+                    }
+                }
+                Ok(WorkerOut::Stats(t)) => {
+                    self.telemetry = t;
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+
+        let upload_us_last = upload_start.elapsed().as_micros() as u64;
+        self.last_stats = VoxelLodStats {
+            bricks_gpu: renderer.voxel_lod_brick_count(),
+            quads_gpu: renderer.voxel_lod_quad_count(),
+            ingested_chunks: self.telemetry.ingested_chunks,
+            surface_kept_pct: self.telemetry.surface_kept_pct,
+            upload_us_last,
+            worker_queue_len: self.queue_len.load(Ordering::Relaxed),
         };
-        let mut mask = 0u32;
-        for (i, ck) in children.iter().enumerate() {
-            if self.world.get_brick(*ck).is_some() {
-                mask |= 1u32 << i;
+
+        if self.last_stats_log.elapsed() >= STATS_LOG_INTERVAL
+            && (self.last_stats.bricks_gpu > 0
+                || self.last_stats.ingested_chunks > 0
+                || self.last_stats.worker_queue_len > 0)
+        {
+            self.last_stats_log = Instant::now();
+            log::info!(
+                "voxel-lod: bricks_gpu={} quads_gpu={} ingested_chunks={} surface_kept_pct={:.1}% upload_us_last={} worker_queue_len={} anvil={}/{}",
+                self.last_stats.bricks_gpu,
+                self.last_stats.quads_gpu,
+                self.last_stats.ingested_chunks,
+                self.last_stats.surface_kept_pct,
+                self.last_stats.upload_us_last,
+                self.last_stats.worker_queue_len,
+                self.telemetry.anvil_regions_done,
+                self.telemetry.anvil_regions_total,
+            );
+        }
+    }
+}
+
+/// Copies non-empty sections of a live chunk into owned `DenseSection` buffers
+/// for handoff to the background worker.
+fn extract_chunk_sections(
+    chunk: &horizon_client::chunk::Chunk,
+    bottom_section_y: i32,
+    classes: &[BlockLodClass],
+) -> Vec<(i32, DenseSection)> {
+    let mut out = Vec::with_capacity(chunk.sections.len());
+    for (sy_idx, section) in chunk.sections.iter().enumerate() {
+        let mut dense = DenseSection::empty();
+        let mut any_non_air = false;
+        for ly in 0..SECTION_SIZE {
+            for lz in 0..SECTION_SIZE {
+                for lx in 0..SECTION_SIZE {
+                    let idx = (ly << 8) | (lz << 4) | lx;
+                    let state = section.blocks.get(idx) as usize;
+                    let class = classes.get(state).copied().unwrap_or_default();
+                    let light = section.light.get(idx);
+                    if class.mat_id == 0 || class.opacity == OpacityClass::Air {
+                        if light != 0 {
+                            dense.set(
+                                lx,
+                                ly,
+                                lz,
+                                PackedVoxel::air_with_light(light >> 4, light & 0x0F),
+                            );
+                        }
+                        continue;
+                    }
+                    any_non_air = true;
+                    let biome = section.biome_at_block(idx).min(u16::MAX as u32) as u16;
+                    dense.set(
+                        lx,
+                        ly,
+                        lz,
+                        PackedVoxel::new(
+                            u32::from(class.mat_id),
+                            biome,
+                            light >> 4,
+                            light & 0x0F,
+                            class.opacity,
+                            class.shape,
+                        ),
+                    );
+                }
             }
         }
-        mask
+        if any_non_air {
+            out.push((bottom_section_y + sy_idx as i32, dense));
+        }
     }
+    out
 }
