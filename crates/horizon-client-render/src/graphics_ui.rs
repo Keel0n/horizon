@@ -140,6 +140,7 @@ pub enum H {
     SimpleDistantChunks,
     SimpleDistantDecorations,
     SimpleDistantMobs,
+    VoxelLod,
     PresentMode,
     Pacing,
     Workers,
@@ -547,6 +548,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             H::SimpleDistantMobs,
                             Medium,
                             "Far mobs animate less. Far mobs and players show no armor or held items.",
+                        ),
+                        h(
+                            H::VoxelLod,
+                            Low,
+                            "GPU-driven 3D voxel bricks for distant real terrain.",
                         ),
                         e(crate::extras::Item::LodZoomDetail, Low),
                         h(
@@ -1133,6 +1139,7 @@ impl H {
             H::Weather => labelled("Weather", on_off(g.weather)),
             H::AnimatedTextures => labelled("Animated Textures", on_off(g.animated_textures)),
             H::DitherCutoutMips => labelled("Distant Plant Dither", on_off(g.dither_cutout_mips)),
+            H::VoxelLod => labelled("3D Voxel LOD", on_off(g.voxel_lod)),
             H::SimpleDistantChunks => match g.simple_distant_chunks {
                 0 => labelled("Simple Distant Chunks", "Off"),
                 n => labelled("Simple Distant Chunks", lang::tr("%s chunks", &[&n])),
@@ -1332,6 +1339,7 @@ impl H {
             H::AnimatedTextures => g.animated_textures = !g.animated_textures,
             H::DynamicResolution => g.dynamic_resolution = !g.dynamic_resolution,
             H::DitherCutoutMips => g.dither_cutout_mips = !g.dither_cutout_mips,
+            H::VoxelLod => g.voxel_lod = !g.voxel_lod,
             H::PresentMode => g.present_mode = step(&PresentMode::ALL, g.present_mode, back),
             // Off, FXAA, TAA, and 4x MSAA where the renderer can draw it.
             H::Antialiasing => {
@@ -1479,6 +1487,7 @@ fn graphics_key_item(key: &str) -> Option<H> {
         "simpleDistantChunks" => H::SimpleDistantChunks,
         "simpleDistantDecorations" => H::SimpleDistantDecorations,
         "simpleDistantMobs" => H::SimpleDistantMobs,
+        "voxelLod" => H::VoxelLod,
         "presentMode" => H::PresentMode,
         "framePacing" => H::Pacing,
         "workers" => H::Workers,
@@ -1724,6 +1733,7 @@ impl Item {
             Item::Horizon(H::AnimatedTextures) => g.animated_textures,
             Item::Horizon(H::DynamicResolution) => g.dynamic_resolution,
             Item::Horizon(H::DitherCutoutMips) => g.dither_cutout_mips,
+            Item::Horizon(H::VoxelLod) => g.voxel_lod,
             Item::Horizon(H::BatteryMode) => g.battery,
             Item::Horizon(H::ShadowCache) => g.shadow_cache,
             Item::Horizon(H::TranslucentBatching) => {

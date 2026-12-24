@@ -1251,6 +1251,7 @@ struct Game<'a> {
     far_beacons: HashMap<(i32, i32, i32), Vec<(u32, i32)>>,
     /// The detail revision, centre and radius `Lod::update` last had covered for.
     lod_covered_at: Option<(u64, (i32, i32), i32)>,
+    voxel_lod_bridge: voxel_lod_bridge::VoxelLodBridge,
     /// Whether the view's columns have all arrived, and how new it is: large
     /// translucent pages wait for both before they shrink (`set_terrain_loading`).
     view_arrival: horizon_client::streaming::ViewArrival,
@@ -12047,6 +12048,7 @@ impl<'a> Game<'a> {
             lod_observe: Default::default(),
             lod_level: None,
             lod_covered_at: None,
+            voxel_lod_bridge: voxel_lod_bridge::VoxelLodBridge::new(),
             view_arrival: Default::default(),
             view_arriving: false,
             release_when_settled: false,

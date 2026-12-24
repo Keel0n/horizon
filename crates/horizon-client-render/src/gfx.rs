@@ -839,6 +839,7 @@ use frame_policy::frame_format;
 use frame_policy::{frame_configuration, hand_depth_store, horizon_tone_curve, overlay_format};
 mod lod;
 mod looks;
+pub mod voxel_lod;
 #[cfg(any(test, feature = "test-support"))]
 pub use looks::PartLooks;
 mod mod_celestial;
@@ -2493,6 +2494,10 @@ pub struct Renderer {
     /// Tracks dying, stand-in, and unshown far tiles so calm frames
     /// (`upload_lods`) avoid scanning `lods`.
     lod_tracker: lod::LodTracker,
+    /// Optional GPU-driven 3D voxel LOD pyramid renderer (created lazily on first upload).
+    voxel_lod: Option<voxel_lod::VoxelLodRenderer>,
+    voxel_lod_enabled: bool,
+    voxel_lod_live_bounds: Option<[f32; 4]>,
     detail_columns: FxHashMap<(i32, i32), SectionMask>,
     /// Bumped whenever a column becomes or stops being complete.
     detail_revision: u64,
@@ -6158,6 +6163,9 @@ impl Renderer {
             lod_leaving: Vec::new(),
             lod_pending: None,
             lod_tracker: lod::LodTracker::default(),
+            voxel_lod: None,
+            voxel_lod_enabled: true,
+            voxel_lod_live_bounds: None,
             detail_columns: Default::default(),
             detail_revision: 0,
             upload_retries: UploadRetries::default(),
@@ -11697,6 +11705,50 @@ impl Renderer {
             if let Some(quads) = &mut self.quad_cull {
                 quads.end_frame(quads_culled);
             }
+            if self.voxel_lod_enabled
+                && !frame.title
+                && let Some(vlod) = self.voxel_lod.as_mut()
+                && !vlod.is_empty()
+            {
+                let d_tex = world_depth.texture();
+                let w = d_tex.width().max(1) as f32;
+                let h = d_tex.height().max(1) as f32;
+                let (live_bounds, cutout_flag) = match self.voxel_lod_live_bounds {
+                    Some(b) => (b, 1u32),
+                    None => ([0.0; 4], 0u32),
+                };
+                let cull_params = voxel_lod::CullParams {
+                    view_proj: view_proj.to_cols_array_2d(),
+                    cam_pos: [camera.x as f32, camera.y as f32, camera.z as f32, 0.0],
+                    viewport: [w, h, 1.0 / w, 1.0 / h],
+                    counts: [0, 0, cutout_flag, 0],
+                    live_bounds,
+                    lod_params: [2.2, 0.0, 0.0, 0.0],
+                };
+                let tex_size = self
+                    .sprite_textures
+                    .first()
+                    .map_or(16, wgpu::Texture::width)
+                    .max(1) as f32;
+                let draw_uniforms = voxel_lod::VoxelLodDrawUniforms {
+                    cam_pos: [camera.x as f32, camera.y as f32, camera.z as f32, -1e-5],
+                    sprite_params: [
+                        self.sprite_split as f32,
+                        self.sprite_arrays as f32,
+                        tex_size,
+                        tex_size.log2(),
+                    ],
+                    render_params: [0.0, f32::from(u8::from(frame.fog.is_some())), 0.5, 0.0],
+                };
+                vlod.dispatch_cull(
+                    &self.device,
+                    &mut encoder,
+                    &self.queue,
+                    cull_params,
+                    draw_uniforms,
+                    None,
+                );
+            }
             let world_pixels = pixel_count(world_depth);
             let first_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Horizon world"),
@@ -12450,6 +12502,16 @@ impl Renderer {
                 pass.set_bind_group(0, &self.group, &[]);
                 n.draw_displaced(&mut pass, m);
             }
+            // GPU-driven 3D voxel LOD solid & cross-vegetation pass.
+            if self.voxel_lod_enabled
+                && !frame.title
+                && !pack_draws_terrain
+                && let Some(vlod) = self.voxel_lod.as_ref()
+            {
+                vlod.draw_solid_and_cross(&mut pass, &self.group);
+                pass.set_bind_group(0, &self.group, &[]);
+                pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+            }
             if let Some(msaa) = msaa {
                 drop(pass);
                 msaa.resolve(&mut encoder, world_view, world_depth, surface);
@@ -13062,6 +13124,16 @@ impl Renderer {
                     );
                     pass.split(self.own_timing.as_mut(), "after translucent");
                 }
+            }
+            // GPU-driven 3D voxel LOD translucent pass (water, ice, glass).
+            if self.voxel_lod_enabled
+                && !frame.title
+                && !pack_draws_terrain
+                && let Some(vlod) = self.voxel_lod.as_ref()
+            {
+                vlod.draw_translucent(&mut pass, &self.group);
+                pass.set_bind_group(0, &self.group, &[]);
+                pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             }
             // What follows draws into the world's colour alone.
             if translucent_surface.is_some() {
@@ -15216,6 +15288,107 @@ fn cached_section_mark(
             cache.sections.insert(*key, (revision, mark));
             mark
         }
+    }
+}
+
+impl Renderer {
+    /// Enables or disables the GPU-driven 3D voxel LOD renderer.
+    pub fn set_voxel_lod_enabled(&mut self, enabled: bool) {
+        self.voxel_lod_enabled = enabled;
+    }
+
+    /// Updates the world-block `[min_x, min_z, max_x, max_z]` exclusion box for live chunks.
+    pub fn set_voxel_lod_live_bounds(&mut self, bounds: Option<[f32; 4]>) {
+        self.voxel_lod_live_bounds = bounds;
+    }
+
+    /// Uploads the block material LUT used by the 3D voxel LOD shaders.
+    pub fn set_voxel_lod_materials(&mut self, materials: &[voxel_lod::MaterialEntry]) {
+        if materials.is_empty() {
+            return;
+        }
+        if self.voxel_lod.is_none() {
+            let multi_draw_indirect_count = self
+                .device
+                .features()
+                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+            let format = self.output.frame.format;
+            self.voxel_lod = Some(voxel_lod::VoxelLodRenderer::new(
+                &self.device,
+                &self.terrain_layout,
+                format,
+                multi_draw_indirect_count,
+            ));
+        }
+        if let Some(vlod) = self.voxel_lod.as_mut() {
+            vlod.set_materials(&self.device, &self.queue, materials);
+        }
+    }
+
+    /// Uploads or replaces a meshed 3D voxel LOD brick on the GPU.
+    pub fn upsert_voxel_lod_brick(
+        &mut self,
+        key: horizon_voxel_lod::BrickKey,
+        mesh: &horizon_voxel_lod::BrickMesh,
+        has_children_mask: u32,
+    ) {
+        if self.voxel_lod.is_none() {
+            let multi_draw_indirect_count = self
+                .device
+                .features()
+                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+            let format = self.output.frame.format;
+            self.voxel_lod = Some(voxel_lod::VoxelLodRenderer::new(
+                &self.device,
+                &self.terrain_layout,
+                format,
+                multi_draw_indirect_count,
+            ));
+        }
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("voxel_lod_upload"),
+            });
+        if let Some(vlod) = self.voxel_lod.as_mut() {
+            vlod.upsert_brick(
+                &self.device,
+                &mut encoder,
+                &self.queue,
+                key,
+                mesh,
+                has_children_mask,
+            );
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    /// Removes a 3D voxel LOD brick from the GPU and returns its slab space to the free-list.
+    pub fn remove_voxel_lod_brick(&mut self, key: horizon_voxel_lod::BrickKey) {
+        if let Some(vlod) = self.voxel_lod.as_mut() {
+            vlod.remove_brick(&self.queue, key);
+        }
+    }
+
+    /// Updates a brick's `has_children_mask` on the GPU without re-uploading its quads.
+    pub fn set_voxel_lod_children_mask(&mut self, key: horizon_voxel_lod::BrickKey, mask: u32) {
+        if let Some(vlod) = self.voxel_lod.as_mut() {
+            vlod.set_children_mask(&self.queue, key, mask);
+        }
+    }
+
+    /// Clears all resident 3D voxel LOD bricks (e.g. on world exit or dimension switch).
+    pub fn clear_voxel_lod(&mut self) {
+        if let Some(vlod) = self.voxel_lod.as_mut() {
+            vlod.clear(&self.queue);
+        }
+    }
+
+    /// Returns the number of 3D voxel LOD bricks currently resident on the GPU.
+    pub fn voxel_lod_brick_count(&self) -> usize {
+        self.voxel_lod
+            .as_ref()
+            .map_or(0, voxel_lod::VoxelLodRenderer::brick_count)
     }
 }
 

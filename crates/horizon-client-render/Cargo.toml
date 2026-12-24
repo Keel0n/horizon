@@ -41,6 +41,7 @@ horizon-shaders = { path = "../horizon-shaders" }
 horizon-simd = { path = "../horizon-simd" }
 horizon-system = { path = "../horizon-system" }
 horizon-threads = { path = "../horizon-threads" }
+horizon-voxel-lod = { path = "../horizon-voxel-lod" }
 horizon-world = { path = "../horizon-world" }
 ab_glyph = "0.2.32"
 base64 = "0.22"

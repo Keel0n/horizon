@@ -778,6 +778,8 @@
   "Far signs lose text, frames and armor stands items (not maps), banners freeze.": "Far signs lose text, frames and armor stands items (not maps), banners freeze.",
   "Simple Distant Mobs": "Simple Distant Mobs",
   "Far mobs animate less. Far mobs and players show no armor or held items.": "Far mobs animate less. Far mobs and players show no armor or held items.",
+  "3D Voxel LOD": "3D Voxel LOD",
+  "GPU-driven 3D voxel bricks for distant real terrain.": "GPU-driven 3D voxel bricks for distant real terrain.",
   "Screenshot Quality": "Screenshot Quality",
   "F2 screenshots at this many times the game's resolution. Higher takes longer.": "F2 screenshots at this many times the game's resolution. Higher takes longer.",
   "Frame Generation": "Frame Generation",

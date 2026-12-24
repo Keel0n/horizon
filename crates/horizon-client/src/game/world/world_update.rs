@@ -188,6 +188,7 @@ impl Game<'_> {
         if let Some(renderer) = &mut self.renderer {
             renderer.clear_lods();
         }
+        self.voxel_lod_bridge.clear(self.renderer.as_mut());
         if had_lod && let Some(server) = &self.integrated {
             server.post(|g| {
                 g.save.clear_lod_caches();
@@ -1073,6 +1074,17 @@ impl Game<'_> {
                 horizon_client::spans::time("lod_upload", || {
                     renderer.upload_lods(std::time::Duration::from_millis(2))
                 });
+            }
+            let voxel_lod_on = self.settings.horizon.voxel_lod;
+            renderer.set_voxel_lod_enabled(voxel_lod_on);
+            if voxel_lod_on {
+                self.voxel_lod_bridge.update(
+                    &self.world,
+                    self.streaming.center,
+                    radius,
+                    &self.pack,
+                    renderer,
+                );
             }
         }
         // A headless server has no renderer block above: its own view settled
