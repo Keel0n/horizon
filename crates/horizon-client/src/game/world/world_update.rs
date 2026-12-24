@@ -1078,6 +1078,9 @@ impl Game<'_> {
             let voxel_lod_on = self.settings.horizon.voxel_lod;
             renderer.set_voxel_lod_enabled(voxel_lod_on);
             if voxel_lod_on {
+                if self.remote.is_none() && !self.save.root.as_os_str().is_empty() {
+                    self.voxel_lod_bridge.ensure_store(&self.save.root);
+                }
                 self.voxel_lod_bridge.update(
                     &self.world,
                     self.streaming.center,

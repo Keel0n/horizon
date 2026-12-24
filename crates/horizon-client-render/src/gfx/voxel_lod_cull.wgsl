@@ -131,15 +131,16 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
         f32(brick.origin_level.z),
     );
 
-    // Optional live-chunk cutout: skip L0 bricks wholly inside the already-drawn live chunk region.
+    // Optional live-chunk cutout: skip any brick overlapping the already-drawn live chunk region
+    // so neither L0 nor coarser L1..L4 bricks z-fight with live chunks or draw inside the camera.
     let cutout_enabled = (params.counts.z & 1u) != 0u;
-    if cutout_enabled && level == 0u {
+    if cutout_enabled {
         let bx0 = origin_f.x;
         let bz0 = origin_f.z;
         let bx1 = bx0 + brick_size;
         let bz1 = bz0 + brick_size;
-        if bx0 >= params.live_bounds.x && bx1 <= params.live_bounds.z
-            && bz0 >= params.live_bounds.y && bz1 <= params.live_bounds.w {
+        if bx1 > params.live_bounds.x && bx0 < params.live_bounds.z
+            && bz1 > params.live_bounds.y && bz0 < params.live_bounds.w {
             return;
         }
     }
@@ -196,12 +197,17 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Screen-space voxel size LOD selection (auto-sharpens on spyglass zoom).
     // Only skip a coarse brick when its finer children are actually resident (`has_children_mask != 0`)
     // so there are never holes at any distance or FOV.
-    if level > 0u && brick.flags.x != 0u && !crosses_near {
-        let px_w = (ndc_max.x - ndc_min.x) * 0.5 * params.viewport.x;
-        let px_h = (ndc_max.y - ndc_min.y) * 0.5 * params.viewport.y;
-        let voxel_px = max(px_w, px_h) / BRICK_SIZE_F32;
-        if voxel_px > params.lod_params.x {
+    if level > 0u && brick.flags.x != 0u {
+        if camera_inside {
             return;
+        }
+        if !crosses_near {
+            let px_w = (ndc_max.x - ndc_min.x) * 0.5 * params.viewport.x;
+            let px_h = (ndc_max.y - ndc_min.y) * 0.5 * params.viewport.y;
+            let voxel_px = max(px_w, px_h) / BRICK_SIZE_F32;
+            if voxel_px > params.lod_params.x {
+                return;
+            }
         }
     }
 

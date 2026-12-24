@@ -85,7 +85,6 @@ impl VoxelLodBridge {
     }
 
     /// Opens or switches the backing disk store at `<world_dir>/horizon_voxel_lod`.
-    #[allow(dead_code)] // Hooked to the single-player world directory in Milestone 4.
     pub(super) fn ensure_store(&mut self, world_dir: &std::path::Path) {
         let dir = world_dir.join("horizon_voxel_lod");
         if self.store_dir.as_deref() == Some(dir.as_path()) {
