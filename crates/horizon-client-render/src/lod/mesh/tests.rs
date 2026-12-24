@@ -1015,7 +1015,7 @@ fn apply_ao_preserves_alpha_and_leaves_fluids_untouched() {
         fluid: 0,
         opaque: true,
     };
-    let shaded = apply_ao(solid, AO_STEPS[2]).faces[0].unwrap();
+    let shaded = apply_ao(solid, AO_STEPS[2], false).faces[0].unwrap();
     assert_eq!(
         shaded.color & 0xff00_0000,
         solid.faces[0].unwrap().color & 0xff00_0000
@@ -1028,9 +1028,196 @@ fn apply_ao_preserves_alpha_and_leaves_fluids_untouched() {
         ..solid
     };
     assert_eq!(
-        apply_ao(water, 0.64).faces[0].unwrap().color,
+        apply_ao(water, 0.64, false).faces[0].unwrap().color,
         water.faces[0].unwrap().color
     );
+}
+#[test]
+fn smooth_lighting_off_disables_ao_on_all_faces() {
+    let mut columns = columns();
+    for column in &mut columns {
+        column.spans = vec![span(0, 4, 1)].into();
+    }
+    // Surround cell (4, 4) with taller cardinal walls on 3 sides.
+    columns[4 * CELLS + 3].spans = vec![span(0, 8, 1)].into();
+    columns[4 * CELLS + 5].spans = vec![span(0, 8, 1)].into();
+    columns[3 * CELLS + 4].spans = vec![span(0, 8, 1)].into();
+    let refs: Vec<&[Span]> = columns.iter().map(|c| c.spans.as_slice()).collect();
+    let no_edges = std::array::from_fn(|_| Vec::new());
+    let key = TileKey {
+        x: 0,
+        z: 0,
+        level: 0,
+    };
+    let mesh = mesh_columns_with_ao(
+        key,
+        &refs,
+        &FxHashSet::default(),
+        None,
+        &no_edges,
+        &[],
+        AoMode::from_settings(key.level, false, false),
+        material,
+    );
+    assert!(
+        mesh.solid.iter().all(|v| v.color == u32::MAX),
+        "smooth_lighting=false must emit un-occluded vertex colors on all faces"
+    );
+}
+#[test]
+fn separate_ao_keeps_rgb_clean_and_carries_ao_in_alpha() {
+    let solid = Material::<()> {
+        faces: [
+            Some(Paint {
+                layer: 1,
+                light: 240,
+                color: 0xffc8_6432,
+                translucent: false,
+                look: (),
+            }),
+            None,
+        ],
+        fluid: 0,
+        opaque: true,
+    };
+    let ao = AO_STEPS[2];
+    let shaded = apply_ao(solid, ao, true).faces[0].unwrap();
+    assert_eq!(shaded.color & 0x00ff_ffff, 0x00c8_6432);
+    assert_eq!(shaded.color >> 24, 194);
+
+    // Unoccluded emissive solid and fluids must write alpha 255 under separateAo.
+    let emissive = Material::<()> {
+        faces: [
+            Some(Paint {
+                layer: 1,
+                light: 240,
+                color: 0x35c8_6432,
+                translucent: false,
+                look: (),
+            }),
+            None,
+        ],
+        fluid: 0,
+        opaque: true,
+    };
+    let unoccluded = apply_ao(emissive, 1.0, true).faces[0].unwrap();
+    assert_eq!(unoccluded.color, 0xffc8_6432);
+    let fluid = Material::<()> {
+        fluid: 1,
+        opaque: false,
+        ..emissive
+    };
+    let fluid_out = apply_ao(fluid, AO_STEPS[3], true).faces[0].unwrap();
+    assert_eq!(fluid_out.color, 0xffc8_6432);
+
+    let mut columns = columns();
+    for column in &mut columns {
+        column.spans = vec![span(0, 4, 1)].into();
+    }
+    columns[3 * CELLS + 8].spans = vec![span(0, 8, 1)].into();
+    let refs: Vec<&[Span]> = columns.iter().map(|c| c.spans.as_slice()).collect();
+    let no_edges = std::array::from_fn(|_| Vec::new());
+    let key = TileKey {
+        x: 0,
+        z: 0,
+        level: 0,
+    };
+    let mesh = mesh_columns_with_ao(
+        key,
+        &refs,
+        &FxHashSet::default(),
+        None,
+        &no_edges,
+        &[],
+        AoMode::from_settings(key.level, true, true),
+        material,
+    );
+    let top = mesh
+        .solid
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .find(|q| {
+            normal(q).y > 0.0
+                && (q[0].pos[1] - 4.0).abs() < 0.01
+                && q.iter().any(|v| (v.pos[0] - 8.0).abs() < 0.01)
+                && q.iter().any(|v| (v.pos[2] - 4.0).abs() < 0.01)
+        })
+        .expect("recessed top face")[0];
+    assert_eq!(top.color & 0x00ff_ffff, 0x00ff_ffff);
+    assert_eq!(top.color >> 24, 224);
+}
+#[test]
+fn top_ao_matches_between_tile_corner_and_interior_with_diagonal_neighbor() {
+    let mut columns = columns();
+    for column in &mut columns {
+        column.spans = vec![span(0, 4, 1)].into();
+    }
+    // Cell (0, 0) is a tile corner with no edge strips (missing (-1, -1)).
+    // Cell (8, 8) is an interior cell with a taller diagonal neighbor (7, 7) only.
+    columns[7 * CELLS + 7].spans = vec![span(0, 8, 1)].into();
+    let mesh = mesh(&columns);
+    let top_color_at = |x: f32, z: f32| {
+        mesh.solid
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .find(|q| {
+                if normal(q).y <= 0.0 {
+                    return false;
+                }
+                let lo_x = q.iter().map(|v| v.pos[0]).fold(f32::INFINITY, f32::min);
+                let hi_x = q.iter().map(|v| v.pos[0]).fold(f32::NEG_INFINITY, f32::max);
+                let lo_z = q.iter().map(|v| v.pos[2]).fold(f32::INFINITY, f32::min);
+                let hi_z = q.iter().map(|v| v.pos[2]).fold(f32::NEG_INFINITY, f32::max);
+                (q[0].pos[1] - 4.0).abs() < 0.01 && x >= lo_x && x < hi_x && z >= lo_z && z < hi_z
+            })
+            .expect("top face at cell")[0]
+            .color
+    };
+    assert_eq!(top_color_at(0.5, 0.5), u32::MAX);
+    assert_eq!(top_color_at(8.5, 8.5), u32::MAX);
+}
+#[test]
+fn l2_tapers_ao_to_half_strength_before_l3_cutoff() {
+    let mut columns = columns();
+    for column in &mut columns {
+        column.spans = vec![span(0, 4, 1)].into();
+    }
+    columns[3 * CELLS + 8].spans = vec![span(0, 8, 1)].into();
+    let color_at_level = |level: u8| {
+        let key = TileKey { x: 0, z: 0, level };
+        let stride = key.size() as f32 / CELLS as f32;
+        let mesh = mesh_columns(key, &columns, &FxHashSet::default(), None, material);
+        mesh.solid
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .find(|q| {
+                if normal(q).y <= 0.0 {
+                    return false;
+                }
+                let lo_x = q.iter().map(|v| v.pos[0]).fold(f32::INFINITY, f32::min);
+                let hi_x = q.iter().map(|v| v.pos[0]).fold(f32::NEG_INFINITY, f32::max);
+                let lo_z = q.iter().map(|v| v.pos[2]).fold(f32::INFINITY, f32::min);
+                let hi_z = q.iter().map(|v| v.pos[2]).fold(f32::NEG_INFINITY, f32::max);
+                (q[0].pos[1] - 4.0).abs() < 0.01
+                    && 8.5 * stride >= lo_x
+                    && 8.5 * stride < hi_x
+                    && 4.5 * stride >= lo_z
+                    && 4.5 * stride < hi_z
+            })
+            .expect("top face at (8, 4)")[0]
+            .color
+            & 255
+    };
+    let l1 = color_at_level(1);
+    let l2 = color_at_level(2);
+    let l3 = color_at_level(3);
+    assert_eq!(l1, 224);
+    assert_eq!(l2, 239);
+    assert_eq!(l3, 255);
+    assert!(l1 < l2 && l2 < l3);
 }
 #[test]
 fn look_with_ao_updates_real_quad_look_and_preserves_synthetic_tags() {

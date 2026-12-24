@@ -282,6 +282,8 @@ impl Game<'_> {
             // Far tiles are never in the ray scene: the arenas' looks alone.
             lod.set_looks(self.streaming.looks, self.streaming.nether_shading);
             lod.set_shader_pack(self.streaming.shader_pack);
+            lod.set_smooth_lighting(self.streaming.smooth_lighting);
+            lod.set_separate_ao(self.streaming.separate_ao);
             self.lod = Some(lod);
             let resident: Vec<_> = self.world.chunks.keys().copied().collect();
             self.lod_observe_later(resident);

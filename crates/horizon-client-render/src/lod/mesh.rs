@@ -94,7 +94,6 @@ impl Look for [u32; 2] {
         [self[0], byte * 0x0101_0101]
     }
 }
-#[derive(Default)]
 pub(super) struct Mesher {
     styles: FxHashMap<(BlockStateId, u8), Styles>,
     /// Whether quads get their looks (`crate::mesher::QuadLook`), as the section mesher's
@@ -103,6 +102,23 @@ pub(super) struct Mesher {
     /// A `shaders/` pack draws the terrain: the vertex alpha as the section mesher's
     /// `shader_pack` gives it (`crate::mesher::for_shaders_format`).
     pub(super) shader_pack: bool,
+    /// Whether Smooth Lighting is enabled (`Settings::smooth_lighting`); when off,
+    /// per-cell AO is skipped so far terrain matches un-occluded near chunks.
+    pub(super) smooth_lighting: bool,
+    /// Whether the active shader pack requests `separateAo`: keep vertex RGB
+    /// clean (un-multiplied) and carry AO in the alpha byte instead.
+    pub(super) separate_ao: bool,
+}
+impl Default for Mesher {
+    fn default() -> Self {
+        Self {
+            styles: FxHashMap::default(),
+            looks: 0,
+            shader_pack: false,
+            smooth_lighting: true,
+            separate_ao: false,
+        }
+    }
 }
 impl Mesher {
     pub(super) fn mesh(
@@ -116,14 +132,17 @@ impl Mesher {
         finer: &[TileKey],
     ) -> SectionMesh {
         let (c, b) = (covered, covered_bounds);
+        let ao_mode = AoMode::from_settings(key.level, self.smooth_lighting, self.separate_ao);
         match self.looks != 0 {
             false => {
                 let material = |s: &Span, d, at| self.material(s, d, at, context);
-                mesh_columns_with_edges::<()>(key, columns, c, b, neighbors, finer, material)
+                mesh_columns_with_ao::<()>(key, columns, c, b, neighbors, finer, ao_mode, material)
             }
             true => {
                 let material = |s: &Span, d, at| self.material(s, d, at, context);
-                mesh_columns_with_edges::<[u32; 2]>(key, columns, c, b, neighbors, finer, material)
+                mesh_columns_with_ao::<[u32; 2]>(
+                    key, columns, c, b, neighbors, finer, ao_mode, material,
+                )
             }
         }
     }
@@ -489,8 +508,58 @@ const AO_STEPS: [f32; 4] = [1.00, 0.88, 0.76, 0.64];
 /// Per-cell AO runs only on the finest tile levels (`L0..L2`) where steps,
 /// ledges, crevices, and tree bases are resolved cleanly.
 const AO_MAX_LEVEL: u8 = 2;
+/// Half-strength taper on `L2` to soften the `L2`/`L3` brightness step.
+const AO_L2_STRENGTH: f32 = 0.5;
 
-fn apply_ao<L: Look>(mut material: Material<L>, ao: f32) -> Material<L> {
+#[derive(Clone, Copy, Debug)]
+struct AoMode {
+    strength: f32,
+    separate_ao: bool,
+}
+impl AoMode {
+    fn from_settings(level: u8, smooth_lighting: bool, separate_ao: bool) -> Self {
+        let strength = if !smooth_lighting || level > AO_MAX_LEVEL {
+            0.0
+        } else if level == AO_MAX_LEVEL {
+            AO_L2_STRENGTH
+        } else {
+            1.0
+        };
+        Self {
+            strength,
+            separate_ao,
+        }
+    }
+    fn enabled(self) -> bool {
+        self.strength > 0.0
+    }
+    fn step(self, level: usize) -> f32 {
+        if self.strength <= 0.0 {
+            return 1.0;
+        }
+        let base = AO_STEPS[level.min(AO_STEPS.len() - 1)];
+        1.0 - (1.0 - base) * self.strength
+    }
+}
+
+fn apply_ao<L: Look>(mut material: Material<L>, ao: f32, separate_ao: bool) -> Material<L> {
+    if separate_ao {
+        // Under `separateAo`, the shader pack reads the whole alpha byte as
+        // occlusion (`mesher.rs:4108`, `mesher/fluid.rs:342`), so even
+        // unoccluded faces, emissive blocks, and fluids must write 255.
+        let a = if material.fluid != 0 || ao >= 1.0 {
+            255
+        } else {
+            crate::fast_round::round_f32_to_u32(ao * 255.0).min(255)
+        };
+        for paint in material.faces.iter_mut().flatten() {
+            paint.color = (paint.color & 0x00ff_ffff) | (a << 24);
+            if material.fluid == 0 {
+                paint.look = paint.look.with_ao(ao);
+            }
+        }
+        return material;
+    }
     if ao >= 1.0 || material.fluid != 0 {
         return material;
     }
@@ -550,6 +619,7 @@ fn heightmap(column: &[Span], mut fluid: impl FnMut(&Span) -> bool) -> Spans {
     }
     spans
 }
+#[cfg(test)]
 fn mesh_columns_with_edges<L: Look>(
     key: TileKey,
     columns: &[&[Span]],
@@ -557,6 +627,28 @@ fn mesh_columns_with_edges<L: Look>(
     covered_bounds: Option<[i32; 4]>,
     neighbors: &[Vec<EdgeColumn<'_>>; 4],
     finer: &[TileKey],
+    material: impl FnMut(&Span, Direction, [i32; 2]) -> Material<L>,
+) -> SectionMesh {
+    mesh_columns_with_ao(
+        key,
+        columns,
+        covered,
+        covered_bounds,
+        neighbors,
+        finer,
+        AoMode::from_settings(key.level, true, false),
+        material,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn mesh_columns_with_ao<L: Look>(
+    key: TileKey,
+    columns: &[&[Span]],
+    covered: &FxHashSet<(i32, i32)>,
+    covered_bounds: Option<[i32; 4]>,
+    neighbors: &[Vec<EdgeColumn<'_>>; 4],
+    finer: &[TileKey],
+    ao_mode: AoMode,
     mut material: impl FnMut(&Span, Direction, [i32; 2]) -> Material<L>,
 ) -> SectionMesh {
     assert_eq!(columns.len(), CELLS * CELLS);
@@ -703,7 +795,7 @@ fn mesh_columns_with_edges<L: Look>(
                 })
             })
     };
-    let use_ao = key.level <= AO_MAX_LEVEL;
+    let use_ao = ao_mode.enabled();
     let edge_occludes = |side: usize, cell: usize, plane: f32, at_plane: bool| {
         let (start, end) = (cell as i32 * stride, (cell as i32 + 1) * stride);
         neighbors[side]
@@ -743,6 +835,9 @@ fn mesh_columns_with_edges<L: Look>(
         if !use_ao {
             return 1.0;
         }
+        // Cardinal neighbors only: diagonal corner neighbors across a tile
+        // corner are absent from the 4 edge strips, so checking them would
+        // light corner steps differently from interior steps.
         let cardinal = [
             cell_occludes(x - 1, z, plane, false),
             cell_occludes(x + 1, z, plane, false),
@@ -752,20 +847,7 @@ fn mesh_columns_with_edges<L: Look>(
         .into_iter()
         .filter(|&hit| hit)
         .count();
-        let level = if cardinal == 0 {
-            let diagonal = [
-                cell_occludes(x - 1, z - 1, plane, false),
-                cell_occludes(x + 1, z - 1, plane, false),
-                cell_occludes(x - 1, z + 1, plane, false),
-                cell_occludes(x + 1, z + 1, plane, false),
-            ]
-            .into_iter()
-            .any(|hit| hit);
-            usize::from(diagonal)
-        } else {
-            cardinal.min(3)
-        };
-        AO_STEPS[level]
+        ao_mode.step(cardinal.min(3))
     };
     let bottom_ao = |x: i32, z: i32, plane: f32| {
         if !use_ao {
@@ -780,7 +862,7 @@ fn mesh_columns_with_edges<L: Look>(
         .into_iter()
         .filter(|&hit| hit)
         .count();
-        AO_STEPS[cardinal.min(3)]
+        ao_mode.step(cardinal.min(3))
     };
     for z in 0..CELLS {
         for x in 0..CELLS {
@@ -811,7 +893,7 @@ fn mesh_columns_with_edges<L: Look>(
                                     u1: x1,
                                     v1: z1,
                                 },
-                                apply_ao(segment.material, ao),
+                                apply_ao(segment.material, ao, ao_mode.separate_ao),
                             );
                         }
                         if segment.bottom {
@@ -829,6 +911,7 @@ fn mesh_columns_with_edges<L: Look>(
                                 apply_ao(
                                     material(segment.span, Direction::Down, centre(z * CELLS + x)),
                                     ao,
+                                    ao_mode.separate_ao,
                                 ),
                             );
                         }
@@ -890,7 +973,7 @@ fn mesh_columns_with_edges<L: Look>(
                                         &[],
                                         || material(segment.span, direction, centre(z * CELLS + x)),
                                         own_sky,
-                                        use_ao,
+                                        ao_mode,
                                     );
                                 }
                             } else if !edge {
@@ -904,7 +987,7 @@ fn mesh_columns_with_edges<L: Look>(
                                     column,
                                     || material(segment.span, direction, centre(z * CELLS + x)),
                                     own_sky,
-                                    use_ao,
+                                    ao_mode,
                                 );
                             } else if (0..CELLS as i32).contains(&nx)
                                 && (0..CELLS as i32).contains(&nz)
@@ -919,7 +1002,7 @@ fn mesh_columns_with_edges<L: Look>(
                                     prepared(nz as usize * CELLS + nx as usize),
                                     || material(segment.span, direction, centre(z * CELLS + x)),
                                     own_sky,
-                                    use_ao,
+                                    ao_mode,
                                 );
                             } else {
                                 let edge_side = match direction {
@@ -940,7 +1023,7 @@ fn mesh_columns_with_edges<L: Look>(
                                         &[],
                                         || material(segment.span, direction, centre(z * CELLS + x)),
                                         own_sky,
-                                        use_ao,
+                                        ao_mode,
                                     );
                                 }
                                 // A coarse face can meet several finer columns.
@@ -968,7 +1051,7 @@ fn mesh_columns_with_edges<L: Look>(
                                                 )
                                             },
                                             own_sky,
-                                            use_ao,
+                                            ao_mode,
                                         );
                                     }
                                 }
@@ -1196,7 +1279,7 @@ fn add_side<L: Look>(
     neighbor: &[Segment<'_, L>],
     mut side: impl FnMut() -> Material<L>,
     own_sky: u16,
-    use_ao: bool,
+    ao_mode: AoMode,
 ) {
     let (open, sky) = neighbor.last().map_or((f32::NEG_INFINITY, own_sky), |top| {
         (f32::from(top.span.max), top.span.light & 0xff)
@@ -1211,7 +1294,7 @@ fn add_side<L: Look>(
                 side
             }
         };
-        let ao = if use_ao && side.fluid == 0 {
+        let ao = if ao_mode.enabled() && side.fluid == 0 {
             let mut level = 0usize;
             if neighbor
                 .iter()
@@ -1225,11 +1308,11 @@ fn add_side<L: Look>(
                     level += 1;
                 }
             }
-            AO_STEPS[level]
+            ao_mode.step(level)
         } else {
             1.0
         };
-        let side = apply_ao(side, ao);
+        let side = apply_ao(side, ao, ao_mode.separate_ao);
         let mut lit = side;
         for paint in lit.faces.iter_mut().flatten() {
             paint.light = (paint.light & 0xff00) | (paint.light & 0xff).max(sky);

@@ -3137,6 +3137,10 @@ struct Shared {
     looks: std::sync::atomic::AtomicU8,
     /// A `shaders/` pack draws the terrain: `mesh::Mesher::shader_pack`.
     shader_pack: AtomicBool,
+    /// Whether Smooth Lighting is enabled: `mesh::Mesher::smooth_lighting`.
+    smooth_lighting: AtomicBool,
+    /// Whether the active shader pack requests `separateAo`: `mesh::Mesher::separate_ao`.
+    separate_ao: AtomicBool,
     /// The reduction levels `Lod::apply_detail` reads, one bit each (level
     /// `i` is a cell `2 << i` blocks wide), so the far terrain thread builds
     /// them before it sends a chunk's columns on.
@@ -3451,6 +3455,14 @@ impl Lod {
     pub fn set_shader_pack(&self, on: bool) {
         self.shared.shader_pack.store(on, Ordering::Relaxed);
     }
+    /// Tiles meshed from now on apply per-cell AO only when Smooth Lighting is on.
+    pub fn set_smooth_lighting(&self, on: bool) {
+        self.shared.smooth_lighting.store(on, Ordering::Relaxed);
+    }
+    /// Tiles meshed from now on keep RGB clean and carry AO in alpha when `separateAo` is active.
+    pub fn set_separate_ao(&self, on: bool) {
+        self.shared.separate_ao.store(on, Ordering::Relaxed);
+    }
     pub fn new(source: Arc<dyn LodSource>, context: Arc<WorkerContext>) -> Self {
         Self::assemble(Some(source), Some(context), true)
     }
@@ -3493,6 +3505,8 @@ impl Lod {
             approximate: AtomicBool::new(false),
             looks: Default::default(),
             shader_pack: AtomicBool::new(false),
+            smooth_lighting: AtomicBool::new(true),
+            separate_ao: AtomicBool::new(false),
             detail_widths: std::sync::atomic::AtomicU8::new(0),
             mesh_held: AtomicBool::new(false),
             near_loading: AtomicBool::new(false),
@@ -3545,6 +3559,9 @@ impl Lod {
                                 let edges = input.edges();
                                 mesher.looks = shared.looks.load(Ordering::Relaxed);
                                 mesher.shader_pack = shared.shader_pack.load(Ordering::Relaxed);
+                                mesher.smooth_lighting =
+                                    shared.smooth_lighting.load(Ordering::Relaxed);
+                                mesher.separate_ao = shared.separate_ao.load(Ordering::Relaxed);
                                 let mut mesh = mesher.mesh(
                                     job.key,
                                     &columns,
