@@ -66,11 +66,15 @@ struct Material<L> {
 trait Look: Copy + Ord {
     fn make(look: impl FnOnce() -> [u32; 2]) -> Self;
     fn words(self) -> [u32; 2];
+    fn with_ao(self, ao: f32) -> Self;
 }
 impl Look for () {
     fn make(_: impl FnOnce() -> [u32; 2]) -> Self {}
     fn words(self) -> [u32; 2] {
         [0; 2]
+    }
+    fn with_ao(self, _: f32) -> Self {
+        self
     }
 }
 impl Look for [u32; 2] {
@@ -79,6 +83,15 @@ impl Look for [u32; 2] {
     }
     fn words(self) -> [u32; 2] {
         self
+    }
+    fn with_ao(self, ao: f32) -> Self {
+        // Only rewrite real `QuadLook` words produced by `far_look` (whose AO
+        // bytes default to `u32::MAX`), leaving synthetic test tags untouched.
+        if self[1] != u32::MAX || ao >= 1.0 {
+            return self;
+        }
+        let byte = crate::fast_round::round_f32_to_u32(ao * 255.0).min(255);
+        [self[0], byte * 0x0101_0101]
     }
 }
 #[derive(Default)]
@@ -468,6 +481,44 @@ fn mesh_columns_with_neighbors(
         material,
     )
 }
+/// Discrete 4-step per-cell AO multipliers folded into `w[0]` RGBA8 so AO fits
+/// inside the existing 12-byte `lod::packed` half-slot layout with no extra
+/// vertex attributes. Open flat terrain stays at step 0 (`1.00`) so greedy quad
+/// merging is unaffected.
+const AO_STEPS: [f32; 4] = [1.00, 0.88, 0.76, 0.64];
+/// Per-cell AO runs only on the finest tile levels (`L0..L2`) where steps,
+/// ledges, crevices, and tree bases are resolved cleanly.
+const AO_MAX_LEVEL: u8 = 2;
+
+fn apply_ao<L: Look>(mut material: Material<L>, ao: f32) -> Material<L> {
+    if ao >= 1.0 || material.fluid != 0 {
+        return material;
+    }
+    for paint in material.faces.iter_mut().flatten() {
+        let r = (((paint.color & 255) as f32 * ao) as u32).min(255);
+        let g = ((((paint.color >> 8) & 255) as f32 * ao) as u32).min(255);
+        let b = ((((paint.color >> 16) & 255) as f32 * ao) as u32).min(255);
+        paint.color = (paint.color & 0xff00_0000) | r | (g << 8) | (b << 16);
+        paint.look = paint.look.with_ao(ao);
+    }
+    material
+}
+
+/// Whether `segments` contains an opaque non-fluid span extending strictly above `plane`.
+fn has_opaque_above<L>(segments: &[Segment<'_, L>], plane: f32) -> bool {
+    segments
+        .iter()
+        .any(|s| s.material.opaque && s.material.fluid == 0 && s.max > plane + 0.01)
+}
+
+/// Whether `segments` contains an opaque non-fluid span extending both below
+/// and above `plane` (a wall/trunk beside a recessed underside overhang).
+fn has_opaque_at<L>(segments: &[Segment<'_, L>], plane: f32) -> bool {
+    segments.iter().any(|s| {
+        s.material.opaque && s.material.fluid == 0 && s.max > plane + 0.01 && s.min < plane - 0.01
+    })
+}
+
 /// From this tile level up a cell is 64 blocks wide or more: the strata
 /// inside the ground cannot be told apart, so a column is its surface.
 const HEIGHTMAP_LEVEL: u8 = 6;
@@ -652,6 +703,85 @@ fn mesh_columns_with_edges<L: Look>(
                 })
             })
     };
+    let use_ao = key.level <= AO_MAX_LEVEL;
+    let edge_occludes = |side: usize, cell: usize, plane: f32, at_plane: bool| {
+        let (start, end) = (cell as i32 * stride, (cell as i32 + 1) * stride);
+        neighbors[side]
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| !edge.unknown && edge.start < end && start < edge.end)
+            .any(|(i, _)| {
+                let segs = prepared(edge_offsets[side] + i);
+                if at_plane {
+                    has_opaque_at(segs, plane)
+                } else {
+                    has_opaque_above(segs, plane)
+                }
+            })
+    };
+    let cell_occludes = |nx: i32, nz: i32, plane: f32, at_plane: bool| {
+        if (0..CELLS as i32).contains(&nx) && (0..CELLS as i32).contains(&nz) {
+            let segs = prepared(nz as usize * CELLS + nx as usize);
+            if at_plane {
+                has_opaque_at(segs, plane)
+            } else {
+                has_opaque_above(segs, plane)
+            }
+        } else if nx == -1 && (0..CELLS as i32).contains(&nz) {
+            edge_occludes(0, nz as usize, plane, at_plane)
+        } else if nx == CELLS as i32 && (0..CELLS as i32).contains(&nz) {
+            edge_occludes(1, nz as usize, plane, at_plane)
+        } else if nz == -1 && (0..CELLS as i32).contains(&nx) {
+            edge_occludes(2, nx as usize, plane, at_plane)
+        } else if nz == CELLS as i32 && (0..CELLS as i32).contains(&nx) {
+            edge_occludes(3, nx as usize, plane, at_plane)
+        } else {
+            false
+        }
+    };
+    let top_ao = |x: i32, z: i32, plane: f32| {
+        if !use_ao {
+            return 1.0;
+        }
+        let cardinal = [
+            cell_occludes(x - 1, z, plane, false),
+            cell_occludes(x + 1, z, plane, false),
+            cell_occludes(x, z - 1, plane, false),
+            cell_occludes(x, z + 1, plane, false),
+        ]
+        .into_iter()
+        .filter(|&hit| hit)
+        .count();
+        let level = if cardinal == 0 {
+            let diagonal = [
+                cell_occludes(x - 1, z - 1, plane, false),
+                cell_occludes(x + 1, z - 1, plane, false),
+                cell_occludes(x - 1, z + 1, plane, false),
+                cell_occludes(x + 1, z + 1, plane, false),
+            ]
+            .into_iter()
+            .any(|hit| hit);
+            usize::from(diagonal)
+        } else {
+            cardinal.min(3)
+        };
+        AO_STEPS[level]
+    };
+    let bottom_ao = |x: i32, z: i32, plane: f32| {
+        if !use_ao {
+            return 1.0;
+        }
+        let cardinal = [
+            cell_occludes(x - 1, z, plane, true),
+            cell_occludes(x + 1, z, plane, true),
+            cell_occludes(x, z - 1, plane, true),
+            cell_occludes(x, z + 1, plane, true),
+        ]
+        .into_iter()
+        .filter(|&hit| hit)
+        .count();
+        AO_STEPS[cardinal.min(3)]
+    };
     for z in 0..CELLS {
         for x in 0..CELLS {
             let (wx, wz) = (ox + x as i32 * stride, oz + z as i32 * stride);
@@ -670,6 +800,7 @@ fn mesh_columns_with_edges<L: Look>(
                     let (x1, z1) = (x0 + step as f32, z0 + step as f32);
                     for segment in column {
                         if segment.top {
+                            let ao = top_ao(x as i32, z as i32, segment.max);
                             add_face(
                                 &mut faces,
                                 Direction::Up,
@@ -680,10 +811,11 @@ fn mesh_columns_with_edges<L: Look>(
                                     u1: x1,
                                     v1: z1,
                                 },
-                                segment.material,
+                                apply_ao(segment.material, ao),
                             );
                         }
                         if segment.bottom {
+                            let ao = bottom_ao(x as i32, z as i32, segment.min);
                             add_face(
                                 &mut faces,
                                 Direction::Down,
@@ -694,7 +826,10 @@ fn mesh_columns_with_edges<L: Look>(
                                     u1: x1,
                                     v1: z1,
                                 },
-                                material(segment.span, Direction::Down, centre(z * CELLS + x)),
+                                apply_ao(
+                                    material(segment.span, Direction::Down, centre(z * CELLS + x)),
+                                    ao,
+                                ),
                             );
                         }
                         for (direction, nx, nz, edge, nw, plane, u0, u1) in [
@@ -755,6 +890,7 @@ fn mesh_columns_with_edges<L: Look>(
                                         &[],
                                         || material(segment.span, direction, centre(z * CELLS + x)),
                                         own_sky,
+                                        use_ao,
                                     );
                                 }
                             } else if !edge {
@@ -768,6 +904,7 @@ fn mesh_columns_with_edges<L: Look>(
                                     column,
                                     || material(segment.span, direction, centre(z * CELLS + x)),
                                     own_sky,
+                                    use_ao,
                                 );
                             } else if (0..CELLS as i32).contains(&nx)
                                 && (0..CELLS as i32).contains(&nz)
@@ -782,6 +919,7 @@ fn mesh_columns_with_edges<L: Look>(
                                     prepared(nz as usize * CELLS + nx as usize),
                                     || material(segment.span, direction, centre(z * CELLS + x)),
                                     own_sky,
+                                    use_ao,
                                 );
                             } else {
                                 let edge_side = match direction {
@@ -802,6 +940,7 @@ fn mesh_columns_with_edges<L: Look>(
                                         &[],
                                         || material(segment.span, direction, centre(z * CELLS + x)),
                                         own_sky,
+                                        use_ao,
                                     );
                                 }
                                 // A coarse face can meet several finer columns.
@@ -829,6 +968,7 @@ fn mesh_columns_with_edges<L: Look>(
                                                 )
                                             },
                                             own_sky,
+                                            use_ao,
                                         );
                                     }
                                 }
@@ -1056,6 +1196,7 @@ fn add_side<L: Look>(
     neighbor: &[Segment<'_, L>],
     mut side: impl FnMut() -> Material<L>,
     own_sky: u16,
+    use_ao: bool,
 ) {
     let (open, sky) = neighbor.last().map_or((f32::NEG_INFINITY, own_sky), |top| {
         (f32::from(top.span.max), top.span.light & 0xff)
@@ -1070,6 +1211,25 @@ fn add_side<L: Look>(
                 side
             }
         };
+        let ao = if use_ao && side.fluid == 0 {
+            let mut level = 0usize;
+            if neighbor
+                .iter()
+                .any(|s| s.material.opaque && s.material.fluid == 0 && s.max > v1 + 0.01)
+            {
+                level += 1;
+                if neighbor
+                    .iter()
+                    .any(|s| s.material.opaque && s.material.fluid == 0 && s.min > v1 + 0.01)
+                {
+                    level += 1;
+                }
+            }
+            AO_STEPS[level]
+        } else {
+            1.0
+        };
+        let side = apply_ao(side, ao);
         let mut lit = side;
         for paint in lit.faces.iter_mut().flatten() {
             paint.light = (paint.light & 0xff00) | (paint.light & 0xff).max(sky);

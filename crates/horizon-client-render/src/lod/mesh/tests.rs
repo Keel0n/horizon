@@ -906,3 +906,140 @@ fn negative_parent_clips_chunks_without_internal_piece_walls() {
         "cut faces keep finite voxel bounds"
     );
 }
+#[test]
+fn flat_plains_keep_ao_one_and_merge_to_single_top_quad() {
+    let mut columns = columns();
+    for column in &mut columns {
+        column.spans = vec![span(0, 64, 1)].into();
+    }
+    let mesh = mesh(&columns);
+    let tops: Vec<_> = mesh
+        .solid
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|q| normal(q).y > 0.0)
+        .collect();
+    assert_eq!(tops.len(), 1, "flat open plain merges into one top quad");
+    assert_eq!(tops[0][0].color, u32::MAX);
+}
+#[test]
+fn recessed_top_faces_darken_progressively_and_pack_narrow() {
+    let mut columns = columns();
+    for column in &mut columns {
+        column.spans = vec![span(0, 4, 1)].into();
+    }
+    // Cell (4, 4): open flat -> step 0 (1.00)
+    // Cell (8, 4): 1 taller cardinal neighbor (8, 3) -> step 1 (0.88)
+    columns[3 * CELLS + 8].spans = vec![span(0, 8, 1)].into();
+    // Cell (4, 8): 2 taller cardinal neighbors (3, 8) and (4, 7) -> step 2 (0.76)
+    columns[8 * CELLS + 3].spans = vec![span(0, 8, 1)].into();
+    columns[7 * CELLS + 4].spans = vec![span(0, 8, 1)].into();
+    // Cell (12, 12): 3 taller cardinal neighbors -> step 3 (0.64)
+    columns[12 * CELLS + 11].spans = vec![span(0, 8, 1)].into();
+    columns[12 * CELLS + 13].spans = vec![span(0, 8, 1)].into();
+    columns[11 * CELLS + 12].spans = vec![span(0, 8, 1)].into();
+
+    let mesh = mesh(&columns);
+    let top_color_at = |x: f32, z: f32| {
+        mesh.solid
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .find(|q| {
+                if normal(q).y <= 0.0 {
+                    return false;
+                }
+                let lo_x = q.iter().map(|v| v.pos[0]).fold(f32::INFINITY, f32::min);
+                let hi_x = q.iter().map(|v| v.pos[0]).fold(f32::NEG_INFINITY, f32::max);
+                let lo_z = q.iter().map(|v| v.pos[2]).fold(f32::INFINITY, f32::min);
+                let hi_z = q.iter().map(|v| v.pos[2]).fold(f32::NEG_INFINITY, f32::max);
+                let plane = q[0].pos[1];
+                (plane - 4.0).abs() < 0.01 && x >= lo_x && x < hi_x && z >= lo_z && z < hi_z
+            })
+            .expect("top face at cell")[0]
+            .color
+    };
+    let c0 = top_color_at(4.5, 4.5) & 255;
+    let c1 = top_color_at(8.5, 4.5) & 255;
+    let c2 = top_color_at(4.5, 8.5) & 255;
+    let c3 = top_color_at(12.5, 12.5) & 255;
+    assert_eq!(c0, 255);
+    assert_eq!(c1, 224);
+    assert_eq!(c2, 193);
+    assert_eq!(c3, 163);
+    assert!(c0 > c1 && c1 > c2 && c2 > c3);
+
+    // Every AO-shaded quad still packs cleanly into `lod::packed::narrow()`.
+    let mut layout = crate::lod::packed::layout(&mesh.solid);
+    let quad_count = mesh.solid.len() / 4;
+    assert!(crate::lod::packed::narrow(&mut layout, quad_count));
+    assert!(!layout.is_empty());
+    // And coarser tiles (level > AO_MAX_LEVEL) skip AO completely.
+    let coarse = mesh_columns(
+        TileKey {
+            x: 0,
+            z: 0,
+            level: AO_MAX_LEVEL + 1,
+        },
+        &columns,
+        &FxHashSet::default(),
+        None,
+        material,
+    );
+    let coarse_tops_at_4: Vec<_> = coarse
+        .solid
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|q| normal(q).y > 0.0 && (q[0].pos[1] - 4.0).abs() < 0.01)
+        .collect();
+    assert!(
+        coarse_tops_at_4.iter().all(|q| q[0].color == u32::MAX),
+        "level > AO_MAX_LEVEL must skip per-cell AO"
+    );
+}
+#[test]
+fn apply_ao_preserves_alpha_and_leaves_fluids_untouched() {
+    let solid = Material::<()> {
+        faces: [
+            Some(Paint {
+                layer: 1,
+                light: 240,
+                color: crate::mesher::giving_off(0xffc8_6432, 9),
+                translucent: false,
+                look: (),
+            }),
+            None,
+        ],
+        fluid: 0,
+        opaque: true,
+    };
+    let shaded = apply_ao(solid, AO_STEPS[2]).faces[0].unwrap();
+    assert_eq!(
+        shaded.color & 0xff00_0000,
+        solid.faces[0].unwrap().color & 0xff00_0000
+    );
+    assert!((shaded.color & 255) < (solid.faces[0].unwrap().color & 255));
+
+    let water = Material::<()> {
+        fluid: 1,
+        opaque: false,
+        ..solid
+    };
+    assert_eq!(
+        apply_ao(water, 0.64).faces[0].unwrap().color,
+        water.faces[0].unwrap().color
+    );
+}
+#[test]
+fn look_with_ao_updates_real_quad_look_and_preserves_synthetic_tags() {
+    let real = [0x01_ff_ff_ff, u32::MAX];
+    let shaded = real.with_ao(0.76);
+    assert_eq!(shaded[0], real[0]);
+    assert_eq!(shaded[1], 194 * 0x0101_0101);
+    assert_eq!(real.with_ao(1.0), real);
+
+    let synthetic = [1, 2];
+    assert_eq!(synthetic.with_ao(0.64), synthetic);
+}

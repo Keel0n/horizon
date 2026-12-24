@@ -483,56 +483,112 @@ enum Dampening {
     /// on one.
     PerRun,
 }
+/// Skylight attenuation class for a span in [`shade_sky`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SkyAttenuation {
+    /// Fluids (e.g. water): 1 skylight level per block down to 0.
+    Fluid,
+    /// Leaves: stronger vertical dampening so canopies match chunk lighting.
+    Leaves,
+    /// Solid blocks: apply a capped drop only when an air gap sits underneath
+    /// (cliff/rock overhangs), never darkening continuous underground strata.
+    Solid,
+}
+/// Skylight lost per vertical block of leaves.
+const LEAF_DAMPENING: u32 = 2;
+/// Capped skylight drop when passing beneath a solid span into an air gap.
+const SOLID_OVERHANG_DROP: u32 = 5;
+/// Safe floor for leaf canopies and solid overhangs so shaded undersides and
+/// ground never turn pitch black.
+const SHADE_FLOOR: u32 = 4;
+
+/// Maps heightmap flags (`motion`, `no_leaves`) to skylight attenuation.
+/// `no_leaves` is the motion-blocking non-leaf tag, so fluids have
+/// `motion == false` and must not be caught by `!no_leaves`.
+fn classify_sky(motion: bool, no_leaves: bool) -> SkyAttenuation {
+    if motion && no_leaves {
+        SkyAttenuation::Solid
+    } else if motion {
+        SkyAttenuation::Leaves
+    } else {
+        SkyAttenuation::Fluid
+    }
+}
+
 /// Skylight as it reaches the top of each span straight down from the sky:
-/// fluids and leaves take a level per block, as vanilla's dampening does.
-/// Full skylight everywhere lit seabeds and the ground under canopies as if
-/// they stood in the open.
-// ponytail: straight down only. Solid blocks take none, though vanilla's
-// stop it: the faces under them that far terrain shows are cliffs and
-// overhangs, which vanilla lights sideways from the open air, and they went
-// black. The lighting engine for exact light.
+/// fluids take 1 level per block, leaves take [`LEAF_DAMPENING`] per block,
+/// and solid spans apply a capped [`SOLID_OVERHANG_DROP`] when an air gap lies
+/// beneath them. Leaf and solid-overhang shading clamp to [`SHADE_FLOOR`].
 fn shade_sky(column: &mut Column, states: &GenBlockStates, dampening: Dampening) {
-    shade_runs(
+    shade_runs_with(
         column,
         |id| {
             let state = states.get(id);
-            // A solid block stops no light here, as the note above says; a
-            // fluid or leaves take a level a block.
-            !(state.motion && state.no_leaves)
+            classify_sky(state.motion, state.no_leaves)
         },
         dampening,
     );
 }
-/// [`shade_sky`] over a predicate rather than the generator's block states,
-/// which have no constructor outside `horizon-world`.
-fn shade_runs(column: &mut Column, dampens: impl Fn(BlockStateId) -> bool, dampening: Dampening) {
+/// [`shade_sky`] over a per-state attenuation classifier rather than the
+/// generator's block states, which have no constructor outside `horizon-world`.
+fn shade_runs_with(
+    column: &mut Column,
+    classify: impl Fn(BlockStateId) -> SkyAttenuation,
+    dampening: Dampening,
+) {
     let mut sky = 15u32;
     let mut shaded = Vec::with_capacity(column.spans.len());
-    for span in column.spans.iter().rev() {
+    for (idx, span) in column.spans.iter().enumerate().rev() {
         let lit = |min, max, sky: u32| Span {
             min,
             max,
             light: (span.light & !0xf0) | (sky << 4) as u16,
             ..*span
         };
-        if !dampens(span.state) {
-            shaded.push(lit(span.min, span.max, sky));
-            continue;
-        }
-        if dampening == Dampening::PerRun {
-            shaded.push(lit(span.min, span.max, sky));
-            // What the per-level walk below leaves, so the spans under the
-            // run are lit the same either way.
-            let height = i32::from(span.max) - i32::from(span.min);
-            sky = sky.saturating_sub(height.max(0) as u32);
-            continue;
-        }
-        let mut top = span.max;
-        while top > span.min {
-            let bottom = if sky == 0 { span.min } else { top - 1 };
-            shaded.push(lit(bottom, top, sky));
-            sky = sky.saturating_sub((top - bottom) as u32);
-            top = bottom;
+        let has_air_below = idx > 0 && column.spans[idx - 1].max < span.min;
+        match classify(span.state) {
+            SkyAttenuation::Solid => {
+                shaded.push(lit(span.min, span.max, sky));
+                if has_air_below {
+                    let floor = sky.min(SHADE_FLOOR);
+                    sky = sky.saturating_sub(SOLID_OVERHANG_DROP).max(floor);
+                }
+            }
+            SkyAttenuation::Fluid => {
+                if dampening == Dampening::PerRun {
+                    shaded.push(lit(span.min, span.max, sky));
+                    let height = i32::from(span.max) - i32::from(span.min);
+                    sky = sky.saturating_sub(height.max(0) as u32);
+                    continue;
+                }
+                let mut top = span.max;
+                while top > span.min {
+                    let bottom = if sky == 0 { span.min } else { top - 1 };
+                    shaded.push(lit(bottom, top, sky));
+                    sky = sky.saturating_sub((top - bottom) as u32);
+                    top = bottom;
+                }
+            }
+            SkyAttenuation::Leaves => {
+                let floor = sky.min(SHADE_FLOOR);
+                if dampening == Dampening::PerRun {
+                    shaded.push(lit(span.min, span.max, sky));
+                    let height = i32::from(span.max) - i32::from(span.min);
+                    sky = sky
+                        .saturating_sub(height.max(0) as u32 * LEAF_DAMPENING)
+                        .max(floor);
+                    continue;
+                }
+                let mut top = span.max;
+                while top > span.min {
+                    let bottom = if sky <= floor { span.min } else { top - 1 };
+                    shaded.push(lit(bottom, top, sky));
+                    sky = sky
+                        .saturating_sub((top - bottom) as u32 * LEAF_DAMPENING)
+                        .max(floor);
+                    top = bottom;
+                }
+            }
         }
     }
     shaded.reverse();
@@ -1668,5 +1724,93 @@ mod tests {
             }
         }
         panic!("no generated end_highlands chunk with chorus among {checked} candidates");
+    }
+
+    #[test]
+    fn leaf_canopy_and_solid_overhang_darken_skylight_with_safe_floor() {
+        let span = |min: i16, max: i16, state: u32| Span {
+            min,
+            max,
+            state: BlockStateId(state),
+            biome: 0,
+            light: 240,
+        };
+        let sky_of = |s: &Span| (s.light >> 4) & 15;
+        let classify = |id: BlockStateId| match id.0 {
+            1 => SkyAttenuation::Solid,
+            2 => SkyAttenuation::Leaves,
+            _ => SkyAttenuation::Fluid,
+        };
+
+        // Solid ground under a 3-block leaf canopy: 15 - 3 * 2 = 9.
+        for mode in [Dampening::PerRun, Dampening::PerLevel] {
+            let mut col = Column {
+                surface: None,
+                spans: vec![span(60, 64, 1), span(68, 71, 2)].into(),
+            };
+            shade_runs_with(&mut col, classify, mode);
+            assert_eq!(
+                sky_of(col.spans.last().unwrap()),
+                15,
+                "{mode:?}: canopy top"
+            );
+            assert_eq!(sky_of(&col.spans[0]), 9, "{mode:?}: ground under 3 leaves");
+        }
+
+        assert_eq!(classify_sky(true, true), SkyAttenuation::Solid);
+        assert_eq!(classify_sky(true, false), SkyAttenuation::Leaves);
+        assert_eq!(classify_sky(false, false), SkyAttenuation::Fluid);
+        assert_eq!(classify_sky(false, true), SkyAttenuation::Fluid);
+
+        // Deep 10-block leaf canopy clamps to 4, never pitch black.
+        for mode in [Dampening::PerRun, Dampening::PerLevel] {
+            let mut col = Column {
+                surface: None,
+                spans: vec![span(50, 52, 1), span(60, 70, 2)].into(),
+            };
+            shade_runs_with(&mut col, classify, mode);
+            assert_eq!(sky_of(&col.spans[0]), 4, "{mode:?}: floor");
+        }
+
+        // Solid overhang with an air gap applies a capped drop of 5: 15 -> 10 -> 5 -> 4.
+        let mut overhang = Column {
+            surface: None,
+            spans: vec![
+                span(50, 52, 1),
+                span(56, 58, 1),
+                span(62, 64, 1),
+                span(68, 70, 1),
+            ]
+            .into(),
+        };
+        shade_runs_with(&mut overhang, classify, Dampening::PerRun);
+        assert_eq!(sky_of(&overhang.spans[3]), 15);
+        assert_eq!(sky_of(&overhang.spans[2]), 10);
+        assert_eq!(sky_of(&overhang.spans[1]), 5);
+        assert_eq!(sky_of(&overhang.spans[0]), 4);
+
+        // Continuous solid strata with no air gap lose zero skylight.
+        let mut solid = Column {
+            surface: None,
+            spans: vec![span(50, 60, 1), span(60, 70, 1)].into(),
+        };
+        shade_runs_with(&mut solid, classify, Dampening::PerRun);
+        assert!(solid.spans.iter().all(|s| sky_of(s) == 15));
+
+        // Incoming sky already below the floor (after deep water) is never brightened.
+        let mut under_water_and_leaves = Column {
+            surface: None,
+            spans: vec![span(40, 42, 1), span(44, 46, 2), span(46, 59, 3)].into(),
+        };
+        shade_runs_with(&mut under_water_and_leaves, classify, Dampening::PerRun);
+        assert_eq!(sky_of(&under_water_and_leaves.spans[0]), 2);
+
+        // Deep water still dampens 1 per block all the way to 0.
+        let mut ocean = Column {
+            surface: None,
+            spans: vec![span(40, 42, 1), span(42, 62, 3)].into(),
+        };
+        shade_runs_with(&mut ocean, classify, Dampening::PerRun);
+        assert_eq!(sky_of(&ocean.spans[0]), 0);
     }
 }
