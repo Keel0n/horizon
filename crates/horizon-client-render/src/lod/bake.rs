@@ -61,11 +61,11 @@ impl Key {
                 side,
             } => {
                 let span = stride * i32::from(side) * GRID_BUCKET;
-                format!(
-                    "{}{stride}x{side}.{}.{}.bin",
-                    if approximate { "a" } else { "g" },
-                    x.div_euclid(span),
-                    z.div_euclid(span)
+                bucket_name(
+                    approximate,
+                    stride,
+                    side,
+                    [x.div_euclid(span), z.div_euclid(span)],
                 )
             }
         }
@@ -101,6 +101,30 @@ impl Key {
             _ => None,
         }
     }
+}
+
+fn bucket_name(approximate: bool, stride: i32, side: u16, [x, z]: [i32; 2]) -> String {
+    let kind = if approximate { "a" } else { "g" };
+    format!("{kind}{stride}x{side}.{x}.{z}.bin")
+}
+/// Whether `name` is exactly one [`bucket_name`] gives: only those files are the cache's to
+/// delete, whatever else is in the folder.
+fn is_bucket_name(name: &str) -> bool {
+    let parsed = || {
+        let approximate = name.starts_with('a');
+        let (size, at) = name
+            .strip_prefix(['a', 'g'])?
+            .strip_suffix(".bin")?
+            .split_once('.')?;
+        let (stride, side) = size.split_once('x')?;
+        let (x, z) = at.split_once('.')?;
+        let stride = stride.parse().ok().filter(|&s: &i32| s > 0)?;
+        let side = side.parse().ok().filter(|&s: &u16| s > 0)?;
+        let at = [x.parse().ok()?, z.parse().ok()?];
+        Some(bucket_name(approximate, stride, side, at))
+    };
+    // Written again and compared: `+4` and `04` parse too.
+    parsed().as_deref() == Some(name)
 }
 
 /// Truncated SHA-256 tag prepended to each LZ4-compressed bake record so bit flips in valid
@@ -220,7 +244,7 @@ pub struct LodBake {
     fingerprint: String,
 }
 impl LodBake {
-    /// Opens `dimension/horizon_lod`, emptying it when its fingerprint is not
+    /// Opens `dimension/horizon_lod`, deleting its bucket files when its fingerprint is not
     /// this build's, world's (`world` makes what the generator takes from the world's
     /// settings, as its seed), level's and registries'. The folder is held to `limit` bytes.
     /// `None` (no baking) on an error, or when `limit` is 0. A folder open already is returned
@@ -263,10 +287,16 @@ impl LodBake {
                 log::info!("Horizon: baked far terrain is out of date; baking it again");
             }
             let reset = || -> std::io::Result<()> {
-                if dir.exists() {
-                    fs::remove_dir_all(&dir)?;
-                }
                 fs::create_dir_all(&dir)?;
+                // All of them or an error: one left would be read under the new fingerprint.
+                for entry in fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    if entry.file_name().to_str().is_some_and(is_bucket_name)
+                        && !entry.file_type()?.is_dir()
+                    {
+                        fs::remove_file(entry.path())?;
+                    }
+                }
                 fs::write(dir.join(FINGERPRINT), &fingerprint)
             };
             if let Err(e) = reset() {
@@ -457,7 +487,7 @@ fn bucket_files(dir: &Path) -> Vec<(std::time::SystemTime, String, u64)> {
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
             let meta = entry.metadata().ok()?;
-            (name.ends_with(".bin") && meta.is_file()).then(|| {
+            (is_bucket_name(&name) && meta.is_file()).then(|| {
                 (
                     meta.modified().unwrap_or(std::time::UNIX_EPOCH),
                     name,
@@ -919,6 +949,92 @@ mod tests {
         }
         bake.sweep();
         assert_eq!(bucket_files(&dimension.join(FOLDER)).len(), 3);
+        drop(bake);
+        fs::remove_dir_all(&world).unwrap();
+    }
+
+    /// Files beside the buckets that aren't the cache's: near misses of its names too.
+    const FOREIGN: [&str; 7] = [
+        "backup.bin",
+        "notes.txt",
+        "g4x16.0.0.bin.bak",
+        "g04x16.0.0.bin",
+        "g4x16.+1.0.bin",
+        "g4x16.0.bin",
+        "copy of g4x16.0.0.bin",
+    ];
+    fn put_foreign(folder: &Path) {
+        for name in FOREIGN {
+            fs::write(folder.join(name), [7; 4096]).unwrap();
+        }
+        fs::create_dir(folder.join("mine")).unwrap();
+        fs::write(folder.join("mine/g4x16.0.0.bin"), "kept").unwrap();
+    }
+    fn assert_foreign_kept(folder: &Path) {
+        for name in FOREIGN {
+            assert_eq!(fs::read(folder.join(name)).unwrap(), [7; 4096], "{name}");
+        }
+        assert_eq!(
+            fs::read_to_string(folder.join("mine/g4x16.0.0.bin")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn a_lowered_limit_deletes_only_the_caches_own_files() {
+        let (world, dimension) = world("foreign-limit");
+        let folder = dimension.join(FOLDER);
+        let grid: Vec<Column> = (0..256).map(sample).collect();
+        let open = |limit| {
+            LodBake::open(
+                &dimension,
+                LevelShape::OVERWORLD,
+                100,
+                10,
+                String::new,
+                limit,
+            )
+        };
+        let bake = open(u64::MAX).unwrap();
+        for bx in -1..2 {
+            bake.put_grid(false, [bx * 512, 0], 4, 16, &grid);
+            bake.put_grid(true, [bx * 512, 0], 4, 16, &grid);
+        }
+        drop(bake);
+        assert_eq!(bucket_files(&folder).len(), 6);
+        put_foreign(&folder);
+        let bake = open(1).unwrap();
+        // The newest bucket always stays.
+        assert_eq!(bucket_files(&folder).len(), 1);
+        assert_foreign_kept(&folder);
+        drop(bake);
+        fs::remove_dir_all(&world).unwrap();
+    }
+
+    #[test]
+    fn a_new_fingerprint_deletes_only_the_caches_own_files() {
+        let (world, dimension) = world("foreign-reset");
+        let folder = dimension.join(FOLDER);
+        let grid: Vec<Column> = (0..256).map(sample).collect();
+        let open = |seed: &str| {
+            LodBake::open(
+                &dimension,
+                LevelShape::OVERWORLD,
+                100,
+                10,
+                || seed.into(),
+                u64::MAX,
+            )
+        };
+        let bake = open("seed 1").unwrap();
+        bake.put_grid(false, [-512, 0], 4, 16, &grid);
+        bake.put_grid(true, [0, 0], 4, 16, &grid);
+        drop(bake);
+        put_foreign(&folder);
+        let bake = open("seed 2").unwrap();
+        assert!(bucket_files(&folder).is_empty());
+        assert_eq!(bake.grid(false, [-512, 0], 4, 16), None);
+        assert_foreign_kept(&folder);
         drop(bake);
         fs::remove_dir_all(&world).unwrap();
     }
