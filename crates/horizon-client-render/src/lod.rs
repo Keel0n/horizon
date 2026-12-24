@@ -3238,6 +3238,8 @@ struct MeshJob {
     canceled: Arc<AtomicBool>,
 }
 struct MeshQueued {
+    /// In-frustum tiles (`false`) pop before off-frustum tiles (`true`).
+    outside_frustum: bool,
     /// Lower is more urgent: near tiles first.
     priority: i64,
     order: u64,
@@ -3245,7 +3247,9 @@ struct MeshQueued {
 }
 impl PartialEq for MeshQueued {
     fn eq(&self, other: &Self) -> bool {
-        self.priority == other.priority && self.order == other.order
+        self.outside_frustum == other.outside_frustum
+            && self.priority == other.priority
+            && self.order == other.order
     }
 }
 impl Eq for MeshQueued {}
@@ -3256,10 +3260,11 @@ impl PartialOrd for MeshQueued {
 }
 impl Ord for MeshQueued {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // `BinaryHeap` is a max-heap: lower priority values pop first.
+        // `BinaryHeap` is a max-heap: in-frustum and lower priority values pop first.
         other
-            .priority
-            .cmp(&self.priority)
+            .outside_frustum
+            .cmp(&self.outside_frustum)
+            .then(other.priority.cmp(&self.priority))
             .then(other.order.cmp(&self.order))
     }
 }
@@ -5180,6 +5185,9 @@ impl Lod {
         drop_queued_samples(&self.shared, &mut self.pending, |key| {
             self.plan.nodes.contains(key)
         });
+        drop_queued_meshes(&self.shared, &mut self.outstanding_meshes, |key| {
+            nodes.contains(key)
+        });
         self.stale.retain(|key| self.plan.nodes.contains(key));
         self.restale.retain(|key| self.plan.nodes.contains(key));
         self.detail_masks
@@ -5237,27 +5245,59 @@ impl Lod {
     /// Takes kept tiles back into the plan, the coarsest level first, the next
     /// once the meshes are in: all of them at once left the sky showing
     /// through every tile not meshed yet, where sampling fills a view coarse
-    /// first and refines it.
+    /// first and refines it. On angle-only camera turns (`skip_seam_wait`),
+    /// in-frustum returning tiles come back across all levels immediately
+    /// without stalling on `RETURN_BACKLOG`, while off-frustum tiles remain
+    /// throttled.
     fn bring_back(&mut self) {
-        if self.returning.is_empty() || self.unmeshed.len() > RETURN_BACKLOG {
+        if self.returning.is_empty() {
             return;
         }
-        let level = self
-            .returning
-            .iter()
-            .map(|key| key.level)
-            .max()
-            .unwrap_or(0);
-        if level <= RETURN_FINE_LEVEL
-            && !self.skip_seam_wait
-            && self.returned_at.elapsed() < RETURN_SEAM_WAIT
-            && (self.near_loading || self.seam_open())
-        {
-            return;
-        }
-        let (now, later): (Vec<_>, Vec<_>) =
-            self.returning.drain(..).partition(|key| key.level == level);
-        self.returning = later;
+        let now = if self.skip_seam_wait {
+            let (in_frustum, off_frustum): (Vec<_>, Vec<_>) = self
+                .returning
+                .drain(..)
+                .partition(|key| self.plan.in_frustum(*key));
+            if !in_frustum.is_empty() {
+                self.returning = off_frustum;
+                in_frustum
+            } else {
+                self.returning = off_frustum;
+                if self.unmeshed.len() > RETURN_BACKLOG {
+                    return;
+                }
+                let level = self
+                    .returning
+                    .iter()
+                    .map(|key| key.level)
+                    .max()
+                    .unwrap_or(0);
+                let (now, later): (Vec<_>, Vec<_>) =
+                    self.returning.drain(..).partition(|key| key.level == level);
+                self.returning = later;
+                now
+            }
+        } else {
+            if self.unmeshed.len() > RETURN_BACKLOG {
+                return;
+            }
+            let level = self
+                .returning
+                .iter()
+                .map(|key| key.level)
+                .max()
+                .unwrap_or(0);
+            if level <= RETURN_FINE_LEVEL
+                && self.returned_at.elapsed() < RETURN_SEAM_WAIT
+                && (self.near_loading || self.seam_open())
+            {
+                return;
+            }
+            let (now, later): (Vec<_>, Vec<_>) =
+                self.returning.drain(..).partition(|key| key.level == level);
+            self.returning = later;
+            now
+        };
         // Tiles forgotten meanwhile (`refresh`) are sampled: the queue skipped them.
         self.wanted_stale = true;
         let mut returned = Vec::new();
@@ -5630,10 +5670,17 @@ impl Lod {
         if self.dirty.is_empty() || self.held() {
             return;
         }
-        // Under load, let the pool drain and send one larger batch with one
-        // snapshot instead of rebuilding the snapshot 20 times a second.
+        // Under load, prune any stale off-plan jobs first so a camera turn
+        // cannot pin `outstanding_meshes` above the cap, then let the pool
+        // drain and send one larger batch with one snapshot.
         if self.outstanding_meshes >= self.mesh_workers * 4 {
-            return;
+            let nodes = &self.plan.nodes;
+            drop_queued_meshes(&self.shared, &mut self.outstanding_meshes, |key| {
+                nodes.contains(key)
+            });
+            if self.outstanding_meshes >= self.mesh_workers * 4 {
+                return;
+            }
         }
         let limited = self.limited();
         if limited {
@@ -5665,12 +5712,19 @@ impl Lod {
             return;
         }
         if limited {
-            // The nearest tile alone, whatever its level, so the ring grows
-            // outward from the near terrain; the rest stay dirty.
+            // The nearest in-frustum tile alone, so visible terrain grows
+            // outward first; the rest stay dirty.
             let first = keys
                 .iter()
                 .copied()
-                .min_by_key(|(key, _)| (key.distance(camera), key.level, *key))
+                .min_by_key(|(key, _)| {
+                    (
+                        !self.plan.in_frustum(*key),
+                        key.distance(camera),
+                        key.level,
+                        *key,
+                    )
+                })
                 .expect("checked above");
             keys = vec![first];
         }
@@ -5692,9 +5746,11 @@ impl Lod {
             let finer = self.finer_of(key);
             let canceled = Arc::new(AtomicBool::new(false));
             cancels.push((key, canceled.clone()));
-            // Screen-space urgency: nearer blocks cost more pixels per work.
+            // Screen-space urgency: in-frustum first, then nearer blocks cost more pixels per work.
+            let outside_frustum = !self.plan.in_frustum(key);
             let priority = i64::from(key.distance(camera)) * 16 / i64::from(key.size());
             batch.push(MeshQueued {
+                outside_frustum,
                 priority,
                 order: version,
                 job: MeshJob {
@@ -6063,6 +6119,24 @@ impl Drop for Lod {
 /// The columns of a tile's `detail_masks` entry that have their detail.
 fn detail_count(mask: &[u64; 4]) -> usize {
     mask.iter().map(|bits| bits.count_ones() as usize).sum()
+}
+/// Removes queued mesh jobs `keep` rejects without blocking the render
+/// thread, decrementing `outstanding_meshes` by the exact number dropped.
+fn drop_queued_meshes(
+    shared: &Shared,
+    outstanding_meshes: &mut usize,
+    mut keep: impl FnMut(&TileKey) -> bool,
+) -> usize {
+    let mut queued = match shared.mesh_jobs.try_lock() {
+        Ok(queued) => queued,
+        Err(std::sync::TryLockError::WouldBlock) => return 0,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+    };
+    let before = queued.len();
+    queued.retain(|entry| keep(&entry.job.key));
+    let dropped = before - queued.len();
+    *outstanding_meshes = (*outstanding_meshes).saturating_sub(dropped);
+    dropped
 }
 /// Removes the queued sample jobs `keep` rejects (in queue order, best
 /// first) and frees their slots; the tiles removed.
@@ -8091,6 +8165,120 @@ mod tests {
         // Changing covered clears skip_seam_wait.
         lod.cover(Some(FxHashSet::from_iter([(0, 0)])));
         assert!(!lod.skip_seam_wait);
+    }
+    #[test]
+    fn angle_only_bring_back_returns_all_in_frustum_levels_past_backlog() {
+        let mut lod = Lod::scheduler_for_test();
+        let filled = Arc::new(TileColumns::filled(&Column::from_surface(Some(Surface {
+            height: 70,
+            state: BlockStateId(1),
+            water: None,
+            biome: 0,
+        }))));
+        let in_l0 = TileKey {
+            x: 1,
+            z: 0,
+            level: 0,
+        };
+        let in_l2 = TileKey {
+            x: 2,
+            z: 0,
+            level: 2,
+        };
+        let off_l1 = TileKey {
+            x: -2,
+            z: 0,
+            level: 1,
+        };
+        Arc::make_mut(&mut lod.plan.nodes).extend([in_l0, in_l2, off_l1]);
+        Arc::make_mut(&mut lod.plan.in_frustum).extend([in_l0, in_l2]);
+        for key in [in_l0, in_l2, off_l1] {
+            lod.kept.keep(key, filled.clone(), None);
+        }
+        lod.returning = vec![in_l0, in_l2, off_l1];
+        lod.skip_seam_wait = true;
+        // Flood unmeshed past RETURN_BACKLOG.
+        lod.unmeshed
+            .extend((0..=RETURN_BACKLOG as i32 + 10).map(|x| TileKey {
+                x,
+                z: 9_999,
+                level: 0,
+            }));
+        lod.bring_back();
+        assert!(lod.ready.contains_key(&in_l0));
+        assert!(lod.ready.contains_key(&in_l2));
+        assert!(
+            !lod.ready.contains_key(&off_l1),
+            "off-frustum tile must remain deferred behind backlog"
+        );
+        assert_eq!(lod.returning, vec![off_l1]);
+    }
+    #[test]
+    fn replan_prunes_stale_off_plan_mesh_jobs() {
+        let mut lod = Lod::scheduler_for_test();
+        let camera = [0, 64, 0];
+        let view_fwd = LodView::new(0.0, 0.0, 70.0, 70.0, [1920, 1080]);
+        lod.replan_with_mode(camera, 2, 64, &view_fwd, MAX_PLAN_TILES, false);
+        let stale_key = TileKey {
+            x: 9_999,
+            z: 9_999,
+            level: 0,
+        };
+        let keep_key = *lod.plan.nodes.iter().next().expect("plan has nodes");
+        {
+            let mut queue = lod.shared.mesh_jobs.lock().unwrap();
+            for key in [stale_key, keep_key] {
+                queue.push(MeshQueued {
+                    outside_frustum: false,
+                    priority: 0,
+                    order: 0,
+                    job: MeshJob {
+                        snapshot: Arc::new(lod.snapshot()),
+                        key,
+                        version: 1,
+                        finer: Vec::new(),
+                        covered: Arc::default(),
+                        bounds: None,
+                        canceled: Arc::new(AtomicBool::new(false)),
+                    },
+                });
+            }
+        }
+        lod.outstanding_meshes = 2;
+        lod.replan_with_mode(camera, 2, 64, &view_fwd, MAX_PLAN_TILES, true);
+        let queue = lod.shared.mesh_jobs.lock().unwrap();
+        let remaining: Vec<TileKey> = queue.iter().map(|entry| entry.job.key).collect();
+        drop(queue);
+        assert_eq!(remaining, vec![keep_key]);
+        assert_eq!(lod.outstanding_meshes, 1);
+    }
+    #[test]
+    fn dispatch_meshes_prioritizes_in_frustum_tiles() {
+        let mut lod = Lod::scheduler_for_test();
+        let off_near = TileKey {
+            x: 1,
+            z: 0,
+            level: 0,
+        };
+        let in_far = TileKey {
+            x: 20,
+            z: 0,
+            level: 0,
+        };
+        Arc::make_mut(&mut lod.plan.nodes).extend([off_near, in_far]);
+        Arc::make_mut(&mut lod.plan.in_frustum).insert(in_far);
+        for key in [off_near, in_far] {
+            lod.active.insert(key);
+            lod.ready.insert(key, TileColumns::empty());
+            lod.sync_sample(key);
+            lod.mark_mesh(key);
+        }
+        lod.dispatch_meshes([0, 0]);
+        let mut queue = lod.shared.mesh_jobs.lock().unwrap();
+        let first = queue.pop().expect("first job").job.key;
+        let second = queue.pop().expect("second job").job.key;
+        assert_eq!(first, in_far);
+        assert_eq!(second, off_near);
     }
     #[test]
     fn only_detail_a_later_refresh_covers_is_dropped() {
@@ -11489,6 +11677,7 @@ mod tests {
                     .try_lock()
                     .expect("mesh_jobs must be unlocked while release runs on idle wait");
                 queue.push(MeshQueued {
+                    outside_frustum: false,
                     priority: 0,
                     order: 0,
                     job: MeshJob {
