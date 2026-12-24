@@ -11,6 +11,7 @@ use horizon_client::{
     containers::BlockEntity,
     effects::EffectInstance,
     join_seq::{JoinList, ListStamp},
+    lan::geysers::Blow,
     mobs::{Mob, seen_grid::SeenGrid},
     particles::{ParticleLevel, ParticleOptions, ParticleType as T},
     potent_sulfur::{
@@ -398,7 +399,12 @@ impl Game<'_> {
         };
         let height = unobstructed_block_count(&level, [pos.0, pos.1 + 1, pos.2], water_blocks);
         let area = launch_area(pos, height);
+        let limit = f64::from(0.3f32) + f64::from(water_blocks) * 0.1;
         if let Some(host) = &mut self.lan {
+            // The guests' clients push themselves; the replay of their moves does as they do.
+            let (hub, blow) = (&mut host.hub, Blow { area, limit });
+            hub.geysers
+                .blew(&hub.config.dimension, pos, blow, hub.ticks);
             for i in 0..host.hub.guests.len() {
                 let guest = &host.hub.guests[i];
                 // Entity.checkFallDistanceAccumulation comes before the
@@ -420,7 +426,6 @@ impl Game<'_> {
                 }
             }
         }
-        let limit = f64::from(0.3f32) + f64::from(water_blocks) * 0.1;
         let push = f64::from(0.2f32);
         let mut near = Vec::new();
         if !self.mobs_in_pass(area, &mut near) {

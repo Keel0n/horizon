@@ -955,5 +955,6 @@
   "Crashed (skipped)": "Συνετρίβη (παράβλεψη)",
   "Timed out (skipped)": "Λήξη χρονικού ορίου (παραβλήθηκε)",
   "Interrupted (skipped)": "Διακόπηκε (παραβλήθηκε)",
-  "Unavailable or incomplete": "Μη διαθέσιμο ή ελλιπές"
+  "Unavailable or incomplete": "Μη διαθέσιμο ή ελλιπές",
+  "horizon.no_resources.title": "8b50360e-725a-41c9-bd3d-8779d82f4772.json"
 }

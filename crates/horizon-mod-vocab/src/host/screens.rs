@@ -205,6 +205,17 @@ pub trait ScreensClientHost {
     #[access(WorldOnly)]
     fn open_inventory(&mut self) -> bool;
     /// Side: client.
+    /// Opens the pause menu over any screen (`setScreen(new PauseScreen(true))`;
+    /// Escape opens it only over the game): the pointer is freed, and in
+    /// single-player the world pauses. Replaces any other screen, including a
+    /// mod's own, and closes a container and a sign or book editor as Escape
+    /// does, the server told. `screen_opening` hears the change as it does Escape.
+    /// True when the pause menu is open after the call; false with no local
+    /// player, on the death screen and the credits, or when `screen_opening`
+    /// kept the current screen.
+    #[access(WorldOnly)]
+    fn open_pause_screen(&mut self) -> bool;
+    /// Side: client.
     /// The sign the sign editor is on, its block position and side; None when
     /// no sign editor is open or outside a world.
     #[access(ClientSetup)]

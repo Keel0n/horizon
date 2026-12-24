@@ -139,7 +139,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let pos = input.chunk()?;
                 if let Some(chunk) = level.chunk(pos) {
                     writeln!(out, "chunk {}", chunk.count())?;
-                    for &tick in chunk.queued() {
+                    for &tick in chunk.queued().iter() {
                         scheduled(&mut out, tick)?;
                     }
                 } else {

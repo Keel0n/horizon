@@ -97,6 +97,12 @@ shape and not the layout, and needs a note. It reports, and fails the check only
   what is new its own call or a new type ([struct kinds](https://github.com/horizon-rust/horizon/blob/main/docs/design/mod-api/struct-kinds.md)).
   Event types, which mods only receive, may gain fields. `[allowed_shapes]` in `tools/ci/surface.toml` lists the
   exceptions with their reasons;
+- an item that any published SDK has, and the base still has in that form, is gone, has another signature, type or
+  set of members, or lost a public path, and no note with `breaks_published` names it. The note has to name the item
+  itself; one for a whole type or trait covers its members only when it is gone. `[allowed_shapes]` doesn't count here. The mods made with that SDK compile until this
+  change and not after it. Keep the old form beside the new one; `breaks_published` says why that can't be done. The
+  surfaces come from the `sdk-*` releases (`surface.json`), all of them, so a mod made for an earlier Nightly counts
+  as much as one made for the last. With the gate on, a surface that can't be fetched or read fails the check;
 - a type grew, and the last published SDK has the same `mod_api::wire::REVISION`: raise it. With the gate on, a change to a
   mark also fails when that SDK cannot be fetched or exported.
 
@@ -188,6 +194,7 @@ ids = ["hook:player_logged_in", "type:PlayerLoggedIn.player"]
 why = "The hook now fires on the server only."
 migrate = "Take `ServerPlayerRef` instead of `PlayerRef`."   # optional
 refuses_wasm = "The handle has another form on the wire."      # only when built wasm mods are refused
+breaks_published = "The game no longer has what it answered."  # only when a published SDK has the old form
 ```
 
 A note with an unknown key, a missing `ids` or `why`, an empty `ids`, or an id that did not change is refused. Publishing an SDK

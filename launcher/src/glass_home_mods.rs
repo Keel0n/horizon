@@ -7,6 +7,7 @@ use crate::a11y::A11yName;
 use crate::glass_ui::{self as ui, white};
 use build_mode::ModKind;
 use glass_home_lists::Listener;
+use horizon_launcher::browser::{self, installed, Project};
 use horizon_launcher::github_mods;
 use horizon_theme::glass::{ink, radius};
 use instance_mods::ModRow;
@@ -356,6 +357,14 @@ impl Launcher {
             .as_ref()
             .and_then(|n| n.origin.as_ref())
             .map(|origin| self.github_actions(origin, busy || self.github.busy(), cx));
+        let destination = (row.entry.as_ref())
+            .and_then(installed_destination)
+            .or_else(|| {
+                row.native
+                    .as_ref()
+                    .and_then(|n| n.origin.as_ref())
+                    .map(|origin| ModDestination::External(origin.source_url()))
+            });
         let menu = self.mod_menu(&row, busy, cx);
         let switch_row = row.clone();
         // A missing file has nothing to switch: its one action is Remove.
@@ -418,22 +427,78 @@ impl Launcher {
             false => crate::keyboard(select.cursor_pointer(), &t).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     this.instance_mods.toggle_select(&select_file);
+                    cx.stop_propagation();
                     cx.notify();
                 },
             )),
         };
+        let title = if let Some(destination) = destination {
+            let name = row.name.clone();
+            let row_file = row.file.clone();
+            crate::a11y::control(
+                SharedString::from(format!("mod-open-{row_file}")),
+                crate::keyboard(
+                    div()
+                        .id(SharedString::from(format!("mod-open-{row_file}")))
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(radius::SMALL))
+                        .px(px(4.))
+                        .py(px(2.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(white(0.06)))
+                        .child(div().flex_none().opacity(dim).child(icon))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .opacity(dim)
+                                .child(ui::list_text(name, note)),
+                        )
+                        .child(ui::icon("arrow-right-01", 15., white(ink::QUIET)).relative())
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            if this.closed_by_this_press(event) {
+                                return;
+                            }
+                            match &destination {
+                                ModDestination::Project(project) => {
+                                    this.mods_open_from_home(project.as_ref().clone());
+                                }
+                                ModDestination::External(url) => cx.open_url(url),
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                    &t,
+                ),
+                gpui::Role::Link,
+                trf("Open {page}", &[("page", &row.name)]),
+            )
+            .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(8.))
+                .child(div().flex_none().opacity(dim).child(icon))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .opacity(dim)
+                        .child(ui::list_text(row.name.clone(), note)),
+                )
+                .into_any_element()
+        };
         ui::list_row_static(key, hovered, hover, &t)
             .a11y_name(row.name.clone())
             .child(select)
-            .child(div().flex_none().opacity(dim).child(icon))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .opacity(dim)
-                    .child(ui::list_text(row.name.clone(), note)),
-            )
+            .child(title)
             .children(row.kind.as_ref().map(|(kind, _)| {
                 self.with_reason(
                     kind_pill(*kind).id(SharedString::from(format!("kind-{}", row.file))),
@@ -673,20 +738,70 @@ impl Launcher {
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
                 this.mods.route_open = None;
                 cx.notify();
-            }))
-            .child(
+            }));
+        if let Some((entry, page)) =
+            (row.entry.as_ref()).and_then(|e| Some((e, e.listing()?.to_owned())))
+        {
+            if let Some(ModDestination::Project(project)) = installed_destination(entry) {
+                menu = menu.child(
+                    item(
+                        "page",
+                        tr("Open mod page").into(),
+                        trf("{source} page", &[("source", project.source.label())]),
+                        false,
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.mods.route_open = None;
+                            this.mods_open_from_home(project.as_ref().clone());
+                            cx.notify();
+                        },
+                    )),
+                );
+            }
+            menu = menu.child(
                 item(
-                    "folder",
-                    tr("Open folder").into(),
-                    tr("Where the file is").to_string(),
+                    "external",
+                    tr("Open link").into(),
+                    tr("The mod's listing in your browser").to_string(),
                     false,
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.mods.route_open = None;
-                    cx.open_with_system(&folder);
+                    cx.open_url(&page);
                     cx.notify();
                 })),
             );
+        }
+        if let Some(origin) = row.native.as_ref().and_then(|n| n.origin.as_ref()) {
+            let url = origin.source_url();
+            menu = menu.child(
+                item(
+                    "source",
+                    tr("Source").into(),
+                    tr("The GitHub repository and commit").to_string(),
+                    false,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.mods.route_open = None;
+                    cx.open_url(&url);
+                    cx.notify();
+                })),
+            );
+        }
+        menu = menu.child(
+            item(
+                "folder",
+                tr("Open folder").into(),
+                tr("Where the file is").to_string(),
+                false,
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.mods.route_open = None;
+                cx.open_with_system(&folder);
+                cx.notify();
+            })),
+        );
         if row.native_id().is_some() {
             menu = menu.child(
                 item(
@@ -868,6 +983,43 @@ fn forget_missing_result(result: Result<bool, String>, name: &str) -> Result<(),
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum ModDestination {
+    Project(Box<Project>),
+    External(String),
+}
+
+/// Where an installed entry's name leads: its page in the launcher, or its listing in the web
+/// browser when the launcher can't ask its source (CurseForge). None without a listing.
+fn installed_destination(entry: &installed::Entry) -> Option<ModDestination> {
+    let listing = entry.listing()?;
+    Some(match browser::source(entry.source) {
+        Some(_) => ModDestination::Project(Box::new(installed_project(entry))),
+        None => ModDestination::External(listing.to_owned()),
+    })
+}
+
+/// What the installed list kept of a project, for its page to look the rest up.
+fn installed_project(entry: &installed::Entry) -> Project {
+    Project {
+        source: entry.source,
+        id: entry.project.clone(),
+        slug: entry.slug.clone(),
+        title: entry.title.clone(),
+        summary: String::new(),
+        author: String::new(),
+        downloads: 0,
+        page: entry.page.clone(),
+        icon: None,
+        license: String::new(),
+        kind: entry.kind,
+        game_versions: Vec::new(),
+        loaders: Vec::new(),
+        built_for: None,
+        blocked: None,
+    }
+}
+
 /// Find mods: the Mods page, to add some to this instance.
 fn find_mods(cx: &mut Context<Launcher>) -> Listener<ClickEvent> {
     Box::new(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -939,6 +1091,34 @@ mod tests {
         assert!(!notice_above_tabs(Mods, true));
         assert!(notice_above_tabs(Mods, false), "the list is being read");
         assert!(notice_above_tabs(Worlds, true));
+    }
+
+    /// The launcher can't ask CurseForge for a project's page, so its listing opens in the browser.
+    #[test]
+    fn an_installed_name_opens_in_the_launcher_only_where_its_source_answers() {
+        let destination = |source: &str, page: &str| {
+            let entry = serde_json::from_value(serde_json::json!({
+                "source": source, "project": "a", "slug": "a", "title": "A", "kind": "mod",
+                "version": "1", "number": "1", "file": "mods/a.jar", "checksum": "", "page": page,
+            }))
+            .unwrap();
+            installed_destination(&entry)
+        };
+        for (source, page) in [
+            ("modrinth", "https://modrinth.com/mod/a"),
+            ("horizon", "https://playhorizon.dev/mods/a"),
+        ] {
+            assert!(matches!(
+                destination(source, page),
+                Some(ModDestination::Project(p)) if p.id == "a"
+            ));
+        }
+        let page = "https://www.curseforge.com/minecraft/mc-mods/a";
+        assert_eq!(
+            destination("curse-forge", page),
+            Some(ModDestination::External(page.into()))
+        );
+        assert_eq!(destination("curse-forge", "https://example.com/a"), None);
     }
 
     #[test]

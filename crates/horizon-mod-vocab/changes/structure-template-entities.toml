@@ -1,0 +1,3 @@
+ids = ["type:StructureTemplateSnapshot", "type:StructureTemplateSnapshot.entities"]
+why = "ServerHost::structure_template left the template's entities out, so a mod that places a template block by block, or checks what a building holds, could not know its villagers, item frames or paintings. The data is turned and moved as StructureTemplate.placeEntities does it."
+migrate = "Additive: StructureTemplateSnapshot::new still takes the size and the blocks. A wasm mod built before it still reads the size and the blocks; build it again to read the entities."

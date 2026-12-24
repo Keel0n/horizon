@@ -187,10 +187,16 @@ def in_repository(path):
 def assign(world, count, prefix='Bot', extras=()):
     """Gives each (NAME, DIMENSION) of `extras` the most recent player in that dimension, then Bot0..Bot{count-1}
     the `count` most recent players left. Returns {name: {source, uuid, dim, pos}}."""
+    extras = tuple(extras)
+    destinations = {f'{prefix}{i}' for i in range(count)}
+    for name, _ in extras:
+        if name in destinations:
+            raise SystemExit(f'duplicate destination name: {name}')
+        destinations.add(name)
     out = {}
     used = set()
     # A bot's own file from an earlier run is no player to copy.
-    mine = {str(offline_uuid(f'{prefix}{i}')) for i in range(count)} | {str(offline_uuid(n)) for n, _ in extras}
+    mine = {str(offline_uuid(name)) for name in destinations}
     pending = [p for p in recent_players(world) if p not in mine]
 
     def take(name, wanted=None):

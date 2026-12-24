@@ -1,0 +1,3 @@
+ids = ["method:prelude::ClientViewClientHost::client_display_text"]
+why = "Client mods can read the text of a text display they see (a server's hologram label or timer) from the entity data the server sent this client, without decoding every play packet through client_packet_body."
+migrate = "Additive. Like display_text it returns a TextFormError for a text deeper than 512 component nodes. Read ClientHost::client_display_text(entity); None means a stale handle, an entity this client is not shown, or another kind of entity; empty text means the server sent none."

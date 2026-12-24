@@ -855,7 +855,7 @@ def main(argv=None):
             print("analyze-only: no *.meta.json / callgrind-*.meta.json in results dir", file=sys.stderr)
             return 2
         callgrind = analyze_callgrind(results_dir)
-        if callgrind and set(callgrind) != {"base", "branch"}:
+        if (cg_metas or callgrind) and set(callgrind) != {"base", "branch"}:
             notes.append("callgrind JSON missing for an arm")
             rc = 1
         print_report(wall_summary, callgrind, notes)

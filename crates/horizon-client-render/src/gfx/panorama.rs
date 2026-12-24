@@ -206,14 +206,17 @@ pub(super) struct Panorama {
     uniform: wgpu::Buffer,
     faces: Arc<Faces>,
     /// The cube and its bindings, while the title screen shows.
-    cube: Option<wgpu::BindGroup>,
+    cube: Option<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 impl Panorama {
+    /// Takes over the cube `shown` has on this device, if it is of the same `faces`: the title
+    /// goes on without decoding and uploading it again.
     pub(super) fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         faces: Arc<Faces>,
+        shown: Option<&Self>,
     ) -> Self {
         // CubeMapTexture's blur=true metadata: linear minification and magnification, no mips.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -308,14 +311,19 @@ impl Panorama {
             multiview_mask: None,
             cache: None,
         });
-        Self {
+        let mut panorama = Self {
             pipeline,
             layout,
             sampler,
             uniform,
             faces,
             cube: None,
-        }
+        };
+        panorama.cube = shown
+            .filter(|shown| Arc::ptr_eq(&shown.faces, &panorama.faces))
+            .and_then(|shown| shown.cube.as_ref())
+            .map(|(view, _)| panorama.bind(device, view.clone()));
+        panorama
     }
 
     /// Ready a title screen frame: the cube, made if it is not on the GPU.
@@ -344,7 +352,11 @@ impl Panorama {
         self.cube = None;
     }
 
-    fn cube(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::BindGroup {
+    fn cube(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> (wgpu::TextureView, wgpu::BindGroup) {
         let max_2d = device.limits().max_texture_dimension_2d;
         let (cube_size, fallback_texels);
         let texels = if cube_extent_within_limit(self.faces.size, max_2d) {
@@ -388,7 +400,15 @@ impl Panorama {
             dimension: Some(wgpu::TextureViewDimension::Cube),
             ..Default::default()
         });
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.bind(device, view)
+    }
+
+    fn bind(
+        &self,
+        device: &wgpu::Device,
+        view: wgpu::TextureView,
+    ) -> (wgpu::TextureView, wgpu::BindGroup) {
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Title panorama resources"),
             layout: &self.layout,
             entries: &[
@@ -405,16 +425,17 @@ impl Panorama {
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
             ],
-        })
+        });
+        (view, bindings)
     }
 
     /// Draw the cube `prepare` made for this frame.
     pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let Some(cube) = &self.cube else {
+        let Some((_, bindings)) = &self.cube else {
             return;
         };
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, cube, &[]);
+        pass.set_bind_group(0, bindings, &[]);
         pass.draw(0..36, 0..1);
     }
 }

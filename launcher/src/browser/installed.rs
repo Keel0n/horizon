@@ -59,6 +59,42 @@ pub struct Entry {
     pub pinned_deps: std::collections::BTreeMap<String, String>,
 }
 
+impl Entry {
+    /// Its page on its source's own site: `/mod/<slug>` on Modrinth, `/<id>` under Horizon's mods
+    /// and `/minecraft/mc-mods/<slug>` on CurseForge, or another kind's folder there. None where
+    /// the saved address is anything else: the system opens it, and this file can be edited.
+    pub fn listing(&self) -> Option<&str> {
+        let (site, folders): (_, &[&str]) = match self.source {
+            SourceId::Modrinth => (
+                super::modrinth::SITE,
+                &["mod", "modpack", "resourcepack", "shader", "datapack"],
+            ),
+            SourceId::Horizon => (super::horizon::SITE, &[]),
+            SourceId::CurseForge => (
+                super::curseforge::SITE,
+                &[
+                    "minecraft/mc-mods",
+                    "minecraft/modpacks",
+                    "minecraft/texture-packs",
+                    "minecraft/shaders",
+                    "minecraft/data-packs",
+                ],
+            ),
+        };
+        let path = self.page.strip_prefix(site)?.strip_prefix('/')?;
+        let name = if folders.is_empty() {
+            path
+        } else {
+            let (folder, name) = path.rsplit_once('/')?;
+            folders.contains(&folder).then_some(name)?
+        };
+        // The characters a slug can have on these sites; no `/`, `?`, `#` or `%`.
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_.!@$()+,".contains(c);
+        (name.contains(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(plain))
+            .then_some(self.page.as_str())
+    }
+}
+
 /// Whether `file` names something inside one of the folders the browser installs into, made of
 /// plain names only (no root, drive or `..`), so `home.join(file)` stays in the game folder. The
 /// list is a file in that folder, which a modpack could have put there: an entry naming any other

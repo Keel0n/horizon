@@ -30,7 +30,7 @@ mob's death loot; on other rolls `place` is `None`.
 `queried_table_id` reports the caller's first supplied id, or
 `neoforge:unknown_loot_table` until the root and every nested table finish.
 Only the root then sets its id (an unnamed root sets the fallback), before the
-future global modifier pass (arismoko/horizon#1270). Nested tables share all parameters and
+[global modifier pass](global-loot-modifiers.md). Nested tables share all parameters and
 never write the id. Consequently `neoforge:loot_table_id` inside a table normally
 matches the fallback, rather than the root's name.
 

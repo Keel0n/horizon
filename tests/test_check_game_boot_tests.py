@@ -1,7 +1,9 @@
 """tools/ci/check_game_boot_tests.py: an unignored test may not boot the game (tools/ci/rust_tests.py reads the source)."""
 import contextlib
 import io
+import os
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -98,6 +100,84 @@ class GameBootCheck(unittest.TestCase):
             fn moved() { Game::<'a, T>::new(1); }
             """), [("boots", "Game::new")])
 
+    def test_import_aliases_reach_fixtures_directly_and_through_helpers(self):
+        self.assertEqual(self.offenders("""\
+            use crate::fixtures::{other, with_game as with_base_game};
+            use crate::fixtures::Game as LoadedGame;
+            // use crate::fixtures::with_game as commented;
+            const MENTION: &str = "use crate::fixtures::with_game as quoted;";
+            fn helper() { with_base_game(|game| {}); }
+            #[test]
+            fn direct() { with_base_game(|game| {}); }
+            #[test]
+            fn via_helper() { helper(); }
+            #[test]
+            fn via_type() { LoadedGame::<T>::new(1); }
+            #[test]
+            #[ignore = "daily"]
+            fn moved() { with_base_game(|game| {}); }
+            #[test]
+            fn unit() { commented(); quoted(); }
+            """), [
+                ("direct", "with_base_game -> with_game"),
+                ("via_helper", "helper -> with_base_game -> with_game"),
+                ("via_type", "LoadedGame::new -> Game::new"),
+            ])
+
+    def test_comments_within_an_import_do_not_hide_the_alias(self):
+        self.assertEqual(self.offenders("""\
+            use crate::fixtures::with_game /* original fixture */ as /* local name */ with_base_game;
+            #[test]
+            fn boots() { with_base_game(|game| {}); }
+            """), [("boots", "with_base_game -> with_game")])
+
+    def test_unicode_aliases_are_reported_under_a_non_utf8_locale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.rs"
+            path.write_text(textwrap.dedent("""\
+                use crate::fixtures::{with_game as \u6771\u4eac, with_game as \u2118};
+                #[test]
+                fn unicode() { \u6771\u4eac(|game| {}); }
+                #[test]
+                fn unicode_symbol() { \u2118(|game| {}); }
+                """), encoding="utf-8")
+            env = {**os.environ, "PYTHONIOENCODING": "ascii"}
+            result = subprocess.run([sys.executable, "-X", "utf8=0", check.__file__, str(path)],
+                                    env=env, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        output = result.stdout.decode("utf-8")
+        self.assertIn("test `unicode` boots the game (\u6771\u4eac -> with_game)", output)
+        self.assertIn("test `unicode_symbol` boots the game (\u2118 -> with_game)", output)
+
+    def test_raw_aliases_match_both_spellings_for_functions_and_types(self):
+        self.assertEqual(self.offenders("""\
+            use crate::fixtures::{r#with_game as r#boot, r#Game as r#LoadedGame};
+            #[test]
+            fn plain_function() { boot(|game| {}); }
+            #[test]
+            fn raw_function() { r#boot(|game| {}); }
+            #[test]
+            fn plain_type() { LoadedGame::new(1); }
+            #[test]
+            fn raw_type() { r#LoadedGame::r#new(1); }
+            """), [
+                ("plain_function", "boot -> with_game"),
+                ("raw_function", "boot -> with_game"),
+                ("plain_type", "LoadedGame::new -> Game::new"),
+                ("raw_type", "LoadedGame::new -> Game::new"),
+            ])
+
+    def test_alias_chains_stop_when_an_alias_from_another_scope_repeats_a_name(self):
+        self.assertEqual(self.offenders("""\
+            use crate::fixtures::with_game as first;
+            use self::first as second;
+            mod other { use super::second as first; }
+            #[test]
+            fn direct() { first(|game| {}); }
+            #[test]
+            fn chained() { second(|game| {}); }
+            """), [("direct", "first -> with_game"), ("chained", "second -> first -> with_game")])
+
     def test_a_file_without_a_fixture_call_is_not_read_further(self):
         with patch.object(check.rust_tests, "functions") as functions:
             self.assertEqual(check.offenders("#[test]\nfn plain() { Game::default(); }\n", self.NAMES), [])
@@ -126,7 +206,10 @@ class GameBootCheck(unittest.TestCase):
             (root / "b.rs").write_text("#[test]\nfn fine() {}\n")
             launcher = root / "launcher/src"
             launcher.mkdir(parents=True)
-            (launcher / "sdk.rs").write_text("#[test]\nfn mocked_sdk() { with_game(|g| {}); }\n")
+            (launcher / "sdk.rs").write_text(
+                "use crate::sdk::{with_game as with_mock, Game as MockGame};\n"
+                "#[test]\nfn mocked_sdk() { with_game(|g| {}); with_mock(|g| {}); MockGame::new(); }\n"
+            )
             (launcher / "integration.rs").write_text("#[test]\nfn loads_client() { with_game_at(|g| {}); }\n")
             with patch.object(check, "ROOT", root), \
                     patch.object(check, "fixtures", return_value=[*self.NAMES, "with_game_at"]), \

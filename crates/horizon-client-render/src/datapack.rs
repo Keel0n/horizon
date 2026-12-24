@@ -873,6 +873,7 @@ const CONTENT_KINDS: &[&str] = &[
     "instrument",
     "item_modifier",
     "jukebox_song",
+    "loot_modifiers",
     "loot_table",
     "painting_variant",
     "predicate",
@@ -2397,7 +2398,7 @@ mod tests {
         let second = manager(&after).template("example:nested/piece").unwrap();
         assert_eq!(first.size, [2, 3, 4]);
         assert_eq!(second.size, [5, 3, 4]);
-        let blocks = second.palettes()[0].blocks();
+        let blocks: Vec<_> = second.palettes()[0].blocks().collect();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].pos, [1, 0, 1]);
         assert_eq!(blocks[0].state.0, 1);

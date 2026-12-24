@@ -852,6 +852,8 @@ impl Game<'_> {
         };
         self.view_arriving = view_arriving;
         let arriving = view_arriving || self.remote_backlog_delays_frame();
+        // Whether a smaller view has settled in this call.
+        let mut settled = false;
         // Which far tiles a zoom magnifies (`lod::ZoomAim`), read before
         // `self.renderer.as_mut()` below borrows self mutably for the rest of
         // this function. Cheap: trigonometry on one angle, or None when the
@@ -959,12 +961,8 @@ impl Game<'_> {
                 self.release_when_settled = false;
                 self.release_last_unload = None;
                 renderer.release_settled_memory();
-                self.streaming.shrink_to_fit();
-                self.world.chunks.shrink_to_fit();
-                self.world.inhabited.shrink_to_fit();
                 self.pending_uploads.shrink_to_fit();
-                horizon_threads::release_everywhere();
-                log::info!("{}", horizon_threads::release_summary());
+                settled = true;
             }
             if let (Some(lod), Some(player)) = (&mut self.lod, &self.player) {
                 let lod_distance = far_distance.min(horizon_client::lod::MAX_CHUNKS);
@@ -1023,19 +1021,35 @@ impl Game<'_> {
         if self.renderer.is_none() && self.release_settled_now(now) && !self.streaming.busy() {
             self.release_when_settled = false;
             self.release_last_unload = None;
-            self.streaming.shrink_to_fit();
-            self.world.chunks.shrink_to_fit();
-            self.world.inhabited.shrink_to_fit();
             self.streaming.forget_kept_starts();
             if let Some(host) = self.lan.as_mut() {
                 host.hub.encoder.shrink_to_fit();
+                host.states.shrink_to_fit();
             }
+            settled = true;
+        }
+        if settled {
+            self.shrink_level_tables();
             horizon_threads::release_everywhere();
             log::info!("{}", horizon_threads::release_summary());
         }
         if self.renderer.is_none() && self.remote.is_none() && self.level_pass.first {
             prune_server_lod_decoded_periodically(&self.save, &self.levels, now);
         }
+    }
+    /// A map or list keeps the room of its fullest moment. These hold an entry for each column,
+    /// mob or block entity of the level, so a smaller view that has settled needs far less of it.
+    fn shrink_level_tables(&mut self) {
+        self.streaming.shrink_to_fit();
+        self.world.chunks.shrink_to_fit();
+        self.world.inhabited.shrink_to_fit();
+        self.world.block_entities.shrink_to_fit();
+        self.block_ticks.shrink_to_fit();
+        self.random_tick_sections.shrink_to_fit();
+        self.portals.sections.shrink_to_fit();
+        self.portals.travel_sections.shrink_to_fit();
+        self.mobs.shrink_to_fit();
+        self.spawners.shrink_to_fit();
     }
     /// Run `f` inside a local player block-edit scope so writes record `World::immediate_sections`.
     pub(in crate::game) fn with_player_block_edit<T>(

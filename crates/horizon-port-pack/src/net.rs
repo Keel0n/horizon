@@ -157,6 +157,15 @@ fn follow(
 #[cfg(test)]
 mod redirect_tests {
     use super::*;
+
+    #[test]
+    fn a_pinned_https_host_can_use_uppercase_letters() {
+        let pinned = "https://Downloads.Example/pinned.jar";
+        let allowed = host_of(pinned).unwrap();
+        let url = checked_url(pinned, &[allowed]).unwrap();
+        assert_eq!(url.as_str(), "https://downloads.example/pinned.jar");
+    }
+
     #[test]
     fn checks_each_redirect_before_requesting_it() {
         let mut seen = Vec::new();
@@ -228,7 +237,11 @@ mod redirect_tests {
 fn checked_url(address: &str, hosts: &[&str]) -> Result<url::Url, String> {
     let url = url::Url::parse(address).map_err(|e| e.to_string())?;
     if url.scheme() != "https"
-        || !url.host_str().is_some_and(|host| hosts.contains(&host))
+        || !url.host_str().is_some_and(|host| {
+            hosts
+                .iter()
+                .any(|allowed| host.eq_ignore_ascii_case(allowed))
+        })
         || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()

@@ -215,6 +215,25 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("no lang file is named nosuch", err)
 
+    def test_fail_under_rejects_a_launcher_only_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game, launcher = Path(tmp) / "game", Path(tmp) / "launcher"
+            game.mkdir()
+            launcher.mkdir()
+            write(game, "en_us.json", '{\n  "a": "Apple"\n}\n')
+            write(game, "xx_yy.json", '{\n  "a": "Manzana"\n}\n')
+            write(launcher, "xx.json", '{\n  "Apple": "Manzana"\n}\n')
+            selection = ("--game-dir", str(game), "--launcher-dir", str(launcher), "--lang", "xx", "--summary")
+
+            code, out, err = run(*selection, "--fail-under", "100")
+            self.assertEqual(code, 2)
+            self.assertEqual(out, "")
+            self.assertIn("--fail-under needs at least one game language", err)
+
+            code, out, _ = run(*selection)
+            self.assertEqual(code, 0)
+            self.assertIn("LAUNCHER xx ", out)
+
     def test_json_carries_the_counts_a_pull_request_quotes(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

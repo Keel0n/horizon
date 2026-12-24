@@ -329,6 +329,9 @@ struct Store {
     /// Ignored when no other instances exist, so the launcher always has at least one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     default_hidden: bool,
+    /// Seconds played in instances that are gone, so the total doesn't go down ([`total_played`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    gone_secs: u64,
 }
 
 impl Store {
@@ -374,9 +377,25 @@ impl Store {
 
     fn forget_missing(&mut self, own: &[String]) -> bool {
         let before = self.instances.len();
-        self.instances
-            .retain(|id, _| id == DEFAULT || id.contains(':') || own.contains(id));
+        let mut gone = 0u64;
+        self.instances.retain(|id, meta| {
+            let kept = id == DEFAULT || id.contains(':') || own.contains(id);
+            if !kept {
+                gone = gone.saturating_add(meta.played_secs);
+            }
+            kept
+        });
+        self.gone_secs = self.gone_secs.saturating_add(gone);
         self.instances.len() != before
+    }
+
+    /// Drops the choices of an instance that is gone; its play time stays in the total.
+    fn forget(&mut self, id: &str) -> bool {
+        let Some(meta) = self.instances.remove(id) else {
+            return false;
+        };
+        self.gone_secs = self.gone_secs.saturating_add(meta.played_secs);
+        true
     }
 
     fn save(&self, data: &Path) -> Result<(), String> {
@@ -1406,7 +1425,7 @@ fn delete_in(
     }
     trash(&instance.work)
         .map_err(|e| format!("{} could not go to the Trash: {e}", instance.name))?;
-    let mut dirty = store.instances.remove(&instance.id).is_some();
+    let mut dirty = store.forget(&instance.id);
     if remaining_count == 0 && store.default_hidden {
         store.default_hidden = false;
         dirty = true;
@@ -2231,6 +2250,17 @@ fn record_play_in(
     meta.played_secs = meta.played_secs.saturating_add(played.as_secs());
     meta.last_played = ended.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
     store.save(data)
+}
+
+/// How long every instance was played together, with those removed since.
+pub fn total_played() -> Duration {
+    total_played_in(&backend::data_dir())
+}
+
+fn total_played_in(data: &Path) -> Duration {
+    let store = Store::load(data).unwrap_or_default();
+    let played = store.instances.values().map(|meta| meta.played_secs);
+    Duration::from_secs(played.fold(store.gone_secs, u64::saturating_add))
 }
 
 /// "12 min", "3 h 05 min", "140 h": the play time as players read it.

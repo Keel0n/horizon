@@ -575,7 +575,7 @@ def _is_scanned_rs(relative):
 
 
 def changed_rs_files(merge_base_sha, root=ROOT):
-    """[(old_path or None, new_path)] for .rs files changed since `merge_base_sha`.
+    """[(old_path or None, new_path or None)] for .rs files changed since `merge_base_sha`.
 
     `git diff -M --name-status -z <merge_base>` captures committed, staged and
     unstaged changes against the merge base (with rename detection `-M`); untracked
@@ -586,6 +586,10 @@ def changed_rs_files(merge_base_sha, root=ROOT):
     diff = _run_git(root, "diff", "-M", "--name-status", "-z", merge_base_sha)
     if diff.returncode != 0:
         raise OSError(f"git diff against {merge_base_sha} failed: {diff.stderr.strip()}")
+    untracked = _run_git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    if untracked.returncode != 0:
+        raise OSError(f"git ls-files failed: {untracked.stderr.strip()}")
+    untracked_paths = dict.fromkeys(filter(None, untracked.stdout.split("\x00")))
     entries, seen = [], set()
 
     def add(old_path, new_path):
@@ -616,16 +620,17 @@ def changed_rs_files(merge_base_sha, root=ROOT):
             index += 3
         elif index + 1 < len(tokens):
             path = tokens[index + 1]
-            add(None if status.startswith("A") else path, path)
+            if status.startswith("D"):
+                # A staged deletion may leave the working file untracked. Match it to its original path once.
+                add(path, path if path in untracked_paths else None)
+                untracked_paths.pop(path, None)
+            else:
+                add(None if status.startswith("A") else path, path)
             index += 2
         else:
             break
-    untracked = _run_git(root, "ls-files", "--others", "--exclude-standard", "-z")
-    if untracked.returncode != 0:
-        raise OSError(f"git ls-files failed: {untracked.stderr.strip()}")
-    for path in untracked.stdout.split("\x00"):
-        if path:
-            add(None, path)
+    for path in untracked_paths:
+        add(None, path)
     return entries
 
 

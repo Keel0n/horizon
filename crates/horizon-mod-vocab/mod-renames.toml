@@ -1,0 +1,84 @@
+# Names that changed their form after a build of the mod SDK was published, by that build. The launcher
+# writes the new name into its own copy of a native mod whose manifest names exactly that build
+# (`horizon` in `horizon-mod.toml`), before it compiles it. Mods made for any other build are left as
+# they are.
+#
+# `from` and `to` are rows of Rust tokens, separated by spaces, equally many. Add a row only when
+# - `to` is in the SDK this file ships with, and was in no SDK the mods could be made for;
+# - `why` says what keeps the renamed code from compiling into something else.
+# An older launcher doesn't read this file. One that finds a `format` it doesn't know leaves the mods
+# as they are.
+format = 1
+
+[[made_for]]
+horizon = "c666da0ce8ba97d5542e9d321d40f9df10455e29"
+
+[[made_for.rename]]
+from = "ModContainer"
+to = "ModContainerWithFacing"
+why = "The type has every field ModContainer had in that build, facing too, and today's ModContainer can't take its place anywhere: a use that was missed doesn't compile."
+
+[[made_for.rename]]
+from = "block_container"
+to = "block_container_with_facing"
+why = "It takes that type only. It declares the same slots and turns their faces with the property in facing, as that build did."
+
+[[made_for.rename]]
+from = "ModEnergyBuffer"
+to = "ModEnergyBufferWithFacing"
+why = "As for ModContainer: every field of that build, and no other type fits in its place."
+
+[[made_for.rename]]
+from = "block_energy"
+to = "block_energy_with_facing"
+why = "It takes that type only, and declares the same buffer with the same facing."
+
+[[made_for.rename]]
+from = "Screen"
+to = "ScreenWithSlots"
+why = "The type has every field Screen had in that build. A screen hook that answers it gives the game the same slots, icons and equipment places; anywhere else it doesn't compile."
+
+[[made_for.rename]]
+from = "menu_recipe_book"
+to = "menu_recipe_book_with_slots"
+why = "It takes that Screen only, and registers the same book."
+
+[[made_for.rename]]
+from = "block_capability"
+to = "block_capability_offer"
+why = "The same function under its present name: it takes the same closure of six arguments. Today's block_capability takes one of four, so neither can stand for the other."
+
+[[made_for.rename]]
+from = "block_capability_before_game"
+to = "block_capability_offer_before_game"
+why = "The same function under its present name, as for block_capability."
+
+[[made_for.rename]]
+from = "block_entity_capability"
+to = "block_entity_capability_offer"
+why = "The same function under its present name: it takes the same closure of four arguments. Today's block_entity_capability takes one of two."
+
+[[made_for.rename]]
+from = "block_entity_capability_before_game"
+to = "block_entity_capability_offer_before_game"
+why = "The same function under its present name, as for block_entity_capability."
+
+[[made_for.rename]]
+from = "fn neighbor_changed ( & self"
+to = "fn neighbor_changed_v2 ( & self"
+why = "The hook that hands out the level for writing, as this one did in that build. Today's neighbor_changed has a host that can't write, so the two don't take each other's method."
+
+[[made_for.rename]]
+from = "NeighborChangedEvent"
+to = "NeighborChangedV2Event"
+why = "The event of that hook, with the same fields."
+
+[[made_for.rename]]
+from = "fn use_animation ( & self"
+to = "fn use_animation_v2 ( & self"
+why = "The hook asked on both sides, as this one was in that build. Today's use_animation has the client's host, so the two don't take each other's method."
+
+[[made_for.rename]]
+from = "UseAnimationEvent"
+to = "UseAnimationV2Event"
+why = "The event of that hook, with the same fields."

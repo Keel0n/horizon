@@ -14,6 +14,7 @@ mod length_array_sizes;
 mod local_constants;
 mod mip_reads;
 mod naga_glsl_atomics;
+mod naga_glsl_hidden_types;
 mod naga_glsl_overloads;
 mod naga_hlsl_offsets;
 mod naga_hlsl_zero_lod;

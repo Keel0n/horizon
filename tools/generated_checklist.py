@@ -45,7 +45,7 @@ def _pct(covered, total):
 
 def _counter(entry, kind, name):
     """{covered, missed, total, pct} for one counter of a class entry."""
-    raw = entry.get(kind) or {}
+    raw = entry.get(kind, {})
     if not isinstance(raw, dict):
         raise ValueError(f"class {name}: {kind} must be an object with covered/missed")
     counts = {}

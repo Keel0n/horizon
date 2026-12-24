@@ -7,10 +7,15 @@ use horizon_client::structure_block::parse_identifier;
 use horizon_core::position::BlockPos;
 use horizon_core::random::{LegacyRandom, RandomSource, position_seed};
 use horizon_world::registry::BlockStateId;
+use horizon_world::worldgen::structure::processor::{PlaceSettings, placed_entity};
 use horizon_world::worldgen::structure::{Mirror, Rotation, StateTransforms, StructureTemplate};
 use mod_api::Compound;
+use mod_api::content::crash::current_native_mod;
 
 use mod_api::{StructureMirror, StructureRotation, StructureTemplateSnapshot};
+
+/// The wire revision that added `StructureTemplateSnapshot::entities`.
+const ENTITIES_REVISION: u32 = 5;
 
 /// Game-owned placement result; numeric states never escape to mods.
 #[derive(Debug, PartialEq)]
@@ -32,10 +37,11 @@ impl Game<'_> {
     /// it at `at` with `rotation` and `mirror`, without placing anything. The
     /// blocks come in vanilla's placement order (full blocks, the others, then
     /// those with a block entity, each by y, x, z), from the palette
-    /// `/place template` picks at `at`; no processor runs, and the template's
-    /// entities are left out. None for an id that doesn't parse or has a `.`
+    /// `/place template` picks at `at`; no processor runs. The entities are the
+    /// saved data each would be loaded from there. None for an id that doesn't parse or has a `.`
     /// or `..` part, a template the game doesn't have, an unknown or unavailable
-    /// state mapping (the entire snapshot is refused), and on a client.
+    /// state mapping (the entire snapshot is refused), and on a client. None too, with a line in
+    /// the log, for a template too large to load (`TemplateFile`).
     /// API @API:structure_template@.
     pub(super) fn structure_template(
         &mut self,
@@ -50,13 +56,23 @@ impl Game<'_> {
         let rotation = engine_rotation(rotation)?;
         let mirror = engine_mirror(mirror)?;
         let id = template_id(id)?;
-        let entry = self.template_entry(&id)?;
         let transforms = self.state_transforms()?;
-        let template =
-            StructureTemplate::from_nbt(&entry.tag, self.pack.assets.registry, transforms);
-        placements(&template, transforms, at, rotation, mirror)
+        let registry = self.pack.assets.registry;
+        let with_entities = horizon_mod_runtime::guest_wire::revision_of(current_native_mod())
+            .is_none_or(|revision| revision >= ENTITIES_REVISION);
+        let entry = self.cached_template(&id)?;
+        // A mod built before the entities is not sent them.
+        let mut template = if with_entities {
+            StructureTemplate::from_nbt(&entry.tag, registry, transforms)
+        } else {
+            StructureTemplate::from_nbt_without_entities(&entry.tag, registry, transforms)
+        };
+        let entities = placed(&mut template, at, rotation, mirror);
+        let mut snapshot = placements(&template, transforms, at, rotation, mirror)
             .try_into_api()
-            .ok()
+            .ok()?;
+        snapshot.entities = entities;
+        Some(snapshot)
     }
 }
 
@@ -119,6 +135,30 @@ fn template_id(id: &str) -> Option<String> {
         .then_some(id)
 }
 
+/// The entities placing `template` as [`placements`] does would load, moved out of it.
+fn placed(
+    template: &mut StructureTemplate,
+    at: [i32; 3],
+    rotation: Rotation,
+    mirror: Mirror,
+) -> Vec<Compound> {
+    let entities = std::mem::take(&mut template.entities);
+    if places_nothing(template) {
+        return Vec::new();
+    }
+    let mut settings = PlaceSettings::new(rotation);
+    settings.mirror = mirror;
+    entities
+        .into_iter()
+        .map(|entity| placed_entity(entity, at, &settings))
+        .collect()
+}
+
+/// Whether placing `template` does nothing: it has no palette or a side below 1.
+fn places_nothing(template: &StructureTemplate) -> bool {
+    template.palettes().is_empty() || template.size.iter().any(|side| *side < 1)
+}
+
 /// The blocks `StructureTemplate.placeInWorld` places for `template` at `at`
 /// with the pivot at its origin and no processors, as `/place template` and
 /// the structure block place it: the palette `getRandomPalette` draws from a
@@ -134,7 +174,7 @@ fn placements<'a>(
 ) -> TemplateSnapshot<'a> {
     let size = template.size(rotation);
     let palettes = template.palettes();
-    if palettes.is_empty() || template.size.iter().any(|side| *side < 1) {
+    if places_nothing(template) {
         return TemplateSnapshot {
             size,
             blocks: Vec::new(),
@@ -145,7 +185,6 @@ fn placements<'a>(
         .unwrap_or(0) as usize;
     let blocks = palettes[palette]
         .blocks()
-        .iter()
         .map(|block| {
             let relative = StructureTemplate::transform(block.pos, mirror, rotation, [0; 3]);
             let pos = std::array::from_fn(|i| relative[i].wrapping_add(at[i]));
@@ -156,7 +195,7 @@ fn placements<'a>(
                     pos,
                     rotation,
                 ),
-                nbt: block.nbt.as_deref(),
+                nbt: block.nbt,
             }
         })
         .collect();
@@ -281,6 +320,47 @@ mod tests {
                 at([9, 64, 20], "test:north", Some(&chest)),
             ]
         );
+    }
+
+    /// `StructureTemplate.placeEntities`: an entity moves and turns with the blocks, and its saved
+    /// UUID goes, so each placing makes a new one.
+    #[test]
+    fn a_templates_entities_read_as_placing_it_would_load_them() {
+        let doubles = |at: [f64; 3]| Tag::List(at.map(|v| Tag::Double(v.to_bits())).to_vec());
+        let floats = |at: [f32; 2]| Tag::List(at.map(|v| Tag::Float(v.to_bits())).to_vec());
+        let mut villager = Compound::new();
+        villager.insert("id".into(), Tag::String("minecraft:villager".into()));
+        villager.insert("Pos".into(), doubles([100.5, 5.0, 100.25]));
+        villager.insert("Rotation".into(), floats([30.0, 10.0]));
+        villager.insert("UUID".into(), Tag::IntArray(vec![1, 2, 3, 4]));
+        let mut template = template(
+            [2, 1, 3],
+            vec![vec![named("minecraft:stone")]],
+            vec![block([0, 0, 0], 0, None)],
+        );
+        let saved = horizon_world::worldgen::structure::EntityInfo {
+            pos: [1.5, 0.0, 2.25],
+            block_pos: [1, 0, 2],
+            nbt: villager.clone(),
+        };
+        template.entities.push(saved.clone());
+        let read = placed(
+            &mut template,
+            [10, 64, 20],
+            Rotation::Clockwise90,
+            Mirror::None,
+        );
+        // A clockwise quarter turn about the origin's block takes (x, z) to (1 - z, x), and the
+        // yaw goes up by 90.
+        villager.remove(&"UUID".into());
+        villager.insert("Pos".into(), doubles([8.75, 64.0, 21.5]));
+        villager.insert("Rotation".into(), floats([120.0, 10.0]));
+        assert_eq!(read, [villager]);
+        // At the world's edge the block position wraps, as Java's does.
+        template.entities.push(saved);
+        let edge = [i32::MAX, 64, 0];
+        let read = placed(&mut template, edge, Rotation::None, Mirror::None);
+        assert_eq!(read.len(), 1);
     }
 
     #[test]

@@ -1843,7 +1843,10 @@ fn authenticate(
     let e = |e: horizon_protocol::Error| e.to_string();
     let (digest, session) = match c.older_client().filter(|v| !v.is_pinned_layout()) {
         // A client before 26.4 still logs in with RSA, encrypted as soon as its key arrives.
-        Some(version) => (legacy_key_exchange(c, online, version)?, None),
+        Some(version) => (
+            horizon_protocol::login_server::legacy_key_exchange(c, online.legacy_key(), version)?,
+            None,
+        ),
         None => {
             let session = horizon_protocol::login_server::key_exchange(
                 c,
@@ -1912,51 +1915,6 @@ fn authenticate(
         horizon_protocol::login_server::apply_encryption(c, session).map_err(e)?;
     }
     Ok(Ok((profile.uuid, profile.properties)))
-}
-
-/// The login an older client (accept-older-clients) knows, ServerLoginPacketListenerImpl.handleKey before
-/// 26.4: an RSA public key and a challenge, the client's encrypted secret back, and the connection encrypted
-/// with that secret at once. The session service's server hash.
-fn legacy_key_exchange(
-    c: &mut Connection,
-    online: &super::OnlineMode,
-    version: horizon_protocol::adapter::ServerVersion,
-) -> Result<String, String> {
-    use horizon_protocol::{adapter::ServerVersion, buf::Writer, crypto::server_hash};
-    let e = |e: horizon_protocol::Error| e.to_string();
-    let protocol_error = || "Protocol error".to_owned();
-    let (key, public_der) = online.legacy_key().ok_or_else(protocol_error)?;
-    let mut challenge = [0u8; 4];
-    horizon_protocol::crypto::random_bytes(&mut challenge).map_err(e)?;
-    // ClientboundHelloPacket; 1.20.5 added whether the client authenticates.
-    let mut w = Writer::new();
-    w.varint(horizon_protocol::ids::login::clientbound::KEY);
-    w.string("");
-    w.byte_array(public_der);
-    w.byte_array(&challenge);
-    if !version.at_most(ServerVersion::V1_20_3) {
-        w.bool(true);
-    }
-    c.send(&w.data).map_err(e)?;
-    let (id, payload) = c.recv().map_err(e)?;
-    if id != horizon_protocol::ids::login::serverbound::KEY {
-        return Err("Unexpected packet during login".into());
-    }
-    // ServerboundKeyPacket: the encrypted secret, then the encrypted challenge.
-    let mut r = horizon_protocol::buf::Reader::new(&payload);
-    let (secret, answer) = (r.byte_array(256).map_err(e)?, r.byte_array(256).map_err(e)?);
-    // ServerboundKeyPacket.isChallengeValid and getSecretKey.
-    if key.decrypt(&answer).ok().as_deref() != Some(&challenge[..]) {
-        return Err(protocol_error());
-    }
-    let secret: [u8; 16] = key
-        .decrypt(&secret)
-        .ok()
-        .and_then(|s| s.try_into().ok())
-        .ok_or_else(protocol_error)?;
-    let digest = server_hash("", &secret, public_der);
-    c.enable_encryption(&secret);
-    Ok(digest)
 }
 
 /// The profile property limits the login success keeps (`ExtraCodecs.GAME_PROFILE_PROPERTIES`):

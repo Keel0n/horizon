@@ -9,6 +9,7 @@ pub trait ModEnchantmentsServerHost {
     /// and the caller's `mod_slot` named, so a mod can apply a per-wearer
     /// level. Call this from the mod's own equip moment; the engine's
     /// ordinary stack reads keep using `get_enchantment_level`.
+    /// A wasm mod's call traps: the wire cannot carry the edited borrow back.
     #[access(WorldOnly)]
     fn enchantment_level_for(
         &self,

@@ -214,7 +214,12 @@ impl WorldRequest {
             .map_err(|e| format!("reading {}'s saved data: {e}", save_root.display()))?;
         // RandomSequences: the world's data/minecraft/random_sequences.dat.
         let rand_sequences = super::trading::read_random_sequences(&save_root);
-        let existing = Level::read_with_registry(&save_root, rule_registry.clone());
+        let existing = Level::try_read_with_registry(
+            &save_root,
+            rule_registry.clone(),
+            !options.execution_role.is_dedicated_server(),
+        )
+        .map_err(horizon_client::lan::playerdata::load_failure)?;
         let created = existing.is_none();
         // Before anything below changes the world's files: a level whose range would cut its saved
         // chunks refuses the whole world.
@@ -260,24 +265,23 @@ impl WorldRequest {
         // file, its `UUID` and level.dat's `singleplayer_uuid`. Its entities follow as
         // their chunks load (`owner_migration`, `entity_nbt::migrate_player_uuid`).
         let account = owner.as_ref().map(|(_, account)| *account);
-        let owner_migration = owner.and_then(|(player, account)| {
+        let owner_migration = if let Some((player, account)) = owner {
             let old = horizon_protocol::crypto::offline_uuid(&player);
-            (old != account).then(|| {
-                if created {
-                    // `IntegratedServer.initServer` saves with the profile before the first
-                    // tick: a world made under the account names it from its first level.dat.
-                    level.player_uuid = Some(horizon_client::lan::playerdata::uuid_ints(account));
-                } else if horizon_client::lan::playerdata::migrate_owner(
-                    &save_root, &mut level, old, account,
-                ) {
-                    log::info!(
-                        "Horizon: \"{folder}\" was made under the offline profile; \
-                         its owner moved to the account's UUID"
-                    );
-                }
-                (old, account)
-            })
-        });
+            if created {
+                level.player_uuid = Some(horizon_client::lan::playerdata::uuid_ints(account));
+            } else if horizon_client::lan::playerdata::try_migrate_owner(
+                &save_root, &mut level, old, account,
+            )
+            .map_err(horizon_client::lan::playerdata::load_failure)?
+            {
+                log::info!(
+                    "Horizon: {folder} was made under the offline profile and its owner moved to the account's UUID"
+                );
+            }
+            (old != account).then_some((old, account))
+        } else {
+            None
+        };
         // `MinecraftServer.saveAllChunks` names the profile's own file on every save
         // (`saveDataTag(worldData, getSingleplayerProfile().id())`): a world with no owner
         // yet (a vanilla server's, a Realms download) belongs to the account too, so the
@@ -1797,6 +1801,7 @@ pub(super) fn make_streaming(
     streaming.better_grass_mode = settings.better_grass_mode();
     streaming.opaque_ice = settings.horizon.opaque_ice;
     streaming.distant_detail.from = settings.horizon.simple_distant_chunks;
+    horizon_client_render::mesher::set_distant_merging(settings.horizon.simple_distant_chunks > 0);
     horizon_client_render::mesher::set_greedy_meshing(
         settings
             .horizon

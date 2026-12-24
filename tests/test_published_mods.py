@@ -104,6 +104,23 @@ class PublishedModsTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("1 published native mods checked, 0 broken by this change.", out)
 
+    def test_new_mod_error_without_a_primary_span_is_reported(self):
+        self.publish("stale")
+        self.publish("hurt")
+        stale = self.error("stale", "old break")
+        hurt = json.loads(self.error("hurt", "unwinding panics are not supported without std"))
+        hurt["message"]["spans"] = []
+
+        def check(workspace, target):
+            output = stale + json.dumps(hurt) + "\n" if workspace.name == "head" else stale
+            return 101, output, ""
+
+        code, out = self.run_main(check)
+        self.assertEqual(code, 1)
+        self.assertIn("hurt compiled before this change and doesn't now:\n"
+                      "    unwinding panics are not supported without std\n", out)
+        self.assertIn("Broken before this change already: stale\n", out)
+
     def test_mods_that_compile_pass_without_the_base(self):
         self.publish("fine")
         asked = []
@@ -145,6 +162,25 @@ class PublishedModsTests(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(b"other")), \
                 self.assertRaisesRegex(SystemExit, "not the file"):
             published_mods.download(mod, self.packages)
+
+    def test_prepared_manifest_keeps_the_tables_around_a_standalone_workspace(self):
+        manifest = self.work / "Cargo.toml"
+        manifest.write_text(
+            '[package]\nname = "standalone"\nversion = "1.0.0"\n'
+            '[dependencies]\n'
+            '[workspace] # This mod originally shipped as its own workspace.\n'
+            'exclude = [\n    "notes",\n]\n'
+            '[workspace.metadata]\nsource = "published"\n'
+            '[features]\ndefault = []\n',
+            encoding="utf-8",
+        )
+
+        published_mods.prepare(manifest, self.work, [])
+
+        prepared = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        self.assertNotIn("workspace", prepared)
+        self.assertEqual(prepared["dependencies"], {})
+        self.assertEqual(prepared["features"], {"default": []})
 
     def test_the_download_step_replaces_a_changed_cached_package_and_compiles_nothing(self):
         self.publish("fine")

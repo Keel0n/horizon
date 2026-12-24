@@ -51,7 +51,6 @@
   "{error} Run `cargo horizon-mod update --horizon {commit}` in each mod's folder to pin it to this game, then build again.": "{error} Ejecuta `cargo horizon-mod update --horizon {commit}` en la carpeta de cada mod para fijarlo a este juego y vuelve a compilar.",
   "{id}: an api listener at {library} on the other target crosses through the game, and {reason}: add #[derive(mod_api::Wire)] to it": "{id}: un listener de la API en {library} en el otro objetivo pasa por el juego, y {reason}: añade #[derive(mod_api::Wire)]",
   "{id}: internals access to {library} needs the same target: the same binary on native, the same dependency group on wasm": "{id}: accesos internos de {library} requieren el mismo objetivo: el mismo binario en nativo, el mismo grupo de dependencias en wasm",
-  "{library} is a wasm mod; native mod {mod} depends on it: mixed native and wasm dependencies aren't supported yet": "{library} es un mod wasm; el mod nativo {mod} depende de él: las dependencias mixtas entre nativo y wasm aún no son compatibles",
   "{mod} depends on the crate {crate}, so the game builds from source": "{mod} depende del crate {crate}, por lo que el juego se compila desde el código fuente",
   "{mod} uses {count} game internals: {paths}": "{mod} usa {count} internos del juego: {paths}",
   "{mod}: layout mismatch in library {library} for type {type}": "{mod}: el diseño en memoria no coincide en la biblioteca {library} para el tipo {type}",

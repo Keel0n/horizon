@@ -508,6 +508,36 @@ fn registry_dependencies_do_not_rebuild_the_game() {
 }
 
 #[test]
+fn what_only_the_author_uses_never_enters_the_build() {
+    let api = "horizon-mod-api={path='.horizon/sdk/api/crates/horizon-mod-api'";
+    let code = format!(
+        "[dependencies]\n{api}}}\nserde='1'\n[target.'cfg(unix)'.dependencies]\nlibc='0.2'\n"
+    );
+    let tests = format!("[dev-dependencies]\n{api},features=['testing']}}\nserde={{version='1',features=['derive']}}\n[target.'cfg(unix)'.dev-dependencies]\nnix='0.29'\n");
+    let cargo = format!("{code}{tests}[profile.release]\nlto=true\n[workspace]\nexclude=['.horizon']\nresolver='2'\n");
+    assert_eq!(refusal_of(&cargo), None);
+    let mut staged: toml::Table = cargo.parse().unwrap();
+    leave_out_unused(&mut staged);
+    assert_eq!(staged, code.parse::<toml::Table>().unwrap());
+    // A workspace that says more stays in, for the check that refuses it.
+    for (workspace, refused) in [
+        ("[workspace]", false),
+        ("[workspace]\nexclude=['.horizon']", false),
+        ("[workspace]\nmembers=['../outside']", true),
+        ("[workspace]\ndefault-members=['.']", true),
+        ("[workspace.dependencies]\nserde='1'", true),
+        ("workspace='../..'", true),
+        ("[patch.crates-io]\nserde={path='serde'}", true),
+        ("[replace]\n'serde:1.0.0'={path='serde'}", true),
+    ] {
+        let mut manifest: toml::Table = workspace.parse().unwrap();
+        leave_out_unused(&mut manifest);
+        let checked = Refusal::check_sections("example", Path::new("Cargo.toml"), &manifest);
+        assert_eq!(checked.is_err(), refused, "{workspace}");
+    }
+}
+
+#[test]
 fn anything_the_prebuilt_game_cant_build_names_why() {
     let id = || "example".to_owned();
     for (cargo, reason) in [
@@ -520,7 +550,7 @@ fn anything_the_prebuilt_game_cant_build_names_why() {
             Refusal::Features { mod_id: id() },
         ),
         (
-            "[target.'cfg(unix)'.dev-dependencies]\napi={package='horizon-mod-api',path='.horizon/sdk/api/crates/horizon-mod-api',default-features=false}\n[dependencies]\nhorizon-mod-api={path='.horizon/sdk/api/crates/horizon-mod-api'}",
+            "[target.'cfg(unix)'.dependencies]\napi={package='horizon-mod-api',path='.horizon/sdk/api/crates/horizon-mod-api',default-features=false}\n[dependencies]\nhorizon-mod-api={path='.horizon/sdk/api/crates/horizon-mod-api'}",
             Refusal::Features { mod_id: id() },
         ),
         (

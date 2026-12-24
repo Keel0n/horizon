@@ -37,6 +37,11 @@ impl PortalSections {
         self.holding.clear();
         self.synced = None;
     }
+    /// Gives back the room the tables kept from a larger view.
+    pub fn shrink_to_fit(&mut self) {
+        self.chunks.shrink_to_fit();
+        self.holding.shrink_to_fit();
+    }
     /// Whether any resident chunk of `chunks` has a portal state in a section's palette
     /// (what scanning every chunk with [`Self::get`] answers), read again only for the
     /// chunks touched since the last ask: none, in a level where nothing was written.

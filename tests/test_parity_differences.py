@@ -11,10 +11,7 @@ from tests.environment import patched_environment
 
 # The registry's known-failing and known-flaky lists as independent expected values, reasons verbatim. An entry
 # leaves both this list and tools/differences/ once parity-main passes its harness.
-KNOWN_FAILING = {
-    "dragon_render": "#18133: dragon tests exit 101; Rust log not in the artifact",
-    "seed_sync": "#18133: summoned armor stand gets a different UUID",
-}
+KNOWN_FAILING = {}
 KNOWN_FLAKY = {
     "world_reopen": "counted 4 minecarts instead of 3 once on a loaded Mac mini runner, then passed at the same head (10-26)",
     "lunge_motion": "a loaded Mac mini runner: the server catches up with two ticks for one of the jump's moves (Alice falls a tick of gravity more, -0.3015 vs -0.2277; the harness now names it), and vanilla's own run once sent an extra motion while sprinting; the same trees pass alone (#5656, 11-01)",
@@ -39,8 +36,8 @@ DATAFIX = entry(id="known-failing-datafix", name="datafix", harness="datafix(#\\
 class RegistryTests(unittest.TestCase):
     def test_the_registry_holds_exactly_the_expected_entries_with_verbatim_reasons(self):
         entries = differences.load()
-        self.assertEqual(len(entries), 9)
-        self.assertEqual({e["kind"] for e in entries}, {"deliberate", "quarantine", "known-failing", "known-flaky"})
+        self.assertEqual(len(entries), 7)
+        self.assertEqual({e["kind"] for e in entries}, {"deliberate", "quarantine", "known-flaky"})
         self.assertEqual(differences.harness_reasons("known-failing", entries=entries), KNOWN_FAILING)
         self.assertEqual(differences.harness_reasons("known-flaky", entries=entries), KNOWN_FLAKY)
         self.assertEqual(parity.known_failing(parity.host_config()), KNOWN_FAILING)
@@ -222,19 +219,21 @@ class FlakyStaleTests(unittest.TestCase):
 
 class CliTests(unittest.TestCase):
     def test_report_mode_lists_every_entry_and_the_stale_ones(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            results = Path(tmp) / "results.json"
-            results.write_text(json.dumps({"seed_sync": "pass", "dragon_render": "fail"}))
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as folder:
+            results = Path(folder) / "results.json"
+            results.write_text(json.dumps({"crafter": "pass", "datafix": "fail"}))
+            for known in (entry(), DATAFIX):
+                (Path(tmp) / f"{known['id']}.json").write_text(json.dumps(known))
             import io
             from contextlib import redirect_stdout
             out = io.StringIO()
             with redirect_stdout(out):
-                code = differences.main(["--results", str(results)])
+                code = differences.main(["--results", str(results), "--registry", tmp])
         text = out.getvalue()
         self.assertEqual(code, 0)
-        self.assertEqual(sum(line.startswith("ENTRY ") for line in text.splitlines()), len(differences.load()))
-        self.assertIn("STALE known-failing-seed_sync:", text)
-        self.assertNotIn("STALE known-failing-dragon_render:", text)
+        self.assertEqual(sum(line.startswith("ENTRY ") for line in text.splitlines()), 2)
+        self.assertIn("STALE known-failing-crafter:", text)
+        self.assertNotIn("STALE known-failing-datafix:", text)
 
 
 if __name__ == "__main__":

@@ -6789,7 +6789,7 @@ pub(in crate::game) fn face_sturdy_in(
         use horizon_client::collisions::SceneCollisions;
         use horizon_world::{block_support::SupportType, dynamic_support::DynamicSupport};
         let binding = collision;
-        let dynamic = DynamicSupport::from_state(binding.registry().state(state)?).ok()??;
+        let dynamic = DynamicSupport::of(binding.registry(), state).ok()??;
         let mut scene = SceneCollisions {
             world,
             binding,

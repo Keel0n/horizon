@@ -270,6 +270,16 @@ pub fn trace_movement() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("HORIZON_TRACE_MOVEMENT").is_some_and(|v| v == "1"))
 }
 
+/// The server's distances, as a client was told them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Distances {
+    /// The view distance, which the client's own is held to.
+    pub view: i32,
+    /// The chunk radius: the view, or the far ring's.
+    pub radius: i32,
+    pub simulation: i32,
+}
+
 pub struct Guest {
     /// Identity generation and journal binding
     pub residency: crate::join_seq::residency::member::Member,
@@ -364,6 +374,9 @@ pub struct Guest {
     pub recipe_sync: super::recipes::PlayerRecipeSync,
     /// The chunk radius this client is sent.
     pub view_distance: i32,
+    /// The server's distances this client knows, from Login on: how a hub that takes the player over sees that
+    /// they changed on the way.
+    pub(super) distances_told: Option<Distances>,
     pub position: [f64; 3],
     /// Where the player's chunk tickets stay while they are not at `position`.
     /// `None`: they are at `position`'s chunk. `Some(chunk)`: a teleport sent
@@ -660,6 +673,9 @@ pub struct Guest {
     pub ender_items: Vec<Option<ItemStack>>,
     /// What a native mod's menu shows (`Slots::Native`), while one is open.
     pub native_menu: Vec<Option<ItemStack>>,
+    /// Slot by slot, a count that menu shows in place of the stack's own, kept with the
+    /// stack it was set over. Only the packet carries it; see [`super::containers::MenuIcons`].
+    pub native_menu_counts: Vec<Option<(ItemStack, u32)>>,
     pub health: f32,
     /// The saved `AbsorptionAmount`, until the player's first body on the
     /// server takes it (the body holds the live amount).
@@ -876,6 +892,7 @@ pub struct Guest {
     /// changed since (`progressChanged`).
     pub advancements: crate::advancements::Progress,
     pub advancements_loaded: bool,
+    pub advancements_read_failed: bool,
     pub advancements_visible: Vec<bool>,
     pub advancements_changed: std::collections::BTreeSet<usize>,
     /// The server's scoreboard as this player's client has it (lan/scoreboard.rs).
@@ -1140,6 +1157,7 @@ impl Guest {
             jitter_ms: 0,
             last_latency_ms: 0,
             view_distance: i32::from(j.info.view_distance).max(2).min(view_distance),
+            distances_told: None,
             info: j.info,
             brand: j.brand,
             recipe_sync: Default::default(),
@@ -1268,6 +1286,7 @@ impl Guest {
             craft_result: None,
             ender_items: vec![None; 27],
             native_menu: Vec::new(),
+            native_menu_counts: Vec::new(),
             health: 20.0,
             saved_absorption: None,
             food: 20,
@@ -1354,6 +1373,7 @@ impl Guest {
             selected_tab: None,
             advancements: Default::default(),
             advancements_loaded: false,
+            advancements_read_failed: false,
             advancements_visible: Vec::new(),
             advancements_changed: Default::default(),
             scoreboard: Default::default(),
@@ -2191,6 +2211,53 @@ fn builtin_component(
         "minecraft:consumable" => write_consumable(value, ids, &mut w)?,
         "minecraft:bees" => write_bees(value, ids, &mut w)?,
         "minecraft:block_state" => write_block_state(value, &mut w)?,
+        "minecraft:equippable" => write_equippable(value, ids, &mut w)?,
+        // `Enchantable.CODEC`: a positive int.
+        "minecraft:enchantable" => {
+            let level = horizon_items::properties::component_int(value.get("value")?)?;
+            w.varint((level > 0).then_some(level)?);
+        }
+        "minecraft:repairable" => {
+            write_holder_set("minecraft:item", value.get("items")?, ids, &mut w)?
+        }
+        "minecraft:weapon" => {
+            let weapon = horizon_items::properties::Weapon::from_tag(value).ok()?;
+            w.varint(weapon.item_damage_per_attack);
+            w.f32(weapon.disable_blocking_for_seconds);
+        }
+        "minecraft:attack_range" => return attack_range(value),
+        "minecraft:piercing_weapon" => write_piercing_weapon(value, ids, &mut w)?,
+        "minecraft:blocks_attacks" => write_blocks_attacks(value, ids, &mut w)?,
+        "minecraft:damage_resistant" => {
+            write_holder_set("minecraft:damage_type", value.get("types")?, ids, &mut w)?
+        }
+        "minecraft:damage_type" => {
+            let name = horizon_world::datafix::dynamic::namespaced(&tag_text(value)?);
+            w.varint(ids("minecraft:damage_type", &name)?);
+        }
+        "minecraft:minimum_attack_charge" => {
+            w.f32(float_in(Some(value), None, |charge| {
+                non_negative(charge) && charge <= 1.0
+            })?);
+        }
+        "minecraft:attack_animation" => {
+            let swing = horizon_items::properties::swing_animation::SwingAnimation::decode(value)?;
+            w.varint(swing.kind as i32);
+            w.varint(swing.duration);
+        }
+        "minecraft:death_protection" => write_death_protection(value, ids, &mut w)?,
+        "minecraft:mob_visibility" => {
+            let targets = value.get("targeting_entity_types")?;
+            write_holder_set("minecraft:entity_type", targets, ids, &mut w)?;
+            w.f32(float_in(value.get("visibility"), None, |visibility| {
+                non_negative(visibility) && visibility <= 10.0
+            })?);
+        }
+        // No stream codec of its own: its saved form, an empty map, goes as NBT.
+        "minecraft:intangible_projectile" => {
+            let Tag::Compound(_) = value else { return None };
+            w.nbt(&Tag::Compound(Default::default()));
+        }
         _ => return None,
     }
     Some(horizon_protocol::item::Component::Raw(w.data))
@@ -2223,6 +2290,12 @@ fn tag_text(value: &horizon_core::nbt::Tag) -> Option<String> {
     }
 }
 
+/// `name` as the id a client can read: a valid resource location no longer than
+/// its string may be.
+fn resource_id(name: &str) -> Option<String> {
+    horizon_client_core::identifier::parse_identifier(name).filter(|id| id.len() <= 32767)
+}
+
 /// `SoundEvent.STREAM_CODEC` (a holder) from its saved form: a registered event's
 /// name, or an event of its own (`sound_id`, optional `range`).
 fn write_sound(
@@ -2230,9 +2303,9 @@ fn write_sound(
     ids: &dyn Fn(&str, &str) -> Option<i32>,
     w: &mut horizon_protocol::buf::Writer,
 ) -> Option<()> {
-    use horizon_world::datafix::dynamic::{as_number, namespaced};
+    use horizon_world::datafix::dynamic::as_number;
     if let Some(name) = tag_text(value) {
-        let name = namespaced(&name);
+        let name = resource_id(&name)?;
         match ids("minecraft:sound_event", &name) {
             Some(id) => w.varint(id.checked_add(1)?),
             None => {
@@ -2244,7 +2317,7 @@ fn write_sound(
         return Some(());
     }
     w.varint(0);
-    w.string(&namespaced(&tag_text(value.get("sound_id")?)?));
+    w.string(&resource_id(&tag_text(value.get("sound_id")?)?)?);
     match value.get("range") {
         Some(range) => {
             w.bool(true);
@@ -2468,6 +2541,209 @@ fn write_tool(
     Some(())
 }
 
+/// A number field a codec limits to the floats `allowed` takes: `default` when
+/// the stack leaves it out, nothing when it is required or out of range.
+fn float_in(
+    value: Option<&horizon_core::nbt::Tag>,
+    default: Option<f32>,
+    allowed: impl Fn(f32) -> bool,
+) -> Option<f32> {
+    match value {
+        Some(value) => {
+            let number = horizon_world::datafix::dynamic::as_number(value)?.float_value();
+            allowed(number).then_some(number)
+        }
+        None => default,
+    }
+}
+
+/// `ExtraCodecs.NON_NEGATIVE_FLOAT`: finite, and not a negative zero either.
+fn non_negative(number: f32) -> bool {
+    number.is_finite() && !number.is_sign_negative()
+}
+
+/// A `Codec.BOOL` field, at its codec default when the stack leaves it out.
+fn write_flag(
+    value: Option<&horizon_core::nbt::Tag>,
+    default: bool,
+    w: &mut horizon_protocol::buf::Writer,
+) -> Option<()> {
+    w.bool(match value {
+        Some(_) => horizon_world::datafix::dynamic::as_bool_opt(value)?,
+        None => default,
+    });
+    Some(())
+}
+
+/// `ByteBufCodecs.optional` of a sound event's holder.
+fn write_optional_sound(
+    value: Option<&horizon_core::nbt::Tag>,
+    ids: &dyn Fn(&str, &str) -> Option<i32>,
+    w: &mut horizon_protocol::buf::Writer,
+) -> Option<()> {
+    w.bool(value.is_some());
+    value.map_or(Some(()), |sound| write_sound(sound, ids, w))
+}
+
+/// `ByteBufCodecs.optional` of a holder set.
+fn write_optional_holder_set(
+    registry: &str,
+    value: Option<&horizon_core::nbt::Tag>,
+    ids: &dyn Fn(&str, &str) -> Option<i32>,
+    w: &mut horizon_protocol::buf::Writer,
+) -> Option<()> {
+    w.bool(value.is_some());
+    value.map_or(Some(()), |set| write_holder_set(registry, set, ids, w))
+}
+
+/// `Equippable.STREAM_CODEC` from `Equippable.CODEC`'s saved form: the slot, the
+/// optional equip sound, asset, camera overlay and allowed entities, the five
+/// flags, then the optional shearing sound.
+fn write_equippable(
+    value: &horizon_core::nbt::Tag,
+    ids: &dyn Fn(&str, &str) -> Option<i32>,
+    w: &mut horizon_protocol::buf::Writer,
+) -> Option<()> {
+    w.varint(crate::item_sync::equipment_slot_id(&tag_text(
+        value.get("slot")?,
+    )?)?);
+    write_optional_sound(value.get("equip_sound"), ids, w)?;
+    for key in ["asset_id", "camera_overlay"] {
+        let id = value.get(key);
+        w.bool(id.is_some());
+        if let Some(id) = id {
+            w.string(&resource_id(&tag_text(id)?)?);
+        }
+    }
+    write_optional_holder_set(
+        "minecraft:entity_type",
+        value.get("allowed_entities"),
+        ids,
+        w,
+    )?;
+    for (key, default) in [
+        ("dispensable", true),
+        ("swappable", true),
+        ("damage_on_hurt", true),
+        ("equip_on_interact", false),
+        ("can_be_sheared", false),
+    ] {
+        write_flag(value.get(key), default, w)?;
+    }
+    write_optional_sound(value.get("shearing_sound"), ids, w)
+}
+
+/// `AttackRange.STREAM_CODEC`: its six floats, each at its codec default when
+/// the stack leaves it out.
+fn attack_range(value: &horizon_core::nbt::Tag) -> Option<horizon_protocol::item::Component> {
+    use horizon_items::properties::resolvable::Float;
+    let mut fields = [0.0; 6];
+    for (field, number) in fields
+        .iter_mut()
+        .zip(horizon_items::properties::attack_range::decode(value)?)
+    {
+        let Float::Constant(number) = number else {
+            return None;
+        };
+        *field = number;
+    }
+    Some(horizon_protocol::item::Component::AttackRange(fields))
+}
+
+/// `PiercingWeapon.STREAM_CODEC`: `deals_knockback`, `dismounts`, then the
+/// optional attack and hit sounds.
+fn write_piercing_weapon(
+    value: &horizon_core::nbt::Tag,
+    ids: &dyn Fn(&str, &str) -> Option<i32>,
+    w: &mut horizon_protocol::buf::Writer,
+) -> Option<()> {
+    let horizon_core::nbt::Tag::Compound(_) = value else {
+        return None;
+    };
+    write_flag(value.get("deals_knockback"), true, w)?;
+    write_flag(value.get("dismounts"), false, w)?;
+    write_optional_sound(value.get("sound"), ids, w)?;
+    write_optional_sound(value.get("hit_sound"), ids, w)
+}
+
+/// `BlocksAttacks.STREAM_CODEC` from `BlocksAttacks.CODEC`'s saved form: the delay
+/// and the cooldown scale, the damage reductions (angle, optional damage types,
+/// base, factor), the item damage (threshold, base, factor), then the optional
+/// bypassing damage types, block sound and disabled sound.
+fn write_blocks_attacks(
+    value: &horizon_core::nbt::Tag,
+    ids: &dyn Fn(&str, &str) -> Option<i32>,
+    w: &mut horizon_protocol::buf::Writer,
+) -> Option<()> {
+    use horizon_core::nbt::Tag;
+    const DAMAGE_TYPE: &str = "minecraft:damage_type";
+    let Tag::Compound(_) = value else { return None };
+    w.f32(float_in(
+        value.get("block_delay_seconds"),
+        Some(0.0),
+        non_negative,
+    )?);
+    w.f32(float_in(
+        value.get("disable_cooldown_scale"),
+        Some(1.0),
+        non_negative,
+    )?);
+    match value.get("damage_reductions") {
+        Some(Tag::List(reductions)) => {
+            w.varint(i32::try_from(reductions.len()).ok()?);
+            for reduction in reductions {
+                w.f32(float_in(
+                    reduction.get("horizontal_blocking_angle"),
+                    Some(90.0),
+                    |angle| angle.is_finite() && angle > 0.0,
+                )?);
+                write_optional_holder_set(DAMAGE_TYPE, reduction.get("type"), ids, w)?;
+                w.f32(float_in(reduction.get("base"), None, |_| true)?);
+                w.f32(float_in(reduction.get("factor"), None, |_| true)?);
+            }
+        }
+        Some(_) => return None,
+        // The codec's default: every damage type, whole, from the front half.
+        None => {
+            w.varint(1);
+            w.f32(90.0);
+            w.bool(false);
+            w.f32(0.0);
+            w.f32(1.0);
+        }
+    }
+    match value.get("item_damage") {
+        Some(damage) => {
+            w.f32(float_in(damage.get("threshold"), None, non_negative)?);
+            w.f32(float_in(damage.get("base"), None, |_| true)?);
+            w.f32(float_in(damage.get("factor"), None, |_| true)?);
+        }
+        None => [1.0, 0.0, 1.0].into_iter().for_each(|v| w.f32(v)),
+    }
+    write_optional_holder_set(DAMAGE_TYPE, value.get("bypassed_by"), ids, w)?;
+    write_optional_sound(value.get("block_sound"), ids, w)?;
+    write_optional_sound(value.get("disabled_sound"), ids, w)
+}
+
+/// `DeathProtection.STREAM_CODEC`: the effects a saved holder gets.
+fn write_death_protection(
+    value: &horizon_core::nbt::Tag,
+    ids: &dyn Fn(&str, &str) -> Option<i32>,
+    w: &mut horizon_protocol::buf::Writer,
+) -> Option<()> {
+    use horizon_core::nbt::Tag;
+    let Tag::Compound(_) = value else { return None };
+    let effects = match value.get("death_effects") {
+        Some(Tag::List(effects)) => effects.as_slice(),
+        Some(_) => return None,
+        None => &[],
+    };
+    w.varint(i32::try_from(effects.len()).ok()?);
+    effects
+        .iter()
+        .try_for_each(|effect| write_consume_effect(effect, ids, w))
+}
+
 /// `ByteBufCodecs.holderSet`: tags or direct registry entries, without item-id remapping.
 fn write_holder_set(
     registry: &str,
@@ -2483,7 +2759,7 @@ fn write_holder_set(
                 return None;
             }
             w.varint(0);
-            w.string(&horizon_world::datafix::dynamic::namespaced(tag));
+            w.string(&resource_id(tag)?);
             return Some(());
         }
     }
@@ -2806,6 +3082,109 @@ fn write_effect_details(effect: &horizon_core::nbt::Tag, w: &mut horizon_protoco
         write_effect_details(hidden, w);
     }
 }
+/// The components `network_stack` writes through `builtin_component`.
+const BUILTIN_COMPONENTS: [(&str, i32); 23] = {
+    use horizon_protocol::item::component::*;
+    [
+        ("minecraft:provides_trim_material", PROVIDES_TRIM_MATERIAL),
+        (
+            "minecraft:provides_banner_patterns",
+            PROVIDES_BANNER_PATTERNS,
+        ),
+        ("minecraft:can_place_on", CAN_PLACE_ON),
+        ("minecraft:can_break", CAN_BREAK),
+        // The client predicts mining with the stack's own tool and shows
+        // the stack's own attribute modifiers (#14641).
+        ("minecraft:tool", TOOL),
+        ("minecraft:consumable", CONSUMABLE),
+        ("minecraft:attribute_modifiers", ATTRIBUTE_MODIFIERS),
+        // A hive item's bees: its tooltip, its bundle weight and whether
+        // it stacks all read them.
+        ("minecraft:bees", BEES),
+        // A block item's state: a hive's honey level, a statue's pose.
+        ("minecraft:block_state", BLOCK_STATE),
+        // Equipment and combat: where the stack is worn and what it looks like
+        // there, and how it hits, blocks and saves its holder (#27689).
+        ("minecraft:equippable", EQUIPPABLE),
+        ("minecraft:enchantable", ENCHANTABLE),
+        ("minecraft:repairable", REPAIRABLE),
+        ("minecraft:weapon", WEAPON),
+        ("minecraft:attack_range", ATTACK_RANGE),
+        ("minecraft:piercing_weapon", PIERCING_WEAPON),
+        ("minecraft:blocks_attacks", BLOCKS_ATTACKS),
+        ("minecraft:damage_resistant", DAMAGE_RESISTANT),
+        ("minecraft:damage_type", DAMAGE_TYPE),
+        ("minecraft:minimum_attack_charge", MINIMUM_ATTACK_CHARGE),
+        ("minecraft:attack_animation", ATTACK_ANIMATION),
+        ("minecraft:death_protection", DEATH_PROTECTION),
+        ("minecraft:mob_visibility", MOB_VISIBILITY),
+        ("minecraft:intangible_projectile", INTANGIBLE_PROJECTILE),
+    ]
+};
+
+/// The components `network_stack` writes one by one.
+const WRITTEN_COMPONENTS: [&str; 41] = [
+    "minecraft:custom_data",
+    "minecraft:max_stack_size",
+    "minecraft:max_damage",
+    "minecraft:damage",
+    "minecraft:unbreakable",
+    "minecraft:custom_name",
+    "minecraft:item_name",
+    "minecraft:item_model",
+    "minecraft:lore",
+    "minecraft:rarity",
+    "minecraft:enchantments",
+    "minecraft:custom_model_data",
+    "minecraft:tooltip_display",
+    "minecraft:repair_cost",
+    "minecraft:enchantment_glint_override",
+    "minecraft:glider",
+    "minecraft:tooltip_style",
+    "minecraft:kinetic_weapon",
+    "minecraft:stored_enchantments",
+    "minecraft:dyed_color",
+    "minecraft:map_id",
+    "minecraft:map_post_processing",
+    "minecraft:charged_projectiles",
+    "minecraft:bundle_contents",
+    "minecraft:potion_contents",
+    "minecraft:suspicious_stew_effects",
+    "minecraft:writable_book_content",
+    "minecraft:written_book_content",
+    "minecraft:trim",
+    "minecraft:instrument",
+    "minecraft:ominous_bottle_amplifier",
+    "minecraft:lodestone_tracker",
+    "minecraft:firework_explosion",
+    "minecraft:fireworks",
+    "minecraft:profile",
+    "minecraft:banner_patterns",
+    "minecraft:base_color",
+    "minecraft:container",
+    "minecraft:painting/variant",
+    "minecraft:sign_text_front",
+    "minecraft:sign_text_back",
+];
+
+/// Whether `network_stack` can send a stack's own value of a built-in component.
+fn has_encoder(name: &str) -> bool {
+    BUILTIN_COMPONENTS.iter().any(|(known, _)| *known == name) || WRITTEN_COMPONENTS.contains(&name)
+}
+
+/// The components `network_stack` has already said it cannot send.
+static UNSENT_COMPONENTS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether `name` is new to `reported`, which keeps it from then on.
+fn first_report(
+    reported: &std::sync::Mutex<std::collections::BTreeSet<String>>,
+    name: &str,
+) -> bool {
+    let mut reported = reported.lock().unwrap_or_else(|e| e.into_inner());
+    !reported.contains(name) && reported.insert(name.to_owned())
+}
+
 /// Convert a borrowed item template with the same component codecs as inventory slots.
 pub(super) fn network_stack(
     item_id: &dyn Fn(&str) -> i32,
@@ -2887,43 +3266,7 @@ pub(super) fn network_stack(
                 .push((horizon_protocol::item::component::KINETIC_WEAPON, component));
         }
         // These built-ins use their own stream codecs, not the custom NBT route.
-        for (name, kind) in [
-            (
-                "minecraft:provides_trim_material",
-                horizon_protocol::item::component::PROVIDES_TRIM_MATERIAL,
-            ),
-            (
-                "minecraft:provides_banner_patterns",
-                horizon_protocol::item::component::PROVIDES_BANNER_PATTERNS,
-            ),
-            (
-                "minecraft:can_place_on",
-                horizon_protocol::item::component::CAN_PLACE_ON,
-            ),
-            (
-                "minecraft:can_break",
-                horizon_protocol::item::component::CAN_BREAK,
-            ),
-            // The client predicts mining with the stack's own tool and shows
-            // the stack's own attribute modifiers (#14641).
-            ("minecraft:tool", horizon_protocol::item::component::TOOL),
-            (
-                "minecraft:consumable",
-                horizon_protocol::item::component::CONSUMABLE,
-            ),
-            (
-                "minecraft:attribute_modifiers",
-                horizon_protocol::item::component::ATTRIBUTE_MODIFIERS,
-            ),
-            // A hive item's bees: its tooltip, its bundle weight and whether
-            // it stacks all read them.
-            ("minecraft:bees", horizon_protocol::item::component::BEES),
-            // A block item's state: a hive's honey level, a statue's pose.
-            (
-                "minecraft:block_state",
-                horizon_protocol::item::component::BLOCK_STATE,
-            ),
-        ] {
+        for (name, kind) in BUILTIN_COMPONENTS {
             // `StackData::other` answers "!name" from the list alone (it is none of the fields it answers by
             // name): read it there, without building the key text for each built-in and stack.
             if d.other
@@ -2959,6 +3302,10 @@ pub(super) fn network_stack(
                 } else {
                     log::warn!("Cannot send custom component {kind} to this peer");
                 }
+            } else if !has_encoder(kind) && first_report(&UNSENT_COMPONENTS, kind) {
+                log::warn!(
+                    "Item component {kind} has no network encoder: clients see the item's default"
+                );
             }
         }
         if let Some(rgb) = d.dyed_color {
@@ -3534,6 +3881,10 @@ pub use reach::{
     eye_to_aabb_distance_squared, eye_to_box_closest_and_distance_squared,
     eye_to_box_distance_squared, within_block_range,
 };
+
+#[cfg(test)]
+#[path = "guest_component_tests.rs"]
+mod component_tests;
 
 #[cfg(test)]
 mod tests {

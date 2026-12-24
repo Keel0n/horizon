@@ -1,17 +1,21 @@
 //! Client mods' dynamic textures (`ClientRenderClientHost::create_dynamic_texture`,
-//! `update_dynamic_texture`, `update_dynamic_texture_region`, `free_dynamic_texture`,
-//! vanilla's `DynamicTexture` registered in the `TextureManager`).
+//! `create_dynamic_texture_with`, `update_dynamic_texture`, `update_dynamic_texture_region`,
+//! `free_dynamic_texture`, vanilla's `DynamicTexture` registered in the `TextureManager`).
 //!
 //! Each live dynamic texture owns a standalone `Rgba8Unorm` GPU texture (one mip, nearest
-//! filtering, repeat addressing) keyed by id with no atlas slot or byte budget. Mutations are
-//! validated on the client thread and queued as [`DynamicTextureCommand`]s; the renderer applies
-//! them in FIFO order into a shared [`DynamicTextureGpuStore`] before drawing, so live GPU
-//! textures survive resource reloads and renderer rebuilds on the same device until explicitly
-//! released (or the owning mod is unloaded / device is lost).
+//! filtering and repeat addressing unless `create_dynamic_texture_with` selected another sampler)
+//! keyed by id with no atlas slot or byte budget. Mutations are validated on the client thread and
+//! queued as [`DynamicTextureCommand`]s; the renderer applies them in FIFO order into a shared
+//! [`DynamicTextureGpuStore`] before drawing, so live GPU textures survive resource reloads and
+//! renderer rebuilds on the same device until explicitly released (or the owning mod is unloaded /
+//! device is lost).
 
 use super::{HudAtlas, Rect, gui_sprite::atlas_key_of_gui_sprite};
 use crate::gfx::upload::Uploads;
-use mod_api::{DynamicTextureBudget, DynamicTextureError, Identifier};
+use mod_api::{
+    DynamicTextureAddress, DynamicTextureBudget, DynamicTextureError, DynamicTextureFilter,
+    DynamicTextureSampler, Identifier,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
@@ -74,11 +78,13 @@ impl DynamicRenderTypes {
 /// [`DynamicTextureGpuStore::apply`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DynamicTextureCommand {
-    /// Allocate a standalone `Rgba8Unorm` GPU texture for `handle` and upload `pixels`.
+    /// Allocate a standalone `Rgba8Unorm` GPU texture for `handle` with `sampler` filtering and
+    /// addressing, and upload `pixels`.
     Create {
         handle: u32,
         size: [u32; 2],
         pixels: Vec<u8>,
+        sampler: DynamicTextureSampler,
     },
     /// Replace the full contents of `handle` (reallocating if `size` changed).
     Update {
@@ -102,6 +108,7 @@ struct GpuDynamicTexture {
     view: wgpu::TextureView,
     size: [u32; 2],
     revision: u64,
+    sampler: DynamicTextureSampler,
 }
 
 /// Shared GPU-side store of standalone dynamic textures.
@@ -112,7 +119,7 @@ struct GpuDynamicTexture {
 pub struct DynamicTextureGpuStore {
     textures: HashMap<u32, GpuDynamicTexture>,
     missing: Option<(wgpu::Texture, wgpu::TextureView)>,
-    sampler: Option<wgpu::Sampler>,
+    samplers: [Option<wgpu::Sampler>; 4],
     next_revision: u64,
 }
 
@@ -121,7 +128,7 @@ impl Default for DynamicTextureGpuStore {
         Self {
             textures: HashMap::new(),
             missing: None,
-            sampler: None,
+            samplers: [None, None, None, None],
             next_revision: 1,
         }
     }
@@ -147,10 +154,11 @@ impl DynamicTextureGpuStore {
                     handle,
                     size,
                     pixels,
+                    sampler,
                 } => {
-                    if let Some(tex) =
-                        self.create_gpu_texture(device, uploads, encoder, *size, pixels, max_dim)
-                    {
+                    if let Some(tex) = self.create_gpu_texture(
+                        device, uploads, encoder, *size, pixels, max_dim, *sampler,
+                    ) {
                         self.textures.insert(*handle, tex);
                     } else {
                         self.textures.remove(handle);
@@ -173,12 +181,19 @@ impl DynamicTextureGpuStore {
                                 pixels,
                             );
                         }
-                    } else if let Some(tex) =
-                        self.create_gpu_texture(device, uploads, encoder, *size, pixels, max_dim)
-                    {
-                        self.textures.insert(*handle, tex);
                     } else {
-                        self.textures.remove(handle);
+                        let sampler = self
+                            .textures
+                            .get(handle)
+                            .map(|tex| tex.sampler)
+                            .unwrap_or_default();
+                        if let Some(tex) = self.create_gpu_texture(
+                            device, uploads, encoder, *size, pixels, max_dim, sampler,
+                        ) {
+                            self.textures.insert(*handle, tex);
+                        } else {
+                            self.textures.remove(handle);
+                        }
                     }
                 }
                 DynamicTextureCommand::UpdateRegion {
@@ -213,6 +228,7 @@ impl DynamicTextureGpuStore {
         size: [u32; 2],
         pixels: &[u8],
         max_dim: u32,
+        sampler: DynamicTextureSampler,
     ) -> Option<GpuDynamicTexture> {
         if size[0] == 0 || size[1] == 0 || size[0] > max_dim || size[1] > max_dim {
             return None;
@@ -243,36 +259,57 @@ impl DynamicTextureGpuStore {
             view,
             size,
             revision,
+            sampler,
         })
     }
 
-    /// Returns the live texture view and its creation revision, or vanilla's 16x16 missing
-    /// texture (revision 0) if `handle` was released or failed to allocate.
-    pub fn view_and_revision(
+    /// Returns the live texture view, its sampler and its creation revision, or vanilla's 16x16
+    /// missing texture with the default sampler (revision 0) if `handle` was released or failed to
+    /// allocate.
+    pub fn view_sampler_and_revision(
         &mut self,
         device: &wgpu::Device,
         uploads: &mut Uploads,
         encoder: &mut wgpu::CommandEncoder,
         handle: u32,
-    ) -> (wgpu::TextureView, u64) {
-        if let Some(tex) = self.textures.get(&handle) {
-            return (tex.view.clone(), tex.revision);
+    ) -> (wgpu::TextureView, wgpu::Sampler, u64) {
+        let live = self
+            .textures
+            .get(&handle)
+            .map(|tex| (tex.view.clone(), tex.revision, tex.sampler));
+        if let Some((view, revision, sampler)) = live {
+            let sampler = self.sampler_for(device, sampler);
+            return (view, sampler, revision);
         }
         let view = self.missing_view(device, uploads, encoder).clone();
-        (view, 0)
+        let sampler = self.sampler_for(device, DynamicTextureSampler::default());
+        (view, sampler, 0)
     }
 
-    /// The nearest-filtered, repeating sampler shared by all dynamic textures.
-    pub fn sampler(&mut self, device: &wgpu::Device) -> wgpu::Sampler {
-        self.sampler
+    /// The sampler for `sampler`'s filter and address choices, created once per pair.
+    pub fn sampler_for(
+        &mut self,
+        device: &wgpu::Device,
+        sampler: DynamicTextureSampler,
+    ) -> wgpu::Sampler {
+        let slot = sampler_slot(sampler);
+        self.samplers[slot]
             .get_or_insert_with(|| {
+                let filter = match sampler.filter {
+                    DynamicTextureFilter::Nearest => wgpu::FilterMode::Nearest,
+                    DynamicTextureFilter::Linear => wgpu::FilterMode::Linear,
+                };
+                let address = match sampler.address {
+                    DynamicTextureAddress::Repeat => wgpu::AddressMode::Repeat,
+                    DynamicTextureAddress::ClampToEdge => wgpu::AddressMode::ClampToEdge,
+                };
                 device.create_sampler(&wgpu::SamplerDescriptor {
                     label: Some("Dynamic texture sampler"),
-                    address_mode_u: wgpu::AddressMode::Repeat,
-                    address_mode_v: wgpu::AddressMode::Repeat,
-                    address_mode_w: wgpu::AddressMode::Repeat,
-                    mag_filter: wgpu::FilterMode::Nearest,
-                    min_filter: wgpu::FilterMode::Nearest,
+                    address_mode_u: address,
+                    address_mode_v: address,
+                    address_mode_w: address,
+                    mag_filter: filter,
+                    min_filter: filter,
                     mipmap_filter: wgpu::MipmapFilterMode::Nearest,
                     ..Default::default()
                 })
@@ -280,11 +317,16 @@ impl DynamicTextureGpuStore {
             .clone()
     }
 
+    /// The default nearest-filtered, repeating sampler.
+    pub fn sampler(&mut self, device: &wgpu::Device) -> wgpu::Sampler {
+        self.sampler_for(device, DynamicTextureSampler::default())
+    }
+
     /// Drops all GPU objects when the `wgpu::Device` is recreated.
     pub fn reset_for_device_loss(&mut self) {
         self.textures.clear();
         self.missing = None;
-        self.sampler = None;
+        self.samplers = [None, None, None, None];
     }
 
     fn missing_view(
@@ -456,7 +498,8 @@ impl DynamicTextures {
         })
     }
 
-    /// Creates a new standalone dynamic texture `id` owned by `owner` with initial `rgba` pixels.
+    /// Creates a new standalone dynamic texture `id` owned by `owner` with initial `rgba` pixels
+    /// and the default nearest/repeat sampler.
     pub fn create(
         &mut self,
         atlas: &HudAtlas,
@@ -464,6 +507,27 @@ impl DynamicTextures {
         id: &Identifier,
         size: [u32; 2],
         rgba: &[u8],
+    ) -> Result<(), DynamicTextureError> {
+        self.create_with_sampler(
+            atlas,
+            owner,
+            id,
+            size,
+            rgba,
+            DynamicTextureSampler::default(),
+        )
+    }
+
+    /// Creates a new standalone dynamic texture `id` owned by `owner` with initial `rgba` pixels
+    /// and explicit `sampler` filtering and addressing.
+    pub fn create_with_sampler(
+        &mut self,
+        atlas: &HudAtlas,
+        owner: Option<&str>,
+        id: &Identifier,
+        size: [u32; 2],
+        rgba: &[u8],
+        sampler: DynamicTextureSampler,
     ) -> Result<(), DynamicTextureError> {
         let owner = owned(owner, id)?;
         self.check_size(size, rgba.len())?;
@@ -488,6 +552,7 @@ impl DynamicTextures {
             handle,
             size,
             pixels: rgba.to_vec(),
+            sampler,
         });
         Ok(())
     }
@@ -623,6 +688,18 @@ impl DynamicTextures {
     }
 }
 
+fn sampler_slot(sampler: DynamicTextureSampler) -> usize {
+    let filter = match sampler.filter {
+        DynamicTextureFilter::Nearest => 0,
+        DynamicTextureFilter::Linear => 1,
+    };
+    let address = match sampler.address {
+        DynamicTextureAddress::Repeat => 0,
+        DynamicTextureAddress::ClampToEdge => 2,
+    };
+    filter | address
+}
+
 fn check_pixel_len([width, height]: [u32; 2], len: usize) -> Result<(), DynamicTextureError> {
     if width == 0 || height == 0 {
         return Err(DynamicTextureError::BadSize);
@@ -710,6 +787,7 @@ mod tests {
                     handle,
                     size: [16, 16],
                     pixels: red,
+                    sampler: DynamicTextureSampler::default(),
                 },
                 DynamicTextureCommand::UpdateRegion {
                     handle,
@@ -724,6 +802,30 @@ mod tests {
                 },
                 DynamicTextureCommand::Release { handle },
             ]
+        );
+    }
+
+    #[test]
+    fn create_with_sampler_queues_selected_filter_and_address() {
+        let atlas = HudAtlas::boot();
+        let mut textures = DynamicTextures::default();
+        let sampler = DynamicTextureSampler::new(
+            DynamicTextureFilter::Linear,
+            DynamicTextureAddress::ClampToEdge,
+        );
+        let tex = id("a:smooth");
+        let rgba = pixels([4, 4], [1, 2, 3, 255]);
+        textures
+            .create_with_sampler(&atlas, Some("a"), &tex, [4, 4], &rgba, sampler)
+            .unwrap();
+        assert_eq!(
+            textures.take_commands(),
+            vec![DynamicTextureCommand::Create {
+                handle: 1,
+                size: [4, 4],
+                pixels: rgba,
+                sampler,
+            }]
         );
     }
 

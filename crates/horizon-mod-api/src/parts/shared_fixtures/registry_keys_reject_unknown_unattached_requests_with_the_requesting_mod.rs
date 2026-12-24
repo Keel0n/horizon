@@ -5,6 +5,7 @@ pub(crate) fn registry_keys_reject_unknown_unattached_requests_with_the_requesti
     impl Hooks for Unknown {
         fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
             r.block_key("absent:block");
+            r.block_key("lookup:typo");
             r.effect_key("absent:effect");
         }
     }
@@ -17,7 +18,10 @@ pub(crate) fn registry_keys_reject_unknown_unattached_requests_with_the_requesti
     assert_eq!(
         mod_vocab::__private::resolve_block_keys(std::iter::empty(), |_| unreachable!())
             .unwrap_err(),
-        ["mod lookup requested unknown block absent:block"]
+        [
+            "mod lookup needs the block absent:block, which no installed mod adds: install the mod that adds it (likely absent), or remove lookup",
+            "mod lookup requested unknown block lookup:typo",
+        ]
     );
     assert_eq!(
         mod_vocab::__private::resolve_effects(std::iter::empty(), |_| None).unwrap_err(),

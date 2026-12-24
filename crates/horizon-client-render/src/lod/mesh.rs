@@ -1,7 +1,7 @@
 //! Exposed voxel-column faces, merged without changing their block-scale UVs.
 #[cfg(test)]
 use super::Column;
-use super::{Span, Spans, TileKey};
+use super::{SNOW_ON_TOP, Span, Spans, TileKey};
 use crate::{
     fast_hash::{FxHashMap, FxHashSet},
     mesher::{OPAQUE_LAYER, SectionMesh, TerrainVertex, as_fluid},
@@ -96,6 +96,8 @@ impl Look for [u32; 2] {
 }
 pub(super) struct Mesher {
     styles: FxHashMap<(BlockStateId, u8), Styles>,
+    /// The block whose top is drawn where snow lies (`SNOW_ON_TOP`).
+    snow: Option<BlockStateId>,
     /// Whether quads get their looks (`crate::mesher::QuadLook`), as the section mesher's
     /// `looks`: 0 not, 1 with the Overworld's face shades, 2 with the Nether's.
     pub(super) looks: u8,
@@ -113,6 +115,7 @@ impl Default for Mesher {
     fn default() -> Self {
         Self {
             styles: FxHashMap::default(),
+            snow: None,
             looks: 0,
             shader_pack: false,
             smooth_lighting: true,
@@ -131,17 +134,19 @@ impl Mesher {
         neighbors: &[Vec<EdgeColumn<'_>>; 4],
         finer: &[TileKey],
     ) -> SectionMesh {
-        let (c, b) = (covered, covered_bounds);
+        let coverage = (covered, covered_bounds);
         let ao_mode = AoMode::from_settings(key.level, self.smooth_lighting, self.separate_ao);
         match self.looks != 0 {
             false => {
                 let material = |s: &Span, d, at| self.material(s, d, at, context);
-                mesh_columns_with_ao::<()>(key, columns, c, b, neighbors, finer, ao_mode, material)
+                mesh_columns_with_ao::<()>(
+                    key, columns, coverage, neighbors, finer, ao_mode, material,
+                )
             }
             true => {
                 let material = |s: &Span, d, at| self.material(s, d, at, context);
                 mesh_columns_with_ao::<[u32; 2]>(
-                    key, columns, c, b, neighbors, finer, ao_mode, material,
+                    key, columns, coverage, neighbors, finer, ao_mode, material,
                 )
             }
         }
@@ -155,6 +160,27 @@ impl Mesher {
         at: [i32; 2],
         context: &WorkerContext,
     ) -> Material<L> {
+        if span.light & SNOW_ON_TOP != 0 {
+            let bare = Span {
+                light: span.light & !SNOW_ON_TOP,
+                ..*span
+            };
+            let ground = self.material(&bare, direction, at, context);
+            if direction != Direction::Up || ground.fluid != 0 {
+                return ground;
+            }
+            let state = *self.snow.get_or_insert_with(|| {
+                let snow = context
+                    .assets
+                    .registry
+                    .default_state("minecraft:snow_block");
+                snow.unwrap_or(span.state)
+            });
+            let faces = self
+                .material(&Span { state, ..bare }, direction, at, context)
+                .faces;
+            return Material { faces, ..ground };
+        }
         let styles = *self
             .styles
             .entry((span.state, direction as u8))
@@ -632,25 +658,23 @@ fn mesh_columns_with_edges<L: Look>(
     mesh_columns_with_ao(
         key,
         columns,
-        covered,
-        covered_bounds,
+        (covered, covered_bounds),
         neighbors,
         finer,
         AoMode::from_settings(key.level, true, false),
         material,
     )
 }
-#[allow(clippy::too_many_arguments)]
 fn mesh_columns_with_ao<L: Look>(
     key: TileKey,
     columns: &[&[Span]],
-    covered: &FxHashSet<(i32, i32)>,
-    covered_bounds: Option<[i32; 4]>,
+    coverage: (&FxHashSet<(i32, i32)>, Option<[i32; 4]>),
     neighbors: &[Vec<EdgeColumn<'_>>; 4],
     finer: &[TileKey],
     ao_mode: AoMode,
     mut material: impl FnMut(&Span, Direction, [i32; 2]) -> Material<L>,
 ) -> SectionMesh {
+    let (covered, covered_bounds) = coverage;
     assert_eq!(columns.len(), CELLS * CELLS);
     // The heightmap columns are built here and borrowed like the tile's own.
     let heightmap_columns: Vec<Spans>;
@@ -869,7 +893,7 @@ fn mesh_columns_with_ao<L: Look>(
             let (wx, wz) = (ox + x as i32 * stride, oz + z as i32 * stride);
             let step = cell_step(x, z);
             let column = prepared(z * CELLS + x);
-            let own_sky = column.last().map_or(0, |top| top.span.light & 0xff);
+            let own_sky = column.last().map_or(0, |top| top.span.light & 0xf0);
             for dz in (0..stride).step_by(step as usize) {
                 for dx in (0..stride).step_by(step as usize) {
                     if is_covered(wx + dx, wz + dz) {
@@ -1282,7 +1306,7 @@ fn add_side<L: Look>(
     ao_mode: AoMode,
 ) {
     let (open, sky) = neighbor.last().map_or((f32::NEG_INFINITY, own_sky), |top| {
-        (f32::from(top.span.max), top.span.light & 0xff)
+        (f32::from(top.span.max), top.span.light & 0xf0)
     });
     let mut cached = None;
     let mut add = |v0: f32, v1: f32| {

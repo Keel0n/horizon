@@ -96,9 +96,10 @@ program. Its Metal backend offers mesh shaders only with Metal 3 (macOS 13 / iOS
 devices, where older systems lack the mesh encoder selectors (#26623). Its Vulkan backend answers
 a device poll on a lost device with unfinished work, where
 wgpu panicked on the error. On its Metal backend `HORIZON_METAL_LEGACY_INTEL=0` or `=1` turns the
-restricted path for older Intel GPUs (MSL 2.0, no indirect draws or mesh shaders, compute shaders
-rewritten) off or on whatever the GPU is; unset, the GPU decides. It is licensed under MIT or
-Apache-2.0; both licenses are in that folder
+restricted path for older Intel GPUs (MSL 2.0 and so no mesh shaders, ray queries or subgroups, no
+indirect draws, compute shaders rewritten) off or on whatever the GPU is; unset, the GPU decides. It
+offers subgroups only from MSL 2.1 and ray queries only from MSL 2.4, which Metal and naga need for
+them. It is licensed under MIT or Apache-2.0; both licenses are in that folder
 (`LICENSE.MIT`, `LICENSE.APACHE`).
 
 ## naga
@@ -109,6 +110,8 @@ are in that folder (`LICENSE.MIT`, `LICENSE.APACHE`).
 
 The GLSL frontend also resets the common type for each comma-separated declarator so one
 variable's array specifier does not change later variables.
+It reads a name as a type only while no variable of that name is in scope, so
+`faceData faceData = ...; faceData.light` reads the variable's member.
 
 The HLSL backend also avoids emitting a duplicate `SV_GroupIndex` parameter and call argument in
 nested mesh/task shader wrappers when the entry point already declares `@builtin(local_invocation_index)`.

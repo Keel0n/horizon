@@ -102,3 +102,4 @@ horizon-client game::region_teleport_tests::entities_of_a_chunk_the_server_held_
 horizon-client game::region_teleport_tests::a_player_on_claimed_ground_keeps_their_place_while_the_server_stands_still lib daily resources
 horizon-client game::regions::ownership_tests::entities_of_a_chunk_claimed_while_it_unloads_are_saved_with_it lib daily resources
 horizon-client game::regions::ownership_tests::a_read_from_before_the_level_landed_is_not_used_after_it_split_again lib daily resources
+horizon-client game::region_saves::tests::a_refused_player_does_not_hold_the_region_save_open lib daily resources

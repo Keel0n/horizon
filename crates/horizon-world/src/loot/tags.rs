@@ -128,6 +128,8 @@ pub(super) fn bind(
         "worldgen/biome",
         "worldgen/structure",
         "loot_table",
+        "predicate",
+        "item_modifier",
         "potion",
     ] {
         // Item and enchantment lists are sorted by identifier. Instrument and

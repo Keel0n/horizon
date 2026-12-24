@@ -1,0 +1,3 @@
+# Leaf culling on mangrove roots: meshes prepared block models. No workflow here runs it by itself; run the full matrix
+# with prepared data (README.md). Rows: PACKAGE TEST TARGET daily REASON, sorted.
+horizon-client-render mesher::leaf_culling_tests::mangrove_roots_drop_shared_sides_only_when_culling_is_on lib daily resources

@@ -52,7 +52,7 @@ pub(crate) struct Cache {
 
 pub(crate) use horizon_platform::mod_package::locks::{LockMode, Locked, Release};
 
-pub(crate) use horizon_platform::mod_package::runtime_leases::linked;
+pub(crate) use horizon_platform::mod_package::runtime_leases::{linked, open_or_create};
 pub(crate) fn checked(path: &Path, directory: bool) -> Result<Option<Metadata>, Error> {
     horizon_platform::mod_package::runtime_leases::checked(path, directory).map_err(Into::into)
 }

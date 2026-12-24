@@ -140,11 +140,24 @@ pub trait ClientSession {
     /// The player list as the Tab overlay draws it: each listed player's drawn name, profile
     /// name, UUID, game mode and latency in drawn order, at most the 80 it draws, with the
     /// header and footer. What this client has been sent; None outside a logged-in client
-    /// world. Sends nothing.
+    /// world. Sends nothing. It is vanilla's list: what `tab_list_players` listeners reorder or
+    /// take out of the overlay does not show here.
     fn client_tab_list(&self) -> Option<ClientTabList> {
         crate::world::phase::unprovided(
             "ClientSession::client_tab_list",
             "client_tab_list",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
+    /// The scoreboard sidebar as the HUD draws it: the objective's title and its lines top to
+    /// bottom (at most the 15 drawn), each with its drawn name, its formatted score and its
+    /// value. What this client has been sent; None when no objective is in the sidebar or
+    /// outside a logged-in client world. Sends nothing.
+    fn client_sidebar(&self) -> Option<ClientSidebar> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_sidebar",
+            "client_sidebar",
             crate::world::phase::LoadAccess::ClientSetup,
         )
     }

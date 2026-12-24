@@ -26,7 +26,7 @@ pub(super) fn compile(
     declared: &[Vec<dependencies::Dependency>],
     resolution: &dependencies::Resolution,
     options: Options<'_>,
-) -> Result<(PathBuf, Vec<PathBuf>), String> {
+) -> Result<(PathBuf, Vec<PathBuf>), super::Stopped> {
     let (runtime, api) = (package.runtime.as_path(), package.api.as_path());
     let sdk = prebuilt::identity(runtime)?;
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
@@ -57,7 +57,8 @@ pub(super) fn compile(
             ),
             sdk.commit(),
             options.verbose,
-        )?;
+        )
+        .map_err(|error| super::Stopped::from(error).while_on(&project.bundle.manifest.id))?;
         rlibs.insert(project.bundle.manifest.id.as_str(), rlib);
     }
     let mut installed = prebuilt::runtime_libraries(rust, &sdk, runtime)?;

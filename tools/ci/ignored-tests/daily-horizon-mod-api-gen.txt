@@ -62,3 +62,4 @@ horizon-mod-api-gen wire::tests::layout_includes_private_borrowed_shapes lib dai
 horizon-mod-api-gen wire::tests::the_hand_written_wire_impls_are_tracked_sources lib daily slow
 horizon-mod-api-gen wire::ty::tests::staged_identifier_exposure_does_not_add_backing_storage_to_wire_layouts lib daily slow
 horizon-stage without_the_gate_a_break_reports_and_passes test:surface_diff daily child-process
+horizon-stage what_a_published_sdk_has_stays_unless_a_note_says_why_not test:surface_diff daily child-process

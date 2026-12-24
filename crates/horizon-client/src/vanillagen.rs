@@ -1575,6 +1575,34 @@ impl ChunkGenerator for VanillaTerrain {
             retrogen: chunk.terrain.below_zero_retrogen().cloned(),
         })
     }
+    fn resume_proto(&self, worker: &mut GeneratorWorker, saved: &SavedProto) -> Option<Proto> {
+        // Retrogen runs generation over the saved chunk, and a mod's shape is laid on new terrain.
+        // A record must cover the level and hold the tick lists, which generation would else keep.
+        let column = &saved.column;
+        if saved.retrogen.is_some()
+            || self.generator.chunk_shaper().is_some()
+            || column.saved.is_none()
+        {
+            return None;
+        }
+        worker.set_alias(self.alias());
+        self.last_proto.store(
+            self.elapsed_ms().max(1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let terrain_chunk = worker
+            .resume_proto(ChunkPos::new(column.x, column.z))
+            .ok()?;
+        let terrain = &terrain_chunk.terrain;
+        if column.min_y() > terrain.min_y() || column.max_y() < terrain.min_y() + terrain.height() {
+            return None;
+        }
+        Some(Box::new(VanillaProto::Ready(Box::new(ResidentProto {
+            terrain_chunk,
+            saved_biomes: None,
+            saved_noise_biomes: None,
+        }))))
+    }
     /// Restore saved blocks, biome cells and decoration state. Structure lookups
     /// use the current generator; completed Features decoration stays done.
     fn restore_proto(&self, proto: &mut Proto, saved: SavedProto) {
@@ -1782,5 +1810,7 @@ mod default_block_entity_tests {
     }
 }
 
+#[cfg(test)]
+mod resume_tests;
 #[cfg(test)]
 mod saved_biome_tests;

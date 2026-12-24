@@ -143,6 +143,15 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn map_data(&self, id: i32) -> Option<MapState>;
     /// Side: client.
+    /// A counter for filled map `id` as this client holds it that changes whenever
+    /// the data [`Self::map_data`] returns changes: when the map is created or received,
+    /// when its pixels change, and when its flags change. A value is never used again for
+    /// other data while the game runs, also not after joining another world or server. None in the same cases as
+    /// [`Self::map_data`]. Compare it with the last value you saw and call [`Self::map_data`]
+    /// only when it differs, so a mod caching map pixels does not clone them every tick.
+    #[access(ClientSetup)]
+    fn map_revision(&self, id: i32) -> Option<u64>;
+    /// Side: client.
     /// The 62 vanilla map base colours as ARGB integers, indexed by the upper six bits
     /// of each packed pixel in [`MapState::colors`]. Entry 0 is transparent and entries
     /// 1 to 61 are opaque. The lower two bits of a pixel are its shade (0 to 3);
@@ -366,6 +375,15 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn client_living_snapshot(&self, entity: EntityRef) -> Option<ClientLivingSnapshot>;
     /// Side: client.
+    /// The text of the text display `entity`, as this client draws it from the entity data the
+    /// server sent (`TextDisplay.getText` with a string's legacy `§` codes applied as colours,
+    /// not kept as literal characters): servers use these as holograms. Empty text when the
+    /// server sent none (the default). `None` for a stale handle, an entity this client is not
+    /// shown, or another kind of entity, and an error for a text deeper than 512 component
+    /// nodes. Reads only; asks the server for nothing.
+    #[access(ClientSetup)]
+    fn client_display_text(&self, entity: EntityRef) -> Result<Option<Text>, TextFormError>;
+    /// Side: client.
     /// Current targeting controls. Stale entity overrides are omitted. Reach comes from the
     /// player's vanilla interaction-range attributes, including server and equipment modifiers:
     /// this is the read for the player's block and entity reach.
@@ -385,6 +403,14 @@ pub trait ClientViewClientHost {
     /// outside a world.
     #[access(ClientSetup)]
     fn mining_destroy_delay(&self) -> u32;
+    /// Side: client.
+    /// The invisible and glowing flags of the entity `entity` as the server has synced them to
+    /// this client (`Entity.DATA_SHARED_FLAGS_ID`), for telling an invisible armor stand that
+    /// carries a label from a visible entity. Only what was sent counts: an invisibility effect
+    /// the server does not sync to this client reads as visible. `None` for a stale handle, an
+    /// entity this client is not shown (the local player included), or outside a client world.
+    #[access(ClientSetup)]
+    fn client_entity_flags(&self, entity: EntityRef) -> Option<ClientEntityFlags>;
     /// Side: client.
     /// The jumpable vehicle the local player currently controls
     /// (`LocalPlayer.jumpableVehicle`): a saddled horse, donkey, mule,

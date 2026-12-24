@@ -142,17 +142,17 @@ fn installed_settings_refusal_worker() {
     let launch =
         horizon_mod_package::selection::LaunchArguments::parse(args.into_iter(), root, root, None)
             .unwrap();
-    let (loaded, _) = crate::load_installed(&launch, &player);
+    let (loaded, _) = crate::load_installed(&launch, &player, &[], &[], &[]);
     let expected =
         crate::Refusal::CompileSetting(crate::compile_budget::SettingError::InvalidValue(value));
     assert!(loaded.mods.is_empty());
     assert_eq!(loaded.refused, [("example".to_owned(), expected.clone())]);
+    loaded.report(&[]);
+    loaded.publish();
     // These are the public registry consumed by the Mods page and startup content exclusion.
     assert_eq!(crate::refused(), loaded.refused);
-    assert_eq!(crate::refusal("example"), Some(expected.clone()));
-    assert_eq!(crate::refusal("unrelated"), None);
-    crate::initialize(&[]);
     assert_eq!(crate::refusal("example"), Some(expected));
+    assert_eq!(crate::refusal("unrelated"), None);
 }
 
 #[test]

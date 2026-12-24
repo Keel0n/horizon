@@ -534,8 +534,9 @@ impl Flat {
             Option<wgpu::BlendState>,
             Option<wgpu::Face>,
             bool,
-        ) -> wgpu::RenderPipeline,
-        solid: impl Fn(&wgpu::PipelineLayout, &str, &str, &str, wgpu::Face) -> SolidPipeline,
+        ) -> wgpu::RenderPipeline
+        + Sync,
+        solid: impl Fn(&wgpu::PipelineLayout, &str, &str, &str, wgpu::Face) -> SolidPipeline + Sync,
     ) -> Option<Self> {
         let vertex = wgpu::ShaderStages::VERTEX;
         let compute = wgpu::ShaderStages::COMPUTE;
@@ -610,68 +611,72 @@ impl Flat {
             return None;
         }
         let storage_usage = wgpu::BufferUsages::STORAGE;
-        let back = Some(wgpu::Face::Back);
-        Some(Self {
-            looks: Vec::new(),
-            // The solid draws read either layout of the solid quads (`mesher::packed`) from
-            // the page; translucent ones keep their vertex buffer.
-            solid: solid(
-                &layout,
-                "Terrain solid (flat)",
-                "vs_section_flat",
-                "fs_solid",
-                wgpu::Face::Back,
-            ),
-            solid_opaque: solid(
+        let (back, front) = (wgpu::Face::Back, wgpu::Face::Front);
+        // The draws read either layout of the quads (`mesher::packed`, `fluid_records`)
+        // from the page.
+        let blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+        super::reuse::together! { super::reuse::side_by_side(device);
+            let all = solid(&layout, "Terrain solid (flat)", "vs_section_flat", "fs_solid", back);
+            let opaque = solid(
                 &layout,
                 "Terrain solid opaque (flat)",
                 "vs_section_flat_opaque",
                 "fs_opaque",
-                wgpu::Face::Back,
-            ),
-            solid_cutout: solid(
+                back,
+            );
+            let cutout = solid(
                 &layout,
                 "Terrain solid cutout (flat)",
                 "vs_section_flat_cutout",
                 "fs_solid",
-                wgpu::Face::Back,
-            ),
+                back,
+            );
             // The mirror flips the winding: its solid terrain culls the front.
-            solid_mirror: pipeline(
+            let mirror = pipeline(
                 &layout,
                 "Terrain solid mirrored (flat)",
                 "vs_section_flat",
                 "fs_solid_mirror",
                 None,
-                Some(wgpu::Face::Front),
+                Some(front),
                 true,
-            ),
-            translucent: pipeline(
+            );
+            let translucent = pipeline(
                 &layout,
                 "Terrain translucent (flat)",
-                "vs_terrain_flat",
+                "vs_section_flat",
                 "fs_translucent",
-                Some(wgpu::BlendState::ALPHA_BLENDING),
-                back,
-                false,
-            ),
+                blend,
+                Some(back),
+                true,
+            );
+            let flipped_solid = solid(
+                &layout,
+                "Terrain solid flipped (flat)",
+                "vs_section_flat",
+                "fs_solid",
+                front,
+            );
+            let flipped_translucent = pipeline(
+                &layout,
+                "Terrain translucent flipped (flat)",
+                "vs_section_flat",
+                "fs_translucent",
+                blend,
+                Some(front),
+                true,
+            );
+        }
+        Some(Self {
+            looks: Vec::new(),
+            solid: all,
+            solid_opaque: opaque,
+            solid_cutout: cutout,
+            solid_mirror: mirror,
+            translucent,
             flipped: super::world_views::Flipped {
-                solid: solid(
-                    &layout,
-                    "Terrain solid flipped (flat)",
-                    "vs_section_flat",
-                    "fs_solid",
-                    wgpu::Face::Front,
-                ),
-                translucent: pipeline(
-                    &layout,
-                    "Terrain translucent flipped (flat)",
-                    "vs_terrain_flat",
-                    "fs_translucent",
-                    Some(wgpu::BlendState::ALPHA_BLENDING),
-                    Some(wgpu::Face::Front),
-                    false,
-                ),
+                solid: flipped_solid,
+                translucent: flipped_translucent,
             },
             flatten,
             compute_layout,
@@ -1233,7 +1238,7 @@ impl Flat {
         true
     }
     /// Gives every page table its bind group (`bind_page`): its blocks, the origins and, for
-    /// a page of the section arena, that page (`arena`, by page) for the solid draws to read.
+    /// a page of an arena, that page (`arena`, by page key) for the draws to read.
     /// Before each frame's draws, flat or not: the per-section solid draws bind the groups too
     /// (`page_group`), and a page that grew is another buffer.
     pub fn bind_pages<'a>(
@@ -1245,9 +1250,7 @@ impl Flat {
             let Some(table) = slot else {
                 continue;
             };
-            let page = (key < TRANSLUCENT_KEYS as usize)
-                .then(|| arena(key as u32))
-                .flatten();
+            let page = arena(key as u32);
             if table.group.is_some() && table.arena.as_ref() == page {
                 continue;
             }
@@ -1293,8 +1296,8 @@ impl Flat {
             }
         }
     }
-    /// The bind group of the section arena's page `page` (`bind_pages`), which the solid
-    /// draws read their vertices through.
+    /// The bind group of the page with key `page` (`bind_pages`), which the draws read
+    /// their vertices through.
     pub fn page_group(&self, page: u32) -> Option<&wgpu::BindGroup> {
         self.pages.get(page as usize)?.as_ref()?.group.as_ref()
     }

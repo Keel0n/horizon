@@ -23,22 +23,39 @@ pub enum Signature {
 /// `SHA1withRSA` over the property's value bytes, the signature base64
 /// decoded. No signature is unsigned; a signature no key vouches for —
 /// including while the keys are pending or missing, when the set is empty —
-/// is invalid, never signed on presence alone.
+/// is invalid, never signed on presence alone. The answer is remembered while `keys` stay the
+/// same: a frame asks for every mannequin in the level, and RSA costs far more than the rest.
 pub fn verify_property(value: &str, signature: Option<&str>, keys: &[RsaPublicKey]) -> Signature {
     let Some(signature) = signature else {
         return Signature::Unsigned;
     };
-    let Some(signature) = base64_decode(signature) else {
+    if keys.is_empty() {
         return Signature::Invalid;
-    };
-    if keys
-        .iter()
-        .any(|k| k.verify(SignatureHash::Sha1, value.as_bytes(), &signature))
-    {
-        Signature::Signed
-    } else {
-        Signature::Invalid
     }
+    let key = (value.to_owned(), signature.to_owned());
+    let known = VERIFIED.with_borrow_mut(|(by, known)| {
+        if by != keys {
+            *by = keys.to_vec();
+            *known = SkinMemo::default();
+        }
+        known.get(&key).copied()
+    });
+    if let Some(known) = known {
+        return known;
+    }
+    let state = match base64_decode(signature) {
+        Some(signature)
+            if keys
+                .iter()
+                .any(|k| k.verify(SignatureHash::Sha1, value.as_bytes(), &signature)) =>
+        {
+            Signature::Signed
+        }
+        _ => Signature::Invalid,
+    };
+    let bytes = key.0.capacity() + key.1.capacity();
+    VERIFIED.with_borrow_mut(|(_, known)| known.remember(key, state, bytes));
+    state
 }
 
 static PROPERTY_KEYS: std::sync::OnceLock<Vec<RsaPublicKey>> = std::sync::OnceLock::new();
@@ -207,6 +224,11 @@ thread_local! {
         std::cell::RefCell::default();
     static LOCATIONS: std::cell::RefCell<SkinMemo<(String, String), String>> =
         std::cell::RefCell::default();
+    /// What `verify_property` answered for a `(value, signature)`, and the keys it asked.
+    static VERIFIED: std::cell::RefCell<(
+        Vec<RsaPublicKey>,
+        SkinMemo<(String, String), Signature>,
+    )> = std::cell::RefCell::default();
 }
 
 /// [`unpack`] with [`texture_uris`], remembered by the payload. A frame resolves every drawn
@@ -3054,6 +3076,43 @@ mod tests {
             forged.textures(&keys),
             Some((value, super::Signature::Invalid))
         );
+    }
+
+    /// The remembered answer belongs to the keys that gave it: other keys judge the same
+    /// property afresh, both ways.
+    #[test]
+    fn a_remembered_signature_does_not_outlive_its_keys() {
+        use base64::Engine;
+        use horizon_protocol::rsa::{RsaPrivateKey, SignatureHash};
+        let key = RsaPrivateKey::generate(1024).unwrap();
+        let other = RsaPrivateKey::generate(1024).unwrap();
+        let signature = base64::engine::general_purpose::STANDARD
+            .encode(key.sign(SignatureHash::Sha1, b"value").unwrap());
+        let key_again = key.public.clone();
+        for (keys, expected) in [
+            (vec![], super::Signature::Invalid),
+            (vec![key.public.clone()], super::Signature::Signed),
+            (vec![other.public.clone()], super::Signature::Invalid),
+            (vec![other.public, key.public], super::Signature::Signed),
+        ] {
+            for _ in 0..2 {
+                assert_eq!(
+                    super::verify_property("value", Some(&signature), &keys),
+                    expected
+                );
+            }
+        }
+        // A repeated question is answered from memory, without asking RSA again: plant an
+        // answer the check never gives for a signed property, and it comes back.
+        let keys = [key_again];
+        let ask = || super::verify_property("value", Some(&signature), &keys);
+        assert_eq!(ask(), super::Signature::Signed);
+        super::VERIFIED.with_borrow_mut(|(_, known)| {
+            let asked = ("value".to_owned(), signature.clone());
+            assert_eq!(known.get(&asked), Some(&super::Signature::Signed));
+            known.remember(asked, super::Signature::Unsigned, 0);
+        });
+        assert_eq!(ask(), super::Signature::Unsigned);
     }
 
     /// A remote profile whose `textures` signature the property keys do not

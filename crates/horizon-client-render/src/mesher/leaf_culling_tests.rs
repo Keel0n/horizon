@@ -353,3 +353,27 @@ fn a_hidden_state_draws_nothing_and_shows_its_neighbours_face() {
     hidden[dirt as usize] = true;
     assert_eq!(faces(&hidden), 0);
 }
+
+/// A 5x3x5 block of mangrove roots: per block 4 quads of the inner cross and 2 per side drawn.
+/// Vanilla drops the up and down faces two roots share, never the sides.
+#[test]
+#[ignore = "daily"]
+fn mangrove_roots_drop_shared_sides_only_when_culling_is_on() {
+    let f = fixture();
+    let roots = state(&f, "minecraft:mangrove_roots");
+    let mut chunk = Chunk::empty(0, 0);
+    for y in BASE..BASE + 3 {
+        leaves_cube(&mut chunk, 5, 9, y, roots);
+    }
+    let count = |mode| quads(&mesh(&f, &chunk, around(&chunk), 0, mode));
+    // 75 crosses (300), the 25-block top and bottom (100), and all four sides of all 75 (600).
+    let vanilla = (0, 300 + 100 + 600);
+    assert_eq!(count(LeafCullingMode::Off), vanilla);
+    assert_eq!(count(LeafCullingMode::Solid), vanilla);
+    assert_eq!(count(LeafCullingMode::SolidAggressive), vanilla);
+    // Only the outer sides stay: 4 walls of 5x3.
+    assert_eq!(count(LeafCullingMode::Hollow), (0, 300 + 100 + 120));
+    // Of a row's 8 shared faces the two looking at an end block, with air behind it, stay too:
+    // 2 faces in each of 2 x 5 x 3 rows.
+    assert_eq!(count(LeafCullingMode::Hidden), (0, 300 + 100 + 120 + 120));
+}

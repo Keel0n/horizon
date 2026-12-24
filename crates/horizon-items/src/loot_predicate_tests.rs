@@ -137,3 +137,86 @@ fn the_games_own_silk_touch_predicate_still_drops_stone() {
     pick.enchant("minecraft:silk_touch", 1);
     assert_eq!(drops(&pick), ["minecraft:stone"]);
 }
+
+/// A pack whose `can_silk_touch` refers to itself: breaking stone drops as if the predicate were
+/// false, instead of recursing until the stack ends.
+#[test]
+fn a_predicate_that_refers_to_itself_drops_as_false() {
+    let root = std::env::temp_dir().join(format!("horizon-loot-loop-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("data/minecraft/loot_table/blocks")).unwrap();
+    fs::write(root.join("items.json"), "{}").unwrap();
+    fs::write(
+        root.join("data/minecraft/loot_table/blocks/stone.json"),
+        TABLE,
+    )
+    .unwrap();
+    let itself = br#"{"type":"minecraft:any_of",
+        "terms":["minecraft:tool/can_silk_touch","minecraft:tool/can_silk_touch"]}"#;
+    let pack = [(
+        "predicate/minecraft:tool/can_silk_touch".to_owned(),
+        vec![itself.to_vec()],
+    )];
+    let defaults = horizon_world::item_defaults::shared(&root).unwrap();
+    let overlay = PackOverlay {
+        files: &pack,
+        ..PackOverlay::NONE
+    };
+    let items = Items::catalog(&root, &overlay, &defaults).unwrap();
+    let facts = br#"{"defaults":{"minecraft:air":0,"minecraft:stone":1},
+        "states":[["air",true,false,"","minecraft:air"],
+                  ["stone",false,false,"","minecraft:stone"]]}"#;
+    let registry = BlockRegistry::from_facts_json(&facts[..]).unwrap();
+    let drops: Vec<String> = items
+        .block_drops(
+            &registry,
+            BlockStateId(1),
+            BlockLootRoll::default(),
+            &mut LegacyRandom::new(7),
+            None,
+        )
+        .into_iter()
+        .map(|s| s.item.to_string())
+        .collect();
+    assert_eq!(drops, ["minecraft:cobblestone"]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Block drops walk an inline table inside an inline table, as vanilla does.
+#[test]
+fn a_block_table_nests_inline_tables() {
+    let root = std::env::temp_dir().join(format!("horizon-loot-inline-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("data/minecraft/loot_table/blocks")).unwrap();
+    fs::write(root.join("items.json"), "{}").unwrap();
+    let table = |entry: &str| {
+        format!(r#"{{"type":"minecraft:block","pools":[{{"rolls":1,"entries":[{entry}]}}]}}"#)
+    };
+    let inline = |table: String| format!(r#"{{"type":"minecraft:loot_table","value":{table}}}"#);
+    let diamond = r#"{"type":"minecraft:item","name":"minecraft:diamond"}"#;
+    let nested = table(&inline(table(&inline(table(diamond)))));
+    fs::write(
+        root.join("data/minecraft/loot_table/blocks/stone.json"),
+        nested,
+    )
+    .unwrap();
+    let defaults = horizon_world::item_defaults::shared(&root).unwrap();
+    let items = Items::catalog(&root, &PackOverlay::NONE, &defaults).unwrap();
+    let facts = br#"{"defaults":{"minecraft:air":0,"minecraft:stone":1},
+        "states":[["air",true,false,"","minecraft:air"],
+                  ["stone",false,false,"","minecraft:stone"]]}"#;
+    let registry = BlockRegistry::from_facts_json(&facts[..]).unwrap();
+    let drops: Vec<String> = items
+        .block_drops(
+            &registry,
+            BlockStateId(1),
+            BlockLootRoll::default(),
+            &mut LegacyRandom::new(7),
+            None,
+        )
+        .into_iter()
+        .map(|s| s.item.to_string())
+        .collect();
+    assert_eq!(drops, ["minecraft:diamond"]);
+    fs::remove_dir_all(root).unwrap();
+}

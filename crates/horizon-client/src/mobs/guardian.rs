@@ -15,8 +15,14 @@ use super::{
     trader::MoveTowardsRestriction,
 };
 use crate::health::DamageLevel;
-use horizon_core::geometry::trig::Mth;
-use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_core::{
+    geometry::{
+        Vec3,
+        trig::{self, Mth},
+    },
+    jmath,
+    random::RandomSource,
+};
 use horizon_world::move_gate::MoveGate;
 use std::f32::consts::PI;
 
@@ -186,19 +192,18 @@ pub fn move_control(m: &mut Mob) {
     let d = Vec3::new(wx - m.position.x, wy - m.position.y, wz - m.position.z);
     let length = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
     let (xd, yd, zd) = (d.x / length, d.y / length, d.z / length);
-    let y_rot = (d.z.atan2(d.x).to_degrees() as f32) - 90.0;
+    let y_rot = (trig::atan2(d.z, d.x) * f64::from(trig::RAD_TO_DEG)) as f32 - 90.0;
     m.yaw = rotlerp(m.yaw, y_rot, 90.0);
     m.body_yaw = m.yaw;
     let target = (m.ai.mov.speed_modifier * m.movement_speed()) as f32;
     let speed = m.ai.speed + (target - m.ai.speed) * 0.125;
     m.set_speed(speed);
     let t = f64::from(m.age as i32 + m.id as i32);
-    let push = (t * 0.5).sin() * 0.05;
-    let (cos, sin) = (
-        f64::from(m.yaw.to_radians().mcos()),
-        f64::from(m.yaw.to_radians().msin()),
-    );
-    let y_push = (t * 0.75).sin() * 0.05;
+    let push = jmath::sin(t * 0.5) * 0.05;
+    // `Math.cos` and `Math.sin`, not the `Mth` table.
+    let yaw = f64::from(m.yaw * trig::DEG_TO_RAD);
+    let (cos, sin) = (jmath::cos(yaw), jmath::sin(yaw));
+    let y_push = jmath::sin(t * 0.75) * 0.05;
     m.velocity = m.velocity.add_vector(Vec3::new(
         push * cos,
         y_push * (sin + cos) * 0.25 + f64::from(speed) * yd * 0.1,
@@ -746,8 +751,46 @@ pub fn attack_scale(m: &Mob) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mobs::world::with_built_test_world;
+    use crate::mobs::{
+        path::{Path, PathNode, PathType},
+        world::with_built_test_world,
+    };
     use std::sync::Arc;
+
+    /// `GuardianMoveControl.tick` pushes a guardian about with `Math.sin` and `Math.cos`, not with
+    /// `Mth`'s table. The push is what the same steps give in Java, with the game's `Mth.atan2`.
+    #[test]
+    fn a_swimming_guardian_wobbles_by_javas_sine() {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let k = Arc::make_mut(&mut kind);
+        k.id = "minecraft:guardian".into();
+        k.species = Species::Guardian;
+        k.speed = 0.5;
+        let mut m = Mob::new(1, kind, Vec3::new(0.5, 40.0, 0.5), 10.0);
+        m.age = 7;
+        m.ai.nav.path = Some(Path {
+            nodes: vec![PathNode {
+                x: 3,
+                y: 41,
+                z: 4,
+                kind: PathType::Water,
+            }],
+            next: 0,
+            target: [3, 41, 4],
+            dist_to_target: 0.0,
+            reached: true,
+        });
+        m.ai.mov.set_wanted(3.5, 41.0, 4.5, 1.0);
+        move_control(&mut m);
+        assert_eq!(
+            [m.velocity.x, m.velocity.y, m.velocity.z],
+            [
+                -0.030272208116588588,
+                5.271637735848437E-4,
+                0.02270393045282502
+            ]
+        );
+    }
 
     fn flop(kind: &str, silent: bool) -> Option<(Mob, Vec<MobEvent>, Vec<MobEvent>)> {
         let mut result = None;

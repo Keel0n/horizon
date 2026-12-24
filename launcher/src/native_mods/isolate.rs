@@ -20,8 +20,9 @@ pub enum Why {
     Unfit(String),
     /// It was made for a newer build: what the player reads about it.
     Newer(String),
-    /// The build tried it, and its compile failed.
-    DidNotBuild,
+    /// The build tried it and stopped: what the player reads about it. None in a build kept from
+    /// a launcher that didn't say why.
+    DidNotBuild(Option<String>),
 }
 
 /// A mod left out of a build.
@@ -64,7 +65,8 @@ impl LeftOut {
                 "{name} was left out of this build: {why}. It comes back when this instance is updated to the version it was made for.",
                 &[("name", &self.id), ("why", line.trim_end_matches('.'))],
             ),
-            Why::DidNotBuild => super::fit::did_not_build(&self.id),
+            Why::DidNotBuild(Some(why)) => why.clone(),
+            Why::DidNotBuild(None) => super::fit::did_not_build(&self.id),
         }
     }
 
@@ -76,7 +78,7 @@ impl LeftOut {
             Why::Needs(other) => ("needs", Some(other)),
             Why::Unfit(line) => ("unfit", Some(line)),
             Why::Newer(line) => ("newer", Some(line)),
-            Why::DidNotBuild => ("did-not-build", None),
+            Why::DidNotBuild(why) => ("did-not-build", why.as_ref()),
         };
         serde_json::json!({"id": self.id, "version": self.version, "why": why, "with": with})
     }
@@ -91,7 +93,7 @@ impl LeftOut {
                 "needs" => Why::Needs(with()?),
                 "unfit" => Why::Unfit(with()?),
                 "newer" => Why::Newer(with()?),
-                "did-not-build" => Why::DidNotBuild,
+                "did-not-build" => Why::DidNotBuild(with()),
                 _ => Why::OtherVersion,
             },
         })
@@ -248,7 +250,7 @@ mod tests {
         let kept = with_dependents_kept(&unfit, &mods, |id| id == "addon");
         assert_eq!(kept, unfit);
         // What a build's record keeps reads back the same.
-        let did_not_build = LeftOut::new(&other, Why::DidNotBuild);
+        let did_not_build = LeftOut::new(&other, Why::DidNotBuild(Some("It broke.".into())));
         for l in left.iter().chain([&did_not_build]) {
             assert_eq!(LeftOut::from_json(&l.to_json()).as_ref(), Some(l));
         }

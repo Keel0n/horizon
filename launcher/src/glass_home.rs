@@ -318,8 +318,23 @@ impl Launcher {
             )
     }
 
+    /// "· 120 hours across all instances", beside the play time of the one Play starts.
+    pub(super) fn total_played_text(&self) -> Option<String> {
+        if matches!(
+            self.selected_game_state(),
+            SelectedGameState::SelectedRunning { .. }
+        ) {
+            return None;
+        }
+        let instance = self.selected_instance()?;
+        instance.last_played?;
+        let time = total_for(instance.played, self.instances.total_played)?;
+        let total = trf("{time} across all instances", &[("time", &time)]);
+        Some(format!("· {total}"))
+    }
+
     /// "You've played for 41 h 06 min! Last played today.", or how long it has run now; then
-    /// the players counts the launcher knows (not in the mockup).
+    /// the time in all instances and the players counts the launcher knows (not in the mockup).
     fn played_text(&self, cx: &mut Context<Self>) -> Div {
         let running_since = match self.selected_game_state() {
             SelectedGameState::SelectedRunning { since } => Some(since),
@@ -348,6 +363,7 @@ impl Launcher {
             },
             (None, None) => String::new(),
         };
+        let total = self.total_played_text();
         let link = |id: &'static str, label: String| {
             div()
                 .id(id)
@@ -409,6 +425,7 @@ impl Launcher {
             .flex_wrap()
             .gap(px(4.))
             .child(line)
+            .children(total)
             .children(playing)
             .children(official)
             .children(developer.map(|status| div().w_full().text_color(ui::warn()).child(status)))
@@ -1644,6 +1661,12 @@ fn played_for(played: Duration) -> String {
     }
 }
 
+/// How long all instances were played together, when that reads as more than this one's time.
+fn total_for(played: Duration, total: Duration) -> Option<String> {
+    let time = played_for(total);
+    (total > played && time != played_for(played)).then_some(time)
+}
+
 /// When something was last played, as the mockup writes it: "just now", "25 min ago", "2 hours
 /// ago" within a day, then "yesterday", then the day ("Oct 31").
 pub(super) fn last_played(when: std::time::SystemTime) -> String {
@@ -1847,6 +1870,18 @@ mod tests {
         assert_eq!(h(148_000), "41 hours");
         assert_eq!(h(5_400), "1 hour");
         assert_eq!(h(1_500), "25 min");
+    }
+
+    #[test]
+    fn the_total_shows_only_when_it_says_more_than_the_instance() {
+        let total = |played: u64, all: u64| {
+            total_for(Duration::from_secs(played), Duration::from_secs(all))
+        };
+        assert_eq!(total(148_000, 432_000).as_deref(), Some("120 hours"));
+        // The only one played, minutes more elsewhere, and a total that could not be read.
+        assert_eq!(total(148_000, 148_000), None);
+        assert_eq!(total(148_000, 148_600), None);
+        assert_eq!(total(148_000, 0), None);
     }
 
     #[test]

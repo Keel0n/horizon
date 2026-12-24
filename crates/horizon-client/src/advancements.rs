@@ -2127,6 +2127,11 @@ fn predicate_references(
     w: &dyn World,
     active: &mut BTreeSet<String>,
 ) -> Result<(), InvalidReference> {
+    // A chain past the shared limit is refused as a loop is; the evaluation that follows a
+    // passing check is then no deeper.
+    let Some(_level) = horizon_world::loot::nesting::enter() else {
+        return Err(InvalidReference::Cycle);
+    };
     match v {
         Value::String(id) => {
             let id = full(id).into_owned();

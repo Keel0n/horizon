@@ -170,6 +170,9 @@ impl Renderer {
         }
         // `[frame] jitter` advances TAA's Halton phase: a restarted pack starts it again.
         self.world_post.reset_temporal_sequence();
+        if let Some(guide) = &mut self.motion_guide {
+            guide.forget();
+        }
     }
     /// Whether the running Horizon pack moves the world by TAA's offset under its own post
     /// chain (`[frame] jitter`), the player's TAA on or off.
@@ -295,11 +298,7 @@ impl Renderer {
     /// reads: that frame's, or an error, never an older one. The last frame's PNG has already
     /// waited for it, without a limit, as `screenshot` does.
     pub fn finish_sequence_frame(&mut self) -> Result<()> {
-        self.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(std::time::Duration::from_secs(30)),
-            })
+        gpu_wait::wait(&self.device, None, Some(std::time::Duration::from_secs(30)))
             .map_err(|e| format!("the frame didn't finish on the GPU: {e}"))?;
         if self.device_lost() {
             return Err("the graphics device was lost".into());

@@ -68,6 +68,12 @@ impl<T> Run<T> {
     pub fn clear(&mut self) {
         self.0.clear();
     }
+    /// `Vec::shrink_to_fit`, with room left for the pushes to come.
+    pub fn shrink_to_fit(&mut self) {
+        let len = self.0.len();
+        self.0.shrink_to(len + len / 2);
+        self.settle();
+    }
     pub fn retain_mut(&mut self, keep: impl FnMut(&mut T) -> bool) {
         self.0.retain_mut(keep);
         self.settle();
@@ -274,6 +280,10 @@ mod tests {
                 98 if len > 300 => {
                     run.clear();
                     vec.clear();
+                }
+                98 => {
+                    run.shrink_to_fit();
+                    assert!(run.0.capacity() <= len * 2, "{len} of {}", run.0.capacity());
                 }
                 _ => {
                     next_value += 1;

@@ -1179,6 +1179,28 @@ impl Enchantments {
         self.apply_filtered_value(&e.effects[component], level, ctx, (random, None), value)
     }
 
+    /// [`Self::modify_value`] with nobody to ask about: an effect whose requirements read a
+    /// victim, an attacker, a damage source or a place is left out, also under an `inverted`,
+    /// which would pass for the missing one.
+    pub fn modify_value_without_target(
+        &self,
+        stack: &ItemStack,
+        component: &str,
+        random: &mut LegacyRandom,
+        mut value: f32,
+    ) -> f32 {
+        for (id, level) in stack.all_enchantments().iter() {
+            let Some(effects) = self.get(id).and_then(|e| e.effects[component].as_array()) else {
+                continue;
+            };
+            let alone = effects.iter().filter(|e| !asks_context(&e["requirements"]));
+            let alone = Value::Array(alone.cloned().collect());
+            let ctx = EffectContext::default();
+            value = self.apply_filtered_value(&alone, *level, &ctx, (random, None), value);
+        }
+        value
+    }
+
     /// `Enchantment.modifyEntityFilteredValue`: requirements use the loot
     /// context's level random and the value effect uses the entity's random.
     pub fn modify_entity_value(
@@ -1604,6 +1626,20 @@ impl Enchantments {
             "minecraft:enchantment_active_check" => false,
             _ => false,
         }
+    }
+}
+
+/// Whether an effect's `requirements` need more than the enchantment's level and a random draw.
+fn asks_context(c: &Value) -> bool {
+    match c["type"].as_str().or(c["condition"].as_str()) {
+        Some("minecraft:random_chance") => false,
+        Some("minecraft:inverted") => asks_context(&c["term"]),
+        Some("minecraft:all_of" | "minecraft:any_of") => c["terms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(asks_context),
+        _ => !c.is_null(),
     }
 }
 
@@ -2846,6 +2882,36 @@ pub mod tests {
                 &pool
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_value_without_a_target_leaves_out_every_effect_that_asks_for_one() {
+        let zombie = json!({"type":"minecraft:entity_properties","entity":"this",
+            "predicate":{"minecraft:entity_type":"minecraft:zombie"}});
+        let not_fire = json!({"type":"minecraft:damage_source_properties",
+            "predicate":{"tags":[{"id":"#minecraft:is_fire","expected":false}]}});
+        let always = json!({"type":"minecraft:random_chance","chance":1.0});
+        let add = |value: f32, requirements: Value| json!({"effect":{"type":"minecraft:add","value":value},"requirements":requirements});
+        let definition = json!({"effects":{"minecraft:damage":[
+            {"effect":{"type":"minecraft:add","value":1.0}},
+            add(2.0, always.clone()),
+            add(4.0, json!({"type":"minecraft:inverted","term":zombie})),
+            add(8.0, not_fire.clone()),
+            add(16.0, json!({"type":"minecraft:all_of","terms":[always, not_fire]})),
+            {"effect":{"type":"minecraft:multiply","factor":2.0}},
+        ]}});
+        let enchantments = Enchantments::default()
+            .with_entries([("test:mixed", &definition)])
+            .unwrap()
+            .unwrap();
+        let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
+        sword.enchant("test:mixed", 1);
+        let mut random = LegacyRandom::new(1);
+        assert_eq!(
+            enchantments.modify_value_without_target(&sword, "minecraft:damage", &mut random, 7.0),
+            20.0,
+            "(7 + 1 + 2) * 2"
         );
     }
 

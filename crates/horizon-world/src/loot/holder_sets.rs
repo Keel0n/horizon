@@ -329,6 +329,8 @@ impl Binding {
                 &data.tags,
             )?;
         }
+        let tags = &data.tags;
+        (data.global_loot_modifiers).bind(|owner, condition| self.walk(owner, condition, tags));
         Ok(())
     }
 }

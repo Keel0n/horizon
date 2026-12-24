@@ -199,6 +199,9 @@ pub struct Record {
     /// The server ticks a shulker box's lid near the player moved in lately
     /// ([`crate::lan::lids::Near::span`]), set by the game before each turn.
     pub lids: Option<(u64, u64)>,
+    /// The geysers near the player that blew lately ([`crate::lan::geysers::Geysers::near`]), set
+    /// the same way.
+    pub geysers: Vec<crate::lan::geysers::Run>,
 }
 
 impl Record {

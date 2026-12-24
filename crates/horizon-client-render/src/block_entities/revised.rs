@@ -98,6 +98,10 @@ impl Revised {
     pub(super) fn reserve(&mut self, n: usize) {
         self.map.reserve(n);
     }
+    pub(super) fn shrink_to_fit(&mut self) {
+        self.map.shrink_to_fit();
+        self.revisions.shrink_to_fit();
+    }
     /// Takes the block entity at `pos` out with its revision, for another store ([`Self::put`]): a region's
     /// lend and take-back move block entities without changing them.
     pub(super) fn take(&mut self, pos: &Pos) -> Option<(BlockEntity, Option<u64>)> {

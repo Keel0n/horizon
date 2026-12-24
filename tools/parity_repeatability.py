@@ -39,6 +39,7 @@ import re
 import shutil
 import sys
 import time
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 try:
@@ -55,7 +56,9 @@ SCENARIOS = ("chunk_promotion",)
 # --- artifact comparison -----------------------------------------------------
 
 def _is_tick_dump(rows):
-    return bool(rows) and all(isinstance(row, dict) and "tick" in row for row in rows)
+    return isinstance(rows, (list, tuple)) and bool(rows) and all(
+        isinstance(row, dict) and "tick" in row for row in rows
+    )
 
 
 def _diff_values(path, left, right):
@@ -95,12 +98,12 @@ def _join(path):
     return text or "<root>"
 
 
-def first_difference(left, right):
+def first_difference(left, right, *, plain_text=True):
     """(where, field, run1, run2) for the first difference between two artifacts, or None when they are
     identical. Tick dumps align by tick and tick order, naming the dimension in `where` where a row
     carries one; duplicate rows for one tick are compared row by row in file order rather than
     collapsed, so a superseded duplicate that differs is not hidden. Other JSON compares as one value
-    (JSON booleans are never equal to numbers); text compares line by line."""
+    (JSON booleans are never equal to numbers); plain text compares line by line."""
     if _is_tick_dump(left) and _is_tick_dump(right):
         def by_tick(rows):
             grouped = {}
@@ -134,7 +137,7 @@ def first_difference(left, right):
             if len(a[key]) != len(b[key]):
                 return where, "#rows", len(a[key]), len(b[key])
         return None
-    if isinstance(left, str) and isinstance(right, str):
+    if plain_text and isinstance(left, str) and isinstance(right, str):
         a_lines, b_lines = left.splitlines(), right.splitlines()
         for number, (a, b) in enumerate(zip(a_lines, b_lines), 1):
             if a != b:
@@ -153,31 +156,39 @@ def first_difference(left, right):
 
 
 def load_artifact(path):
-    """A run artifact: tick-dump JSONL (in tick order), any other JSON, or its text."""
+    """(value, is_json) for a JSON document, a tick-dump JSONL file, or plain text."""
     text = Path(path).read_text(encoding="utf-8")
     stripped = text.strip()
-    if stripped.startswith("{") or stripped.startswith("["):
+    # Python also accepts bare non-finite floats, which are outside JSON.
+    if stripped not in ("NaN", "Infinity", "-Infinity"):
         try:
-            value = json.loads(text)
-        except json.JSONDecodeError:
-            value = None
-        if value is not None:
-            return value
+            # Compare scalar decimals without binary float rounding or overflow.
+            parse_float = float if stripped.startswith(("{", "[")) else Decimal
+            return json.loads(text, parse_float=parse_float), True
+        except (json.JSONDecodeError, InvalidOperation):
+            pass
+    if stripped.startswith(("{", "[")):
         rows = []
         try:
             for line in text.splitlines():
                 if line.strip():
                     rows.append(json.loads(line))
         except json.JSONDecodeError:
-            return text
+            return text, False
         if _is_tick_dump(rows):
-            return rows
-    return text
+            return rows, True
+    return text, False
 
 
 def compare_artifacts(left_path, right_path):
     """(identical, first_difference) for two artifact files."""
-    found = first_difference(load_artifact(left_path), load_artifact(right_path))
+    left, left_json = load_artifact(left_path)
+    right, right_json = load_artifact(right_path)
+    if left_json != right_json:
+        left_format = "JSON" if left_json else "plain text"
+        right_format = "JSON" if right_json else "plain text"
+        return False, ("<document>", "<format>", left_format, right_format)
+    found = first_difference(left, right, plain_text=not left_json)
     return found is None, found
 
 

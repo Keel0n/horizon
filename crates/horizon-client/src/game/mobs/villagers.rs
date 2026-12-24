@@ -97,7 +97,7 @@ impl Game<'_> {
     /// no `GameLevel` exists). The acting player is `self.player`; the other
     /// players are the building boxes while a guest acts, else the guests'
     /// block-trigger boxes.
-    fn building_blocker_boxes(&self) -> Vec<Aabb> {
+    pub(in crate::game) fn building_blocker_boxes(&self) -> Vec<Aabb> {
         let boxed = |(lo, hi): &([f64; 3], [f64; 3])| {
             Aabb::new(
                 Vec3::new(lo[0], lo[1], lo[2]),

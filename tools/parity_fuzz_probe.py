@@ -233,28 +233,34 @@ def smoke_passed(text):
 
 
 def merge(paths):
-    """The shards' groups as one: per signature its seeds and one seed's first difference. A log without found.json
-    is a shard that compared nothing (it hung or crashed): lost, not clean."""
+    """The shards' groups as one: per signature its seeds and one seed's first difference. A shard without a
+    complete report or a successful smoke run is lost."""
     groups, clusters, totals, lost, counted = {}, {}, {'scenarios': 0, 'invalid': 0, 'refused': 0}, [], 0
     # The artifact holds a shard that failed twice as `NAME.first-run.log` and the retry's `NAME.log`. One counts:
-    # the retry when it has a result (the first run may have stopped before its own), else the first run. A smoke
-    # slice that passed is a result too.
+    # the retry when it has a complete result, else the first run. A smoke slice that passed is a result too.
     shards = {}
     for path in sorted(paths, key=lambda p: str(p).endswith('.first-run.log')):
         own = Path(path).name == 'found.json'  # a slice's file itself (parity-fuzz.yml), named by its folder
         shards.setdefault(str(Path(path).parent) if own else re.sub(r'(\.first-run)?\.log$', '', Path(path).name),
                           []).append(path)
     for logs in shards.values():
-        texts = [Path(path).read_text(encoding='utf-8', errors='replace') for path in logs]
-        texts = ['=== found.json ===\n' + text if Path(path).name == 'found.json' else text
-                 for path, text in zip(logs, texts)]
-        path, text = next(((p, t) for p, t in zip(logs, texts)
-                           if section(t, 'found.json') is not None or smoke_passed(t)),
-                          (logs[-1], texts[-1]))
-        found = section(text, 'found.json')
-        if not complete(found):  # none, or one that lacks what is counted below
-            if not smoke_passed(text):
-                lost.append(Path(path).name)
+        incomplete = None
+        for path in map(Path, logs):
+            text = path.read_text(encoding='utf-8', errors='replace')
+            if path.name == 'found.json':
+                text = '=== found.json ===\n' + text
+            found = section(text, 'found.json')
+            if complete(found):
+                break
+            if smoke_passed(text):
+                found = None
+                break
+            if found is not None and incomplete is None:
+                incomplete = path
+        else:
+            lost.append((incomplete or Path(logs[-1])).name)
+            continue
+        if found is None:  # Smoke runs have no scenarios to add to the report.
             continue
         counted += 1
         for key in totals:

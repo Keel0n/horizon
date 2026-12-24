@@ -1,0 +1,2 @@
+# A content block on a template whose shape depends on more than its state collides as the template.
+horizon-client-lib mod_content::tests::shapes_tests::a_block_on_a_template_with_a_changing_shape_collides_as_its_template lib daily resources

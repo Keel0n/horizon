@@ -6,10 +6,14 @@
 //! why = "The hook now fires on the server only."
 //! migrate = "Take `ServerPlayerRef` instead of `PlayerRef`."   # optional
 //! refuses_wasm = "The player's handle has another form."   # see below
+//! breaks_published = "The game no longer has what it answered."   # see below
 //! ```
 //!
 //! A change that makes the game refuse the wasm mods built before it needs `refuses_wasm`: why
 //! `#[wire(since)]` can't serve them. A new field or enum case never does.
+//!
+//! A change that takes away or alters what a published SDK gave mods needs `breaks_published`: why
+//! the old form can't stay beside the new one. Every mod made with that SDK stops compiling.
 //!
 //! [`read`] refuses an unreadable file, bad TOML, an unknown key (by name), a missing or
 //! mistyped key and an empty `ids` with a typed [`NoteError`]. A note is *new* when the base
@@ -52,7 +56,7 @@ impl std::fmt::Display for NoteError {
             Self::Toml { file, error } => write!(f, "change note {file} is not TOML: {error}"),
             Self::UnknownKey { file, key } => write!(
                 f,
-                "change note {file} has the unknown key `{key}` (a note has `ids`, `why`, `migrate` and `refuses_wasm`)"
+                "change note {file} has the unknown key `{key}` (a note has `ids`, `why`, `migrate`, `refuses_wasm` and `breaks_published`)"
             ),
             Self::Missing { file, key } => write!(f, "change note {file} has no `{key}`"),
             Self::WrongType {
@@ -73,10 +77,8 @@ pub fn parse(file: &str, text: &str) -> Result<NoteFile, NoteError> {
         file: file.into(),
         error: e.message().to_owned(),
     })?;
-    if let Some(key) = table
-        .keys()
-        .find(|k| !["ids", "why", "migrate", "refuses_wasm"].contains(&k.as_str()))
-    {
+    const KEYS: [&str; 5] = ["ids", "why", "migrate", "refuses_wasm", "breaks_published"];
+    if let Some(key) = table.keys().find(|k| !KEYS.contains(&k.as_str())) {
         return Err(NoteError::UnknownKey {
             file: file.into(),
             key: key.clone(),
@@ -123,6 +125,7 @@ pub fn parse(file: &str, text: &str) -> Result<NoteFile, NoteError> {
             why,
             migrate: optional("migrate")?,
             refuses_wasm: optional("refuses_wasm")?,
+            breaks_published: optional("breaks_published")?,
         },
         ids,
     })

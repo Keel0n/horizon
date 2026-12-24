@@ -30,8 +30,8 @@ const MAGIC: &[u8; 8] = b"HZBEHAV\0";
 const VERSION: u32 = 8;
 const FILE_NAME: &str = "behaviours-v8.bin";
 const REGISTRY_MAGIC: &[u8; 8] = b"HZREGIS\0";
-const REGISTRY_VERSION: u32 = 2;
-const REGISTRY_FILE_NAME: &str = "registry-v2.bin";
+const REGISTRY_VERSION: u32 = 3;
+const REGISTRY_FILE_NAME: &str = "registry-v3.bin";
 const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
@@ -809,9 +809,8 @@ impl Snapshot {
         for (id, fact) in facts.iter().enumerate() {
             if fact.shape < 0 {
                 let state = BlockStateId(id as u32);
-                if let Some(support) = crate::dynamic_support::DynamicSupport::from_state(
-                    registry.state(state).unwrap(),
-                )? {
+                if let Some(support) = crate::dynamic_support::DynamicSupport::of(registry, state)?
+                {
                     dynamic.insert(state, support);
                 }
             }

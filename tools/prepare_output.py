@@ -168,13 +168,26 @@ def main() -> int:
     versions = parse_versions((ROOT / VERSIONS).read_text())
     match = CONSTANT.search((ROOT / LIB).read_text())
     found = problems(versions, int(match.group(1)) if match else None)
-    if args.base:
-        shown = subprocess.run(['git', 'show', f'{args.base}:{VERSIONS}'], cwd=ROOT, capture_output=True, text=True)
-        if shown.returncode == 0:
-            before = parse_versions(shown.stdout)
-            if versions[:len(before)] != before:
-                found.append(f'{VERSIONS} changed lines it already had (since {args.base[:12]}): '
-                             'a new output gets a new version, appended')
+    if args.base is not None:
+        base = subprocess.run(['git', 'rev-parse', '--verify', '--end-of-options', f'{args.base}^{{commit}}'],
+                              cwd=ROOT, capture_output=True, text=True)
+        if base.returncode:
+            found.append(f'cannot resolve base commit {args.base!r} for the output-version history check')
+        else:
+            commit = base.stdout.strip()
+            # A base from before the ledger lists nothing; any other failure to read it is a problem.
+            shown = subprocess.run(['git', 'ls-tree', '--name-only', commit, '--', VERSIONS],
+                                   cwd=ROOT, capture_output=True, text=True)
+            if shown.returncode == 0 and shown.stdout:
+                shown = subprocess.run(['git', 'show', f'{commit}:{VERSIONS}'],
+                                       cwd=ROOT, capture_output=True, text=True)
+                if shown.returncode == 0:
+                    before = parse_versions(shown.stdout)
+                    if versions[:len(before)] != before:
+                        found.append(f'{VERSIONS} changed lines it already had (since {args.base[:12]}): '
+                                     'a new output gets a new version, appended')
+            if shown.returncode:
+                found.append(f'cannot read {VERSIONS} at {args.base[:12]}: {shown.stderr.strip()}')
     current = versions[-1] if versions else (0, '')
     if value != current[1]:
         known = [n for n, d in versions if d == value]

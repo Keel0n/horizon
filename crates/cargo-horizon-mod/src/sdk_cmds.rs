@@ -246,6 +246,7 @@ fn diff_text(old: &Surface, new: &Surface, new_name: &str, notes: &[ChangeNote])
             why: note.why.clone(),
             migrate: note.migrate.clone(),
             refuses_wasm: None,
+            breaks_published: None,
         };
         // An id the note names may be unchanged here when `old` is not the build `new`
         // was compared with; the note then explains a change this diff does not show.

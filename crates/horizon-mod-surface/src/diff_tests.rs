@@ -421,6 +421,7 @@ fn a_removed_behaviour_needs_a_change_note() {
         why: "Additions are no longer merged.".into(),
         migrate: None,
         refuses_wasm: None,
+        breaks_published: None,
     };
     assert!(
         d.attach(&note, &["behaviour:pool_merging".into()])
@@ -780,6 +781,7 @@ fn breaking_changes_come_first_and_notes_declare_them() {
         why: "Shorter name.".into(),
         migrate: Some("Call `b`.".into()),
         refuses_wasm: None,
+        breaks_published: None,
     };
     let stale = d.attach(&note, &["fn:a".into(), "fn:never".into()]);
     assert_eq!(stale, ["fn:never"]);
@@ -809,6 +811,7 @@ fn a_note_may_name_a_folded_member() {
         why: "Two hands.".into(),
         migrate: None,
         refuses_wasm: None,
+        breaks_published: None,
     };
     assert!(d.attach(&note, &["type:Hand.Off".into()]).is_empty());
     assert_eq!(d.changes[0].notes, [note]);

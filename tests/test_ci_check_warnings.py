@@ -11,6 +11,30 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class CheckWarningsTests(unittest.TestCase):
+    def test_cargo_output_is_utf8_even_with_a_legacy_parent_locale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cargo = Path(directory) / "cargo.py"
+            cargo.write_text('''import json, sys
+member = "path+file:///checkout-乐#example"
+if "metadata" in sys.argv:
+    record = {"workspace_members": [member]}
+    sys.stderr.buffer.write("metadata in checkout-乐\\n".encode("utf-8"))
+else:
+    record = {"reason": "compiler-message", "package_id": member,
+              "message": {"level": "warning", "rendered": "warning: workspace lint"}}
+    sys.stderr.buffer.write("checking checkout-乐\\n".encode("utf-8"))
+sys.stdout.buffer.write((json.dumps(record, ensure_ascii=False) + "\\n").encode("utf-8"))
+''', encoding="utf-8")
+            env = dict(os.environ, PYTHONUTF8="0", PYTHONCOERCECLOCALE="0", LC_ALL="C", PYTHONIOENCODING="ascii")
+            result = subprocess.run([sys.executable, str(ROOT / "tools/ci/check_warnings.py"),
+                                     sys.executable, str(cargo), "check"],
+                                    env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
+            self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+            self.assertIn("warning: workspace lint", result.stdout)
+            self.assertIn("1 workspace compiler warning records", result.stdout)
+            self.assertIn(r"checking checkout-\u4e50", result.stdout)
+            self.assertIn(r"metadata in checkout-\u4e50", result.stderr)
+
     @unittest.skipIf(os.name == "nt", "executes the POSIX self-check command")
     def test_self_check_runs_both_feature_graphs_after_a_warning(self):
         from tools import pr_ready

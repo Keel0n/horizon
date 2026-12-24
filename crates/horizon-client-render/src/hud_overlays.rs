@@ -755,23 +755,30 @@ fn sidebar_entries<'a>(
     entries
 }
 
-/// `Hud.displayScoreboardSidebar` for `objective`; `background` and
-/// `header` are `Options.getBackgroundColor(0.3F)` and `(0.4F)`.
-pub fn sidebar(
-    w: i32,
-    h: i32,
+/// One row of the scoreboard sidebar as `Hud.displayScoreboardSidebar` draws it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SidebarLine {
+    /// The score's display name, else the holder's name, with its team's prefix, suffix and colour.
+    pub name: Text,
+    /// The value after the score's or the objective's number format; empty for a blank one.
+    pub score: Text,
+    /// The score's value.
+    pub value: i32,
+}
+
+/// What `Hud.displayScoreboardSidebar` draws for `objective`: its title and its rows top to
+/// bottom (hidden `#` holders left out, at most 15), with legacy `§` codes resolved as the font
+/// draws them.
+pub fn sidebar_contents(
     board: &crate::scoreboard::Scoreboard,
     objective: &crate::scoreboard::Objective,
-    font: &Font,
-    background: u32,
-    header: u32,
-) -> Vec<GuiDraw> {
+) -> (Text, Vec<SidebarLine>) {
     use crate::scoreboard::NumberFormat;
     let format = objective.format_or_default(NumberFormat::sidebar_default());
     let entries = sidebar_entries(board, &objective.name);
     // Font draws each literal through StringDecomposer.iterateFormatted:
     // legacy `§` codes style what follows and are not drawn.
-    let rows: Vec<(Text, Text, i32)> = entries
+    let lines = entries
         .into_iter()
         .map(|(owner, score)| {
             let owner_name = match &score.display {
@@ -789,11 +796,35 @@ pub fn sidebar(
                 .unwrap_or(&format)
                 .format(score.value)
                 .resolve_legacy();
-            let score_width = width(font, &value);
-            (name, value, score_width)
+            SidebarLine {
+                name,
+                score: value,
+                value: score.value,
+            }
         })
         .collect();
-    let title = objective.display_text().resolve_legacy();
+    (objective.display_text().resolve_legacy(), lines)
+}
+
+/// `Hud.displayScoreboardSidebar` for `objective`; `background` and
+/// `header` are `Options.getBackgroundColor(0.3F)` and `(0.4F)`.
+pub fn sidebar(
+    w: i32,
+    h: i32,
+    board: &crate::scoreboard::Scoreboard,
+    objective: &crate::scoreboard::Objective,
+    font: &Font,
+    background: u32,
+    header: u32,
+) -> Vec<GuiDraw> {
+    let (title, lines) = sidebar_contents(board, objective);
+    let rows: Vec<(Text, Text, i32)> = lines
+        .into_iter()
+        .map(|line| {
+            let score_width = width(font, &line.score);
+            (line.name, line.score, score_width)
+        })
+        .collect();
     let title_width = width(font, &title);
     let spacer = font.width(": ") as i32;
     let mut biggest = title_width;
@@ -868,14 +899,23 @@ pub fn item_decorations(x: i32, y: i32, d: &ItemDecorations, font: &Font) -> Vec
     if d.count != 1 || d.count_text.is_some() {
         let amount = d.count_text.clone().unwrap_or_else(|| d.count.to_string());
         let w = font.width(&amount) as i32;
-        text(
-            &mut out,
-            Text::literal(amount),
-            x + 19 - 2 - w,
-            y + 6 + 3,
-            d.count_color.unwrap_or(crate::hud_layout::WHITE),
-            true,
-        );
+        let color = d.count_color.unwrap_or(crate::hud_layout::WHITE);
+        // Three digits and more (a menu's shown count) shrink into the slot, towards its
+        // corner; vanilla's counts stop at two.
+        let shrink = d.count_text.is_none() && d.count >= 100 && w > 16;
+        let (mut left, mut top) = (x + 19 - 2 - w, y + 6 + 3);
+        if shrink {
+            let scale = 16.0 / w as f32;
+            out.push(GuiDraw::Push(vec![
+                PoseOp::Translate((x + 17) as f32, (y + 17) as f32),
+                PoseOp::Scale(scale, scale),
+            ]));
+            (left, top) = (-w, -8);
+        }
+        text(&mut out, Text::literal(amount), left, top, color, true);
+        if shrink {
+            out.push(GuiDraw::Pop);
+        }
     }
     out.push(GuiDraw::Pop);
     out

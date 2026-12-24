@@ -6,10 +6,11 @@ themselves, `--jar-26-2`, default `.local/vanilla-26.2/server-game.jar`) is
 written out as a data pack, upgraded, and compared with vanilla 26.3's
 worldgen (`.local/minecraft/26.3/jars/server-game.jar`) file by file: the
 registries whose format changed and whose content did not must come out
-identical. Per registry it prints how many files match and the paths where
-the rest differ, most common first. Density functions and noise settings
-differ where Mojang rewrote expressions (`lerp` for the blend formulas) or
-changed content; those are judged by generating terrain, not here.
+identical. Per registry it reports matches, differences and source records
+still present in the newer registry that the upgrade omitted. Density functions
+and noise settings can differ when a release changes content or rewrites
+expressions, such as using `lerp` for blend formulas. Those changes are checked
+by generating terrain.
 
 Nothing is written outside a temporary folder; the jars' files stay there.
 """
@@ -66,6 +67,14 @@ def extract(jar, out):
 
 def files(root):
     return {p.relative_to(root).as_posix(): p for p in root.rglob("*.json")}
+
+
+def target_path(path):
+    """The name of a source record in the target registry layout."""
+    parts = path.split("/")
+    if len(parts) >= 5 and parts[2] == "worldgen":
+        parts[3] = RENAMES.get(parts[3], parts[3])
+    return "/".join(parts)
 
 
 def diff(x, y, path, out):
@@ -127,6 +136,7 @@ def main():
         old, new, out = tmp / "26.2", tmp / lab.VERSION, tmp / "upgraded"
         extract(args.jar_26_2, old)
         extract(new_jar, new)
+        expected = {target_path(path) for path in files(old)}
         (old / "pack.mcmeta").write_text(json.dumps({"pack": {"description": "vanilla 26.2", "pack_format": 107}}))
         run = subprocess.run([str(exe), "upgrade-datapack", str(old), str(out)], capture_output=True, text=True)
         print(run.stdout.strip())
@@ -142,8 +152,8 @@ def main():
             import shutil
             shutil.copytree(out, args.keep / "upgraded", dirs_exist_ok=True)
             shutil.copytree(new, args.keep / lab.VERSION, dirs_exist_ok=True)
-        per =collections.defaultdict(lambda: [0, 0, 0, collections.Counter()])
-        for path, p in sorted(got.items()):
+        per = collections.defaultdict(lambda: [0, 0, 0, [], collections.Counter()])
+        for path in sorted(got.keys() | (expected & want.keys())):
             parts = path.split("/")
             if len(parts) < 4 or path.startswith("data/minecraft/worldgen/density_function/") and "/upgraded/" in path:
                 continue
@@ -151,10 +161,13 @@ def main():
             if args.registry and registry not in args.registry:
                 continue
             row = per[registry]
+            if path not in got:
+                row[3].append(path)
+                continue
             if path not in want:
                 row[2] += 1
                 continue
-            a = normalise(json.loads(p.read_text()), providers)
+            a = normalise(json.loads(got[path].read_text()), providers)
             b = normalise(json.loads(want[path].read_text()), providers)
             if a == b:
                 row[0] += 1
@@ -162,10 +175,12 @@ def main():
                 row[1] += 1
                 paths = set()
                 diff(a, b, "", paths)
-                row[3].update(paths)
-        print(f"{'registry':40} {'same':>5} {'differ':>6} {'not in ' + lab.VERSION:>11}")
-        for registry, (same, differ, gone, paths) in sorted(per.items()):
-            print(f"{registry:40} {same:5} {differ:6} {gone:11}")
+                row[4].update(paths)
+        print(f"{'registry':40} {'same':>5} {'differ':>6} {'not in ' + lab.VERSION:>11} {'missing from upgrade':>20}")
+        for registry, (same, differ, gone, missing, paths) in sorted(per.items()):
+            print(f"{registry:40} {same:5} {differ:6} {gone:11} {len(missing):20}")
+            for path in missing[:max(0, args.show)]:
+                print(f"          missing from upgrade: {path}")
             for p, n in paths.most_common(args.show):
                 print(f"    {n:4}  {p}")
 

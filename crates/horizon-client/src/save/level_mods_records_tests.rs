@@ -155,6 +155,7 @@ fn missing_names_unloaded_mods_and_unregistered_block_namespaces() {
         content: vec![record("moved", "1.0.0")],
         namespaces: vec!["kept".into()],
         registry_namespaces: Vec::new(),
+        left_out: Vec::new(),
     };
     assert_eq!(
         missing(&saved, &loaded),
@@ -179,6 +180,7 @@ fn missing_names_unloaded_mods_and_unregistered_block_namespaces() {
             "orphan".into(),
         ],
         registry_namespaces: Vec::new(),
+        left_out: Vec::new(),
     };
     assert!(missing(&saved, &all).is_empty());
 }
@@ -207,6 +209,7 @@ fn changed_names_loaded_mods_at_other_versions_with_the_one_now() {
         content: vec![],
         namespaces: vec![],
         registry_namespaces: vec![],
+        left_out: Vec::new(),
     };
     assert_eq!(
         changed(&saved, &loaded),
@@ -239,6 +242,7 @@ fn problems_combine_a_changed_version_and_lost_blocks_by_mod() {
         content: vec![],
         namespaces: vec![],
         registry_namespaces: vec![],
+        left_out: Vec::new(),
     };
     let combined = problems(&saved, &loaded);
     assert_eq!(
@@ -267,6 +271,7 @@ fn problems_combine_a_changed_version_and_lost_blocks_by_mod() {
         content: vec![],
         namespaces: vec![],
         registry_namespaces: vec![],
+        left_out: Vec::new(),
     };
     assert_eq!(
         problems(&saved, &loaded),
@@ -518,4 +523,39 @@ fn resolutions_and_kept_answers_belong_to_their_mod_and_world() {
     remember_answer(&here, Vec::new(), resolved.clone());
     assert_eq!(take_answer(&here), Some((Vec::new(), resolved)));
     assert_eq!(take_answer(&here), None);
+}
+
+/// A world that keeps no records may hold the blocks of any mod the start left out; one saved since the
+/// records exist, or a start that left nothing out, has nothing to ask.
+#[test]
+fn a_world_without_records_counts_every_mod_left_out() {
+    let left_out = Loaded {
+        code: vec![record("kept", "1.0.0")],
+        left_out: vec!["addon".into(), "extra".into()],
+        ..Loaded::default()
+    };
+    let data = || ("Data", Tag::Compound(Default::default()));
+    let old = Tag::compound([data()]);
+    let unknown = [
+        missing_mod("addon", "", false, false, false, false),
+        missing_mod("extra", "", false, false, false, false),
+    ];
+    assert_eq!(problems(&old, &left_out), unknown);
+    assert!(unknown.iter().all(|m| m.unknown() && m.loses_content()));
+    crate::lang::scoped(crate::lang::Language::load(&[], "en_us"), || {
+        let lines = refusal_lines(&unknown);
+        assert_eq!(lines[0], "addon, left out of this start");
+        assert!(lines[2].contains("doesn't say which mods") && lines[2].contains(ALLOW_FLAG));
+    });
+
+    assert!(problems(&old, &Loaded::default()).is_empty());
+    let commit = Tag::compound([(BUILD_COMMIT, Tag::String("abc".into()))]);
+    let unmodded = Tag::compound([data(), (COMPOUND, commit)]);
+    assert!(problems(&unmodded, &left_out).is_empty());
+    // One that names its mods is asked about those alone.
+    let named = root(&[("addon", "1.0.0")], &[], &["addon"]);
+    assert_eq!(
+        problems(&named, &left_out),
+        [missing_mod("addon", "1.0.0", true, false, true, false)]
+    );
 }

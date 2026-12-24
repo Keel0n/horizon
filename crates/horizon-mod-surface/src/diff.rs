@@ -84,6 +84,10 @@ pub struct Note {
     /// (`#[wire(since)]`): what a change that refuses them needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refuses_wasm: Option<String>,
+    /// Why the mods made with a published SDK can't keep what it takes from them: what a change
+    /// that breaks one of those SDKs needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaks_published: Option<String>,
 }
 
 /// One record's change, with its folded members.
@@ -232,7 +236,7 @@ fn entries(surface: &Surface) -> BTreeMap<String, Entry> {
 
 /// The container of a member record: a trait method's or associated item's trait, a field's
 /// or variant's type, a hook argument's hook.
-fn container(id: &str) -> Option<String> {
+pub(crate) fn container(id: &str) -> Option<String> {
     let (kind, rest) = id.split_once(':')?;
     match kind {
         "method" | "assoc" => Some(format!("trait:{}", rest.rsplit_once("::")?.0)),
@@ -969,6 +973,9 @@ impl Diff {
                     }
                     if let Some(why) = &note.refuses_wasm {
                         text.push_str(&format!("    refuses built wasm mods: {why}\n"));
+                    }
+                    if let Some(why) = &note.breaks_published {
+                        text.push_str(&format!("    breaks mods of published SDKs: {why}\n"));
                     }
                 }
             }

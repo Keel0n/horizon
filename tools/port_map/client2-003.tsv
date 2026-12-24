@@ -1,24 +1,24 @@
 SectionCopy.getBlockState	inline	crates/horizon-client-render/src/mesher.rs::Padded::new	the copy is Padded's block array; no debug-world barrier or DebugLevelSource blocks
 SectionRenderDispatcher.<init>	skip:other		builds the GPU arena and staging for chunk upload; Horizon creates its arena and uploads in gfx.rs with the renderer
 SectionRenderDispatcher.runTask	port	crates/horizon-client-render/src/streaming.rs::Streaming::new	the worker loop pops the nearest queued job and runs it
-SectionRenderDispatcher.getRenderSectionSlice	port	crates/horizon-client-render/src/gfx.rs::Renderer::draw_sections	the per-layer vertex and index slices of a section are read when drawing
+SectionRenderDispatcher.getRenderSectionSlice	port	crates/horizon-client-render/src/gfx/section_store.rs::Renderer::draw_sections_from	the per-layer vertex and index slices of a section are read when drawing
 SectionRenderDispatcher.uploadTerrainBuffersToGpu	port	crates/horizon-client-render/src/gfx/upload.rs::Uploads::finish	closes the frame's staging belt after the terrain copies
 SectionRenderDispatcher.schedule	port	crates/horizon-client-render/src/streaming.rs::Streaming::submit	the mesh job goes into the priority queue by distance
-SectionRenderDispatcher.dispose	port	crates/horizon-client-render/src/gfx.rs::Renderer::clear_sections	frees every section's GPU buffers
+SectionRenderDispatcher.dispose	port	crates/horizon-client-render/src/gfx/section_store.rs::Renderer::clear_sections	frees every section's GPU buffers
 SectionRenderDispatcher.getStats	skip:debug		F3 text: compile queue size and free buffers
 SectionRenderDispatcher.RenderSection.getVisibility	port	crates/horizon-client-render/src/gfx/section_fade.rs::chunk_visibility	a section's visibility runs 0 to 1 over Options.chunkSectionFadeInTime from the upload; the instance data carries 1 - it to the terrain shader
 SectionRenderDispatcher.RenderSection.setSectionNode	port	crates/horizon-client-render/src/gfx/section_fade.rs::section_instance	the section's render origin; its 16-block bounds are derived from the origin
-SectionRenderDispatcher.RenderSection.reset	port	crates/horizon-client-render/src/gfx.rs::Renderer::release_section	drops the section's mesh and GPU slices
+SectionRenderDispatcher.RenderSection.reset	port	crates/horizon-client-render/src/gfx/section_store.rs::Renderer::release_section	drops the section's mesh and GPU slices
 SectionRenderDispatcher.RenderSection.resortTransparency	port	crates/horizon-client-render/src/gfx/translucency.rs::SortState::update	translucent quads re-sorted for the camera; gap: minor: the new order goes to the next draw, not a newly uploaded index buffer
 SectionRenderDispatcher.RenderSection.transparencyResortingScheduled	skip:other		Horizon sorts during the frame, so there is no pending resort task to report
 SectionRenderDispatcher.RenderSection.cancelTasks	inline	crates/horizon-client-render/src/streaming.rs::Streaming::update	a finished job whose seq no longer matches is dropped on arrival; queued jobs are not removed
 SectionRenderDispatcher.RenderSection.createCompileTask	port	crates/horizon-client-render/src/streaming.rs::Streaming::submit	the mesh job is queued; the recompile flag is not kept
 SectionRenderDispatcher.RenderSection.compileSync	port	crates/horizon-client-render/src/mesher.rs::Mesher::mesh	meshes on the calling thread with no queue
-SectionRenderDispatcher.RenderSection.setSectionMesh	port	crates/horizon-client-render/src/gfx.rs::Renderer::upload	stores the new mesh for the section and hands back the old one
-SectionRenderDispatcher.RenderSection.releaseSectionMesh	port	crates/horizon-client-render/src/gfx.rs::Renderer::release_mesh	frees the old mesh's GPU slices
+SectionRenderDispatcher.RenderSection.setSectionMesh	port	crates/horizon-client-render/src/gfx/section_store.rs::Renderer::upload	stores the new mesh for the section and hands back the old one
+SectionRenderDispatcher.RenderSection.releaseSectionMesh	port	crates/horizon-client-render/src/gfx/section_store.rs::Renderer::release_mesh	frees the old mesh's GPU slices
 SectionRenderDispatcher.RenderSection.createVertexSorting	port	crates/horizon-client-render/src/gfx/translucency.rs::Sorter::sort	sort by squared distance from the camera to each quad centre
-SectionRenderDispatcher.RenderSection.checkSectionMesh	inline	crates/horizon-client-render/src/gfx.rs::Renderer::upload	uploads are synchronous, so there is no wait for every layer to land before publishing
-SectionRenderDispatcher.RenderSection.addSectionBuffersToUberBuffer	port	crates/horizon-client-render/src/gfx.rs::Renderer::upload_mesh	copies a layer's vertex and index bytes into arena pages
+SectionRenderDispatcher.RenderSection.checkSectionMesh	inline	crates/horizon-client-render/src/gfx/section_store.rs::Renderer::upload	uploads are synchronous, so there is no wait for every layer to land before publishing
+SectionRenderDispatcher.RenderSection.addSectionBuffersToUberBuffer	port	crates/horizon-client-render/src/gfx/section_store.rs::Renderer::upload_mesh	copies a layer's vertex and index bytes into arena pages
 SectionRenderDispatcher.RenderSection.CompileTask.doTask	port	crates/horizon-client-render/src/mesher.rs::Mesher::mesh	meshes the section; the empty result and upload are handled in streaming and Renderer::upload
 SectionRenderDispatcher.RenderSection.ResortTransparencyTask.doTask	port	crates/horizon-client-render/src/gfx/translucency.rs::SortState::update	re-sorts translucent quads when the camera's point of view changes
 SectionTaskDynamicQueue.poll	port	crates/horizon-client-render/src/streaming.rs::Queued::cmp	nearest job first; gap: minor: no recompile quota, new and remesh jobs share one priority

@@ -16,6 +16,7 @@ fn dynamic_texture_repeats_without_glint_after_a_region_write() {
             handle: 1,
             size: [2, 1],
             pixels: [255, 0, 0, 255].repeat(2),
+            sampler: mod_api::DynamicTextureSampler::default(),
         },
         DynamicTextureCommand::UpdateRegion {
             handle: 1,
@@ -46,6 +47,68 @@ fn dynamic_texture_repeats_without_glint_after_a_region_write() {
     let (pixels, _) = gpu.draw(&batch, 0.0, 0.0, false);
     assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
     assert_eq!(&pixels[8..12], &[0, 255, 0, 255]);
+}
+
+#[test]
+fn dynamic_texture_sampler_options_filter_and_clamp() {
+    use dynamic_textures::DynamicTextureCommand;
+    use mod_api::{DynamicTextureAddress, DynamicTextureFilter, DynamicTextureSampler};
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some(mut gpu) = Gpu::new() else {
+        eprintln!("no HUD adapter: skipped");
+        return;
+    };
+    let mut batch = HudBatch::scratch([6, 2]);
+    batch.dynamic_store = Some(Default::default());
+    let commands = [
+        DynamicTextureCommand::Create {
+            handle: 1,
+            size: [2, 1],
+            pixels: vec![255, 0, 0, 255, 0, 255, 0, 255],
+            sampler: DynamicTextureSampler::new(
+                DynamicTextureFilter::Nearest,
+                DynamicTextureAddress::ClampToEdge,
+            ),
+        },
+        DynamicTextureCommand::Create {
+            handle: 2,
+            size: [2, 1],
+            pixels: vec![255, 0, 0, 255, 0, 255, 0, 255],
+            sampler: DynamicTextureSampler::new(
+                DynamicTextureFilter::Linear,
+                DynamicTextureAddress::Repeat,
+            ),
+        },
+    ];
+    let mut uploads = crate::gfx::upload::Uploads::new(&gpu.device);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    batch.dynamic_store.as_ref().unwrap().lock().unwrap().apply(
+        &gpu.device,
+        &mut uploads,
+        &mut encoder,
+        &commands,
+    );
+    uploads.finish(&encoder);
+    gpu.queue.submit([encoder.finish()]);
+    // u = 2.25 clamps to the last texel (green) instead of repeating to the first (red).
+    quad(&mut batch, Blend::DynamicTexture(1), u32::MAX, 0.0, 2.25);
+    // u = 0.5 is halfway between the two texels, so linear filtering blends red and green.
+    quad(&mut batch, Blend::DynamicTexture(2), u32::MAX, 2.0, 0.5);
+    // u = 0.4 with nearest filtering picks the red texel instead of blending with green.
+    quad(&mut batch, Blend::DynamicTexture(1), u32::MAX, 4.0, 0.4);
+    gpu.prepare(&batch);
+    let (pixels, _) = gpu.draw(&batch, 0.0, 0.0, false);
+    assert_eq!(&pixels[..4], &[0, 255, 0, 255], "clamp-to-edge");
+    let filtered = &pixels[8..12];
+    assert!(
+        (100..=155).contains(&filtered[0]) && (100..=155).contains(&filtered[1]),
+        "linear filtering blended {filtered:?}"
+    );
+    assert_eq!(
+        &pixels[16..20],
+        &[255, 0, 0, 255],
+        "nearest filtering keeps the red texel"
+    );
 }
 
 #[test]

@@ -30,6 +30,7 @@ POLICIES = {
     "DatapackFieldKind": "schema depth <= 8 at registration; generic wire depth; wire/depth_tests.rs",
     "DatapackValue": "generic wire depth; value length bounded by its field kind; wire/depth_tests.rs",
     "WalkedIngredient": "no Wire; private parser work tree",
+    "ScreenSlot": "no recursion: the alias of the same name at the SDK's root (published_forms.rs) reads as one",
 }
 
 

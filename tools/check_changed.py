@@ -64,7 +64,10 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="print the commands without running them")
     args = parser.parse_args()
     merge_base, paths = local_changes(args.base)
-    if not rust_changes.needs_rust(paths):
+    if not rust_changes.needs_rust(paths) and not any(
+        test_scope.reading_packages(path, test_scope.READERS)
+        for path in paths if test_scope.is_documentation(path)
+    ):
         print("No Rust change: nothing to check.")
         return 0
     commands, why = plan(test_scope.Workspace(test_scope.cargo_metadata()), paths)

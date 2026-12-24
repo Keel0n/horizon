@@ -61,7 +61,7 @@ impl Storage {
                 .create(true)
                 .truncate(true)
                 .follow(FollowSymlinks::No);
-            directory.open_with(".last-used", &options)?;
+            open_or_create(&directory, ".last-used", &options)?;
             Ok(())
         };
 

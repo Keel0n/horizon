@@ -65,7 +65,7 @@ impl ParsingContext<'_> {
 
         // Type names can identify either declaration statements or type constructors
         // depending on whether the token following the type name is a `(` (LeftParen)
-        if self.peek_type_name(frontend) {
+        if self.peek_type_name(frontend, ctx) {
             // Start by consuming the type name so that we can peek the token after it
             let token = self.bump(frontend)?;
             // Peek the next token and check if it's a `(` (LeftParen) if so the statement
@@ -449,7 +449,7 @@ impl ParsingContext<'_> {
                 self.expect(frontend, TokenValue::LeftParen)?;
 
                 if self.bump_if(frontend, TokenValue::Semicolon).is_none() {
-                    if self.peek_type_name(frontend) || self.peek_type_qualifier(frontend) {
+                    if self.peek_type_name(frontend, ctx) || self.peek_type_qualifier(frontend) {
                         self.parse_declaration(frontend, ctx, false, is_inside_loop)?;
                     } else {
                         let mut stmt = ctx.stmt_ctx();
@@ -461,7 +461,7 @@ impl ParsingContext<'_> {
 
                 let loop_body = ctx.new_body(|ctx| {
                     if self.bump_if(frontend, TokenValue::Semicolon).is_none() {
-                        let (expr, expr_meta) = if self.peek_type_name(frontend)
+                        let (expr, expr_meta) = if self.peek_type_name(frontend, ctx)
                             || self.peek_type_qualifier(frontend)
                         {
                             let mut qualifiers = self.parse_type_qualifiers(frontend, ctx)?;
@@ -648,7 +648,7 @@ impl ParsingContext<'_> {
         };
         loop {
             skip_precision(self, frontend);
-            if self.peek_type_name(frontend) || self.peek_parameter_qualifier(frontend) {
+            if self.peek_type_name(frontend, ctx) || self.peek_parameter_qualifier(frontend) {
                 let qualifier = self.parse_parameter_qualifier(frontend);
                 skip_precision(self, frontend);
                 let mut ty = self.parse_type_non_void(frontend, ctx)?.0;

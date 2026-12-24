@@ -1,6 +1,11 @@
 //! Uncached support-shape selection. Block entities are queried through snapshots;
 //! their lifecycle and active moving-piston collision generation are separate.
-use crate::{block_support::SupportType, chunk::BlockState, compression::invalid};
+use crate::{
+    block_support::SupportType,
+    chunk::BlockState,
+    compression::invalid,
+    registry::{BlockRegistry, BlockStateId},
+};
 use horizon_core::{
     geometry::{Aabb, Direction, ShapeError, ShapeOp, Vec3, VoxelShape},
     position::BlockPos,
@@ -53,6 +58,17 @@ impl DynamicSupport {
     /// Select behavior from a validated registry descriptor. None requests a
     /// different implementation (usually the immutable cached-support branch).
     pub fn from_state(state: &BlockState) -> io::Result<Option<Self>> {
+        Self::select(&state.name, state)
+    }
+    /// [`Self::from_state`] of a registry's state. A mod block's shape changes as its
+    /// template's does.
+    pub fn of(registry: &BlockRegistry, id: BlockStateId) -> io::Result<Option<Self>> {
+        let state = registry
+            .state(id)
+            .ok_or_else(|| invalid("dynamic support state outside registry"))?;
+        Self::select(registry.template(&state.name), state)
+    }
+    fn select(block: &str, state: &BlockState) -> io::Result<Option<Self>> {
         let property = |name: &str| {
             state
                 .properties
@@ -60,7 +76,7 @@ impl DynamicSupport {
                 .map(String::as_str)
                 .ok_or_else(|| invalid("missing dynamic support property"))
         };
-        let kind = match state.name.as_str() {
+        let kind = match block {
             "minecraft:bamboo" => Kind::Bamboo,
             "minecraft:pointed_dripstone" | "minecraft:sulfur_spike" | "minecraft:icicle" => {
                 let down = match property("vertical_direction")? {
@@ -82,7 +98,7 @@ impl DynamicSupport {
                     "base" => 5,
                     _ => return Err(invalid("invalid speleothem thickness")),
                 };
-                Kind::Speleothem(shape, state.name != "minecraft:icicle")
+                Kind::Speleothem(shape, block != "minecraft:icicle")
             }
             "minecraft:scaffolding" => Kind::Scaffolding,
             "minecraft:powder_snow" => Kind::PowderSnow,

@@ -313,6 +313,45 @@ fn a_field_added_to_a_published_literal_fails_the_gate_unless_allowed() {
 
 #[test]
 #[ignore = "daily"]
+fn what_a_published_sdk_has_stays_unless_a_note_says_why_not() {
+    let dir = tempfile::tempdir().unwrap();
+    // `spawn` left the API before this change, and `summon` is in no SDK yet.
+    for (file, functions) in [
+        ("first.json", &["give", "spawn"][..]),
+        ("last.json", &["give", "heal"]),
+        ("old.json", &["give", "heal", "summon"]),
+        ("new.json", &["heal"]),
+    ] {
+        std::fs::write(dir.path().join(file), surface(functions).to_json()).unwrap();
+    }
+    let gate = [
+        &["--gate", "--notes", "changes", "--base-notes", "base"][..],
+        &["--published", "aaaa", "first.json"],
+        &["--published", "bbbb", "last.json"],
+    ]
+    .concat();
+    let text = "ids = [\"fn:give\", \"fn:summon\"]\nwhy = \"Gone.\"\n";
+    note(dir.path(), "changes", "gone.toml", text);
+    let (code, _, err) = run(dir.path(), &gate);
+    assert_eq!(code, 1);
+    let mut lines = err.lines();
+    assert_eq!(
+        lines.next(),
+        Some("fn:give: is gone (published SDK aaaa, bbbb)")
+    );
+    assert!(lines.next().unwrap().contains("Keep the old form"), "{err}");
+    assert_eq!(lines.next(), None);
+    // The list for types mods write out doesn't excuse anything here.
+    let allowed = [&gate[..], &["--allow-shape", "fn:give"]].concat();
+    assert_eq!(run(dir.path(), &allowed).0, 1);
+    let text = format!("{text}breaks_published = \"The game has no items now.\"\n");
+    note(dir.path(), "changes", "gone.toml", &text);
+    let (code, _, err) = run(dir.path(), &gate);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+#[ignore = "daily"]
 fn historical_notes_cover_changes_since_the_previous_sdk_but_real_orphans_fail() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(

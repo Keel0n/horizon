@@ -36,15 +36,35 @@ impl Game<'_> {
         {
             return;
         }
-        // `LevelRenderer`'s playerCompiledSectionCallback: the section holding
-        // the camera is there (the column is lit, as meshing needs).
-        let (cx, cz) = (
-            (player.position.x.floor() as i32) >> 4,
-            (player.position.z.floor() as i32) >> 4,
-        );
-        let section_ready = self.streaming.is_lit(cx, cz);
+        // `LevelRenderer`'s `playerCompiledSectionCallback` / `isSectionCompiledAndVisible`:
+        // wait until the section holding the camera has been compiled and faded in to >= 0.3.
+        // Without a renderer (headless / tests / dedicated server), fall back to the lit-column check.
+        // The renderer only meshes a section once its column and the eight around it are lit, so
+        // this also waits for those neighbours; the tracker's timeout still lets the player in.
+        // Vanilla reads the interpolated render camera; this uses the player's eye, which is
+        // the same block unless a third-person camera crosses a section edge.
+        let bx = player.position.x.floor() as i32;
+        let bz = player.position.z.floor() as i32;
         let camera_y = (player.position.y + f64::from(self.eye)).floor() as i32;
         let shape = self.world.shape;
+        let (column, eye) = ((bx >> 4, bz >> 4), [bx, camera_y, bz]);
+        let lit = self.streaming.is_lit(column.0, column.1);
+        let section_ready = match self.renderer.as_mut() {
+            Some(renderer) => {
+                // A limbo may send the player's chunk alone, whose sections no mesh job takes.
+                let air = lit
+                    && self.world.chunks.get(&column).is_some_and(|chunk| {
+                        chunk
+                            .section_index(camera_y)
+                            .is_some_and(|sy| chunk.sections[sy].is_uniform(self.world.air.0))
+                    });
+                if air {
+                    renderer.compile_air_section(eye);
+                }
+                renderer.is_section_compiled_and_visible(eye, self.settings.chunk_fade)
+            }
+            None => lit,
+        };
         let check = horizon_client::level_loading::PlayerCheck {
             outside_build_height: camera_y < shape.min_y || camera_y >= shape.min_y + shape.height,
             spectator: player.spectator,

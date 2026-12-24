@@ -130,3 +130,97 @@ fn client_living_hurt_keeps_same_tick_notices_and_ignores_tilt_and_stale_victims
         ]
     );
 }
+
+/// `client_local_hurt` sees a local SetHealth drop's starting hurt time and may change it or
+/// leave the flash out; healing does not ask it.
+#[test]
+#[ignore = "daily"]
+fn client_local_hurt_replaces_or_suppresses_the_local_hurt_flash() {
+    #[derive(Default)]
+    struct Seen {
+        calls: Vec<(f32, i32)>,
+        answer: i32,
+    }
+    struct LocalHurt(Arc<Mutex<Seen>>);
+    #[mod_api::__subscriptions]
+    impl Hooks for LocalHurt {
+        fn client_local_hurt(
+            &self,
+            _: &mut dyn ClientHost,
+            event: &mut mod_api::ClientLocalHurtEvent,
+        ) {
+            let mut seen = self.0.lock().unwrap();
+            seen.calls.push((event.damage, event.hurt_time));
+            event.hurt_time = seen.answer;
+        }
+    }
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "client_local_hurt_probe",
+        Box::new(LocalHurt(seen.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_client_game(|game| {
+            game.native_lifecycle = NativeLifecycle::default();
+            let (client, _server) = Pipe::pair();
+            game.connect_local(client, "ClientLocalHurtProbe").unwrap();
+            game.enter_remote_dimension(
+                &play::SpawnInfo {
+                    dimension_type: 0,
+                    dimension: "minecraft:overworld".into(),
+                    game_type: 0,
+                    previous_game_type: None,
+                    flat: true,
+                    last_death: None,
+                    portal_cooldown: 0,
+                    sea_level: 63,
+                },
+                false,
+                Reason::Other,
+            );
+            let remote = game.remote.as_mut().unwrap();
+            remote.logged_in = true;
+            remote.entity_id = 7;
+            remote.health = (20.0, 20, 5.0);
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+
+            let set_health = |game: &mut crate::game::Game<'_>, health: f32| {
+                game.handle_packet(C::SetHealth(play::SetHealth {
+                    health,
+                    food: 20,
+                    saturation: 5.0,
+                }))
+                .unwrap();
+            };
+            seen.lock().unwrap().answer = 3;
+            // The first health sets the flag without flashing; the drop from 20 to 15 flashes.
+            set_health(game, 20.0);
+            set_health(game, 15.0);
+            let h = &game.player.as_ref().unwrap().health;
+            assert_eq!(
+                (
+                    h.hurt.hurt_time,
+                    h.hurt.hurt_duration,
+                    h.hurt_animation_time
+                ),
+                (3, 3, 3)
+            );
+
+            // A heal does not call the hook; a drop without a hurt time clears the flash.
+            seen.lock().unwrap().answer = -1;
+            set_health(game, 20.0);
+            set_health(game, 12.0);
+            let h = &game.player.as_ref().unwrap().health;
+            assert_eq!(
+                (
+                    h.hurt.hurt_time,
+                    h.hurt.hurt_duration,
+                    h.hurt_animation_time
+                ),
+                (0, 0, 0)
+            );
+            assert_eq!(seen.lock().unwrap().calls, [(5.0, 10), (8.0, 10)]);
+        });
+    });
+}

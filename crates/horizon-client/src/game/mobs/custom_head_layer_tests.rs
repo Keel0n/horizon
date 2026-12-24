@@ -23,7 +23,7 @@ fn mob(game: &Game<'_>, kind: &str, head: Option<ItemStack>, body: Option<ItemSt
 /// What one frame draws for the blocks and items the mob holds and wears.
 fn worn(game: &Game<'_>, mob: &Mob) -> Vec<Vertex> {
     let mut out = Vec::new();
-    game.mob_block_geometry(mob, CAMERA, 1.0, LIGHT, None, &mut out);
+    game.mob_block_geometry(mob, CAMERA, 1.0, LIGHT, true, None, &mut out);
     out
 }
 

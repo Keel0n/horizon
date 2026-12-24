@@ -3034,6 +3034,12 @@ def advancement_reward_fixtures(group_names):
                          'h24865:rider_target': struck('{Passengers:[{id:"minecraft:armor_stand"}]}'),
                          'h24865:crit_kill': kill('{crit:1b}'), 'h24865:plain_kill': kill('{crit:0b}'),
                          'h24865:damage_kill': kill('{pickup:2b}')})
+    if 'projectile hurts player' in group_names:
+        try:
+            from .command_exec_groups import projectile_hurts_player
+        except ImportError:
+            from command_exec_groups import projectile_hurts_player
+        fixtures.update(projectile_hurts_player.advancements())
     if 'inventory changed components' in group_names:
         def sword(predicates):
             return {'criteria': {'held': {'trigger': 'minecraft:inventory_changed', 'conditions': {

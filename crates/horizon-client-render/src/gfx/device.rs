@@ -205,6 +205,53 @@ pub(crate) fn describe_adapter(adapter: &wgpu::Adapter) {
         ),
     );
 }
+/// Who chose the graphics API of the last device search, for `log_presenting`.
+static CHOICE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// What the search for a device was asked for: `WGPU_BACKEND` goes before
+/// `HORIZON_GRAPHICS_API` (`env`), and that before the setting.
+fn api_choice(setting: GraphicsApi, env: Option<GraphicsApi>, wgpu_backend: bool) -> String {
+    match env {
+        _ if wgpu_backend => "WGPU_BACKEND".to_owned(),
+        Some(api) => format!("HORIZON_GRAPHICS_API: {}", api.label()),
+        None => format!("Graphics API: {}", setting.label()),
+    }
+}
+/// The swapchain's route to the window: Vulkan's own or DXGI, which wgpu-hal warns about and
+/// leaves for Vulkan's where it can't have it.
+fn swapchain_route(backend: wgpu::Backend) -> &'static str {
+    match backend {
+        wgpu::Backend::Dx12 => "DXGI",
+        wgpu::Backend::Vulkan => {
+            let opt_in = std::env::var("HORIZON_VULKAN_DXGI_SWAPCHAIN").as_deref() == Ok("1");
+            match vulkan_swapchain_kind(wgpu::Backends::VULKAN, opt_in).with_env() {
+                wgpu::VulkanSwapchainKind::Native => "native",
+                _ => "DXGI",
+            }
+        }
+        _ => "native",
+    }
+}
+/// One line for a bug report, at a device's first frame: what draws the window and who chose
+/// it, with the driver and how frames reach the screen.
+pub(super) fn log_presenting(info: &wgpu::AdapterInfo, mode: wgpu::PresentMode) {
+    let choice = CHOICE.lock().unwrap_or_else(|e| e.into_inner());
+    let line = presenting_line(info, &choice, swapchain_route(info.backend), mode);
+    log::info!("Horizon renderer: {line}");
+}
+fn presenting_line(
+    info: &wgpu::AdapterInfo,
+    choice: &str,
+    route: &str,
+    mode: wgpu::PresentMode,
+) -> String {
+    let driver = format!("{} {}", info.driver, info.driver_info);
+    format!(
+        "drawing with {:?} ({choice}) on {}, driver {}, {route} swapchain, {mode:?}",
+        info.backend,
+        info.name,
+        driver.trim()
+    )
+}
 /// Whether an adapter's texture arrays hold the block textures Horizon puts
 /// in one array: the arrays terrain.wgsl binds for them, and the layers per array.
 pub(crate) fn check_layers(adapter: &wgpu::Adapter, layers: u32) -> Result<(u32, u32)> {
@@ -281,7 +328,7 @@ pub(super) const DEVICE_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const DEVICE_OPEN_GRACE: Duration = Duration::from_secs(1);
 /// `HORIZON_DEVICE_OPEN_TIMEOUT` in seconds when it is a positive whole number, else
 /// `DEVICE_OPEN_TIMEOUT`.
-fn device_open_timeout() -> Duration {
+pub(super) fn device_open_timeout() -> Duration {
     parse_device_open_timeout(std::env::var("HORIZON_DEVICE_OPEN_TIMEOUT").ok().as_deref())
 }
 pub(super) fn parse_device_open_timeout(seconds: Option<&str>) -> Duration {
@@ -357,6 +404,8 @@ pub(super) async fn open_device(
     // on it), and a watchdog ends the start instead of leaving the boot screen forever.
     let timeout = device_open_timeout();
     let searched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *CHOICE.lock().unwrap_or_else(|e| e.into_inner()) =
+        api_choice(api, GraphicsApi::from_env(), wgpu_backend);
     let effective_api = api.with_env();
     let active_api = Arc::new(std::sync::Mutex::new(effective_api));
     let active_for_timeout = active_api.clone();
@@ -1020,9 +1069,41 @@ pub fn gpu_diag_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AdapterChoice, AdapterFailure, gives_way, gpu_diag_json, pick_adapter,
-        skip_vulkan_for_old_nvidia,
+        AdapterChoice, AdapterFailure, api_choice, gives_way, gpu_diag_json, pick_adapter,
+        presenting_line, skip_vulkan_for_old_nvidia,
     };
+
+    #[test]
+    fn the_first_frame_line_names_the_backend_and_who_chose_it() {
+        use crate::graphics::GraphicsApi::{Auto, Dx12, Vulkan};
+        let info = wgpu::AdapterInfo {
+            name: "GeForce GTX 1070".into(),
+            vendor: 0x10de,
+            device: 0x1b81,
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            device_pci_bus_id: String::new(),
+            driver: "NVIDIA".into(),
+            driver_info: "582.78".into(),
+            backend: wgpu::Backend::Vulkan,
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: None,
+            limit_bucket: None,
+        };
+        let line = |choice: String| {
+            presenting_line(&info, &choice, "native", wgpu::PresentMode::Immediate)
+        };
+        assert_eq!(
+            line(api_choice(Auto, None, false)),
+            "drawing with Vulkan (Graphics API: Auto) on GeForce GTX 1070, driver NVIDIA 582.78, \
+             native swapchain, Immediate"
+        );
+        assert_eq!(
+            api_choice(Auto, Some(Vulkan), false),
+            "HORIZON_GRAPHICS_API: Vulkan"
+        );
+        assert_eq!(api_choice(Dx12, Some(Vulkan), true), "WGPU_BACKEND");
+    }
 
     /// #25592: keep the same window through adapter discovery, replace it
     /// after a failed swapchain, and keep the replacement for the next try.

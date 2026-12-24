@@ -407,15 +407,6 @@ fn fade_code(w: f32) -> u32 {
 // the block gives its resident slot, the slot its camera-relative origin.
 @group(1) @binding(0) var<storage, read> block_slots: array<u32>;
 @group(1) @binding(1) var<storage, read> slot_origins: array<vec4<f32>>;
-@vertex fn vs_terrain_flat(
-    @builtin(vertex_index) vertex: u32,
-    @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
-    @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>
-) -> TerrainWire {
-    let origin = slot_origins[block_slots[vertex >> 6u]];
-    return to_wire(terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
-        origin.w));
-}
 // Solid terrain draws in two passes, each over its own part of every mesh's quads
 // (`mesher::Part`): first the quads with no cutout that are not fading, through
 // `fs_opaque`, which never discards, so a tiled GPU (Apple's) keeps hiding the pixels
@@ -485,6 +476,9 @@ const FAR_NARROW_BASE: u32 = 0x30000000u;
 // The narrow layout (`mesher/narrow.rs`): from NARROW_BASE on, a corner of the quad whose
 // 12-byte record is that one of the page's (two a slot).
 const NARROW_BASE: u32 = 0x40000000u;
+// Translucent records (`mesher/fluid_records.rs`): from RECORD_BASE on, a corner of the quad
+// whose 8-byte record is that `vec2` of the page.
+const RECORD_BASE: u32 = 0x60000000u;
 // `TerrainVertex::tiled`: a far tile's UVs are in blocks from the face's corner, this many
 // fixed-point steps each (`mesher::TILED_UV_STEPS`).
 const TILED_UV_STEPS: f32 = 32.0;
@@ -502,8 +496,9 @@ fn arena_vertex(v: u32) -> ArenaCorner {
 }
 // Exact integer `(g * ch) / 255u` for bytes `g` and `ch` in 0..=255 without integer division.
 fn mul_div_255(g: u32, ch: u32) -> u32 {
-    let x = g * ch;
-    return (x + 1u + (x >> 8u)) >> 8u;
+    // Not `(x + 1 + (x >> 8)) >> 8`: AMD's Vulkan compiler (LLPC, RDNA 3 and later) folds that
+    // in the mesh shader into `v_dot4_u32_u8 .., 8`, which is `2x + 8`, and the tint's blue is lost.
+    return ((g * ch + 1u) * 257u) >> 16u;
 }
 // `packed::packed_vertex`: corner `corner` of the record whose words are lo (0 to 2) and
 // hi (3 to 5).
@@ -740,6 +735,26 @@ fn vertex_record(vertex: u32) -> Record {
     }
     return slot_record((vertex - PACKED_BASE) >> 2u);
 }
+// Corner `corner` of the quad whose translucent record is the page's `r`th `vec2`
+// (`fluid_records::vertex`), and the record's slot.
+fn record_corner(r: u32, corner: u32) -> ArenaCorner {
+    let a = arena_page[r];
+    let slot = r / 3u;
+    if (a.y & 0x80000000u) != 0u {
+        return arena_vertex(slot + a.x + corner);
+    }
+    let base = 3u * ((slot & ~3u) + 4u * ((a.y >> 12u) & 0xfffu));
+    let material = arena_page[base - 1u - (a.x >> 24u)];
+    let at = base + 8u * (a.y & 0xfffu) + 2u * corner;
+    let xy = arena_page[at];
+    let z_uv = arena_page[at + 1u];
+    let block = vec3<f32>(vec3(a.x & 15u, (a.x >> 4u) & 15u, (a.x >> 8u) & 15u));
+    let pos = block + bitcast<vec3<f32>>(vec3(xy.x, xy.y, z_uv.x));
+    let light = a.x >> 12u;
+    let packed_light = ((light & 63u) << 2u) | (((light >> 6u) & 63u) << 10u);
+    return ArenaCorner(bitcast<vec3<u32>>(pos),
+        vec3(z_uv.y, (material.y & 0xffffu) | (packed_light << 16u), material.x), false);
+}
 // A solid draw's vertex `vertex`, and the slot its block is found by (`block_slots`, 64
 // slots a block): the vertex's own, or its quad's record's. `packed`: it has a record.
 struct SectionCorner {
@@ -774,6 +789,10 @@ fn section_corner(vertex: u32) -> SectionCorner {
         return SectionCorner(far_corner(lo, hi, vertex & 3u), far_slot, true);
     }
     let corner = vertex & 3u;
+    if vertex >= RECORD_BASE {
+        let r = (vertex - RECORD_BASE) >> 2u;
+        return SectionCorner(record_corner(r, corner), r / 3u, true);
+    }
     let q = vertex_record(vertex);
     // `packed::FULL`: a box quad, or the quad's four vertices.
     if (q.hi.z & 0x80000000u) != 0u {

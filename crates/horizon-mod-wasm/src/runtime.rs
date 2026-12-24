@@ -1114,6 +1114,10 @@ fn host(
         log::log!(level, "wasm mod {module}: {message}");
         Ok(())
     } else {
+        let _serving = horizon_mod_runtime::guest_wire::serve(
+            mod_api::content::crash::current_native_mod(),
+            reply.revision(),
+        );
         // SAFETY: Cx is boxed and stable; serve must release its frame borrows before
         // invoking native code that can synchronously reenter the guest.
         unsafe { serve(id, cx, &input, &mut reply) }
@@ -1729,6 +1733,7 @@ impl WasmMod {
                 }
             }
             // Deferred releases have the same empty frame as a direct release.
+            let frame = frame.for_revision(store.data().revision);
             *store.data_mut().cx.frames.last_mut().unwrap() = frame;
             let released = self.released.take();
             if !released.is_empty() {

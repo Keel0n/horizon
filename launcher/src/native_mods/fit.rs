@@ -808,6 +808,30 @@ pub fn did_not_build(name: &str) -> String {
     )
 }
 
+/// The message after a mod's own code didn't compile.
+pub(super) fn code_did_not_compile(name: &str) -> String {
+    trf(
+        "{mod} is switched off here: its code doesn't fit this version of Horizon. Ask its author for an update.",
+        &[("mod", name)],
+    )
+}
+
+/// The message after a mod stopped the build for a reason only the build log explains.
+pub(super) fn stopped_the_build(name: &str) -> String {
+    trf(
+        "{mod} is switched off here: the game can't be built with it. The build log says why.",
+        &[("mod", name)],
+    )
+}
+
+/// The message after the launcher couldn't prepare a mod, for a reason that isn't the mod's.
+pub(super) fn not_prepared(name: &str) -> String {
+    trf(
+        "{mod} is switched off here: Horizon couldn't prepare it for this game. That is a problem in Horizon, not in the mod. Please report it with the build log.",
+        &[("mod", name)],
+    )
+}
+
 /// What the card says when a mod's own compile failed: no compiler text, the way on.
 pub fn compile_failed(name: &str) -> String {
     trf(

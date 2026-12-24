@@ -595,8 +595,8 @@ def incremental_builds(builder, profile, targets, args, report, root):
     load = sample_load(report, f"no-op {profile}")
     noop = builder.build(profile, f"noop-{profile}")
     report["noop"][profile] = measurement(noop, load)
-    print(f"no-op {profile}: {noop['seconds']:.1f} s", flush=True)
-    all_ok = True
+    print(f"no-op {profile}: {noop['seconds']:.1f} s" + ("" if noop["ok"] else "  FAILED"), flush=True)
+    all_ok = noop["ok"]
     for crate, path in targets:
         runs = []
         for n in range(args.repeats):
@@ -746,7 +746,9 @@ def seconds(value):
 
 def table(header, rows):
     out = ["| " + " | ".join(header) + " |", "|" + "|".join("---" for _ in header) + "|"]
-    out += ["| " + " | ".join(str(c) for c in row) + " |" for row in rows]
+    for row in rows:
+        cells = [str(cell).replace("|", r"\|") for cell in row]
+        out.append("| " + " | ".join(cells) + " |")
     return out
 
 

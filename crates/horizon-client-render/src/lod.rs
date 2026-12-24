@@ -484,8 +484,17 @@ pub struct Span {
     pub max: i16,
     pub state: BlockStateId,
     pub biome: u16,
+    /// Skylight in bits 4..8, block light in bits 12..16, and [`SNOW_ON_TOP`].
     pub light: u16,
 }
+/// The bit of a column's topmost [`Span::light`] that says a snow layer lies
+/// on it: its top is drawn as snow, at the same height and with its own sides.
+/// A span of its own would raise the ground by a block. Light uses no low
+/// bits, so everything that keeps or sends spans carries it as it is.
+///
+/// Other thin covers (moss carpets, leaf litter) get no such bit: they lie on
+/// ground of nearly their own colour, or cover only some of it.
+pub const SNOW_ON_TOP: u16 = 1;
 /// A column's material runs. Almost every far column has one to four, so
 /// they live inline: the sampler builds millions of columns and a heap
 /// allocation each dominated its memory and allocator time.
@@ -738,10 +747,15 @@ fn reduce_spans_into<'a>(
     };
     let mut lo = i16::MAX;
     let mut hi = i16::MIN;
+    let mut snowy = 0;
     for dz in z..z + width {
         for dx in x..x + width {
             let mut previous: Option<(i16, bool)> = None;
-            for span in get_spans(dx, dz) {
+            let spans = get_spans(dx, dz);
+            if spans.last().is_some_and(|top| top.light & SNOW_ON_TOP != 0) {
+                snowy += 1;
+            }
+            for span in spans {
                 let rooted = match previous {
                     None => span.min == floor || covered(span.min - 1) || covered(span.min),
                     Some((max, previous_rooted)) if max == span.min => previous_rooted,
@@ -893,6 +907,13 @@ fn reduce_spans_into<'a>(
         } else {
             votes.push((material, change));
         }
+    }
+    // Snow on most of the footprint is snow on the cell.
+    if emitted
+        && snowy * 2 > columns
+        && let Some(top) = out.last_mut()
+    {
+        top.light |= SNOW_ON_TOP;
     }
 }
 
@@ -1631,6 +1652,15 @@ impl Column {
             self.spans.push(span);
         }
     }
+    /// Marks the topmost span if `snow` finds a snow layer at the height over it
+    /// ([`SNOW_ON_TOP`]). After the last `push`, and after any shading.
+    pub fn mark_snow(&mut self, snow: impl FnOnce(i32) -> bool) {
+        if let Some(top) = self.spans.last_mut()
+            && snow(i32::from(top.max))
+        {
+            top.light |= SNOW_ON_TOP;
+        }
+    }
     /// `kinds`: `state_kinds`, per block state; `water`: `water_source(kinds)`,
     /// what blocks holding water (kelp, seagrass, waterlogged ones) are drawn as.
     #[cfg(test)]
@@ -2286,6 +2316,12 @@ fn summarize_sections(min_y: i32, sections: &[Arc<Section>], kinds: &[u8]) -> Ar
 
     let mut air_state = None;
     for (col, column) in columns.iter_mut().enumerate() {
+        column.mark_snow(|y| {
+            let y = (y - min_y) as usize;
+            sections
+                .get(y / 16)
+                .is_some_and(|s| kind_of(kinds, s.blocks.get(y % 16 * 256 + col)) & 15 == SNOW)
+        });
         let mut top_water = None;
         for span in column.spans.iter().rev() {
             if kind_of(kinds, span.state.0) & FLUID != 0 {
@@ -2344,6 +2380,9 @@ const AIR: u8 = 4;
 /// waterlogged blocks that aren't kept): far terrain draws water there, or
 /// kelp reaching the surface leaves holes in the sea.
 const WATERY: u8 = 8;
+/// A snow layer too thin to be kept ([`SNOW_ON_TOP`]): `WATERY` alone, which
+/// no block holding water is.
+const SNOW: u8 = WATERY;
 /// What `summarize` needs of each block state, read from the facts
 /// once: matching their names for every block made observing a chunk slow.
 pub(crate) fn state_kinds(facts: &BlockFacts) -> Vec<u8> {
@@ -2365,9 +2404,11 @@ pub(crate) fn state_kinds(facts: &BlockFacts) -> Vec<u8> {
                     || fluid
                     || nearly_full(&f.name));
             let watery = !kept && !facts.is_air(state) && f.fluid == crate::blocks::Fluid::Water;
+            let snow = !kept && &*f.name == "minecraft:snow";
             (u8::from(kept || watery) * KEPT)
                 | (u8::from(fluid || watery) * FLUID)
                 | (u8::from(watery) * WATERY)
+                | (u8::from(snow) * SNOW)
                 | (u8::from(state == facts.air) * AIR)
                 | (f.emission.min(15) << 4)
         })
@@ -7020,6 +7061,33 @@ mod tests {
             "block light does not invent skylight"
         );
     }
+    /// A snow layer is no span of its own: it marks the block it lies on, also
+    /// from the section above, and a cell where most columns have one.
+    #[test]
+    fn snow_layers_mark_the_top_block_and_mostly_snowy_cells() {
+        let kinds = [AIR, KEPT, SNOW, KEPT | FLUID];
+        let cell = |snowy: usize| {
+            let mut chunk = Chunk::empty(0, 0);
+            for i in 0..16 {
+                chunk.set(i as i32 % 4, 79, i as i32 / 4, 1);
+                if i < snowy {
+                    chunk.set(i as i32 % 4, 80, i as i32 / 4, 2);
+                }
+            }
+            summarize(&chunk, &kinds)
+        };
+        let top = |column: &Column| {
+            assert_eq!(column.spans.len(), 1);
+            let span = column.spans[0];
+            assert_eq!((span.min, span.max, span.state), (79, 80, BlockStateId(1)));
+            span.light
+        };
+        let columns = cell(9);
+        assert_eq!(top(&columns[0]), 0xf0 | SNOW_ON_TOP);
+        assert_eq!(top(&columns[3 * 16 + 3]), 0xf0);
+        assert_eq!(top(&Column::reduced(&columns, 0, 0, 4)), 0xf0 | SNOW_ON_TOP);
+        assert_eq!(top(&Column::reduced(&cell(8), 0, 0, 4)), 0xf0);
+    }
     #[test]
     fn nearly_full_blocks_are_kept() {
         assert!(nearly_full("minecraft:powder_snow"));
@@ -7875,6 +7943,44 @@ mod tests {
             "minecraft:cut_copper_slab",
         ] {
             assert!(materials.contains(name), "missing fixture {name}");
+        }
+        Ok(())
+    }
+    /// Snow on a far block changes its top face alone: a snow block's, in the
+    /// place and light of the bare block's.
+    #[test]
+    #[ignore = "daily"]
+    fn far_snow_covers_the_top_face_alone() -> crate::Result<()> {
+        let (context, facts) = test_context()?;
+        let kinds = state_kinds(&facts);
+        let state = |name| context.assets.registry.default_state(name).unwrap().0;
+        let mesh = |block, over| {
+            let mut chunk = Chunk::empty(0, 0);
+            chunk.set(3, 90, 3, state(block));
+            chunk.set(3, 91, 3, state(over));
+            let columns = summarize(&chunk, &kinds);
+            let columns: Vec<_> = columns.iter().map(|c| c.spans.as_slice()).collect();
+            let edges = std::array::from_fn(|_| Vec::new());
+            let covered = FxHashSet::default();
+            let mut mesher = mesh::Mesher::default();
+            let mesh = mesher.mesh(ORIGIN, &columns, &covered, None, &context, &edges, &[]);
+            let (mut tops, mut sides) = (Vec::new(), Vec::new());
+            for quad in mesh.solid.as_chunks::<4>().0 {
+                let top = quad.iter().all(|v| v.pos[1] == 91.0);
+                let faces = if top { &mut tops } else { &mut sides };
+                faces.push(bytemuck::cast_slice::<_, u8>(quad).to_vec());
+            }
+            (tops, sides)
+        };
+        let (air, snow) = ("minecraft:air", "minecraft:snow");
+        let white = mesh("minecraft:snow_block", air).0;
+        assert_eq!(white.len(), 1);
+        for block in ["minecraft:stone", "minecraft:spruce_leaves"] {
+            let (bare_top, bare_sides) = mesh(block, air);
+            let (top, sides) = mesh(block, snow);
+            assert_ne!(top, bare_top, "{block}");
+            assert_eq!(top, white, "{block}");
+            assert_eq!(sides, bare_sides, "{block}");
         }
         Ok(())
     }

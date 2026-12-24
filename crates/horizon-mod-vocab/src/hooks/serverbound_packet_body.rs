@@ -8,8 +8,12 @@ pub trait Hooks {
     /// re-encodes the decoded packet (equal in meaning to what the client wrote, not always byte for byte: a boolean sent as 2 reads back as 1), in the wire format of the protocol version the server speaks. Edit `body` and
     /// the server handles the changed packet under the same id; a body that does not decode as that
     /// packet type drops it, as a cancel does. Set `canceled` and the packet is dropped. A packet
-    /// `serverbound_packet` cancelled is not offered. Server-side, for every player of the world
-    /// (`host.players().acting_player()` says who).
+    /// `serverbound_packet` cancelled is not offered. A native listener can select packet type ids
+    /// with `#[listener(packets = ["minecraft:sign_update"])]` (a single string or an array; a
+    /// missing namespace means `minecraft`); without it the listener hears every packet, and only
+    /// packets a listener selects are copied and held for this hook. Selection does not change
+    /// priority, edits or cancellation, and `serverbound_packet` listeners still hear every packet.
+    /// Server-side, for every player of the world (`host.players().acting_player()` says who).
     #[notes = r#"## Serverbound packet bodies
 
 `Hooks::serverbound_packet_body` receives `&mut dyn ServerHost` and a `ServerboundPacketBodyEvent` with the
@@ -17,7 +21,11 @@ sender's `player` (UUID), the same `packet` view `serverbound_packet` gets and `
 drop the packet before the server handles it, or edit `body` in place to have the server handle a changed packet
 (same id; a body that does not decode drops it). It is the rewrite half of what ProtocolLib and PacketEvents give
 a Paper plugin; `serverbound_packet` stays the read-only view. It is heard for the packets `serverbound_packet`
-lets through, in the same tick, and each packet costs one copy of its body, so listen only when you need to."#]
+lets through, in the same tick. A native listener can name the packet type ids it hears with
+`#[listener(packets = ["minecraft:sign_update"])]` (for example `minecraft:sign_update` or
+`minecraft:custom_payload`; a single string or an array, defaulting to all packets). Only packets a listener
+selects are copied and held for this hook; other packets are handled in place. Selection does not change
+listener order, edits or cancellation, and `serverbound_packet` listeners stay independent of it."#]
     #[hook(
         side = "server",
         contract = "cancel",

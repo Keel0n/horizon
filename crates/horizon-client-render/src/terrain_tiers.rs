@@ -38,6 +38,8 @@ pub const BUDGET: Duration = Duration::from_micros(500);
 /// The fewest ticks between the starts of two sweeps over every column: 5 seconds, as a sweep
 /// visits every loaded column and a packed column reads correctly until it is unpacked.
 pub const SWEEP_TICKS: u64 = 100;
+/// A sweep takes the columns area by area, each this many columns along a side (as a shift).
+const AREA_SHIFT: i32 = 3;
 /// The fewest ticks between two looks at the packed columns for ones back within reach: a second,
 /// so a column a player walks towards is read packed (a decode a section) only briefly.
 pub const WAKE_TICKS: u64 = 20;
@@ -358,6 +360,11 @@ impl TerrainTiers {
             self.started = Some(now);
             self.stats.sweeps += 1;
             self.queue.extend(chunks.keys().copied());
+            // Area by area, so that columns packed one after the other are neighbours: the copies
+            // share the allocator's pages, and a page is given back only once all of them have
+            // left. In the map's own order every page kept a few columns of a smaller view (#19332).
+            self.queue
+                .sort_unstable_by_key(|&(x, z)| (x >> AREA_SHIFT, z >> AREA_SHIFT));
             self.cold_since.retain(|key, _| chunks.contains_key(key));
         }
         let started = Instant::now();
@@ -531,6 +538,34 @@ mod tests {
         for cx in 0..4 {
             assert_eq!(values(&chunks[&(cx, 0)]), before[cx as usize]);
         }
+    }
+
+    #[test]
+    fn a_sweep_packs_one_area_after_the_other() {
+        // Four areas; a tick with no time still visits four columns.
+        let mut chunks = ChunkMap::default();
+        for x in -8..8 {
+            for z in -8..8 {
+                chunks.insert((x, z), column(x, z));
+            }
+        }
+        let mut tiers = TerrainTiers::default();
+        let mut sweep = |now: u64, budget| {
+            tiers.tick_within(now, &mut chunks, |_, _| false, None, budget);
+            let packed = chunks
+                .iter()
+                .filter(|(_, c)| c.sections[0].blocks.is_compressed());
+            packed
+                .map(|(&(x, z), _)| (x >> 3, z >> 3))
+                .collect::<Vec<_>>()
+        };
+        assert!(sweep(0, Duration::from_secs(60)).is_empty());
+        let areas = (0..16)
+            .map(|tick| sweep(COLD_TICKS + tick, Duration::ZERO))
+            .last()
+            .unwrap();
+        assert_eq!(areas.len(), 64);
+        assert!(areas.iter().all(|area| *area == areas[0]), "{areas:?}");
     }
 
     #[test]

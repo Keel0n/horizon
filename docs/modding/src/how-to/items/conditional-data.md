@@ -2,7 +2,7 @@
 
 Add a `neoforge:conditions` array to control whether a server JSON file loads.
 Supported readers are
-recipes, loot tables, item modifiers, predicates, enchantments, jukebox songs,
+recipes, loot tables, item modifiers, [global loot modifiers](global-loot-modifiers.md), predicates, enchantments, jukebox songs,
 instruments, damage types, advancements, synchronized registry JSON, world-table
 tags (including loot, damage, synchronized registry and function tags), and native item/block data maps.
 Every condition must hold; a false condition omits the file. Mods can

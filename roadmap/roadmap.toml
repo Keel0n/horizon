@@ -9,10 +9,10 @@
 # after its linked pull requests merge: `sync` never ships it, so link its new pull requests as they open.
 
 [overview]
-today_plain = """Horizon is Minecraft: Java Edition 26.3 rewritten from scratch in Rust, so it runs faster on the \
+today_plain = """Horizon is Minecraft: Java Edition 26.4.1 rewritten from scratch in Rust, aiming to run faster on the \
 same computer. Single player, LAN, servers, resource packs and Horizon's own mods work today, on your own copy of \
 the game."""
-today_dev = """A native Rust and wgpu reimplementation of Java 26.3: the same saves, rules and terrain, checked \
+today_dev = """A native Rust and wgpu reimplementation of Java 26.4.1: the same saves, rules and terrain, checked \
 against the real game by more than 300 differential harnesses (a Java oracle and a Rust probe on the same inputs). \
 Single player runs on its own server thread, like vanilla's integrated server."""
 help_plain = """Play it and tell us what differs from vanilla (Discord or GitHub), run the benchmark on your \
@@ -103,9 +103,9 @@ announce = true
 focus = true
 plain = """Making the world-generation mods of popular modpacks (new structures, YUNG's dungeons and mineshafts, \
 packs built on Lithostitched) generate their worlds in Horizon, natively and fast."""
-dev = """`horizon-port-pack` carries a pack's data-driven content over, and 26.2 data packs are upgraded to 26.3's \
-format (#3369). In review: worlds taller than 32 sections and each level's shape from its dimension type (#3480, \
-#3488), data-pack biomes in local and remote worlds (#3491), block state providers (#3802), surface rules by biome \
+dev = """`horizon-port-pack` carries a pack's data-driven content over, including the earlier upgrade of 26.2 data packs to \
+26.3's format (#3369). Merged work includes worlds taller than 32 sections and each level's shape from its \
+dimension type (#3480, #3488), data-pack biomes in local and remote worlds (#3491), block state providers (#3802), surface rules by biome \
 id (#3366), Lithostitched's pool and processor modifiers (#1777). Mods whose Java code does more than world \
 generation don't run (docs/modpacks.md)."""
 links = ["#3369", "#3480", "#3488", "#3491", "#3802", "#3366", "#1777", "docs/modpacks.md"]
@@ -122,9 +122,9 @@ issue = "#3914"
 plain = """Single player now runs a small server in the background, as vanilla does. We are fixing what still \
 behaves differently there; every fix also works for LAN and server players."""
 dev = """Since #1514 single player runs on the server thread (`game/integrated.rs`) and the window joins it as a \
-client. The open `[server-thread]` issues list the gaps. In review: breeding's \
-advancement and statistic (#3873), the client's menu when the server replaces the player (#3841), splashes when \
-falling in water (#3621). docs/server-levels.md."""
+client. The open `[server-thread]` issues list the gaps. Merged: breeding's \
+advancement and statistic (#3873), and the client's menu when the server replaces the player (#3841). The \
+water-splash pull request (#3621) was closed without merging. docs/server-levels.md."""
 links = ["#1514", "#3873", "#3841", "#3621", "docs/server-levels.md"]
 
 [[item]]
@@ -165,11 +165,11 @@ owner = "kacpherek"
 issue = "#3912"
 plain = """Every method of the Java game is tracked with where Horizon does it, and the differences players can see \
 are being closed, list by list: mobs, blocks, items, screens, rendering, servers."""
-dev = """The port ledger (tools/port_ledger.py, tools/port_map/, #3139) gives every 26.3 method a verdict and links \
-the harnesses that cover it (#3526). The player-visible gaps are ten lists, one per area (#3512 to #3521); a fix \
-translates the vanilla method, ticks its row and carries the `parity` label. Start from \
+dev = """The port ledger (tools/port_ledger.py, tools/port_map/, #3139) audited the 26.3 methods and links \
+the harnesses that cover them (#3526). The current game and parity target is 26.4.1 (#25407). The original \
+player-visible gaps are ten lists, one per area (#3512 to #3521); a fix translates the vanilla method, ticks its row and carries the `parity` label. Start from \
 .claude/skills/vanilla-parity."""
-links = ["#3512", "#3513", "#3514", "#3515", "#3516", "#3517", "#3518", "#3519", "#3520", "#3521", "#3526", "#3139", "tools/port_ledger.py"]
+links = ["#3512", "#3513", "#3514", "#3515", "#3516", "#3517", "#3518", "#3519", "#3520", "#3521", "#3526", "#3139", "#25407", "tools/port_ledger.py"]
 
 [[item]]
 id = "mods"
@@ -390,12 +390,12 @@ status = "next"
 area = "performance"
 plain = """Creating a world and joining it should be quick even on a four-thread laptop, where a fresh world at 32 \
 chunks can make you wait minutes for the first terrain."""
-dev = """Cut the per-column generation cost (noise sampling, surface rules, aquifers) and the lock convoy on \
-structure starts, and leave one core free for the rest of the game as vanilla does (#1760 and #1778, in \
-review, are listed under 'Steady frames at long render distances'). Still to profile on small CPUs: the \
-first seconds of a fresh world deliver no chunk, and fluids remesh for about a minute after loading. \
-Measured with `tools/perf_bench.py` (docs/benchmark.md, docs/profiling.md)."""
-links = ["docs/benchmark.md", "docs/profiling.md"]
+dev = """Merged: workers build free structure starts rather than queuing (#1760), worker pools leave one core \
+free by default (#1778), and chunks load and generate while a save waits for the disk (#27771). Further work on \
+per-column generation cost includes noise sampling, surface rules and aquifers. Fluid remeshing is profiled and \
+left as it is: the sections meshed again in the minute after loading are 3 % of those meshed while loading. \
+Measure with `tools/perf_bench.py` (docs/benchmark.md, docs/profiling.md)."""
+links = ["#1760", "#1778", "docs/benchmark.md", "docs/profiling.md"]
 
 [[item]]
 id = "low-end-mode"
@@ -455,9 +455,10 @@ status = "next"
 area = "servers"
 plain = """Smoother hosting: a real Windows service, a backup before every update, backups that keep the world and each \
 player's state, and a changed view distance or message without a restart."""
-dev = """A Windows service wrapper instead of the logon scheduled task; `backups.before_update`; hot reload of config \
-for view distance and the message of the day (needs engine support); backups that keep world and player \
-state (#1808, a contributor's draft, in review). docs/hosting.md, docs/server.md."""
+dev = """Left: a Windows service wrapper instead of the logon scheduled task; backups that keep world and player \
+state (#1808, a contributor's draft, in review). Done: an update always backs up the world first, and \
+`config set` changes the view distance, the simulation distance and the message of the day on a running \
+server. docs/hosting.md, docs/server.md."""
 links = ["#1808", "docs/hosting.md"]
 
 [[item]]
@@ -570,7 +571,7 @@ area = "gameplay"
 plain = """Every past and future Minecraft version prepared for Horizon automatically. When Mojang releases one, \
 Horizon follows it, and every system is checked against it again."""
 dev = """The port pipeline (docs/version-ports.md, `tools/version_port.py`) detects a release, prepares it, diffs its \
-classes against the pinned 26.3, regenerates the data-driven tables, runs every parity harness on it and \
+classes against the pinned game version, regenerates the data-driven tables, runs every parity harness on it and \
 writes a port report that becomes issues. The goal is as little human work as possible for any version, past \
 or future. Detection and the first slices are merged; the scheduled agent that runs it every day isn't \
 installed yet. Two versions in one build are out of scope."""
@@ -638,8 +639,12 @@ title = "Join servers on older versions"
 status = "later"
 area = "servers"
 plain = """Join servers that run older Minecraft versions, such as 1.21 or 1.8 PvP servers, from Horizon."""
-dev = """Asked often in the suggestion queue. Horizon speaks 26.3's protocol; the path is a native protocol adapter in Rust that translates older versions' packets, not a downloaded Java proxy. Java instances in the launcher already play any version with the real game."""
-links = ["#3023"]
+dev = """Asked often in the suggestion queue. Horizon targets protocol 779 (26.4.1). The native Rust adapter already \
+recognizes older protocols back to 1.20.2 (docs/native-client.md); recent fixes cover older-version jukeboxes \
+(#27118) and joining during a server restart (#27119). Recognized protocols do not guarantee full compatibility; \
+earlier releases such as 1.8 remain outside the implemented adapter set. Java instances in the launcher play \
+older versions with the real game."""
+links = ["#3023", "#25407", "#27118", "#27119", "docs/native-client.md"]
 
 [[item]]
 id = "friends-online-mode"
@@ -910,12 +915,14 @@ area = "performance"
 plain = """Several smaller speed-ups, each measured: idle block entities that sleep, cheaper particles, faster \
 structure placement, high-rate mice and very large texture packs."""
 dev = """Block entities and hoppers that skip work when idle (the hopper item scan is already skipped when no item is \
-near); a particle frustum test first (also a parity gap), then particle quads built on the GPU; jigsaw \
+near); a particle frustum test (also a parity gap); GPU particle quad expansion is now the default on \
+supported hardware (#27263); jigsaw \
 shortcuts that skip blocked connectors and pool elements known not to fit, with layouts unchanged (trial \
 chambers and ancient cities first); batched raw mouse input on Windows for 8000 Hz mice; a better atlas \
 packer for huge resource packs (a 64x pack builds a 704 MiB atlas for 452 MiB of textures); sign-heavy \
-scenes (#1461). Profile first, keep what pays, show before and after numbers."""
-links = ["#1461", "docs/profiling.md", "#7752", "#8251", "#10229"]
+scenes (#1461). Resource-pack startup work was cut in #24804; further gains need measurement. \
+Profile first, keep what pays, show before and after numbers."""
+links = ["#1461", "docs/profiling.md", "#7752", "#8251", "#10229", "#27263", "#24804"]
 
 [[item]]
 id = "convert-to-rust"

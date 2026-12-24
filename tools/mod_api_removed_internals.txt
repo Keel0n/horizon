@@ -811,6 +811,7 @@ horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::on_batch_fi
 horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::on_batch_start  #27203
 horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::on_batch_start_at  #27203
 horizon_client::game::remote::chunk_batch::ChunkBatchSizeCalculator::started  #27203
+horizon_client_lib::item_render::static_cache::StaticDisplayCache  #27387
 horizon_client::game::native_hooks::client_chat_receive_game  #27289
 horizon_client::game::native_hooks::client_chat_receive_game::Game<'_>::native_client_chat_receive_game  #27289
 horizon_client::game::native_hooks::client_chat_receive_overlay  #27289
@@ -818,6 +819,13 @@ horizon_client::game::native_hooks::client_chat_receive_overlay::Game<'_>::nativ
 horizon_client::game::native_hooks::client_chat_send  #27289
 horizon_client::game::native_hooks::client_chat_send::Game<'_>::native_client_chat_send  #27289
 horizon_client::game::native_panel_recipes::RECIPE_PANEL  #27239
+# Every portal arrival is in the server's one list (`region_arrivals::ArrivalList`), which knows when it changed.
+horizon_client::game::nether_portal::Portals::dirty  #25473
+horizon_client::game::nether_portal::arrival_tags  #25473
+# A region's queues are taken from one entry at a time, and the ledger is reached through a guard that checks the region.
+horizon_client::game::region_tasks::Tasks::take_entities  #27702
+horizon_client::game::region_arrivals::let_go  #27702
+horizon_client::game::provenance_mint::MintHost<'_>::locked  #27702
 horizon_client::game::fangs::fangs_allied  #27366
 # Relocated 1:1 from horizon-client-lib to horizon-client-perf; original paths stay re-exported via `pub use` (#27349).
 horizon_client_lib::client_perf::ClientPerf  #27349
@@ -878,6 +886,9 @@ horizon_client_lib::server_perf::world::WorkerJobs  #27349
 # The entities of a stored tree that are written elsewhere are taken out one by one (`stored_tree::merge`).
 horizon_client::game::persist::tag_overlaps_uuids  #25473
 horizon_client_render::font::Font::has_default  #27425
+# Every section draw goes through `draw_sections_from`, and whether translucent quads read the page is the device's flat answer.
+horizon_client_render::gfx::Renderer::draw_sections  #27536
+horizon_client_render::gfx::translucent_pulled  #27536
 # Moved into horizon-pregen-runner beside horizon-client (#18047).
 horizon_client::game::commands::pregen::PregenTask  #18047
 horizon_client::game::commands::pregen::PregenTask::dim  #18047
@@ -893,3 +904,13 @@ horizon_client::game::commands::pregen::PregenTask::running_for  #18047
 horizon_client::game::commands::pregen::REPORT_EVERY  #18047
 horizon_client::game::commands::pregen::STALL  #18047
 horizon_client::game::commands::pregen::duration  #18047
+# What a perched dragon shrugs off goes by the damage type, so a hit carries no projectile and borrows nothing.
+horizon_client::game::dragon::DragonHitOrigin<'_>::direct  #27644
+horizon_client::game::dragon::DragonHitOrigin<'_>::entity_id  #27644
+horizon_client::game::dragon::DragonHitOrigin<'_>::from  #27644
+horizon_client::game::dragon::DragonHitOrigin<'_>::invulnerability_checked  #27644
+# The host starts the wasm mods itself, before registration, so that one that fails takes its dependents out.
+horizon_client::entry::CodeRuntime::initialize  #27537
+horizon_client::entry::initialize_code  #27537
+# The DualSense's audio thread ends by itself; what joined it on drop is gone.
+horizon_dualsense::haptics::Stream  #27792

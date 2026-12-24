@@ -116,6 +116,22 @@ pub fn listened(hook: HookId) -> bool {
     crate::listened(hook)
 }
 
+/// Whether any installed `serverbound_packet_body` listener selects `packet`.
+pub fn serverbound_packet_body_listened(packet: &ClientPacket) -> bool {
+    crate::runtime::serverbound_packet_body_listened(packet)
+}
+
+/// Whether any `serverbound_packet_body` listener hears every packet, and otherwise the packet
+/// type ids the listeners select. Not part of the mod surface.
+pub fn serverbound_packet_body_filters() -> (bool, Vec<&'static str>) {
+    crate::runtime::serverbound_packet_body_filters()
+}
+
+#[doc(hidden)]
+pub fn serverbound_packet_body_selections() -> Vec<(&'static str, &'static str)> {
+    crate::runtime::serverbound_packet_body_selections()
+}
+
 /// Record the native functions the installed mixin copies patched, at startup, so the
 /// hooks they inject into are dispatched as listened ones are. Each call adds to the earlier ones.
 #[doc(hidden)]

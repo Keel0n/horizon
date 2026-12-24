@@ -54,6 +54,13 @@ pub(super) struct SpawnerState {
     displays: HashMap<Pos, (Compound, Mob)>,
 }
 
+impl SpawnerState {
+    /// Gives back the room the shown mobs' table kept from a larger view.
+    pub(in crate::game) fn shrink_to_fit(&mut self) {
+        self.displays.shrink_to_fit();
+    }
+}
+
 impl Game<'_> {
     /// The server tick of the spawner at `key`. Its client tick comes after
     /// every block entity's (`client_tick_spawners`).

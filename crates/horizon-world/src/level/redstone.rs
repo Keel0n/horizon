@@ -847,14 +847,19 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             volume: 0.3,
             pitch: if powered { 0.6 } else { 0.5 },
         });
-        self.game_event(
-            pos,
-            if powered {
-                "minecraft:block_activate"
-            } else {
-                "minecraft:block_deactivate"
-            },
-        );
+        // Both callers of `LeverBlock.pull` (`useWithoutItem`, `onExplosionHit`) pass a null player,
+        // so its game event has no source: a shrieker doesn't shriek and a warden gains no anger
+        // for a lever flip (#20789).
+        self.sourceless(|s| {
+            s.game_event(
+                pos,
+                if powered {
+                    "minecraft:block_activate"
+                } else {
+                    "minecraft:block_deactivate"
+                },
+            )
+        });
     }
 
     // ---- consumers ----

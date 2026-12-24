@@ -955,5 +955,6 @@
   "Crashed (skipped)": "Crashed (iwwergesprongen)",
   "Timed out (skipped)": "Timeout (iwwersprangen)",
   "Interrupted (skipped)": "Ënnerbrach (iwwersprangen)",
-  "Unavailable or incomplete": "Net verfügbar oder onkomplett"
+  "Unavailable or incomplete": "Net verfügbar oder onkomplett",
+  "horizon.no_resources.title": "32c8f4a2-5fb7-4676-92fa-68ad1c3bc68b.json"
 }

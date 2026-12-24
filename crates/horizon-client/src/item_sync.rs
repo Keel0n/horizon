@@ -606,6 +606,11 @@ fn equipment_slot_name(id: i32) -> Option<&'static str> {
     })
 }
 
+/// `EquipmentSlot.STREAM_CODEC`'s id of a serialized name.
+pub(crate) fn equipment_slot_id(name: &str) -> Option<i32> {
+    (0..8).find(|id| equipment_slot_name(*id) == Some(name))
+}
+
 /// `DyeColor.byId`: an unknown id is white (`OutOfBoundsStrategy.ZERO`).
 fn dye_name(id: i32) -> &'static str {
     usize::try_from(id)
@@ -1528,10 +1533,11 @@ fn holder_set_tag(r: &mut Reader, registry: &str, builtin: &Builtin) -> Option<T
 fn equippable_tag(bytes: &[u8], builtin: &Builtin) -> Option<Tag> {
     let mut r = Reader::new(bytes);
     let slot = equipment_slot_name(r.varint().ok()?)?;
-    let mut fields = vec![
-        ("slot", Tag::String(slot.into())),
-        ("equip_sound", sound_tag(&mut r, builtin)?),
-    ];
+    let mut fields = vec![("slot", Tag::String(slot.into()))];
+    // Both sounds are optional since 26.4: `Equippable.CODEC` leaves an absent one out.
+    if r.bool().ok()? {
+        fields.push(("equip_sound", sound_tag(&mut r, builtin)?));
+    }
     for key in ["asset_id", "camera_overlay"] {
         if r.bool().ok()? {
             fields.push((key, Tag::String(r.string(32767).ok()?.as_str().into())));
@@ -1552,8 +1558,10 @@ fn equippable_tag(bytes: &[u8], builtin: &Builtin) -> Option<Tag> {
     ] {
         fields.push((key, Tag::Byte(i8::from(r.bool().ok()?))));
     }
-    fields.push(("shearing_sound", sound_tag(&mut r, builtin)?));
-    Some(Tag::compound(fields))
+    if r.bool().ok()? {
+        fields.push(("shearing_sound", sound_tag(&mut r, builtin)?));
+    }
+    (r.remaining() == 0).then(|| Tag::compound(fields))
 }
 
 /// `SoundEvent.STREAM_CODEC` as `SoundEvent.CODEC` saves it: the event's name,

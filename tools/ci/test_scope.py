@@ -29,7 +29,7 @@ HORIZON_CLIENT = [
     # The build script and the native hook tests read the hook targets' sources.
     "crates/horizon-client-render/src", "crates/horizon-world/src", "crates/horizon-items/src",
     "crates/horizon-guest-stack/src/guest_stack_constants.rs", "crates/horizon-mod-wasm/tests/fixture/src",
-    "docs/api/launch-reference.md", "docs/horizon-ctl-commands.md", "docs/modding/examples/src/worldgen.rs",
+    "docs/api/launch-reference.md", "docs/modding/examples/src/worldgen.rs",
     "docs/parity/random-chance-seeded.jsonl", "packaging/executable_link.rs", "packaging/windows/exe.rs",
     "research-lock.json", "tests/fixture_support/item_resource_properties.rs", "tests/fixtures",
     # shader_packs.rs tests load the sample pack.
@@ -85,7 +85,8 @@ READERS = {
     # The shared guest-stack tests read the sources that use its constants, and the jobs they wait on.
     "horizon-guest-stack": ["crates/horizon-client/src", "crates/horizon-threads/src"],
     "horizon-mod-api": MOD_API_GEN,
-    "horizon-mod-api-gen": MOD_API_GEN,
+    # The struct mapping tests read the block state value.
+    "horizon-mod-api-gen": [*MOD_API_GEN, "crates/horizon-gameplay/src/api_values/block_state.rs"],
     "horizon-mod-api-gen-tests": MOD_API_GEN,
     "horizon-mod-package": [
         "Cargo.lock", "docs/modding/src/how-to/native-mods/07-local-developer-builds.md",
@@ -150,6 +151,15 @@ def under(path, folder):
     return path == folder or path.startswith(folder + "/")
 
 
+def is_documentation(path):
+    return (path.startswith("docs/") or path.endswith(".md")) and not path.startswith(".github/")
+
+
+def reading_packages(path, table):
+    """The packages declared to read this path, without consulting Cargo metadata."""
+    return {name for name, paths in table.items() if any(under(path, entry) for entry in paths)}
+
+
 class Workspace:
     def __init__(self, metadata):
         root = metadata["workspace_root"]
@@ -181,7 +191,7 @@ class Workspace:
 
     def readers(self, path, table=None):
         table = READERS if table is None else table
-        return {name for name, paths in table.items() if name in self.dirs and any(under(path, p) for p in paths)}
+        return self.dirs.keys() & reading_packages(path, table)
 
     def scope(self, paths):
         """The packages to test, or None for the whole workspace."""
@@ -192,8 +202,7 @@ class Workspace:
             owners = self.owners(path)
             chosen |= owners
             # Documentation nobody builds from, unless a test reads it (READERS) or a crate owns it.
-            inert = (path.startswith("docs/") or path.endswith(".md")) and not path.startswith(".github/")
-            if not owners and not inert:
+            if not owners and not is_documentation(path):
                 return None
         todo = list(chosen)
         while todo:

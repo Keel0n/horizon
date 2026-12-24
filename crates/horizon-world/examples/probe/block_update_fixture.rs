@@ -406,7 +406,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             for z in -3..=3 {
                 let chunk = ChunkPos::new(x, z);
                 if let Some(c) = ticks.blocks.chunk(chunk) {
-                    for t in c.queued() {
+                    for t in c.queued().iter() {
                         let block = horizon_world::level::BlockId(t.kind.0 as u16);
                         rows.push(format!(
                             "bt {} {} {} {}",
@@ -418,7 +418,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 if let Some(c) = ticks.fluids.chunk(chunk) {
-                    for t in c.queued() {
+                    for t in c.queued().iter() {
                         // 26.4's fluid registry: flowing levels tick as their fluid.
                         let name = ["empty", "water", "water", "lava", "lava"][t.kind.0 as usize];
                         rows.push(format!(

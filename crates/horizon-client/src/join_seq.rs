@@ -761,6 +761,10 @@ impl<T, const DIRECT: bool> JoinList<T, DIRECT> {
             true,
         )
     }
+    /// Gives back the room of rows that have left; the rows, their order and their numbers stay.
+    pub fn shrink_to_fit(&mut self) {
+        self.0.shrink_to_fit();
+    }
     /// Move a batch back without changing its join numbers or order.
     pub fn append(&mut self, other: &mut Self) {
         self.written();

@@ -187,22 +187,26 @@ impl Snapshot {
 }
 
 pub struct Progress {
-    advancements: Value,
+    advancements: Option<Value>,
     stats: Option<Value>,
 }
 
 impl Progress {
     pub fn capture(tree: &Tree, guest: &Guest, statistics: Option<&Stats>) -> Self {
         Self {
-            advancements: guest
-                .advancements
-                .to_json(tree, horizon_world::DATA_VERSION),
-            stats: statistics.map(Stats::to_json),
+            advancements: (!guest.advancements_read_failed).then(|| {
+                guest
+                    .advancements
+                    .to_json(tree, horizon_world::DATA_VERSION)
+            }),
+            stats: statistics.filter(|s| !s.read_failed).map(Stats::to_json),
         }
     }
 
     pub fn write(self, write: impl Fn(&str, &Value) -> Result<(), String>) -> Result<(), String> {
-        write("advancements", &self.advancements)?;
+        if let Some(advancements) = self.advancements {
+            write("advancements", &advancements)?;
+        }
         if let Some(stats) = self.stats {
             write("stats", &stats)?;
         }

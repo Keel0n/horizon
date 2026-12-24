@@ -37,6 +37,7 @@ impl Items {
             block_entity_type_tag_order,
             block_entity_type_tags_available: true,
             loot: Default::default(),
+            global_loot_modifiers: Default::default(),
             predicates: Default::default(),
             songs: HashMap::new(),
             instruments: HashMap::new(),

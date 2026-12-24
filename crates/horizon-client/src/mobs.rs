@@ -90,6 +90,7 @@ pub mod phantom;
 pub mod piglin;
 pub mod player_selection;
 pub use level_players::PlayerKey;
+pub mod held;
 pub mod polar_bear;
 pub mod rabbit;
 pub mod raider;
@@ -101,6 +102,7 @@ pub mod seen_grid;
 pub mod sheep_dye;
 pub mod shulker;
 pub mod skin;
+pub mod skin_batch;
 pub mod skin_layers;
 pub mod sniffer;
 pub mod spawn_rules;
@@ -2787,6 +2789,11 @@ pub enum MobEvent {
         /// villager's harvest, a ravager's crop): it asks the mods nothing, and
         /// its loot's `LootContextParams.THIS_ENTITY` is this one, as `by`'s is.
         breaker: Option<u32>,
+    },
+    /// `LayeredCauldronBlock.entityInside`: a burning mob in the cauldron at
+    /// `pos` takes a level out of it.
+    LowerCauldron {
+        pos: [i32; 3],
     },
     /// `EndermanTakeBlockGoal`: the enderman `mob` picks up the block `state` at
     /// `pos` (it already holds it); the block turns to air unless a mod stops it

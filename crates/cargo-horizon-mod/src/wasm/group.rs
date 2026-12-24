@@ -402,6 +402,63 @@ fn prepare_group_build(
     Ok(pins)
 }
 
+/// Whether a resolved Cargo edge (`cargo metadata`'s `resolve.nodes[].deps[]`) surely compiles the
+/// dependency into the wasm module: a normal dependency for every target. A dev or build
+/// dependency doesn't, and a target-scoped one is left to Cargo (this reads no `cfg`).
+fn links_into_module(dependency: &Value) -> bool {
+    dependency["dep_kinds"]
+        .as_array()
+        .filter(|kinds| !kinds.is_empty())
+        .is_none_or(|kinds| {
+            kinds.iter().any(|kind| {
+                matches!(kind["kind"].as_str(), None | Some("normal")) && kind["target"].is_null()
+            })
+        })
+}
+
+/// Why `member` can't have the native mod `id`'s crate as a Cargo dependency: the crate would be
+/// compiled into the wasm module as a second copy of the library, beside the one the game runs.
+fn native_crate_refusal(member: &str, id: &str) -> String {
+    format!(
+        "{member}: {id} is a native mod, and a wasm mod can't link a native mod's code: keep {id} in horizon-mod.toml's [dependencies] only, without its crate in Cargo.toml, and reach it through the game"
+    )
+}
+
+/// Adds to `needed` (mod ids) every wasm member a needed member declares, transitively. A
+/// declared mod that is no wasm member is on the other target (a native mod) or content only: the
+/// game reaches it, nothing links it, so it adds nothing here.
+fn linked_members(
+    members: &[Member],
+    needed: &mut std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    loop {
+        let before = needed.len();
+        for member in members {
+            if !needed.contains(member.manifest["id"].as_str().ok_or("no id")?) {
+                continue;
+            }
+            let Some(deps) = member
+                .manifest
+                .get("dependencies")
+                .and_then(|d| d.as_table_like())
+            else {
+                continue;
+            };
+            for (id, _) in deps.iter() {
+                if members
+                    .iter()
+                    .any(|m| m.manifest["id"].as_str() == Some(id))
+                {
+                    needed.insert(id.to_owned());
+                }
+            }
+        }
+        if before == needed.len() {
+            return Ok(());
+        }
+    }
+}
+
 pub(super) fn build(root: &Path, additional: &[PathBuf]) -> Result<(), String> {
     let root = dunce::canonicalize(root).map_err(|e| e.to_string())?;
     let toolchain = toolchain()?;
@@ -421,6 +478,8 @@ pub(super) fn build(root: &Path, additional: &[PathBuf]) -> Result<(), String> {
     }
     let metadata = &metadatas[0];
     let mut members = Vec::new();
+    // Native mods' package directories and ids: a wasm mod may depend on one, but never link it.
+    let mut native = BTreeMap::new();
     for package in metadatas
         .iter()
         .flat_map(|metadata| metadata["packages"].as_array().into_iter().flatten())
@@ -448,6 +507,9 @@ pub(super) fn build(root: &Path, additional: &[PathBuf]) -> Result<(), String> {
             {
                 return Err(format!("{}: native mod in wasm group", source.display()));
             }
+            if let Some(id) = manifest.get("id").and_then(|id| id.as_str()) {
+                native.insert(source.to_path_buf(), id.to_owned());
+            }
             continue;
         }
         let id = manifest["id"].as_str().ok_or("mod has no id")?;
@@ -470,41 +532,7 @@ pub(super) fn build(root: &Path, additional: &[PathBuf]) -> Result<(), String> {
             .ok_or("group root has no horizon-mod.toml")?;
         needed.insert(member.manifest["id"].as_str().ok_or("no id")?.to_owned());
     }
-    loop {
-        let before = needed.len();
-        for member in &members {
-            if !needed.contains(member.manifest["id"].as_str().ok_or("no id")?) {
-                continue;
-            }
-            if let Some(deps) = member
-                .manifest
-                .get("dependencies")
-                .and_then(|d| d.as_table_like())
-            {
-                for (id, dependency) in deps.iter() {
-                    if members
-                        .iter()
-                        .any(|m| m.manifest["id"].as_str() == Some(id))
-                    {
-                        needed.insert(id.to_owned());
-                    } else if dependency
-                        .as_table_like()
-                        .and_then(|d| d.get("optional"))
-                        .and_then(|o| o.as_bool())
-                        != Some(true)
-                    {
-                        return Err(format!(
-                            "{}: declared mod dependency {id} is not a Cargo dependency",
-                            member.package
-                        ));
-                    }
-                }
-            }
-        }
-        if before == needed.len() {
-            break;
-        }
-    }
+    linked_members(&members, &mut needed)?;
     members.retain(|m| {
         m.manifest["id"]
             .as_str()
@@ -612,14 +640,17 @@ pub(super) fn build(root: &Path, additional: &[PathBuf]) -> Result<(), String> {
             .and_then(|nodes| nodes.iter().find(|n| n["id"] == package["id"]))
         {
             for dependency in node["deps"].as_array().into_iter().flatten() {
-                if let Some(package) = member_metadata["packages"]
+                let directory = member_metadata["packages"]
                     .as_array()
                     .and_then(|packages| packages.iter().find(|p| p["id"] == dependency["pkg"]))
-                    && let Some(path) = package["manifest_path"]
-                        .as_str()
-                        .and_then(|p| Path::new(p).parent())
-                        .and_then(|p| staged.get(p))
+                    .and_then(|package| package["manifest_path"].as_str())
+                    .and_then(|p| Path::new(p).parent());
+                if let Some(id) = directory.and_then(|p| native.get(p))
+                    && links_into_module(dependency)
                 {
+                    return Err(native_crate_refusal(&member.package, id));
+                }
+                if let Some(path) = directory.and_then(|p| staged.get(p)) {
                     mod_paths.insert(
                         dependency["name"]
                             .as_str()

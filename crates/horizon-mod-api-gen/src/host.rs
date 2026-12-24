@@ -425,7 +425,7 @@ pub(crate) mod access_refusals;
 pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
     let refusals = access_refusals::access_refusals(root)?;
     let mut code = String::from(
-        "use crate::game::Game;\nuse crate::game::api_values::{call_stack_write, call_state_write, call_write, TryIntoApi, TryIntoEngine};\nuse mod_api::*;\n",
+        "use crate::game::Game;\nuse crate::game::api_values::{call_stack_write, call_state_write, call_write, TryIntoApi, TryIntoEngine, TryIntoEnginePreservingCount};\nuse mod_api::*;\n",
     );
     for area in load(root)? {
         for (tier, entries) in &area.tiers {
@@ -453,6 +453,10 @@ pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
                     return Err(format!("{name}: unknown access level {level}"));
                 }
                 let raw_text = entry.attrs.iter().any(|a| a.path().is_ident("raw_text"));
+                let display_counts = entry
+                    .attrs
+                    .iter()
+                    .any(|a| a.path().is_ident("display_counts"));
                 let forward_api_inputs = entry
                     .attrs
                     .iter()
@@ -464,7 +468,7 @@ pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
                 let (setup, args, checked_write) = if forward_api_inputs {
                     (String::new(), signature_args(&entry.sig, name)?, false)
                 } else {
-                    boundary_arguments(&entry.sig, name, raw_text)?
+                    boundary_arguments(&entry.sig, name, raw_text, display_counts)?
                 };
                 let static_call = entry.attrs.iter().any(|a| a.path().is_ident("static_call"));
                 let args = if static_call {

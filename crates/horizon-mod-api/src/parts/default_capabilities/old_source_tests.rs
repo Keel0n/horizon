@@ -325,3 +325,121 @@ fn full_declaration_literals_compile() {
     };
     assert_eq!(settings, DimensionSettings::default());
 }
+
+/// Source as mods made with the SDK of c666da0ce8 wrote it, with the names the launcher gives it
+/// (`mod-renames.toml`): every field again, with no `..Default::default()`.
+mod with_facing {
+    use super::*;
+    use crate::{
+        ModContainerWithFacing, ModEnergyBufferWithFacing, ScreenEvent, ScreenSlot, ScreenWithSlots,
+    };
+
+    struct Menu;
+    #[mod_api::horizon_part]
+    impl BlockPart for Menu {}
+    #[mod_api::horizon_part]
+    impl crate::BlockEntityPart for Menu {
+        fn screen(
+            &self,
+            _: &dyn crate::Host,
+            event: &mut ScreenEvent<'_>,
+        ) -> Option<ScreenWithSlots> {
+            if event.block != "old:press" {
+                return None;
+            }
+            Some(ScreenWithSlots {
+                width: 176.0,
+                height: 166.0,
+                slots: vec![
+                    Some(ScreenSlot {
+                        position: [8.0, 18.0],
+                        no_item_icon: Some("minecraft:container/slot/helmet".to_owned()),
+                    }),
+                    None,
+                ],
+                inventory_y: 84.0,
+                inventory_x: 8.0,
+                armor_x: 5.0,
+                armor_y: 6.0,
+                offhand_x: 7.0,
+                offhand_y: 8.0,
+                own_labels: false,
+                own_background: false,
+                recipe_book: None,
+                recipe_book_toggle: None,
+            })
+        }
+    }
+
+    struct Machines;
+    #[mod_api::__subscriptions]
+    impl Hooks for Machines {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            let press = r.block_key("old:press");
+            r.block_container_with_facing(
+                &press,
+                ModContainerWithFacing {
+                    slots: 2,
+                    faces: std::array::from_fn(|_| vec![0, 1]),
+                    inputs: vec![0],
+                    outputs: vec![1],
+                    menu: Some("old:press".to_owned()),
+                    facing: Some("horizontal_facing".to_owned()),
+                },
+            );
+            r.block_energy_with_facing(
+                &press,
+                ModEnergyBufferWithFacing {
+                    capacity: 1000,
+                    max_insert: 100,
+                    max_extract: 0,
+                    insert_faces: [true; 6],
+                    extract_faces: [false; 6],
+                    facing: None,
+                },
+            );
+            r.block_entity_part_on_block(press, Menu);
+        }
+    }
+
+    #[test]
+    fn the_earlier_forms_reach_the_game_as_they_were_written() {
+        let mods: crate::Mods = vec![ModEntry::new("old", Box::new(Machines))].into();
+        crate::__private::part_tests::install_parts_fixture(&mods).unwrap();
+        use mod_vocab::__private::parts_installation as installed;
+        assert_eq!(installed::block_container("old:press").unwrap().slots, 2);
+        assert_eq!(
+            installed::block_container_facing("old:press").as_deref(),
+            Some("horizontal_facing")
+        );
+        assert_eq!(installed::block_energy("old:press").unwrap().capacity, 1000);
+        assert_eq!(installed::block_energy_facing("old:press"), None);
+    }
+
+    /// The hook answers today's `Screen`; what that has no place for goes beside it.
+    #[test]
+    fn a_screen_with_slot_icons_and_equipment_is_todays() {
+        let mods: crate::Mods = vec![ModEntry::new("old", Box::new(Machines))].into();
+        crate::__private::install(mods.clone());
+        crate::__private::part_tests::install_parts_fixture(&mods).unwrap();
+        mark_game_thread();
+        let ask = |block: &str| {
+            mod_api::wire::published::answered_screen(|| {
+                let mut screen = None;
+                crate::dispatch_screen(&crate::parts::tests::NoHost, block, &mut screen);
+                screen
+            })
+        };
+        let (screen, beside) = ask("old:press");
+        let screen: Screen = screen.unwrap();
+        assert_eq!(screen.slots, [Some([8.0, 18.0]), None]);
+        let beside = beside.unwrap();
+        assert_eq!(
+            beside.slot_icons,
+            [Some("minecraft:container/slot/helmet".to_owned())]
+        );
+        assert_eq!(beside.armor, Some([5.0, 6.0]));
+        assert_eq!(beside.offhand, Some([7.0, 8.0]));
+        assert_eq!(ask("other:press"), (None, None));
+    }
+}

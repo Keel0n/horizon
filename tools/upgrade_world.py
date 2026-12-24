@@ -76,13 +76,17 @@ def main():
         server = subprocess.Popen(
             ['java', '-jar', str(SERVER), '--nogui', '--forceUpgrade', '--eraseCache'],
             cwd=scratch, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        stop_requested = False
         for line in server.stdout:
             sys.stdout.write(line)
-            if 'Done (' in line:
+            if not stop_requested and 'Done (' in line:
                 server.stdin.write('stop\n')
                 server.stdin.flush()
+                stop_requested = True
         if server.wait():
             sys.exit('vanilla upgrade failed')
+        if not stop_requested:
+            sys.exit('vanilla exited before finishing world startup')
         shutil.move(str(scratch / 'world'), str(dest))
     print(f'upgraded world written to {dest}')
 

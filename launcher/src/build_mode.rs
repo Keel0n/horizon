@@ -501,6 +501,12 @@ impl Launcher {
                 version.as_deref().and_then(native_status::built_profile),
                 profile,
             );
+            let state = native_status::in_rules(
+                state,
+                version
+                    .as_deref()
+                    .is_some_and(native_status::built_by_these_rules),
+            );
             // A build in another mode rebuilds every mod; otherwise only the changed ones.
             let unbuilt = match state {
                 State::NotBuilt => enabled.into_iter().map(|m| m.0).collect(),
@@ -1239,7 +1245,15 @@ impl Launcher {
                 "tick-02",
                 pal.success,
                 tr("Nothing to build").into(),
-                tr("Your game already has this mod.").to_string(),
+                if self
+                    .version_of(instance)
+                    .and_then(|version| self.native_build_of(version))
+                    .is_some_and(|build| build.renamed.iter().any(|id| id == mod_id))
+                {
+                    tr("Made for an earlier Nightly, adjusted to this one.").to_string()
+                } else {
+                    tr("Your game already has this mod.").to_string()
+                },
             )
         } else {
             match route {

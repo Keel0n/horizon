@@ -49,9 +49,10 @@ impl SceneDefaults {
             banner: &|_, _| {},
             skull: &|_| None,
             glyph: &|_| Glyph::default(),
-            glyphs: 0,
+            glyphs: (0, 0),
             font: None,
             dynamic_visible: None,
+            simple_from: 0,
         }
     }
 }
@@ -1704,10 +1705,7 @@ fn single_pass_gpu_cache_default_skips_candidates_and_clears_on_disable() {
         ..defaults.scene(&world, &sprites)
     };
     let blocks = [([0, 64, 0], 0u32), ([2, 64, 0], 0u32)];
-    let default_options = CacheOptions {
-        signs: true,
-        ..Default::default()
-    };
+    let default_options = CacheOptions::default();
 
     // With default options (`!any_model_cache()`), neither `cache_candidates` nor
     // `section_revision` may be polled.
@@ -2076,7 +2074,7 @@ fn sign_text_revision_skips_recomparison_and_invalidates_on_edit_and_pack_reload
     };
     let blocks = [([0, 64, 0], 0u32), ([2, 64, 0], 0u32)];
 
-    let render_world = |world: &World, atlas_revision: u64, glyphs: u64| {
+    let render_world = |world: &World, atlas_revision: u64, glyphs: (u64, u64)| {
         let sign_fn = |p: [i32; 3]| match world.block_entities.get(&(p[0], p[1], p[2])) {
             Some(BlockEntity::Sign(sign)) => Some(sign),
             _ => None,
@@ -2099,7 +2097,7 @@ fn sign_text_revision_skips_recomparison_and_invalidates_on_edit_and_pack_reload
     };
 
     // Frame 1: lays out both signs ("alpha" = 5 chars, "beta" = 4 chars).
-    let first = render_world(&world, 1, 0);
+    let first = render_world(&world, 1, (0, 0));
     assert!(!first.is_empty());
     let initial_reads = glyph_reads.get();
     assert!(initial_reads > 0);
@@ -2108,7 +2106,7 @@ fn sign_text_revision_skips_recomparison_and_invalidates_on_edit_and_pack_reload
     // Frame 2: steady revision -> zero glyph layout reads, bit-identical output.
     glyph_reads.set(0);
     beta_char_reads.set(0);
-    let second = render_world(&world, 1, 0);
+    let second = render_world(&world, 1, (0, 0));
     assert_eq!(glyph_reads.get(), 0);
     assert_eq!(beta_char_reads.get(), 0);
     assert_eq!(first.len(), second.len());
@@ -2120,7 +2118,7 @@ fn sign_text_revision_skips_recomparison_and_invalidates_on_edit_and_pack_reload
     assert_ne!(world.block_entities.sign_revision(), rev_initial);
     glyph_reads.set(0);
     beta_char_reads.set(0);
-    let edited = render_world(&world, 1, 0);
+    let edited = render_world(&world, 1, (0, 0));
     assert!(glyph_reads.get() > 0);
     assert_eq!(
         beta_char_reads.get(),
@@ -2132,15 +2130,20 @@ fn sign_text_revision_skips_recomparison_and_invalidates_on_edit_and_pack_reload
     // Next steady frame at the new revision -> zero glyph reads again.
     glyph_reads.set(0);
     beta_char_reads.set(0);
-    let steady_after_edit = render_world(&world, 1, 0);
+    let steady_after_edit = render_world(&world, 1, (0, 0));
     assert_eq!(glyph_reads.get(), 0);
     assert_eq!(steady_after_edit.len(), edited.len());
 
     // Pack reload (`atlas_revision` bump) must invalidate even when `sign_revision` is unchanged.
     glyph_reads.set(0);
     beta_char_reads.set(0);
-    let _reloaded = render_world(&world, 2, 0);
+    let _reloaded = render_world(&world, 2, (0, 0));
     assert!(glyph_reads.get() >= initial_reads);
+    assert!(beta_char_reads.get() > 0);
+
+    // So must another language: a sign's text may be translatable.
+    beta_char_reads.set(0);
+    let _translated = render_world(&world, 2, (0, 1));
     assert!(beta_char_reads.get() > 0);
 
     // Distinct `World` (dimension switch / reload) gets a distinct `sign_revision`.
@@ -2160,7 +2163,7 @@ fn sign_text_revision_skips_recomparison_and_invalidates_on_edit_and_pack_reload
         world.block_entities.sign_revision()
     );
     glyph_reads.set(0);
-    let other_world = render_world(&world2, 2, 0);
+    let other_world = render_world(&world2, 2, (0, 0));
     assert!(glyph_reads.get() > 0);
     assert_ne!(other_world.len(), edited.len());
 
@@ -2189,9 +2192,10 @@ fn sign_text_revision_skips_recomparison_and_invalidates_on_edit_and_pack_reload
         banner: &|_, _| {},
         skull: &|_| None,
         glyph: &glyph,
-        glyphs: 0,
+        glyphs: (0, 0),
         font: None,
         dynamic_visible: None,
+        simple_from: 0,
     };
     let mut out_a = Vec::new();
     renderer.render(&direct_scene, [(pos, 0u32)].iter(), &mut out_a);
@@ -2211,4 +2215,208 @@ fn sign_text_revision_skips_recomparison_and_invalidates_on_edit_and_pack_reload
     let mut out_none = Vec::new();
     renderer.render(&direct_scene, [(pos, 0u32)].iter(), &mut out_none);
     assert_eq!(out_none.len(), out_a.len());
+}
+
+#[test]
+fn a_kept_sign_leaves_its_buffer_out_of_view_and_follows_the_language() {
+    let renderer = BlockEntityRenderer {
+        kinds: vec![Kind::Sign {
+            hanging: false,
+            wall: false,
+            angle: 180.0,
+        }]
+        .into(),
+        ..Default::default()
+    };
+    let mut world = World::new(BlockStateId(0), 1);
+    let data = SignData {
+        front: SignText {
+            lines: ["text".into(), String::new(), String::new(), String::new()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for x in [0, 10] {
+        world
+            .block_entities
+            .insert((x, 64, 0), BlockEntity::Sign(data.clone()));
+    }
+    let sign = |p: [i32; 3]| match world.block_entities.get(&(p[0], p[1], p[2])) {
+        Some(BlockEntity::Sign(sign)) => Some(sign),
+        _ => None,
+    };
+    let glyph_reads = Cell::new(0u32);
+    let glyph = |_: char| {
+        glyph_reads.set(glyph_reads.get() + 1);
+        Glyph {
+            rect: Some(Rect {
+                u0: 0.0,
+                v0: 0.0,
+                u1: 0.0625,
+                v1: 0.0625,
+                w: 8,
+                h: 8,
+            }),
+            right: 8.0,
+            bottom: 8.0,
+            advance: 6.0,
+            ..Glyph::default()
+        }
+    };
+    let sprites = HashMap::new();
+    let defaults = SceneDefaults::default();
+    let blocks = [([0, 64, 0], 0u32), ([10, 64, 0], 0u32)];
+    let options = CacheOptions {
+        signs: true,
+        ..Default::default()
+    };
+    let kept = |camera_x: f64, frame: u64, language: u64| {
+        let scene = Scene {
+            camera: DVec3::new(camera_x, 64.5, 0.5),
+            sign: &sign,
+            glyph: &glyph,
+            glyphs: (0, language),
+            ..defaults.scene(&world, &sprites)
+        };
+        let (sections, _, _) = renderer.render_with_gpu_cache_options(
+            &scene,
+            blocks.iter(),
+            blocks.iter(),
+            options,
+            frame,
+            |_| Some(StaticSectionRevision::default()),
+            &mut Vec::new(),
+        );
+        sections.iter().map(|s| s.vertices.len()).sum::<usize>()
+    };
+    let both = kept(0.5, 1, 0);
+    assert!(both > 0);
+    // 60 blocks from the first sign, 70 from the second.
+    assert_eq!(kept(-59.5, 2, 0) * 2, both);
+    // Its text may be translatable: another language lays it out again, once.
+    glyph_reads.set(0);
+    kept(-59.5, 3, 0);
+    assert_eq!(glyph_reads.get(), 0);
+    kept(-59.5, 4, 1);
+    assert!(glyph_reads.get() > 0);
+    glyph_reads.set(0);
+    kept(-59.5, 5, 1);
+    assert_eq!(glyph_reads.get(), 0);
+}
+
+#[test]
+fn a_banner_past_the_simple_distance_is_cached_whole_and_follows_its_layers() {
+    let renderer = banner_renderer();
+    let world = World::new(BlockStateId(0), 1);
+    let sprites = sprite_atlas(&[
+        "entity/banner/banner_base",
+        "entity/banner/base",
+        "entity/banner/creeper",
+    ]);
+    let creeper = Cell::new(true);
+    let layers = |_: [i32; 3], visit: &mut dyn FnMut(&str, u32)| {
+        if creeper.get() {
+            visit("entity/banner/creeper", 0);
+        }
+    };
+    let defaults = SceneDefaults::default();
+    let mut scene = Scene {
+        banner: &layers,
+        ..defaults.scene(&world, &sprites)
+    };
+    let blocks = [([2, 64, 20], 0)];
+    let options = CacheOptions {
+        banners: true,
+        ..Default::default()
+    };
+    let render = |scene: &Scene| {
+        let mut dynamic = Vec::new();
+        let (sections, _, _) = renderer.render_with_gpu_cache_options(
+            scene,
+            blocks.iter(),
+            std::iter::empty(),
+            options,
+            1,
+            |_| {
+                Some(StaticSectionRevision {
+                    mesh: 1,
+                    block_entities: 1,
+                })
+            },
+            &mut dynamic,
+        );
+        (
+            dynamic.len(),
+            sections[0].vertices.len(),
+            sections[0].blended,
+        )
+    };
+    // Waving: the pole is cached; the flag, its base colour and one pattern are drawn anew.
+    assert_eq!(render(&scene), (12, 4, false));
+    scene.simple_from = 16;
+    assert_eq!(render(&scene), (0, 16, true));
+    creeper.set(false);
+    assert_eq!(render(&scene), (0, 12, true));
+    scene.simple_from = 0;
+    assert_eq!(render(&scene), (8, 4, false));
+}
+
+#[test]
+fn a_sign_past_the_simple_distance_draws_no_text() {
+    let renderer = BlockEntityRenderer {
+        kinds: vec![Kind::Sign {
+            hanging: false,
+            wall: false,
+            angle: 0.0,
+        }]
+        .into(),
+        ..Default::default()
+    };
+    let world = World::new(BlockStateId(0), 1);
+    let sprites = HashMap::new();
+    let data = SignData {
+        front: SignText {
+            lines: ["far".into(), String::new(), String::new(), String::new()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let sign_data = &data;
+    let sign = move |_: [i32; 3]| Some(sign_data);
+    let glyph = |_: char| Glyph {
+        rect: Some(Rect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 0.0625,
+            v1: 0.0625,
+            w: 8,
+            h: 8,
+        }),
+        right: 8.0,
+        bottom: 8.0,
+        advance: 6.0,
+        ..Glyph::default()
+    };
+    let defaults = SceneDefaults::default();
+    let mut scene = Scene {
+        sign: &sign,
+        glyph: &glyph,
+        ..defaults.scene(&world, &sprites)
+    };
+    let blocks = [([2, 64, 20], 0)];
+    let options = CacheOptions {
+        signs: true,
+        ..Default::default()
+    };
+    let text = |scene: &Scene| {
+        let mut out = Vec::new();
+        renderer.render_with_cache_options(scene, blocks.iter(), options, &mut out);
+        out.len()
+    };
+    let near = text(&scene);
+    assert!(near > 0);
+    scene.simple_from = 16;
+    assert_eq!(text(&scene), 0);
+    scene.simple_from = 32;
+    assert_eq!(text(&scene), near);
 }

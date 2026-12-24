@@ -113,6 +113,10 @@ const MAX_CHUNKS_PER_TICK: f32 = 64.0;
 /// (`Far::spare`). The rate it asks for and its link set the pace; the rate is the client's word, so this
 /// keeps one that asks for anything well inside the bytes a connection may have waiting.
 const HORIZON_MAX_CHUNKS_PER_TICK: f32 = 512.0;
+/// The single-player game's own pace (the memory connection). The view arrives in batches this size, so
+/// loading a saved world is not held to 64 columns a tick: at render distance 32 that alone takes two
+/// seconds. Nothing in normal travel reaches either figure.
+const MEMORY_CHUNKS_PER_TICK: f32 = 128.0;
 
 fn chunk_excess_pings(g: &Guest) -> u64 {
     let unanswered = g.record.as_deref().map_or(0, |r| r.unanswered());
@@ -476,8 +480,12 @@ pub struct Hub {
     failed_logout_saves: crate::fast_hash::FxHashSet<u128>,
     /// A native mod listens to `player_move`: a changed report waits for the game ([`pending_move`]).
     pub moves_listened: bool,
-    /// A native mod listens to `serverbound_packet`: each packet waits for the game ([`heard_packet`]).
+    /// A native mod listens to `serverbound_packet`, or to every packet of
+    /// `serverbound_packet_body`: each packet waits for the game ([`heard_packet`]).
     pub packets_listened: bool,
+    /// Protocol ids of play packets selected by a filtered native `serverbound_packet_body`
+    /// listener: held for the mods when `packets_listened` is false.
+    pub body_packet_ids: Vec<i32>,
     /// The packet the game is ruling on, and the guest whose next packet it passed.
     heard: Option<HeardPacket>,
     heard_pass: Option<u32>,
@@ -548,6 +556,8 @@ pub struct Hub {
     pub solids: super::solids::Solids,
     /// Where the shulker boxes' lids have been lately.
     pub lids: super::lids::Lids,
+    /// Where geysers have been blowing lately.
+    pub geysers: super::geysers::Geysers,
     /// The anticheat, when `server.toml` turns it on (dedicated servers).
     pub anticheat: Option<Box<super::anticheat::Anticheat>>,
     /// The item ledger's host, one for the whole server: the server's hub and every resident
@@ -555,6 +565,8 @@ pub struct Hub {
     /// turns are booked in the server's ledger and its mints come from the server's counter,
     /// never an independent per-region one. Locked only for a booking, never across a tick.
     pub(super) provenance: Option<Arc<Mutex<super::provenance::ProvenanceHost>>>,
+    /// The watchdog's mark of the region this hub is of; None for the server's.
+    pub abandoned: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The word list behind `text_allowed`, `server.toml`'s `[chat_filter]` (dedicated servers):
     /// nothing else asks it; chat is the chat-guard mod's. One for the whole server: the server's hub
     /// and every resident region's hold the same one ([`SharedChatGuard`]).
@@ -1176,6 +1188,15 @@ impl Hub {
             (Some(own), Some(ring)) if own.max != ring.max => self.far = Some(ring.sibling()),
             _ => {}
         }
+        // The distances a running server was given (`config set`, the management protocol, a mod): the
+        // region's players are told, as `PlayerList.setViewDistance` tells every player.
+        if self.config.view_distance != from.config.view_distance {
+            self.set_view_distance(from.config.view_distance);
+        }
+        if self.config.simulation_distance != from.config.simulation_distance {
+            self.set_simulation_distance(from.config.simulation_distance);
+        }
+        self.tell_missed_distances();
         // A proxy's hand-overs: the server's settings and stop, and the same table of expected players, so a
         // region exports and releases the players it holds (`player-export`, `player-release`).
         match (&mut self.transfers, &from.transfers) {
@@ -1391,8 +1412,10 @@ impl Hub {
             entity_colliders: Vec::new(),
             solids: Default::default(),
             lids: Default::default(),
+            geysers: Default::default(),
             anticheat: None,
             provenance: None,
+            abandoned: None,
             chat_filter: None,
             far: None,
             singleplayer_owner: None,
@@ -1459,6 +1482,7 @@ impl Hub {
             failed_logout_saves: Default::default(),
             moves_listened: false,
             packets_listened: false,
+            body_packet_ids: Vec::new(),
             heard: None,
             heard_pass: None,
             move_packets_listened: false,
@@ -1662,6 +1686,7 @@ impl Hub {
             place: Some(super::RosterPlace {
                 dimension: g.dimension,
                 position: g.position,
+                eye_height: g.eye_height(),
                 rotation: [g.yaw, g.pitch],
                 health: g.health,
                 game_mode: g.game_mode,
@@ -1730,7 +1755,41 @@ impl Hub {
                 .max(2)
                 .min(self.config.view_distance);
             g.center = None;
+            if let Some(told) = &mut g.distances_told {
+                (told.view, told.radius) = (self.config.view_distance, distance);
+            }
         });
+    }
+    /// The distances in force here, as a player is told them.
+    fn distances(&self) -> super::guest::Distances {
+        super::guest::Distances {
+            view: self.config.view_distance,
+            radius: self.chunk_radius(),
+            simulation: self.config.simulation_distance,
+        }
+    }
+    /// Tells the players that were in another hub, or on their way between two, while the distances changed:
+    /// neither hub's [`Self::set_view_distance`] reached them.
+    fn tell_missed_distances(&mut self) {
+        let now = self.distances();
+        self.guests.update_where(
+            |g| g.distances_told.is_some_and(|told| told != now),
+            |g| {
+                let Some(told) = g.distances_told.replace(now) else {
+                    return;
+                };
+                if told.radius != now.radius {
+                    let distance = now.radius;
+                    g.send(&C::SetChunkCacheRadius(play::Distance { distance }));
+                }
+                if told.simulation != now.simulation {
+                    let distance = now.simulation;
+                    g.send(&C::SetSimulationDistance(play::Distance { distance }));
+                }
+                g.view_distance = i32::from(g.info.view_distance).max(2).min(now.view);
+                g.center = None;
+            },
+        );
     }
     /// The radius the players are told (Login, SetChunkCacheRadius): with the far ring on, its
     /// `max_view_distance`, so that a client keeps and draws what it is sent past the view.
@@ -1826,6 +1885,14 @@ impl Hub {
     pub fn set_simulation_distance(&mut self, distance: i32) {
         self.config.simulation_distance = distance;
         self.broadcast(&C::SetSimulationDistance(play::Distance { distance }));
+        self.guests.update_where(
+            |g| g.distances_told.is_some(),
+            |g| {
+                if let Some(told) = &mut g.distances_told {
+                    told.simulation = distance;
+                }
+            },
+        );
     }
     /// Resolve a player attachment holder in the level in place.
     pub fn holder_guest(&self, uuid: u128, dimension: &str) -> Option<&Guest> {
@@ -2640,8 +2707,11 @@ impl Hub {
             });
         }
         let levels = self.level_keys();
-        self.guests
-            .update(i, |g| g.viewed.logged_in_with(levels.clone()));
+        let distances = self.distances();
+        self.guests.update(i, |g| {
+            g.viewed.logged_in_with(levels.clone());
+            g.distances_told = Some(distances);
+        });
         let held = self.guests[i].held;
         let g = &self.guests[i];
         g.send(&C::Login(play::Login {
@@ -3425,6 +3495,8 @@ impl Hub {
     /// packets queued for its own level's pass.
     pub fn poll(&mut self, ctx: &mut TickCtx) -> Vec<HostEvent> {
         self.ticks += 1;
+        // A player back from a region: a region's own hub is told in `copy_region_settings`.
+        self.tell_missed_distances();
         self.end_refreshes();
         if !self.pending_logouts.is_empty() {
             self.pending_logouts
@@ -3797,6 +3869,7 @@ impl Hub {
                     super::RosterPlace {
                         dimension: g.dimension,
                         position: g.position,
+                        eye_height: g.eye_height(),
                         rotation: [g.yaw, g.pitch],
                         health: g.health,
                         game_mode: g.game_mode,
@@ -4634,12 +4707,15 @@ impl Hub {
         world: &'w World,
         streaming: Option<&crate::streaming::Streaming>,
     ) -> Option<Batch<'w>> {
-        let most = if self.far.as_ref().is_some_and(|far| far.spare()) {
-            HORIZON_MAX_CHUNKS_PER_TICK
-        } else {
-            MAX_CHUNKS_PER_TICK
-        };
+        let spare = self.far.as_ref().is_some_and(|far| far.spare());
         let budget = self.guests.update(i, |g| {
+            let most = if spare {
+                HORIZON_MAX_CHUNKS_PER_TICK
+            } else if g.address == super::conn::MEMORY_ADDRESS {
+                MEMORY_CHUNKS_PER_TICK
+            } else {
+                MAX_CHUNKS_PER_TICK
+            };
             // The first ticks after a placement send no chunks, keeping the packet order a
             // vanilla client is compared against. A Horizon client over a socket needs none of
             // that; the memory connection's one full batch waits for more columns to be ready.
@@ -5377,6 +5453,7 @@ impl Hub {
         self.entities.clear();
         self.solids.clear();
         self.lids.clear();
+        self.geysers.clear();
     }
 
     pub(in crate::lan) fn track_entities(&mut self, ctx: &mut TickCtx) {
@@ -6420,10 +6497,10 @@ impl Hub {
                     self.guests.update(i, |g| {
                         g.unacknowledged = g.unacknowledged.saturating_sub(1);
                         // Worker decoding can put a batch's start and finish on different
-                        // frames. Keep the in-process owner at the usual cap so waiting
+                        // frames. Keep the in-process owner at its own cap so waiting
                         // for a frame cannot throttle delivery to one column per tick.
                         if g.address == super::conn::MEMORY_ADDRESS {
-                            g.chunks_per_tick = MAX_CHUNKS_PER_TICK;
+                            g.chunks_per_tick = MEMORY_CHUNKS_PER_TICK;
                             if g.unacknowledged == 0 {
                                 g.batch_quota = 1.0;
                             }

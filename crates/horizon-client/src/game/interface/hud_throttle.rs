@@ -33,6 +33,9 @@ impl BatchKey {
 pub(super) struct HudThrottle {
     built: Option<(Instant, BatchKey)>,
     last_request: Option<Instant>,
+    /// The last frame was drawn, so the renderer holds what its HUD uploaded. Kept here and
+    /// not read from `Game::frame_drawn`, which the event loop takes back after every frame.
+    drawn: bool,
 }
 
 impl HudThrottle {
@@ -48,7 +51,12 @@ impl HudThrottle {
         let (Some((at, built)), Some(frame)) = (self.built, frame) else {
             return false;
         };
-        built == held && now.saturating_duration_since(at) + frame <= REBUILD_INTERVAL
+        self.drawn && built == held && now.saturating_duration_since(at) + frame <= REBUILD_INTERVAL
+    }
+
+    /// The frame ended: `drawn` is `false` for one the surface refused.
+    pub(super) fn frame_ended(&mut self, drawn: bool) {
+        self.drawn = drawn;
     }
 
     fn record(&mut self, key: Option<BatchKey>) {
@@ -62,9 +70,7 @@ impl Game<'_> {
     /// this frame adds (the patches below it are drained again).
     pub(super) fn reuse_hud(&mut self, hud: &mut HudBatch, size: [u32; 2]) -> bool {
         let key = BatchKey::new(size, hud, self.gui.atlas.font.epoch());
-        let reuse = self.hud_throttle.may_reuse(Instant::now(), key)
-            && self.frame_drawn
-            && self.hud_reusable();
+        let reuse = self.hud_throttle.may_reuse(Instant::now(), key) && self.hud_reusable();
         if reuse {
             // The geometry can wait, but the clock's delta is replaced every frame.
             self.advance_spyglass();
@@ -137,6 +143,7 @@ mod tests {
     fn run(frame: Duration) -> (usize, Duration) {
         let start = Instant::now();
         let mut throttle = HudThrottle::default();
+        throttle.frame_ended(true);
         let (mut rebuilds, mut oldest, mut built_at) = (0, Duration::ZERO, start);
         let mut now = start;
         throttle.may_reuse(now, HELD);
@@ -167,9 +174,20 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_frame_rebuilds_the_hud() {
+        let now = Instant::now();
+        let mut throttle = HudThrottle::default();
+        throttle.may_reuse(now, HELD);
+        throttle.record(Some(HELD));
+        throttle.frame_ended(false);
+        assert!(!throttle.may_reuse(now + Duration::from_micros(500), HELD));
+    }
+
+    #[test]
     fn a_new_size_rebuilds_the_hud() {
         let now = Instant::now();
         let mut throttle = HudThrottle::default();
+        throttle.frame_ended(true);
         throttle.may_reuse(now, HELD);
         throttle.record(Some(HELD));
         let next = now + Duration::from_micros(500);
@@ -186,6 +204,7 @@ mod tests {
     fn a_font_reset_invalidates_cached_glyphs() {
         let now = Instant::now();
         let mut throttle = HudThrottle::default();
+        throttle.frame_ended(true);
         throttle.may_reuse(now, HELD);
         throttle.record(Some(HELD));
         let next = now + Duration::from_micros(500);
@@ -203,6 +222,7 @@ mod tests {
         let finished = Instant::now();
         let requested = finished - Duration::from_micros(6_000);
         let mut throttle = HudThrottle::default();
+        throttle.frame_ended(true);
         throttle.may_reuse(requested, HELD);
         throttle.record(Some(HELD));
         assert!(!throttle.may_reuse(finished + Duration::from_micros(944), HELD));

@@ -126,9 +126,30 @@ impl TryIntoApi for horizon_mod_package::packages::AdjacentManifest {
             &self.manifest,
             mod_api::PackageKind::Code,
             Some(mod_api::PackageRuntime::Native),
-            self.has_icon,
+            self.has_icon(),
         ))
     }
+}
+
+/// The inventory [`install_packages`] records, before the dispatch list it is ordered by is installed: the
+/// code mods in `order`, then the content-only packages.
+pub fn package_inventory(
+    native: &[horizon_mod_package::packages::AdjacentManifest],
+    content: &[horizon_mod_package::selection::SelectedPackage],
+    order: &[&str],
+) -> Vec<mod_api::PackageInfo> {
+    let mut packages: Vec<mod_api::PackageInfo> =
+        native.iter().map(|p| p.try_into_api().unwrap()).collect();
+    for selected in content {
+        if !packages
+            .iter()
+            .any(|p| p.id() == selected.package.manifest.id)
+        {
+            packages.push(selected.package.try_into_api().unwrap());
+        }
+    }
+    packages.sort_by_key(|p| (order.iter().position(|id| *id == p.id())).unwrap_or(usize::MAX));
+    packages
 }
 
 pub fn install_packages(
@@ -260,10 +281,18 @@ mod tests {
 
     #[test]
     fn a_native_package_and_a_content_package_convert_with_their_runtime() {
+        // Minimal valid 1x1 RGBA PNG.
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
         let native = horizon_mod_package::packages::AdjacentManifest {
             path: std::path::PathBuf::from("horizon-native-mods/test"),
             manifest: manifest("[properties]\ntier = 3\n"),
-            has_icon: true,
+            icon: Some(horizon_mod_package::icon::Icon::parse(PNG_1X1.to_vec()).unwrap()),
         };
         let info = native.try_into_api().unwrap();
         assert_eq!(info.kind(), mod_api::PackageKind::Code);

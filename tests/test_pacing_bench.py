@@ -33,6 +33,21 @@ class MedianTests(unittest.TestCase):
                 compare(["horizon"])
         self.assertIn("| horizon | 2 | 20 |", out.getvalue())
 
+    def test_compare_does_not_count_captures_without_frames(self):
+        captured = stats([30.0, 30.0])
+        legacy = {key: value for key, value in captured.items() if key != "frames"}
+        empty = stats([])
+        records = [("mixed", captured), ("mixed", empty), ("empty", empty), ("legacy", legacy)]
+        with tempfile.TemporaryDirectory() as folder, mock.patch("tools.pacing_bench.WORK", Path(folder)):
+            for idx, (label, entry) in enumerate(records):
+                report = {"label": label, "distance": 32, "scenarios": {"fly16": entry}}
+                Path(folder, f"{label}-rd32-{idx}.json").write_text(json.dumps(report), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                compare(["mixed", "empty", "legacy"])
+        self.assertIn("| mixed | 1 | 30 | 30 | 30 | 30 | 33.3 | 33.3 | 0 |\n", out.getvalue())
+        self.assertIn("| empty | 0 | no frame samples |", out.getvalue())
+        self.assertIn("| legacy | 1 | 30 | 30 | 30 | 30 | 33.3 | 33.3 | 0 |\n", out.getvalue())
+
 
 def perf_binary():
     """horizon-perf as built by `cargo build -p horizon-perf`, or None."""

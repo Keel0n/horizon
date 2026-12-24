@@ -12,6 +12,18 @@ const ID: &str = "testmod:projectile_nbt";
 /// A game with the player at the origin and one advancement whose criteria
 /// are `criteria` (JSON object members), loaded from a scratch data pack.
 fn with_criteria(name: &str, criteria: &str, test: impl FnOnce(&mut Game<'_>)) {
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
+    game.options.dedicated = None;
+    game.build_registries();
+    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+    game.level.player_uuid = Some([0, 0, 0, 1]);
+    load_criteria(&mut game, name, criteria);
+    test(&mut game);
+}
+
+/// Loads the one advancement of [`with_criteria`] into `game`.
+fn load_criteria(game: &mut Game<'_>, name: &str, criteria: &str) {
     let scratch =
         std::env::temp_dir().join(format!("projectile-nbt-{name}-{}", std::process::id()));
     let dir = scratch.join("data/testmod/advancement");
@@ -31,16 +43,9 @@ fn with_criteria(name: &str, criteria: &str, test: impl FnOnce(&mut Game<'_>)) {
         ),
     )
     .unwrap();
-    let mut resources = None;
-    let mut game = server_game(&mut resources);
-    game.options.dedicated = None;
-    game.build_registries();
-    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
-    game.level.player_uuid = Some([0, 0, 0, 1]);
     game.adv.tree = Arc::new(horizon_client::advancements::Tree::load(
         &scratch.join("data"),
     ));
-    test(&mut game);
     std::fs::remove_dir_all(scratch).unwrap();
 }
 
@@ -504,5 +509,191 @@ fn a_dragon_killed_by_damage_without_by_has_no_direct_entity() {
         ));
         assert_eq!(game.stats.get("custom", "minecraft:mob_kills"), 1);
         assert!(!game.adv.progress.has(ID, "crystal"));
+    });
+}
+
+/// A projectile hits the player: `entity_hurt_player`'s direct entity is that
+/// projectile (`DamageSource.getDirectEntity`), by its type and its compound, and
+/// the source entity is still the shooter. `minecraft:spit` is not in
+/// `#is_projectile`, but its source names the spit all the same.
+#[test]
+#[ignore = "daily"]
+fn a_projectile_that_hurts_the_player_is_the_direct_entity() {
+    let arrow = || ProjectileKind::Arrow {
+        base_damage: 2.0,
+        critical: true,
+        effect: None,
+    };
+    for (kind, id, compound) in [
+        (arrow(), "minecraft:arrow", "{crit:1b}"),
+        (
+            ProjectileKind::SmallFireball,
+            "minecraft:small_fireball",
+            "{}",
+        ),
+        (ProjectileKind::LlamaSpit, "minecraft:llama_spit", "{}"),
+    ] {
+        let criteria = format!(
+            r#"
+        "struck": {{"trigger": "minecraft:entity_hurt_player", "conditions": {{"damage": {{"type":
+            {{"is_direct": false,
+              "direct_entity": {{"minecraft:entity_type": "{id}", "minecraft:nbt": "{compound}"}},
+              "source_entity": {{"minecraft:entity_type": "minecraft:skeleton"}}}}}}}}}},
+        "snowball": {{"trigger": "minecraft:entity_hurt_player", "conditions": {{"damage": {{"type":
+            {{"direct_entity": {{"minecraft:entity_type": "minecraft:snowball"}}}}}}}}}},
+        "shooter": {{"trigger": "minecraft:entity_hurt_player", "conditions": {{"damage": {{"type":
+            {{"direct_entity": {{"minecraft:entity_type": "minecraft:skeleton"}}}}}}}}}}"#
+        );
+        with_criteria("player-struck", &criteria, |game| {
+            let skeleton = game
+                .res
+                .mob_types()
+                .get("minecraft:skeleton")
+                .unwrap()
+                .clone();
+            game.mobs
+                .push(Mob::new(92, skeleton, Vec3::new(4.5, 64.0, 0.5), 0.0));
+            let mut shot =
+                Projectile::new(kind.clone(), Vec3::new(1.0, 65.0, 0.5), Some(Who::Mob(92)));
+            shot.id = 304;
+            shot.velocity = Vec3::new(-1.5, 0.0, 0.0);
+            game.projectile_hit(
+                &shot,
+                Hit::Entity {
+                    who: Who::Player,
+                    at: shot.position,
+                },
+            )
+            .unwrap();
+            let events = std::mem::take(&mut game.player.as_mut().unwrap().events);
+            game.record_combat(&events);
+            assert!(game.adv.progress.has(ID, "struck"), "{id}");
+            assert!(!game.adv.progress.has(ID, "snowball"), "{id}");
+            assert!(!game.adv.progress.has(ID, "shooter"), "{id}");
+        });
+    }
+}
+
+/// `FireworkRocketEntity.dealExplosionDamage`: the bursting rocket is the
+/// direct entity, with the compound it had in the air.
+#[test]
+#[ignore = "daily"]
+fn a_bursting_rocket_is_tested_by_its_compound() {
+    let criteria = r#"
+        "burst": {"trigger": "minecraft:entity_hurt_player", "conditions": {"damage": {"type":
+            {"is_direct": false, "direct_entity": {"minecraft:entity_type": "minecraft:firework_rocket",
+             "minecraft:nbt": "{LifeTime:3}"}}}}},
+        "other": {"trigger": "minecraft:entity_hurt_player", "conditions": {"damage": {"type":
+            {"direct_entity": {"minecraft:nbt": "{LifeTime:4}"}}}}}"#;
+    with_criteria("rocket-burst", criteria, |game| {
+        let mut rocket =
+            horizon_gameplay::fireworks::Rocket::remote(305, Vec3::new(1.5, 65.0, 0.5), Vec3::ZERO);
+        rocket.lifetime = 3;
+        rocket.life = 3;
+        rocket.explosions.push(Default::default());
+        game.rockets.push(rocket);
+        game.tick_rockets();
+        assert!(game.rockets.is_empty());
+        let events = std::mem::take(&mut game.player.as_mut().unwrap().events);
+        game.record_combat(&events);
+        assert!(game.adv.progress.has(ID, "burst"));
+        assert!(!game.adv.progress.has(ID, "other"));
+    });
+}
+
+/// Llama spit is not in `#is_projectile`: the source entity is still the llama that spat,
+/// not whichever mob stands nearest the spit.
+#[test]
+#[ignore = "daily"]
+fn llama_spit_names_its_llama_over_a_nearer_mob() {
+    let criteria = r#"
+        "llama": {"trigger": "minecraft:entity_hurt_player", "conditions": {"damage": {"type":
+            {"source_entity": {"minecraft:entity_type": "minecraft:llama"}}}}},
+        "zombie": {"trigger": "minecraft:entity_hurt_player", "conditions": {"damage": {"type":
+            {"source_entity": {"minecraft:entity_type": "minecraft:zombie"}}}}}"#;
+    with_criteria("spit-owner", criteria, |game| {
+        for (id, kind, x) in [(92, "minecraft:llama", 6.5), (93, "minecraft:zombie", 1.0)] {
+            let kind = game.res.mob_types().get(kind).unwrap().clone();
+            game.mobs
+                .push(Mob::new(id, kind, Vec3::new(x, 64.0, 0.5), 0.0));
+        }
+        let mut shot = Projectile::new(
+            ProjectileKind::LlamaSpit,
+            Vec3::new(1.0, 65.0, 0.5),
+            Some(Who::Mob(92)),
+        );
+        shot.id = 304;
+        game.projectile_hit(
+            &shot,
+            Hit::Entity {
+                who: Who::Player,
+                at: shot.position,
+            },
+        )
+        .unwrap();
+        let events = std::mem::take(&mut game.player.as_mut().unwrap().events);
+        game.record_combat(&events);
+        assert!(game.adv.progress.has(ID, "llama"));
+        assert!(!game.adv.progress.has(ID, "zombie"));
+    });
+}
+
+/// A player's arrow on another player names the shooter as the source entity: a guest's on
+/// the host, and the host's on a guest, where the host is set aside for the guest's turn.
+#[test]
+#[ignore = "daily"]
+fn a_players_arrow_on_a_player_names_the_shooter_as_the_source() {
+    use horizon_client::command::args::GameMode;
+    let criteria = r#"
+        "shot": {"trigger": "minecraft:entity_hurt_player", "conditions": {"damage": {"type":
+            {"is_direct": false,
+             "direct_entity": {"minecraft:entity_type": "minecraft:arrow"},
+             "source_entity": {"minecraft:entity_type": "minecraft:player"}}}}}"#;
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        load_criteria(game, "player-shot", criteria);
+        let at = Vec3::new(3.0, 64.0, 5.0);
+        let mut host = PlayerMotion::new(game.motion, at).unwrap();
+        host.entity_id = 11;
+        game.player = Some(host);
+        let mut guest = PlayerMotion::new(game.motion, at).unwrap();
+        guest.entity_id = 13;
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .update_guest(13, |g| {
+                g.motion = Some(Box::new(guest));
+                g.load_timeout = 0;
+            })
+            .unwrap();
+        let shoot = |game: &mut Game<'_>, shooter: Option<u32>| {
+            game.set_game_mode(GameMode::Creative);
+            game.set_game_mode(GameMode::Survival);
+            let mut shot = Projectile::new(
+                ProjectileKind::Arrow {
+                    base_damage: 2.0,
+                    critical: false,
+                    effect: None,
+                },
+                Vec3::new(1.0, 65.0, 5.0),
+                Some(Who::Player),
+            );
+            shot.id = 304;
+            shot.guest = shooter;
+            shot.velocity = Vec3::new(1.5, 0.0, 0.0);
+            game.projectile_hit(
+                &shot,
+                Hit::Entity {
+                    who: Who::Player,
+                    at: shot.position,
+                },
+            )
+            .unwrap();
+            let events = std::mem::take(&mut game.player.as_mut().unwrap().events);
+            game.record_combat(&events);
+            assert!(game.adv.progress.has(ID, "shot"), "shooter {shooter:?}");
+        };
+        shoot(game, Some(12));
+        game.as_guest(13, |g| shoot(g, None)).unwrap();
     });
 }

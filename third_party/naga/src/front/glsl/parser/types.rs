@@ -429,11 +429,16 @@ impl ParsingContext<'_> {
         Ok(())
     }
 
-    pub fn peek_type_name(&mut self, frontend: &mut Frontend) -> bool {
+    /// Whether the next token names a type. A variable hides a type of the same name for the rest
+    /// of its scope (GLSL 4.60, 4.2.2), so after `S S = f();` the name is the variable.
+    pub fn peek_type_name(&mut self, frontend: &mut Frontend, ctx: &Context) -> bool {
         self.peek(frontend).is_some_and(|t| match t.value {
             TokenValue::TypeName(_) | TokenValue::Void => true,
             TokenValue::Struct => true,
-            TokenValue::Identifier(ref ident) => frontend.lookup_type.contains_key(ident),
+            TokenValue::Identifier(ref ident) => {
+                frontend.lookup_type.contains_key(ident)
+                    && ctx.symbol_table.lookup(ident.as_str()).is_none()
+            }
             _ => false,
         })
     }

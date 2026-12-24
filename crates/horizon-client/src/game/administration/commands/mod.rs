@@ -296,7 +296,7 @@ impl Game<'_> {
             };
             let ctx = ctx.clone();
             game.exec.native_command_input = (id == "native_mod_command").then_some(parse.input);
-            let result = game.run_chain(&parse.context, &ctx);
+            let result = game.run_parsed_chain(&parse.context, &ctx);
             let ok = result.is_ok();
             if let Err(e) = result {
                 if e.input.is_some() {
@@ -2058,6 +2058,7 @@ impl Game<'_> {
                         );
                     },
                     None,
+                    self.regions.abandoned.as_deref(),
                 );
                 return Ok(true);
             }
@@ -2298,6 +2299,7 @@ impl Game<'_> {
                 );
             },
             None,
+            self.regions.abandoned.as_deref(),
         );
         self.feedback(Text::translate(
             "commands.teleport.success.entity.single",

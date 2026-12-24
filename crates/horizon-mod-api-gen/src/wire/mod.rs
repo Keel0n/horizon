@@ -350,6 +350,15 @@ pub(super) const WASM_DENIED: &[(&str, &str, &str)] = &[
     ("ClientHost", "set_clipboard_text", "false"),
 ];
 
+/// Calls the boundary cannot carry whose wasm guest keeps a method that traps, with why.
+/// Not `Not on wasm:`, which drops the method from the guest: published mods would no longer
+/// build, and every later call would be renumbered.
+pub(super) const TRAPS_ON_WASM: &[(&str, &str, &str)] = &[(
+    "ServerHost",
+    "enchantment_level_for",
+    "edits the borrowed `ItemEnchantments` in place",
+)];
+
 /// The line on a method's doc that keeps it off wasm, and says why.
 const NOT_ON_WASM: &str = "Not on wasm: ";
 

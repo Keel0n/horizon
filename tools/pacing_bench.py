@@ -588,6 +588,11 @@ def compare(labels):
                 entries = [r["scenarios"][name] for r in runs.get((distance, label), []) if name in r["scenarios"]]
                 if not entries:
                     continue
+                # Older reports may contain measurements without a frame count.
+                entries = [entry for entry in entries if entry.get("frames") != 0]
+                if not entries:
+                    print(f"| {label} | 0 | no frame samples |" + " |" * (len(COLUMNS) - 1))
+                    continue
                 cells = []
                 for key, _ in COLUMNS:
                     values = sorted(e.get(key, 0) for e in entries)

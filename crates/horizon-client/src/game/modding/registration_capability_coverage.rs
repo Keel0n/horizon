@@ -20,8 +20,11 @@ pub(super) fn builtin(by: ProvidedBy, capability: &str, kind: &str) -> bool {
                 return false;
             }
             if capability == mod_api::ITEMS.name {
-                // Composters expose state-backed ports rather than a block entity.
-                BlockEntity::has_builtin_item_container(kind) || is_composter(kind)
+                // Composters and decorated pots expose saved/state-backed slots rather
+                // than a block entity in generic container discovery.
+                BlockEntity::has_builtin_item_container(kind)
+                    || is_composter(kind)
+                    || kind == "minecraft:decorated_pot"
             } else if capability == mod_api::FLUIDS.name {
                 cauldron_contents::vanilla_block_has_fluids(kind)
             } else {
@@ -136,6 +139,7 @@ mod tests {
                 "minecraft:chiseled_bookshelf",
                 "minecraft:oak_shelf",
                 "minecraft:composter",
+                "minecraft:decorated_pot",
             ] {
                 assert!(
                     builtin(ProvidedBy::Block, capability, kind),
@@ -145,7 +149,6 @@ mod tests {
             for kind in [
                 "minecraft:stone",
                 "minecraft:campfire",
-                "minecraft:decorated_pot",
                 "minecraft:lectern",
                 "minecraft:beehive",
                 "minecraft:suspicious_sand",

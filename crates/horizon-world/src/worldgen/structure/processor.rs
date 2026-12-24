@@ -6,7 +6,7 @@ use horizon_core::{
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 use {
-    super::{BlockInfo, Mirror, Rotation, StructureResources, StructureTemplate},
+    super::{BlockInfo, EntityInfo, Mirror, Rotation, StructureResources, StructureTemplate},
     horizon_core::bounding_box::BoundingBox,
 };
 use {
@@ -1416,7 +1416,7 @@ fn process_infos<W: PlacementContext>(
         let mut current = Some(BlockInfo {
             pos,
             state: info.state,
-            nbt: info.nbt.clone(),
+            nbt: info.nbt.cloned().map(Box::new),
         });
         let processors = settings.processors.clone();
         for processor in processors {
@@ -1427,7 +1427,7 @@ fn process_infos<W: PlacementContext>(
         }
         if let Some(value) = current {
             processed.push(value);
-            original.push(info.clone());
+            original.push(info.to_info());
         }
     }
     let processors = settings.processors.clone();
@@ -1509,7 +1509,7 @@ pub fn place_in_world<W: FeatureWorld + PlacementContext>(
         .unwrap_or(0) as usize,
     };
     let has_entities = !settings.ignore_entities && !template.entities.is_empty();
-    if (template.palettes()[palette].blocks().is_empty() && !has_entities)
+    if (template.palettes()[palette].blocks().len() == 0 && !has_entities)
         || template.size.iter().any(|s| *s < 1)
     {
         return Ok(false);
@@ -1617,110 +1617,126 @@ pub fn place_in_world<W: FeatureWorld + PlacementContext>(
     Ok(true)
 }
 
-/// StructureTemplate.placeEntities: each saved entity moved, turned and
-/// mirrored with the template, its NBT handed to the world.
+/// StructureTemplate.placeEntities: the [`placed_entity`] data of each entity in the bounding
+/// box, handed to the world.
 fn place_entities<W: PlacementContext>(
     world: &mut W,
     template: &StructureTemplate,
     position: [i32; 3],
     settings: &PlaceSettings<'_>,
 ) -> Result<(), PlacementQueryError> {
-    let (mirror, rotation, pivot) = (settings.mirror, settings.rotation, settings.pivot);
     for e in &template.entities {
-        let b = StructureTemplate::transform(e.block_pos, mirror, rotation, pivot);
-        let block_pos = [b[0] + position[0], b[1] + position[1], b[2] + position[2]];
+        let block_pos = placed_block_pos(e, position, settings);
         if settings
             .bounding_box
             .is_some_and(|bb| !bb.is_inside(block_pos))
         {
             continue;
         }
-        let r = StructureTemplate::transform_vec(e.pos, mirror, rotation, pivot);
-        let pos = [
-            r[0] + f64::from(position[0]),
-            r[1] + f64::from(position[1]),
-            r[2] + f64::from(position[2]),
-        ];
-        let mut nbt = e.nbt.clone();
-        nbt.insert(
-            "Pos".into(),
-            Tag::List(pos.iter().map(|v| Tag::Double(v.to_bits())).collect()),
-        );
-        nbt.remove(&"UUID".into());
-        if nbt.contains_key(&"block_pos".into()) {
-            nbt.insert("block_pos".into(), Tag::IntArray(block_pos.to_vec()));
-        }
-        for (key, i) in [("TileX", 0), ("TileY", 1), ("TileZ", 2)] {
-            if nbt.contains_key(&key.into()) {
-                nbt.insert(key.into(), Tag::Int(block_pos[i]));
-            }
-        }
-        // Entity.rotate + Entity.mirror on the yaw (defaulting missing Rotation to [0.0, 0.0]).
-        let wrap = |a: f32| {
-            let a = a % 360.0;
-            if a >= 180.0 {
-                a - 360.0
-            } else if a < -180.0 {
-                a + 360.0
-            } else {
-                a
-            }
-        };
-        let mut rot = match nbt.get(&"Rotation".into()).cloned() {
-            Some(Tag::List(existing)) => existing,
-            _ => vec![Tag::Float(0.0f32.to_bits()), Tag::Float(0.0f32.to_bits())],
-        };
-        let yaw = rot
-            .first()
-            .and_then(|tag| match tag {
-                Tag::Float(bits) => Some(wrap(f32::from_bits(*bits))),
-                _ => None,
-            })
-            .unwrap_or(0.0);
-        let rotated = match rotation {
-            Rotation::Clockwise180 => yaw + 180.0,
-            Rotation::Counterclockwise90 => yaw + 270.0,
-            Rotation::Clockwise90 => yaw + 90.0,
-            Rotation::None => yaw,
-        };
-        let mirrored = match mirror {
-            Mirror::FrontBack => -yaw,
-            Mirror::LeftRight => 180.0 - yaw,
-            Mirror::None => yaw,
-        };
-        let new_yaw = rotated + mirrored - yaw;
-        if let Some(first) = rot.first_mut() {
-            *first = Tag::Float(new_yaw.to_bits());
-        } else {
-            rot.push(Tag::Float(new_yaw.to_bits()));
-            rot.push(Tag::Float(0.0f32.to_bits()));
-        }
-        nbt.insert("Rotation".into(), Tag::List(rot));
-        // HangingEntity.rotate then HangingEntity.mirror: rotate first, then
-        // apply mirror's rotation on the rotated direction.
-        if let Some(&Tag::Byte(f)) = nbt.get(&"Facing".into()) {
-            nbt.insert(
-                "Facing".into(),
-                Tag::Byte(turn_facing_3d(f, mirror, rotation)),
-            );
-        }
-        let is_painting = matches!(
-            nbt.get(&"id".into()),
-            Some(Tag::String(id))
-                if matches!(id.to_string_lossy().as_str(), "minecraft:painting" | "painting")
-        );
-        if is_painting && let Some(&Tag::Byte(f)) = nbt.get(&"facing".into()) {
-            nbt.insert(
-                "facing".into(),
-                Tag::Byte(turn_facing_2d(f, mirror, rotation)),
-            );
-        }
-        if settings.finalize_entities {
-            nbt.insert("horizon:finalize".into(), Tag::Byte(1));
-        }
-        world.add_entity(nbt)?;
+        world.add_entity(placed_entity(e.clone(), position, settings))?;
     }
     Ok(())
+}
+
+/// The block position of `e` in a template placed at `position`; Java's int addition wraps.
+fn placed_block_pos(e: &EntityInfo, position: [i32; 3], settings: &PlaceSettings<'_>) -> [i32; 3] {
+    let b = StructureTemplate::transform(
+        e.block_pos,
+        settings.mirror,
+        settings.rotation,
+        settings.pivot,
+    );
+    std::array::from_fn(|i| b[i].wrapping_add(position[i]))
+}
+
+/// The NBT of an entity saved with a template, moved, turned and mirrored with it.
+pub fn placed_entity(e: EntityInfo, position: [i32; 3], settings: &PlaceSettings<'_>) -> Compound {
+    let (mirror, rotation, pivot) = (settings.mirror, settings.rotation, settings.pivot);
+    let block_pos = placed_block_pos(&e, position, settings);
+    let r = StructureTemplate::transform_vec(e.pos, mirror, rotation, pivot);
+    let pos = [
+        r[0] + f64::from(position[0]),
+        r[1] + f64::from(position[1]),
+        r[2] + f64::from(position[2]),
+    ];
+    let mut nbt = e.nbt;
+    nbt.insert(
+        "Pos".into(),
+        Tag::List(pos.iter().map(|v| Tag::Double(v.to_bits())).collect()),
+    );
+    nbt.remove(&"UUID".into());
+    if nbt.contains_key(&"block_pos".into()) {
+        nbt.insert("block_pos".into(), Tag::IntArray(block_pos.to_vec()));
+    }
+    for (key, i) in [("TileX", 0), ("TileY", 1), ("TileZ", 2)] {
+        if nbt.contains_key(&key.into()) {
+            nbt.insert(key.into(), Tag::Int(block_pos[i]));
+        }
+    }
+    // Entity.rotate + Entity.mirror on the yaw (defaulting missing Rotation to [0.0, 0.0]).
+    let wrap = |a: f32| {
+        let a = a % 360.0;
+        if a >= 180.0 {
+            a - 360.0
+        } else if a < -180.0 {
+            a + 360.0
+        } else {
+            a
+        }
+    };
+    let mut rot = match nbt.get(&"Rotation".into()).cloned() {
+        Some(Tag::List(existing)) => existing,
+        _ => vec![Tag::Float(0.0f32.to_bits()), Tag::Float(0.0f32.to_bits())],
+    };
+    let yaw = rot
+        .first()
+        .and_then(|tag| match tag {
+            Tag::Float(bits) => Some(wrap(f32::from_bits(*bits))),
+            _ => None,
+        })
+        .unwrap_or(0.0);
+    let rotated = match rotation {
+        Rotation::Clockwise180 => yaw + 180.0,
+        Rotation::Counterclockwise90 => yaw + 270.0,
+        Rotation::Clockwise90 => yaw + 90.0,
+        Rotation::None => yaw,
+    };
+    let mirrored = match mirror {
+        Mirror::FrontBack => -yaw,
+        Mirror::LeftRight => 180.0 - yaw,
+        Mirror::None => yaw,
+    };
+    let new_yaw = rotated + mirrored - yaw;
+    if let Some(first) = rot.first_mut() {
+        *first = Tag::Float(new_yaw.to_bits());
+    } else {
+        rot.push(Tag::Float(new_yaw.to_bits()));
+        rot.push(Tag::Float(0.0f32.to_bits()));
+    }
+    nbt.insert("Rotation".into(), Tag::List(rot));
+    // HangingEntity.rotate then HangingEntity.mirror: rotate first, then
+    // apply mirror's rotation on the rotated direction.
+    if let Some(&Tag::Byte(f)) = nbt.get(&"Facing".into()) {
+        nbt.insert(
+            "Facing".into(),
+            Tag::Byte(turn_facing_3d(f, mirror, rotation)),
+        );
+    }
+    let is_painting = matches!(
+        nbt.get(&"id".into()),
+        Some(Tag::String(id))
+            if matches!(id.to_string_lossy().as_str(), "minecraft:painting" | "painting")
+    );
+    if is_painting && let Some(&Tag::Byte(f)) = nbt.get(&"facing".into()) {
+        nbt.insert(
+            "facing".into(),
+            Tag::Byte(turn_facing_2d(f, mirror, rotation)),
+        );
+    }
+    if settings.finalize_entities {
+        nbt.insert("horizon:finalize".into(), Tag::Byte(1));
+    }
+    nbt
 }
 
 fn rotation_steps(rotation: Rotation) -> usize {

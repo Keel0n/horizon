@@ -76,6 +76,11 @@ fn quick_play_server(saves: &std::path::Path, address: &str, name: String) -> Pe
 }
 
 impl StartupMenu {
+    /// Forgets the keys held down, for a window that takes over from another.
+    pub fn release_keys(&mut self) {
+        self.physical_keys.clear();
+        self.modifiers = ModifiersState::empty();
+    }
     pub fn new(options: &Options, pack_error: Option<&str>) -> Result<Self> {
         let pending = if let Some(address) = &options.server {
             Some(quick_play_server(
@@ -507,6 +512,7 @@ pub(super) fn spawn_loader(
                     });
             let result = root
                 .and_then(|root| {
+                    let prepared = root.prepared().to_path_buf();
                     super::resource_load::load_resources_with_source(
                         root,
                         super::pack_finders::data_packs(&mod_sources),
@@ -522,6 +528,10 @@ pub(super) fn spawn_loader(
                                 sender.send(LoaderMsg::Ui(gui, root.to_path_buf(), source.clone()));
                         },
                     )
+                    .map_err(|error| {
+                        horizon_client::mod_content::discard_if_named(&prepared, &error.to_string())
+                            .map_or(error, Into::into)
+                    })
                 })
                 .map(|mut loaded| {
                     loaded.pack_error = loaded.pack_error.or(pack_error);
@@ -541,7 +551,13 @@ impl Loading {
             loop {
                 match self.receiver.try_recv() {
                     Ok(LoaderMsg::Ui(gui, root, source)) => self.set_ui(gui, root, source),
-                    Ok(LoaderMsg::Done(result)) => {
+                    Ok(LoaderMsg::Done(mut result)) => {
+                        // Not for a generation that `restart_menu_resources` replaces.
+                        if !self.menu.reload_packs
+                            && let (Ok(loaded), Some(renderer)) = (&mut result, &self.renderer)
+                        {
+                            loaded.upload_textures(renderer);
+                        }
                         self.loaded = Some(result);
                         self.delivered = true;
                         break;
@@ -1596,6 +1612,10 @@ impl Loading {
             return Ok(());
         }
         if let Some(Ok(loaded)) = &mut self.loaded {
+            // Dropping an upload waits for it: the menu draws on until it is done.
+            if (loaded.renderer_upload.as_ref()).is_some_and(|upload| !upload.is_finished()) {
+                return Ok(());
+            }
             if let Some(loader) = &loaded.rest_loader
                 && !loader.ready()?
             {
@@ -1950,6 +1970,7 @@ mod tests {
             ui_at: None,
             title_drawn: false,
             menu: StartupMenu::default(),
+            device_recoveries: 0,
             error: None,
         }
     }

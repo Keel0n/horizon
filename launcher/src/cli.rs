@@ -3137,6 +3137,9 @@ fn instance(action: InstanceCmd, as_json: bool) -> Result<(), String> {
                 json(all.iter().map(|i| value(i, i.id == selected)).collect());
             } else {
                 all.iter().for_each(|i| line(i, i.id == selected));
+                if let Some(total) = total_line(&all, instances::total_played()) {
+                    println!("{total}");
+                }
             }
         }
         InstanceCmd::Create {
@@ -4711,7 +4714,7 @@ use native_permission_impl::{github_native, native_permission, registry_consent}
 mod developer_builds;
 
 mod instance_output;
-use instance_output::{instance_json, instance_line};
+use instance_output::{instance_json, instance_line, total_line};
 
 mod settings_output;
 use settings_output::settings_json;

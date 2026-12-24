@@ -143,7 +143,7 @@ gate.
   the terrain shader ignore the texture's alpha; the shader side is not
   compared (GPU pixels).
 - Leaf culling: the fixture builds its `Mesher` with `LeafCullingMode::Off`,
-  so the gate compares vanilla's leaves. The Solid, Solid Aggressive and
+  so the gate compares vanilla's leaves and mangrove roots. The Solid, Solid Aggressive and
   Hollow modes deliberately change the opaque layer or drop quads; they are
   covered by `crates/horizon-client-render/src/mesher/leaf_culling_tests.rs`
   and never by the parity corpus.

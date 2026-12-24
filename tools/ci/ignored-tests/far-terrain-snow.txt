@@ -1,0 +1,2 @@
+horizon-client-lib vanillagen::lod::tests::far_previews_and_generated_columns_have_the_same_snow lib daily resources
+horizon-client-render lod::tests::far_snow_covers_the_top_face_alone lib daily resources

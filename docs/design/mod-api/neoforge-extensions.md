@@ -406,7 +406,7 @@ A minecart now treats any block in `#minecraft:rails` built on `BaseRailBlock` a
 | Surface | Status | Contract |
 |---|---|---|
 | `container_loot_filled` | Implemented; Horizon addition | Server-side rolled list before shuffle and placement; blocks, chest minecarts and chest boats; each double-chest half separately. Only a player open that starts the fill names an opener. Oversized counts are trimmed and excess stacks discarded. |
-| Global loot modifier data files (arismoko/horizon#1270) | Separate work | This hook exposes container results and does not load NeoForge modifier data files. |
+| Global loot modifier data files | Loaded | `neoforge:add_table` files under `data/<namespace>/loot_modifiers/` append after a root roll; see [global loot modifiers](../../modding/src/how-to/items/global-loot-modifiers.md). This hook still exposes container results and does not itself load those files. |
 
 ## Standalone model baking
 

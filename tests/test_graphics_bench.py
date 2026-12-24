@@ -1,10 +1,11 @@
-"""Regression tests for tools.graphics_bench.compare (finding p04)."""
+"""Check graphics benchmark reporting for missing measurements."""
 import contextlib
 import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from tools import graphics_bench as gb
@@ -44,6 +45,42 @@ class CompareMissingSceneTests(unittest.TestCase):
             self.assertIn("60 → 90", table)
             # The renderer string is not a scene and must not be tabulated.
             self.assertNotIn("renderer", table)
+
+
+class TimingDisplayTests(unittest.TestCase):
+    def test_comparison_distinguishes_unavailable_timings_from_zero(self):
+        before = {
+            "village": {**_scene(), "cpu": None},
+            "forest": {**_scene(), "gpu": {"avg_ms": 0.0}},
+        }
+        after = {
+            "village": {**_scene(), "cpu": {"avg_ms": 0.0}, "gpu": None},
+            "forest": {**_scene(), "cpu": {"avg_ms": None}, "gpu": {}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reports = root / "benchmarks" / "graphics"
+            reports.mkdir(parents=True)
+            for label, scenes in (("before", before), ("after", after)):
+                report = {"distances": {"8": scenes}}
+                (reports / f"{label}.json").write_text(json.dumps(report), encoding="utf-8")
+            with mock.patch.object(gb, "ROOT", root), contextlib.redirect_stdout(io.StringIO()) as out:
+                gb.compare("before", "after")
+        self.assertIn("| n/a \u2192 0.0 | 7.00 \u2192 n/a |", out.getvalue())
+        self.assertIn("| 5.0 \u2192 n/a | 0.00 \u2192 n/a |", out.getvalue())
+
+    def test_live_reporting_distinguishes_unavailable_timings_from_zero(self):
+        args = SimpleNamespace(resources="unused", offscreen=True, scenes="village", settle=0, seconds=1)
+        summary = {**_scene(), "cpu": {"avg_ms": 0.0}, "gpu": None}
+
+        def reply(command, *args, **kwargs):
+            return summary if command == "fly" else {}
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(gb, "Game") as game, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            game.return_value.run.side_effect = reply
+            gb.run_distance(args, None, {}, Path(tmp), 8)
+        self.assertRegex(out.getvalue(), r"cpu\s+0\.00 ms\s+gpu\s+n/a\s+\[")
 
 
 if __name__ == "__main__":

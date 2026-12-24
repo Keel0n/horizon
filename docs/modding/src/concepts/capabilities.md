@@ -36,8 +36,8 @@ Lookup uses this order:
 
 1. Providers registered with `_before_game`.
 2. The game's provider: for `ITEMS`, container slots exposed by side using the rules hoppers follow,
-   including slots declared with `r.block_container(&block, container)` (`ModContainer`)
-   and a composter's state-backed ports.
+   including slots declared with `r.block_container(&block, container)` (`ModContainer`),
+   a decorated pot's saved one-slot stack, and a composter's state-backed ports.
 3. Other registered providers.
 4. For an energy key only, its 32-bit or 64-bit twin's providers and game provider, adapted
    ([64-bit energy](capabilities/block-energy.md#64-bit-energy)).
@@ -179,6 +179,14 @@ loads the repository's compiled `wasm-fixture` package and matching shared stand
 (`HORIZON_WASM_FIXTURE`, `HORIZON_WASM_STD`). Its pull and push cases invoke real guest storage,
 reenter that same active guest through `contents_changed`, and retain the callback observations
 across actual Game transaction aborts.
+
+Decorated pots need no block entity in generic discovery. Their `ITEMS` handler is one slot on
+every side, including top and bottom, matching hopper insertion. A pot with pending loot
+answers nothing until that loot is unpacked, the same gate hoppers and comparators use.
+Inserts fill an empty pot up to one stack, merge matching items, and refuse a full or
+mismatched pot with the remainder returned. Writes journal the saved stack, so an aborted
+transaction restores the pot exactly. A pot replaced through `LevelRef::set_block` stays replaced
+after an abort, and its old stack does not return. Pots refuse `set_max_stack_size`.
 
 Composters need no block entity. Their top and unsided `ITEMS` ports each expose one empty input
 slot: below level seven, each insertion consumes **one** compostable item, even when offered a

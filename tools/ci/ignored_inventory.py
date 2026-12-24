@@ -23,7 +23,7 @@ EXCEPTIONS = Path(__file__).with_name("ignored-test-exceptions.json")
 def exceptions(path=EXCEPTIONS):
     """Exact identities/reasons with separately documented runners; never a reason-prefix exemption."""
     found = {}
-    for entry in json.loads(path.read_text()):
+    for entry in json.loads(path.read_text(encoding="utf-8")):
         key = (entry["package"], entry["target"], entry["test"], entry["reason"])
         if key in found or not entry["rationale"].strip():
             raise ValueError(f"{path}: duplicate or unexplained exception: {key}")
@@ -80,12 +80,12 @@ def target_roots(root=ROOT):
     """Cargo target roots, including explicit paths and the launcher's separate workspace."""
     roots = set()
     for workspace in ignored_shards.WORKSPACES:
-        table = tomllib.loads((root / workspace / "Cargo.toml").read_text())
+        table = tomllib.loads((root / workspace / "Cargo.toml").read_text(encoding="utf-8"))
         members = ([workspace] if "package" in table else []) + [
             Path(workspace, member).as_posix() for member in table["workspace"].get("members", ())]
         for member in members:
             folder = root / member
-            manifest = tomllib.loads((folder / "Cargo.toml").read_text())
+            manifest = tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8"))
             package = manifest["package"]
             name = package["name"]
             if "lib" in manifest or (folder / "src/lib.rs").is_file():
@@ -119,7 +119,7 @@ def tests(root=ROOT):
     command = [binary] if binary else ["cargo", "run", "--quiet", "--locked", "-p", "horizon-game-discovery",
                                       "--bin", "horizon-game-discovery", "--"]
     inputs = "".join("\t".join(row) + "\n" for row in target_roots(root))
-    result = subprocess.run([*command, str(root)], input=inputs, capture_output=True, text=True, cwd=ROOT)
+    result = subprocess.run([*command, str(root)], input=inputs, capture_output=True, encoding="utf-8", cwd=ROOT)
     if result.returncode:
         raise SystemExit(f"canonical Rust test inventory failed ({result.returncode}):\n{result.stderr}")
     found = []

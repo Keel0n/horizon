@@ -69,6 +69,9 @@ def run_binary(binary, env, test_args, timed, shim, run_one, list_tests):
     if not result["network_operations"] or not binary.get("libtest", True):
         return result
     result["network_tests"] = []
+    # Diagnostics omit timing, but caller options such as --shuffle still need unstable options.
+    if timed:
+        test_args = ["-Z", "unstable-options", *test_args]
     try:
         for invocation in invocations([binary], env, test_args, list_tests):
             isolated = run(invocation, env, False, shim, run_one)

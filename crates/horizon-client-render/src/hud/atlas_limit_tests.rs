@@ -45,3 +45,87 @@ fn atlas_bytes_stop_at_one_gib() {
     assert_eq!(atlas_bytes(16384, 16385), None);
     assert_eq!(atlas_bytes(32768, 32768), None);
 }
+
+/// A server pack's own 1024 px model textures (#28004): world item models draw from this atlas,
+/// and vanilla's blocks and items atlases stitch a texture whatever its size.
+#[test]
+fn a_packs_own_model_textures_are_packed_whatever_their_size() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, w, h) in [("item/lobby/sign", 1024, 1024), ("block/banner", 2048, 16)] {
+        let file = root
+            .path()
+            .join(format!("assets/minecraft/textures/{name}.png"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut encoder = png::Encoder::new(std::fs::File::create(file).unwrap(), w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        let pixels = vec![255; (w * h * 4) as usize];
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&pixels).unwrap();
+    }
+    let source = ResourceSource::directory(root.path().to_path_buf());
+    let atlas = HudAtlas::build_over(&source, &ResourceSource::default()).unwrap();
+    for (name, w, h) in [("item/lobby/sign", 1024, 1024), ("block/banner", 2048, 16)] {
+        let size = atlas.sprites.get(name).map(|rect| (rect.w, rect.h));
+        assert_eq!(size, Some((w, h)), "{name}");
+    }
+}
+
+/// More model texels than the budget: only the largest are decoded smaller, a texture and its
+/// maps counting and shrinking as one.
+#[test]
+fn only_the_largest_model_textures_are_decoded_smaller_past_the_budget() {
+    let texture = |name: &str, sizes: &[u32]| {
+        let sizes: Vec<_> = sizes.iter().map(|&s| (s, s)).collect();
+        (name.to_owned(), name.to_owned(), sizes)
+    };
+    // `mapped` is the smaller image, but the largest with its two maps.
+    let textures = [
+        texture("small", &[64]),
+        texture("plain", &[1024]),
+        texture("mapped", &[512, 2048, 2048]),
+    ];
+    let planned = model_reducing::decode_sizes(&textures, 4 * 1024 * 1024);
+    assert_eq!(planned, HashMap::from([("mapped".to_owned(), 1)]));
+    assert!(model_reducing::decode_sizes(&textures, 1 << 28).is_empty());
+}
+
+/// One texture too many: the largest model texture and the largest custom item texture give
+/// way, and the others keep every texel.
+#[test]
+fn a_texture_that_does_not_fit_leaves_the_others_alone() {
+    let image = |name: &str, side: u32, value: u8| {
+        let pixels = vec![value; (side * side * 4) as usize];
+        (name.to_owned(), side, side, pixels)
+    };
+    let mut images = vec![
+        image("item/huge", 2048, 1),
+        image("horizon_cit:wide", 1100, 2),
+        image("item/sign", 256, 3),
+        image("item/gem", 32, 4),
+    ];
+    let mut sizes = HashMap::new();
+    HudAtlas::layout_shrinking_largest(
+        &mut images,
+        &mut Vec::new(),
+        &mut sizes,
+        &HashSet::from(["horizon_cit:wide".to_owned()]),
+        |_| {
+            ["item/huge", "item/sign", "item/gem"]
+                .map(str::to_owned)
+                .into()
+        },
+        &HashSet::new(),
+        1024,
+    )
+    .unwrap();
+    let mut got: Vec<_> = images.iter().map(|i| (i.0.as_str(), i.1)).collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [("item/gem", 32), ("item/huge", 256), ("item/sign", 256)]
+    );
+    assert_eq!(
+        sizes,
+        HashMap::from([("item/huge".to_owned(), (2048, 2048))])
+    );
+}

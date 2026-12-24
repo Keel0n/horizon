@@ -1,7 +1,10 @@
 """The restart parts of tools/regions_world_check.py and the UUID conservation of tools/world_entities.py, on small
 hand-made inputs (no server): python3 -m unittest tests.test_regions_world_check_restart"""
 
+import json
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -89,6 +92,60 @@ class Deaths(unittest.TestCase):
 
 class EntityConservation(unittest.TestCase):
     STATS = {'files': 2, 'external_chunks': 0}
+
+    def test_external_entity_chunks_are_counted_and_missing_sidecars_fail(self):
+        tool = Path(we.__file__)
+
+        def chunk(uuid, external=False):
+            kind = b'minecraft:armor_stand'
+            root = (b'\x0a\x00\x00\x09\x00\x08Entities\x0a\x00\x00\x00\x01'
+                    b'\x08\x00\x02id' + struct.pack('>H', len(kind)) + kind
+                    + b'\x0b\x00\x04UUID' + struct.pack('>5I', 4, uuid, 0, 0, 0) + b'\x00')
+            if external:
+                # An uncompressed payload too large for the region's 255-sector limit.
+                extra = bytes(255 * 4096)
+                root += b'\x07\x00\x05extra' + struct.pack('>I', len(extra)) + extra
+            return root + b'\x00'
+
+        def world(root, with_external):
+            folder = root / 'entities'
+            folder.mkdir(parents=True)
+            header = bytearray(8192)
+            struct.pack_into('>I', header, 30 * 4, 513)
+            data = chunk(1)
+            contents = (struct.pack('>IB', len(data) + 1, 3) + data).ljust(4096, b'\x00')
+            sidecar = folder / 'c.-33.32.mcc'  # region (-2, 1), slot (31, 0)
+            if with_external:
+                struct.pack_into('>I', header, 31 * 4, 769)
+                contents += struct.pack('>IB', 1, 0x83).ljust(4096, b'\x00')
+                sidecar.write_bytes(chunk(2, external=True))
+            (folder / 'r.-2.1.mca').write_bytes(header + contents)
+            return sidecar
+
+        def run(*args):
+            return subprocess.run([sys.executable, str(tool), *map(str, args)],
+                                  capture_output=True, text=True, timeout=15)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            before, after = root / 'before', root / 'after'
+            before_json, after_json = root / 'before.json', root / 'after.json'
+            sidecar = world(before, with_external=True)
+            world(after, with_external=False)
+            for path, output in ((before, before_json), (after, after_json)):
+                result = run('count', path, '--json', output)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(json.loads(before_json.read_text())[OW]), 2)
+            result = run('compare', before_json, after_json)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)['lost'], 1)
+
+            sidecar.unlink()
+            missing_json = root / 'missing.json'
+            missing = run('count', before, '--json', missing_json)
+            self.assertEqual(missing.returncode, 1, missing.stdout + missing.stderr)
+            self.assertIn(sidecar.name, missing.stderr)
+            self.assertFalse(missing_json.exists())
 
     def test_a_persistent_entity_that_moved_to_another_dimension_is_kept_and_a_missing_one_is_lost(self):
         before = {OW: [entity('u1'), entity('u2', 'cow'), entity('u3', 'zombie', persistent=False)], END: []}

@@ -220,6 +220,20 @@ jobs:
       - name: No new silenced lints or skipped tests
         if: github.event_name == 'pull_request'
         run: python3 tools/check_health.py --base HEAD^1
+      # crates/horizon-mod-wasm/wire-loopback: a wire test is a file of its own, never a line in the shared root.
+      - name: Wire loopback tests stay out of the shared root
+        if: steps.queued.outputs.tested != 'true'
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
+        run: python3 tools/hotspots/check_wire_loopback.py ${BASE:+--base "$BASE"}
+      # docs/layering/mod-vocab-state.md: every process-wide static in horizon-mod-vocab has a listed owner and reason.
+      - name: Mod vocabulary state is listed
+        if: steps.queued.outputs.tested != 'true'
+        run: python3 tools/check_mod_vocabulary_state.py
+      # tools/ci/check_process_tests.py: a test that starts a process runs daily, not in verify.
+      - name: Tests that start a process are daily
+        if: steps.queued.outputs.tested != 'true'
+        run: python3 tools/ci/check_process_tests.py
       # docs/port-ledger.md#the-verdict-map: every verdict-map row's Rust file exists and declares the named fn;
       # known-stale rows in tools/port_map/known-stale.txt only shrink.
       - name: Verdict-map rows point at defining Rust files

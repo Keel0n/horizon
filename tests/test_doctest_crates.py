@@ -3,7 +3,9 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -134,6 +136,25 @@ class LoadMetadataTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("cargo"), "requires cargo metadata")
+    def test_cli_reads_metadata_for_a_unicode_workspace_with_a_non_utf8_locale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "workspace-\u00c1"
+            (workspace / "src").mkdir(parents=True)
+            (workspace / "src" / "lib.rs").touch()
+            manifest = workspace / "Cargo.toml"
+            manifest.write_text('[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n',
+                                encoding="utf-8")
+            env = {**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0",
+                   "PYTHONIOENCODING": "utf-8", "CARGO_NET_OFFLINE": "true"}
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/ci/doctest_crates.py"), "--manifest-path", str(manifest)],
+                cwd=workspace, env=env, capture_output=True, encoding="utf-8", timeout=15,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["probe"])
+
     def run_main(self, loader, argv=()):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):

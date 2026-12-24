@@ -66,8 +66,10 @@ def vehicle_boolean_flags(cmd):
 
     ops.extend([cmd('/forceload remove 4096 0', expect_result=1),
                 {'op': 'tick', 'n': 60},
-                cmd('/execute unless loaded 4096 300 0', expect_result=1),
-                cmd('/forceload add 4096 0', expect_result=1),
+                cmd('/execute unless loaded 4096 300 0', expect_result=1)])
+    for _, target, _, _ in actors:
+        ops.append(cmd(f'/execute unless entity {target}', expect_result=1))
+    ops.extend([cmd('/forceload add 4096 0', expect_result=1),
                 {'op': 'wait_chunks', 'chunks': [[256, 0]]}])
     for kind, target, label, _ in actors:
         read_flags(target, label, True, on_ground=True if kind == 'cushion' else None)

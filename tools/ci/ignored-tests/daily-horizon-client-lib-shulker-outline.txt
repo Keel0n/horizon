@@ -1,0 +1,2 @@
+# A mod's shulker-like box keeps the outline it declares.
+horizon-client-lib mod_content::tests::shapes_tests::a_shulker_like_box_keeps_the_outline_it_declares lib daily resources

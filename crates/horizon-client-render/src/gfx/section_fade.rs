@@ -58,3 +58,15 @@ pub(super) struct FadeInputs<'a> {
 }
 /// `LevelRenderer.CHUNK_VISIBILITY_THRESHOLD`: a section's block entities wait for it.
 pub(super) const CHUNK_VISIBILITY_THRESHOLD: f32 = 0.3;
+
+/// `LevelRenderer.isSectionCompiledAndVisible`: whether a compiled section
+/// uploaded at `uploaded` (if tracked) has reached `CHUNK_VISIBILITY_THRESHOLD`
+/// for `fade_ms` at `now`.
+pub(super) fn section_compiled_and_visible(
+    compiled: bool,
+    uploaded: Option<&Instant>,
+    fade_ms: u64,
+    now: Instant,
+) -> bool {
+    compiled && section_visibility(uploaded, fade_ms, now) >= CHUNK_VISIBILITY_THRESHOLD
+}

@@ -1,0 +1,3 @@
+ids = ["hook:client_local_hurt", "type:ClientLocalHurtEvent"]
+why = "Every drop of the local player's health plays the hurt flash and the camera tilt. A mod whose own drain is not a blow (a cost paid in health, a slow drain) could not leave them out, because client_living_hurt hears the server's notice of a blow and cannot change these timers."
+migrate = "Additive. Implement client_local_hurt and set event.hurt_time to 0, or to another length."

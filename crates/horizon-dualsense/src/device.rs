@@ -3,6 +3,8 @@
 #[cfg(not(target_os = "ios"))]
 use crate::retry::{RETRY_INTERVAL, RetryBudget};
 #[cfg(not(target_os = "ios"))]
+use crate::workers::{RUMBLE_WAIT, Workers};
+#[cfg(not(target_os = "ios"))]
 use crate::{DEFAULT_LIGHTBAR, Output, PLAYER_1, Vibration, is_dualsense};
 use crate::{TRIGGER_OFF, TriggerEffect};
 #[cfg(not(target_os = "ios"))]
@@ -14,9 +16,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 #[cfg(not(target_os = "ios"))]
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::thread::JoinHandle;
 use std::time::Duration;
-#[cfg(not(target_os = "ios"))]
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,17 +135,24 @@ pub type Rumble = Vec<([u8; 2], Duration)>;
 #[cfg_attr(target_os = "ios", allow(dead_code))]
 enum Message {
     State(State),
-    Rumble(Rumble),
+    /// And when the game sent it.
+    Rumble(Rumble, Instant),
     Scan,
 }
 
-/// The output thread. Dropping it frees the triggers and stops the motors before it ends; on
-/// iOS there is none (no hidapi backend) and the Link stays closed.
+/// The writer opens whichever DualSense it finds, so any two may have the same one.
+#[cfg(not(target_os = "ios"))]
+pub(crate) static WORKERS: Workers<()> = Workers::new(|(), ()| true);
+
+/// The output thread. Dropping it doesn't wait: the thread frees the triggers, stops the motors
+/// and ends by itself, and the next one starts after it. On iOS there is none (no hidapi backend)
+/// and the Link stays closed.
 pub struct Link {
     tx: Option<Sender<Message>>,
     /// 0: no pad open, else 1 + the transport.
     open: Arc<AtomicU8>,
-    thread: Option<JoinHandle<()>>,
+    #[cfg(not(target_os = "ios"))]
+    stop: Arc<AtomicBool>,
 }
 
 impl Link {
@@ -156,18 +163,32 @@ impl Link {
         if !crate::output_allowed() {
             return Link::closed();
         }
+        Link::spawn(|open, stop, rx| Writer::new(open, stop).run(rx))
+    }
+
+    /// Run `writer` on a thread of its own, once no worker told to stop still has the pad.
+    #[cfg(not(target_os = "ios"))]
+    fn spawn(
+        writer: impl FnOnce(Arc<AtomicU8>, Arc<AtomicBool>, mpsc::Receiver<Message>) + Send + 'static,
+    ) -> Link {
         let (tx, rx) = mpsc::channel();
         let open = Arc::new(AtomicU8::new(0));
         let shown = open.clone();
-        let thread = std::thread::Builder::new()
+        let worker = WORKERS.add(());
+        let stop = worker.stop.clone();
+        let started = std::thread::Builder::new()
             .name("dualsense".into())
-            .spawn(move || Writer::new(shown).run(rx))
-            .map_err(|e| log::warn!("Horizon: DualSense output: {e}"))
-            .ok();
+            .spawn(move || {
+                worker.wait_turn();
+                writer(shown, worker.stop.clone(), rx);
+            });
+        if let Err(e) = started {
+            log::warn!("Horizon: DualSense output: {e}");
+        }
         Link {
             tx: Some(tx),
             open,
-            thread,
+            stop,
         }
     }
 
@@ -182,7 +203,8 @@ impl Link {
         Link {
             tx: None,
             open: Arc::new(AtomicU8::new(0)),
-            thread: None,
+            #[cfg(not(target_os = "ios"))]
+            stop: Arc::default(),
         }
     }
 
@@ -207,7 +229,7 @@ impl Link {
 
     /// Play a vibration, replacing the one playing.
     pub fn rumble(&self, rumble: Rumble) {
-        self.send(Message::Rumble(rumble));
+        self.send(Message::Rumble(rumble, Instant::now()));
     }
 
     fn send(&self, message: Message) {
@@ -217,13 +239,11 @@ impl Link {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 impl Drop for Link {
     fn drop(&mut self) {
-        // Closing the channel ends the thread, which releases the pad first.
-        self.tx = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // The channel closes after this, which wakes the thread.
+        WORKERS.stop(&self.stop);
     }
 }
 
@@ -237,6 +257,8 @@ struct Writer {
     api: Option<HidApi>,
     pad: Option<Box<dyn Handle>>,
     open: Arc<AtomicU8>,
+    /// The Link was dropped: release the pad and end.
+    stop: Arc<AtomicBool>,
     state: State,
     /// What the pad was last sent; `None` after (re)opening.
     sent: Option<(State, [u8; 2])>,
@@ -302,11 +324,12 @@ impl Handle for DualSense {
 
 #[cfg(not(target_os = "ios"))]
 impl Writer {
-    fn new(open: Arc<AtomicU8>) -> Self {
+    fn new(open: Arc<AtomicU8>, stop: Arc<AtomicBool>) -> Self {
         Writer {
             api: None,
             pad: None,
             open,
+            stop,
             state: State::default(),
             sent: None,
             lights: Lights::Ready,
@@ -319,7 +342,7 @@ impl Writer {
     }
 
     fn run(mut self, rx: mpsc::Receiver<Message>) {
-        loop {
+        while !self.stop.load(Ordering::Relaxed) {
             let now = Instant::now();
             if self.pad.is_none() && self.scans_left > 0 && now >= self.next_scan {
                 self.scan();
@@ -337,10 +360,19 @@ impl Writer {
                 Some(at) => rx.recv_timeout(at.saturating_duration_since(now)),
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
+            // Not what was queued before the Link went.
+            if self.stop.load(Ordering::Relaxed) {
+                break;
+            }
             match message {
                 Ok(Message::State(state)) => self.state = state,
-                Ok(Message::Rumble(rumble)) => {
-                    self.rumble = rumble;
+                Ok(Message::Rumble(rumble, sent)) => {
+                    // One from before the pad hung no longer belongs to anything.
+                    self.rumble = if sent.elapsed() < RUMBLE_WAIT {
+                        rumble
+                    } else {
+                        Vec::new()
+                    };
                     self.rumble.reverse();
                     self.step_end = None;
                 }
@@ -364,10 +396,11 @@ impl Writer {
             self.flush();
         }
         if self.pad.is_some() && self.probe() {
-            // The lights go back to a host's defaults, if they were changed.
+            // The lights go back to a host's defaults, if the pad still shows others.
+            let shown = self.sent.map(|(state, _)| state).unwrap_or_default();
             let release = Output {
-                lightbar: self.state.lightbar.map(|_| DEFAULT_LIGHTBAR),
-                player_leds: self.state.player_leds.map(|_| PLAYER_1),
+                lightbar: shown.lightbar.map(|_| DEFAULT_LIGHTBAR),
+                player_leds: shown.player_leds.map(|_| PLAYER_1),
                 ..Output::release()
             };
             if let Some(pad) = self.pad.as_mut() {
@@ -502,11 +535,13 @@ impl Writer {
             out.left_trigger = Some(state.triggers[0]);
             out.right_trigger = Some(state.triggers[1]);
         }
-        if old.is_none_or(|s| s.lightbar != state.lightbar) {
-            out.lightbar = state.lightbar;
+        // One no longer asked for goes back to a host's default, once.
+        let old = old.unwrap_or_default();
+        if old.lightbar != state.lightbar {
+            out.lightbar = state.lightbar.or(Some(DEFAULT_LIGHTBAR));
         }
-        if old.is_none_or(|s| s.player_leds != state.player_leds) {
-            out.player_leds = state.player_leds;
+        if old.player_leds != state.player_leds {
+            out.player_leds = state.player_leds.or(Some(PLAYER_1));
         }
         if self.write(&out) {
             self.sent = Some((state, motors));
@@ -620,7 +655,7 @@ mod tests {
     ) -> (Writer, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let writes = Arc::new(AtomicUsize::new(0));
         let reads = Arc::new(AtomicUsize::new(0));
-        let mut writer = Writer::new(open.clone());
+        let mut writer = Writer::new(open.clone(), Arc::default());
         writer.pad = Some(Box::new(FakePad {
             writes: writes.clone(),
             reads: reads.clone(),
@@ -669,6 +704,131 @@ mod tests {
         assert!(writer.pad.is_some());
         assert!(writer.sent.is_some());
         assert_eq!(open.load(Ordering::Relaxed), 1);
+    }
+
+    /// A pad whose writes hang until `release` is dropped, as a stalled Windows call does.
+    struct StuckPad {
+        name: &'static str,
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+        written: mpsc::Sender<(&'static str, Output)>,
+    }
+
+    impl Handle for StuckPad {
+        fn write(&mut self, out: &Output) -> HidResult<()> {
+            let _ = self.entered.send(());
+            let _ = self.release.recv_timeout(Duration::from_secs(20));
+            let _ = self.written.send((self.name, *out));
+            Ok(())
+        }
+
+        fn read(&self, _buf: &mut [u8], _millis: i32) -> HidResult<usize> {
+            Ok(0)
+        }
+    }
+
+    /// Dropping a Link whose pad hangs doesn't wait for it. The next Link writes nothing until the
+    /// hanging write is through and the pad was released.
+    #[test]
+    fn a_stuck_pad_does_not_hold_up_the_game() {
+        let (entered, entries) = mpsc::channel();
+        let (written, writes) = mpsc::channel();
+        let link = |name| {
+            let (release, wait) = mpsc::channel();
+            let pad = StuckPad {
+                name,
+                entered: entered.clone(),
+                release: wait,
+                written: written.clone(),
+            };
+            let link = Link::spawn(move |open, stop, rx| {
+                let mut writer = Writer::new(open, stop);
+                writer.pad = Some(Box::new(pad));
+                writer.run(rx);
+            });
+            (link, release)
+        };
+        let soon = Duration::from_secs(5);
+        let long = Duration::from_secs(60);
+
+        let (stuck, release) = link("stuck");
+        stuck.rumble(vec![([200, 100], long)]);
+        entries.recv_timeout(soon).unwrap();
+        // Still queued when the Link goes: never played.
+        stuck.rumble(vec![([1, 1], long)]);
+        let dropped = Instant::now();
+        drop(stuck);
+        crate::finish(Duration::from_millis(20));
+        assert!(dropped.elapsed() < soon, "the game waited for the pad");
+
+        let (next, go) = link("next");
+        drop(go);
+        next.rumble(vec![([30, 40], long)]);
+        assert!(
+            writes.recv_timeout(Duration::from_millis(100)).is_err(),
+            "written to a pad another worker still has"
+        );
+
+        drop(release);
+        let mut old = Vec::new();
+        let first = loop {
+            match writes.recv_timeout(soon).unwrap() {
+                ("stuck", out) => old.push(out),
+                (_, out) => break out,
+            }
+        };
+        assert_eq!(first.rumble, [30, 40]);
+        let last = old.pop().unwrap();
+        assert_eq!(last.rumble, [0, 0]);
+        assert_eq!(last.left_trigger, Some(TRIGGER_OFF));
+        assert_eq!(last.right_trigger, Some(TRIGGER_OFF));
+        assert!(old.iter().all(|out| out.rumble == [200, 100]));
+    }
+
+    /// Turning the lights off puts the pad's own back at once, and only once: not again with the
+    /// next report, nor when the pad is let go. Lights still on go back when it is let go.
+    #[test]
+    fn lights_no_longer_asked_for_go_back_to_the_default() {
+        struct Recorder(mpsc::Sender<Output>);
+        impl Handle for Recorder {
+            fn write(&mut self, out: &Output) -> HidResult<()> {
+                let _ = self.0.send(*out);
+                Ok(())
+            }
+            fn read(&self, _buf: &mut [u8], _millis: i32) -> HidResult<usize> {
+                Ok(0)
+            }
+        }
+        let on = State {
+            lightbar: Some([200, 0, 0]),
+            player_leds: Some(0b01010),
+            ..State::default()
+        };
+        let lights = |states: &[State]| {
+            let (sent, reports) = mpsc::channel();
+            let mut writer = Writer::new(Arc::default(), Arc::default());
+            writer.pad = Some(Box::new(Recorder(sent)));
+            for state in states {
+                writer.state = *state;
+                writer.flush();
+            }
+            // The channel is closed, so this only lets the pad go.
+            let (link, messages) = mpsc::channel();
+            drop(link);
+            writer.run(messages);
+            let lit = |out: Output| Some((out.lightbar?, out.player_leds?));
+            reports.iter().filter_map(lit).collect::<Vec<_>>()
+        };
+        let shown = ([200, 0, 0], 0b01010);
+        let default = (DEFAULT_LIGHTBAR, PLAYER_1);
+        let off = State::default();
+        let still_off = State {
+            triggers: [[1; 11], TRIGGER_OFF],
+            ..off
+        };
+        assert_eq!(lights(&[on, off, still_off]), [shown, default]);
+        assert_eq!(lights(&[on]), [shown, default]);
+        assert_eq!(lights(&[off]), []);
     }
 
     #[test]

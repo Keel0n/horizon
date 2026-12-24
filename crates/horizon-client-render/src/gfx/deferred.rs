@@ -130,17 +130,25 @@ impl Deferred {
     }
 }
 
+/// Whether the running external pipeline, of capabilities `caps`, takes
+/// sections the camera can't see: for its shadow map, its water mirror or its
+/// ray scene. One of Horizon's own packs with none of these draws the terrain
+/// from the eye alone, from the same lists as a frame without a pack.
+fn pack_draws_hidden(caps: Option<external::Capabilities>) -> bool {
+    caps.is_none_or(|c| c.shadow || c.reflection || c.ray_scene || c.ray_looks)
+}
+
 impl Renderer {
     /// Whether something drawn or read now takes sections without asking the
-    /// cave culling graph: a shader or mod pack's passes, mesh shader
+    /// cave culling graph: a shader pack's passes that draw from elsewhere
+    /// than the eye (`pack_draws_hidden`), mesh shader
     /// terrain (it culls every meshlet it holds itself), ray tracing, world
     /// views (portals, cameras), scene captures, frame export. Not a panorama's
     /// faces, drawn as a world view: they look from the player's own eye, which
     /// sees nothing the graph doesn't reach.
     pub fn draws_hidden_sections(&self) -> bool {
-        self.external.is_some()
+        self.external.is_some() && pack_draws_hidden(self.executor)
             || self.mesh_terrain.is_some()
-            || self.executor.is_some()
             || self.pack_post.as_ref().is_some_and(|(_, p)| p.is_some())
             || self.ray_looks
             || self.ray_scene.is_some()
@@ -209,6 +217,34 @@ mod tests {
         let (mut wake, mut hidden) = (Vec::new(), Vec::new());
         deferred.pass(occlusion, (0, 0), all, &mut wake, &mut hidden);
         (wake, hidden)
+    }
+
+    #[test]
+    fn only_a_pack_that_looks_from_elsewhere_takes_hidden_sections() {
+        use external::Capabilities;
+        let from_the_eye = Capabilities {
+            material: true,
+            replaces_sky: true,
+            tone_curve: true,
+            ..Capabilities::default()
+        };
+        assert!(!pack_draws_hidden(Some(from_the_eye)));
+        for from_elsewhere in [
+            Capabilities {
+                shadow: true,
+                ..from_the_eye
+            },
+            Capabilities {
+                reflection: true,
+                ..from_the_eye
+            },
+            Capabilities {
+                ray_scene: true,
+                ..from_the_eye
+            },
+        ] {
+            assert!(pack_draws_hidden(Some(from_elsewhere)));
+        }
     }
 
     #[test]

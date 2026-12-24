@@ -2,9 +2,11 @@
 """Reuse Cargo's cached workspace artifacts without hiding changed checkout inputs.
 
 Run after restoring target and before Cargo. Preserve an input's old mtime only
-when its Git object (including its mode) is identical. Tree objects cover directory
-inputs to build scripts, including additions and deletions. Commit dates alone are
-not safe: a newly merged change can have an older author or committer date.
+when its Git object (including its mode) and checkout conversion settings match.
+Tree objects cover directory inputs to build scripts, including additions and deletions.
+Commit dates alone are not safe: a newly merged change can have an older author or
+committer date. The cache tracks the selected custom filter name, not changes to that
+filter's command or output under the same name.
 
 Every job that builds in a shared persistent target must run this first, or its
 artifacts outlive a snapshot that no longer describes them. The snapshot's name
@@ -49,6 +51,43 @@ def worktree_tree(root):
         return subprocess.check_output(["git", "write-tree"], cwd=root, env=env, text=True).strip()
 
 
+def config_value(root, key, *options):
+    result = subprocess.run(["git", "config", *options, "--get", key], cwd=root, capture_output=True)
+    if result.returncode == 1:  # unset
+        return None
+    result.check_returncode()
+    return result.stdout.strip().decode("utf-8").lower()
+
+
+def checkout_conversion(root):
+    """The effective line-ending settings, including the host's default for native line endings."""
+    autocrlf = config_value(root, "core.autocrlf", "--type=bool-or-str") or "false"
+    eol = config_value(root, "core.eol") or "native"
+    if eol == "native":
+        eol = "crlf" if os.linesep == "\r\n" else "lf"
+    return json.dumps([autocrlf, eol])
+
+
+def checkout_attributes(root, paths):
+    """Read the effective conversion attributes in one Git call without reading the files themselves."""
+    if not paths:
+        return {}
+    conversion_attributes = (b"text", b"eol", b"crlf", b"working-tree-encoding", b"ident", b"filter")
+    # --all omits unspecified attributes, so a literal value "unspecified" remains distinguishable.
+    fields = subprocess.check_output(
+        ["git", "check-attr", "--all", "-z", "--stdin"],
+        cwd=root, input=b"\0".join(paths) + b"\0",
+    ).split(b"\0")[:-1]
+    attrs = {}
+    for path, attribute, value in zip(fields[::3], fields[1::3], fields[2::3]):
+        if attribute in conversion_attributes:
+            attrs.setdefault(path, {})[attribute] = value.decode("utf-8", "surrogateescape")
+    return {
+        path: [(attribute.decode("ascii"), values[attribute]) for attribute in conversion_attributes if attribute in values]
+        for path, values in attrs.items()
+    }
+
+
 def restore_and_snapshot(root, snapshot, worktree=False):
     if worktree:
         tree = worktree_tree(root)
@@ -60,22 +99,25 @@ def restore_and_snapshot(root, snapshot, worktree=False):
     entries = subprocess.check_output(
         ["git", "ls-tree", "-r", "-t", "-z", tree], cwd=root,
     )
+    entries = [entry.split(b"\t", 1) for entry in entries.split(b"\0") if entry]
+    conversion = checkout_conversion(root)
+    attributes = checkout_attributes(root, [name for metadata, name in entries if metadata.startswith(b"100")])
     previous = load(snapshot)
     root = str(root)
     current = {}
     restored = 0
-    for entry in entries.split(b"\0"):
-        if not entry:
-            continue
+    for metadata, name in entries:
         # Parse mode/kind/oid on bytes (ASCII); only names need decoding.
-        metadata, name = entry.split(b"\t", 1)
         mode, kind, oid = metadata.split()
         # Do not follow symlinks or enter submodules. Cargo's source files and
         # directory watches live in the checkout, not wherever a link points.
         if kind == b"commit" or mode == b"120000":
             continue
+        # Legacy file identities lack the conversion context and cannot match.
+        identity = f"{mode.decode()} {oid.decode()} {conversion}"
+        if attrs := attributes.get(name):
+            identity += " " + json.dumps(attrs)
         name = name.decode("utf-8")
-        identity = f"{mode.decode()} {oid.decode()}"
         path = os.path.join(root, name)
         stat = os.stat(path)
         old = previous.get(name)

@@ -1,5 +1,7 @@
 """tools/cpu_bench_compare.py and tools/cpu_bench_callgrind.py verdict/parse logic (no box is used)."""
 
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -63,6 +65,36 @@ class CompareAnalyzeTests(unittest.TestCase):
         self.assertFalse(summary["oracle_checksum_identical"])
         self.assertEqual(summary["checksums"], ["abc", "xyz"])
 
+    def test_missing_sidecar_keys_fall_back_to_stdout(self):
+        cfg = compare_cfg(metric_json_key="median", checksum_json_key="checksum")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = write_compare_results(Path(tmp))
+            for output in (root / "runs").glob("*.out"):
+                median = 100 if "-base-" in output.stem else 90
+                output.write_text(json.dumps({"median": median, "checksum": "same"}), encoding="utf-8")
+                output.with_suffix(".json").write_text('{"metadata": true}', encoding="utf-8")
+            (root / "runs" / "pair1-base-1.json").write_text('{"median": 105}', encoding="utf-8")
+            summary = compare.analyze(root, cfg)
+
+        self.assertEqual(summary["verdict"], "WIN")
+        self.assertEqual(summary["valid_runs"], 16)
+        self.assertEqual(summary["checksum_present"], 16)
+        self.assertEqual(summary["pairs"][0]["base"], [105, 100])
+        self.assertEqual(summary["pairs"][0]["branch"], [90, 90])
+
+    def test_a_null_checksum_is_missing_not_the_text_none(self):
+        cfg = compare_cfg(metric_json_key="median", checksum_json_key="checksum")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = write_compare_results(Path(tmp))
+            for output in (root / "runs").glob("*.out"):
+                median = 100 if "-base-" in output.stem else 90
+                output.write_text(json.dumps({"median": median, "checksum": None}), encoding="utf-8")
+                output.with_suffix(".json").write_text('{"checksum": null}', encoding="utf-8")
+            summary = compare.analyze(root, cfg)
+
+        self.assertEqual(summary["checksum_present"], 0)
+        self.assertEqual(summary["verdict"], "INCONCLUSIVE (checksum oracle unavailable)")
+
     def test_missing_checksum_reading_gates_win(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = write_compare_results(Path(tmp))
@@ -98,6 +130,21 @@ class CompareAnalyzeTests(unittest.TestCase):
             summary = compare.analyze(
                 write_compare_results(Path(tmp), branch_by_pair={4: 110}), compare_cfg())
         self.assertEqual(summary["verdict"], "NO WIN")
+
+    def test_analyze_cli_reports_a_zero_baseline_without_a_percent_delta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = write_compare_results(Path(tmp), base_by_pair={1: 0})
+            (root / "config.json").write_text(json.dumps(compare_cfg()), encoding="utf-8")
+            result = subprocess.run([sys.executable, compare.__file__, "--analyze-only", root], cwd=root,
+                                    capture_output=True, encoding="utf-8", timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
+
+        self.assertIn(["1", "ABBA", "0", "90", "n/a"], [line.split() for line in result.stdout.splitlines()])
+        self.assertIn(["2", "BAAB", "100", "90", "-10.000"], [line.split() for line in result.stdout.splitlines()])
+        self.assertEqual(summary["verdict"], "INCONCLUSIVE (incomplete evidence)")
+        self.assertEqual(summary["valid_runs"], 16)
+        self.assertIsNone(summary["pairs"][0]["delta_pct"])
 
 
 def write_callgrind(path, summary_ir, body="fn=foo\n10 1\n"):

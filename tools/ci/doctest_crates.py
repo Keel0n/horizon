@@ -87,16 +87,16 @@ def load_metadata(manifest_path=None):
     if manifest_path:
         command += ["--manifest-path", str(manifest_path)]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=True)
+        result = subprocess.run(command, capture_output=True, check=True)
     except FileNotFoundError:
         raise MetadataError("cargo not found on PATH") from None
     except subprocess.CalledProcessError as error:
-        detail = (error.stderr or "").strip()
+        detail = (error.stderr or b"").decode("utf-8", errors="replace").strip()
         raise MetadataError(
             f"cargo metadata failed (exit {error.returncode})" + (f": {detail}" if detail else "")
         ) from None
     try:
-        return json.loads(result.stdout)
+        return json.loads(result.stdout.decode("utf-8"))
     except ValueError:
         raise MetadataError("cargo metadata output was not valid JSON") from None
 

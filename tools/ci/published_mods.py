@@ -64,15 +64,39 @@ def package_name(manifest: Path) -> str:
     return tomllib.loads(manifest.read_text(encoding="utf-8-sig"))["package"]["name"]
 
 
+def without_workspace_tables(text: str) -> str:
+    """Remove a mod's nested workspace tables before joining the CI workspace."""
+    if "workspace" not in tomllib.loads(text):
+        return text
+
+    parts = []
+    previous = 0
+    in_workspace = False
+    for header in re.finditer(r"(?m)^[ \t]*\[[^\r\n]*", text):
+        try:
+            table = tomllib.loads(header[0])
+            # A header-shaped line inside a multiline value leaves an unfinished prefix.
+            tomllib.loads(text[:header.start()])
+        except tomllib.TOMLDecodeError:
+            continue
+        if not in_workspace:
+            parts.append(text[previous:header.start()])
+        previous = header.start()
+        in_workspace = "workspace" in table
+    if not in_workspace:
+        parts.append(text[previous:])
+    return "".join(parts)
+
+
 def prepare(manifest: Path, crates: Path, needs: list[str]) -> None:
     """Point the mod's Cargo.toml at `crates`, and at the mods it needs, as the launcher does."""
     text = SDK_PATH.sub(lambda found: json.dumps(f"{crates}/{found[2]}"), manifest.read_text(encoding="utf-8-sig"))
-    text = re.sub(r"(?m)^\[workspace\]\s*$", "", text)
+    text = without_workspace_tables(text)
     for mod in needs:
         name = package_name(manifest.parent.parent / mod / "Cargo.toml")
         text = re.sub(r"(?m)^\[dependencies\][^\S\n]*(#.*)?$",
                       f"[dependencies]\n{mod} = {{ path = \"../{mod}\", package = \"{name}\" }}", text, count=1)
-    manifest.write_text(text)
+    manifest.write_text(text, encoding="utf-8")
 
 
 def lay_out(sources: Path, workspace: Path, tree: Path, mods: list[str]) -> dict[str, str]:
@@ -98,24 +122,28 @@ def lay_out(sources: Path, workspace: Path, tree: Path, mods: list[str]) -> dict
 
 
 def broken(output: str, names: dict[str, str]) -> dict[str, list[str]]:
-    """The errors of each mod that did not compile, from Cargo's JSON messages: where, what, and the source line."""
+    """Each mod's Cargo errors, including the location and source line when available."""
     found: dict[str, list[str]] = {}
     for line in output.splitlines():
         try:
             message = json.loads(line)
         except ValueError:
             continue
-        if message.get("reason") != "compiler-message" or message["message"]["level"] != "error":
+        if message.get("reason") != "compiler-message":
+            continue
+        diagnostic = message["message"]
+        if diagnostic["level"] != "error":
             continue
         mod = names.get(message["target"]["name"]) or next(
             (mod for name, mod in names.items() if f"/{mod}#" in message["package_id"]), None)
-        spans = [span for span in message["message"]["spans"] if span["is_primary"]]
-        if mod is None or not spans:
+        if mod is None:
             continue
-        span = spans[0]
-        source = span["text"][0]["text"].strip() if span["text"] else ""
-        found.setdefault(mod, []).append(
-            f"{span['file_name']}:{span['line_start']}: {message['message']['message']}\n        {source}")
+        error = diagnostic["message"]
+        span = next((span for span in diagnostic["spans"] if span["is_primary"]), None)
+        if span is not None:
+            source = span["text"][0]["text"].strip() if span["text"] else ""
+            error = f"{span['file_name']}:{span['line_start']}: {error}\n        {source}"
+        found.setdefault(mod, []).append(error)
     return found
 
 

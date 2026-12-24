@@ -648,6 +648,32 @@ class StackTests(unittest.TestCase):
         self.assertEqual(merged['totals']['scenarios'], 50)
         self.assertEqual(merged['lost'], ['fuzz_probe#3.first-run.log'])
 
+    def test_merge_prefers_the_newest_complete_shard_report(self):
+        import subprocess
+        import sys
+        from tools import parity_fuzz_probe as probe
+
+        first_report = {'scenarios': 25, 'invalid': [], 'refused': [], 'groups': [
+            {'signature': 'commands|read|live|match', 'seeds': [9], 'where': [[9, '/say x', [['match', 'a', 'b']]]]},
+        ]}
+        incomplete = {'scenarios': 15, 'groups': []}
+        complete = {**incomplete, 'invalid': [], 'refused': []}
+        with tempfile.TemporaryDirectory() as folder:
+            first = Path(folder) / 'fuzz_probe#1.first-run.log'
+            retry = Path(folder) / 'fuzz_probe#1.log'
+            first.write_text('=== found.json ===\n' + json.dumps(first_report), encoding='utf-8')
+            for report, expected_scenarios, expected_groups in ((incomplete, 25, 1), (complete, 15, 0)):
+                with self.subTest(report=report):
+                    retry.write_text('=== found.json ===\n' + json.dumps(report), encoding='utf-8')
+                    run = subprocess.run([sys.executable, probe.__file__, 'merge', '--expect', '1', first, retry],
+                                         capture_output=True, encoding='utf-8', timeout=10)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    summary = json.loads(run.stdout.splitlines()[0])
+                    self.assertEqual(summary['counted'], 1)
+                    self.assertEqual(summary['lost'], [])
+                    self.assertEqual(summary['totals']['scenarios'], expected_scenarios)
+                    self.assertEqual(summary['distinct'], expected_groups)
+
     def test_a_stack_patched_where_it_lies_is_placed_within_the_bare_items_limit(self):
         from tools import parity_fuzz_data as data
         old = dict(data.PROTOTYPES), dict(data.GAME)

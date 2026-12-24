@@ -1,3 +1,5 @@
+import contextlib
+import io
 import sys
 import tempfile
 import unittest
@@ -45,6 +47,31 @@ class FormatScanTest(unittest.TestCase):
                     ["cargo", "fmt", "-p", "first", "--", "--check"],
                     ["cargo", "fmt", "-p", "second", "--", "--check"],
                 ])
+
+    def test_windows_rejects_an_oversized_quoted_batch_but_runs_the_rest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            game = root / "crates/horizon-client/src/game"
+            nested = game / "a with spaces" / ("x" * 52) / ("area_" + "\U00010400" * 24)
+            nested.mkdir(parents=True)
+            for index in range(format_scan.CHUNK):
+                (nested / f"m{index:03}.rs").touch()
+            short = game / "z.rs"
+            short.touch()
+            metadata = '{"packages": [{"name": "fixture"}]}'
+            with mock.patch.object(format_scan, "ROOT", root), \
+                    mock.patch.object(format_scan.sys, "platform", "win32"), \
+                    mock.patch.object(format_scan.subprocess, "check_output", return_value=metadata), \
+                    mock.patch.object(format_scan.subprocess, "run",
+                                      return_value=mock.Mock(returncode=0)) as run, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(format_scan.main(), 1)
+            self.assertEqual([call.args[0] for call in run.call_args_list], [
+                ["cargo", "fmt", "-p", "fixture", "--", "--check"],
+                format_scan.RUSTFMT + [short.relative_to(root).as_posix()],
+            ])
+            self.assertIn("UTF-16 code units", stderr.getvalue())
+            self.assertIn("30,000-unit budget", stderr.getvalue())
 
     def test_long_file_lists_are_split_and_every_check_runs(self):
         with tempfile.TemporaryDirectory() as directory:

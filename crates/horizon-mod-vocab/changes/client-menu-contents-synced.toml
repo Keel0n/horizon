@@ -1,0 +1,4 @@
+ids = [
+    "hook:client_menu_contents_synced",
+]
+why = "Additive listen-only client hook client_menu_contents_synced(menu: MenuRef, state_id: i32): fires after the server's ContainerSetContent or ContainerSetSlot for the open menu has been applied, so a client mod reads its items once instead of polling menu_state_id (#27474)."

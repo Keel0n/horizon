@@ -43,6 +43,45 @@ class Reruns(unittest.TestCase):
         self.assertIn('.args(["--ignored", "--exact", NAME])', text)
         self.assertEqual(reexec.fix(fixed), fixed)
 
+    def test_a_single_arg_keeps_comments_and_whitespace(self):
+        for argument in (
+            '.arg(/* Keep the child focused. */ "--exact")',
+            '.arg( "--exact" )',
+            '.arg(/* "--ignored" is intentionally absent. */ "--exact")',
+            '.arg(\n        /* Keep the child focused. */\n        "--exact",\n    )',
+        ):
+            with self.subTest(argument=argument):
+                source = f'fn child() {{ Command::new(current_exe()){argument}.arg(NAME).status(); }}'
+                fixed = "\n".join(reexec.fix(source.split("\n")))
+                self.assertEqual(fixed, source.replace(argument, '.arg("--include-ignored")' + argument, 1))
+                self.assertEqual(reexec.missing(fixed.split("\n")), [])
+
+    def test_raw_arguments_keep_their_full_literals_and_comments(self):
+        source = textwrap.dedent('''\
+            fn one() { Command::new(current_exe()).arg(/* "--ignored" is absent */ r"--exact").arg(NAME).status(); }
+            fn hashed() { Command::new(current_exe()).arg(r##"--exact"##).arg(NAME).status(); }
+            fn many() { Command::new(current_exe()).args([r"--exact", NAME]).status(); }
+            fn multi() {
+                Command::new(current_exe())
+                    .args([
+                        r##"--exact"##,
+                        NAME,
+                    ])
+                    .status();
+            }
+            fn selecting() { Command::new(current_exe()).args([r#"--ignored"#, r"--exact", NAME]).status(); }
+            fn other() { Command::new(current_exe()).arg(r#"--exactly"#).status(); }
+            ''').split("\n")
+        self.assertEqual(len(reexec.missing(source)), 4)
+        fixed = reexec.fix(list(source))
+        text = "\n".join(fixed)
+        self.assertIn('.arg("--include-ignored").arg(/* "--ignored" is absent */ r"--exact")', text)
+        self.assertIn('.arg("--include-ignored").arg(r##"--exact"##)', text)
+        self.assertIn('.args(["--include-ignored", r"--exact", NAME])', text)
+        self.assertIn('            "--include-ignored",\n            r##"--exact"##,', text)
+        self.assertEqual(fixed[-3:], source[-3:])
+        self.assertEqual(reexec.missing(fixed), [])
+
     def test_a_rerun_marked_skip_is_left_alone(self):
         source = textwrap.dedent('''\
             fn game() {

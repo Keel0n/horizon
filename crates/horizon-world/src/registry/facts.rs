@@ -14,6 +14,8 @@ use std::{cell::RefCell, collections::BTreeMap, fmt};
 pub(super) struct Facts {
     pub states: Vec<Row>,
     pub defaults: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub templates: BTreeMap<String, String>,
 }
 
 /// One `states` row: `[name, air, fluid, description, state, ...]`, keeping

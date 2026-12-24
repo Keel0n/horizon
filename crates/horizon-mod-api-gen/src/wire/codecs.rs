@@ -25,6 +25,12 @@ struct Part {
 }
 
 impl Part {
+    /// Published SDKs omitted this exact codec and the names in its body from call
+    /// hashes (#27638). A change to it must count like any other hand-written codec.
+    fn published_slot(&self) -> bool {
+        self.names == ["ScreenSlotOrPosition"] && fnv(&self.text) == 0xb9aa_3b9f_95cc_b245
+    }
+
     fn new(names: Vec<String>, item: &Item) -> Self {
         let tokens = strip_docs(quote::ToTokens::to_token_stream(item));
         let mut found = BTreeSet::new();
@@ -53,7 +59,7 @@ impl Codecs {
         Ok(codecs(root)?.with_types(items))
     }
 
-    fn with_types<'a>(mut self, items: impl IntoIterator<Item = &'a Item>) -> Self {
+    fn add_types<'a>(&mut self, items: impl IntoIterator<Item = &'a Item>) {
         for item in items {
             if let Item::Use(import) = item {
                 self.renamed(&import.tree);
@@ -62,6 +68,10 @@ impl Codecs {
                 idents(tokens, self.types.entry(name).or_default());
             }
         }
+    }
+
+    fn with_types<'a>(mut self, items: impl IntoIterator<Item = &'a Item>) -> Self {
+        self.add_types(items);
         // Only the names of a type or a codec lead anywhere.
         let known: BTreeSet<String> = (self.types.keys())
             .chain(self.parts.iter().flat_map(|part| &part.names))
@@ -126,7 +136,8 @@ impl Codecs {
 
     /// The hash of the codecs reached from the types named in `text`, 0 for none.
     pub(super) fn reached(&self, text: &str) -> u64 {
-        let reached = self.parts_reached(text);
+        let mut reached = self.parts_reached(text);
+        reached.retain(|&index| !self.parts[index].published_slot());
         if reached.is_empty() {
             return 0;
         }
@@ -144,6 +155,9 @@ impl Codecs {
             open.extend((self.types.get(name).into_iter().flatten()).map(String::as_str));
             for (index, part) in self.parts.iter().enumerate() {
                 if part.names.iter().any(|other| other == name) && reached.insert(index) {
+                    if part.published_slot() {
+                        continue;
+                    }
                     open.extend(part.idents.iter().map(String::as_str));
                 }
             }
@@ -305,8 +319,20 @@ fn module(list: &[Item], file: &str, parts: &mut Vec<Part>) {
             Item::Impl(block) if implements_wire(block) => coded(block),
             _ => vec![file.to_owned()],
         };
-        parts.push(Part::new(names, item));
+        parts.push(match item {
+            Item::Const(value) if file == "mod" && value.ident == "REVISION" => {
+                Part::new(names, &Item::Const(any_revision(value.clone())))
+            }
+            _ => Part::new(names, item),
+        });
     }
+}
+
+/// The wire form's revision with the number it had when the core hash last changed. The game finds
+/// each mod's own revision, so a new one refuses no mod.
+fn any_revision(mut revision: syn::ItemConst) -> syn::ItemConst {
+    *revision.expr = syn::parse_quote!(4);
+    revision
 }
 
 /// Match the same attribute syntax as the Wire derive. Comments, examples and
@@ -429,7 +455,11 @@ fn codecs(root: &Path) -> Result<Codecs, String> {
     // fingerprint the whole `src` trees recursively, docs and fixtures
     // included. A new codec file arrives with an edit to its tracked `mod`
     // parent.
-    let mut sources = files.clone();
+    let mut codecs = Codecs {
+        parts: Vec::new(),
+        sources: files.clone(),
+        types: HashMap::new(),
+    };
     let mut keyed: Vec<(String, std::path::PathBuf)> = files
         .into_iter()
         .map(|path| {
@@ -443,7 +473,6 @@ fn codecs(root: &Path) -> Result<Codecs, String> {
         .filter(|(key, _)| !key.contains("tests") && !key.contains("golden"))
         .collect();
     keyed.sort();
-    let mut parts = Vec::new();
     for (key, path) in &keyed {
         // Line ends as Git stores them: a literal spanning lines must hash the same in a
         // Windows checkout as in the SDK's.
@@ -453,18 +482,24 @@ fn codecs(root: &Path) -> Result<Codecs, String> {
         let codec_module = key.starts_with("crates/horizon-mod-vocab/src/wire/");
         // Cheap prefilter only. Rust attributes may contain whitespace and comments.
         let via_json = text.contains("wire") && text.contains("via") && text.contains("String");
-        if !codec_module && !via_json && !text.contains("Wire for") {
+        let published = key == "crates/horizon-mod-vocab/src/published_forms.rs";
+        if !codec_module && !published && !via_json && !text.contains("Wire for") {
             continue;
         }
         let file = syn::parse_file(&text).map_err(|e| format!("{key}: {e}"))?;
+        // Signatures name the public types. Their published wire forms can reach other
+        // codecs through fields the public types no longer have.
+        if published {
+            codecs.add_types(&file.items);
+        }
         if codec_module {
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            module(&file.items, &stem, &mut parts);
+            module(&file.items, &stem, &mut codecs.parts);
         } else {
-            items(&file.items, &mut parts);
+            items(&file.items, &mut codecs.parts);
         }
         if via_json && file.items.iter().any(via_string) {
-            json(&file.items, &mut parts);
+            json(&file.items, &mut codecs.parts);
         }
     }
     // The network NBT that `AttachmentBatch` embeds as bytes: its tag ids and the limits both
@@ -496,7 +531,7 @@ fn codecs(root: &Path) -> Result<Codecs, String> {
         };
         for text in texts {
             found += 1;
-            parts.push(Part {
+            codecs.parts.push(Part {
                 names: Vec::new(),
                 text,
                 idents: Default::default(),
@@ -506,12 +541,8 @@ fn codecs(root: &Path) -> Result<Codecs, String> {
     if found != 2 {
         return Err(format!("{NBT}: no `Tag::id` or `Limits::default` to hash"));
     }
-    sources.push(nbt);
-    Ok(Codecs {
-        parts,
-        sources,
-        types: HashMap::new(),
-    })
+    codecs.sources.push(nbt);
+    Ok(codecs)
 }
 
 /// Where the network NBT codec lives (`codecs`).
@@ -691,6 +722,10 @@ mod tests {
 
     /// The hash of every codec of a tree holding only `text` at `key` (and the real network NBT codec).
     fn core_hash_of(key: &str, text: &str) -> u64 {
+        codecs_of(key, text).whole()
+    }
+
+    fn codecs_of(key: &str, text: &str) -> Codecs {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static RUN: AtomicUsize = AtomicUsize::new(0);
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -706,9 +741,36 @@ mod tests {
         std::fs::create_dir_all(root.join(super::NBT).parent().unwrap()).unwrap();
         std::fs::copy(repo.join(super::NBT), root.join(super::NBT)).unwrap();
         std::fs::write(&file, text).unwrap();
-        let hash = super::codecs(&root).unwrap().whole();
+        let codecs = super::codecs(&root).unwrap();
         std::fs::remove_dir_all(&root).ok();
-        hash
+        codecs
+    }
+
+    #[test]
+    fn published_screen_calls_keep_their_hash_until_the_slot_codec_changes() {
+        let published = include_str!("../../../horizon-mod-vocab/src/published_forms.rs");
+        // The codec names WireError, which would pull in Tag even for a position-only slot.
+        let public = syn::parse_file(
+            "pub struct Screen { slots: Vec<[f32; 2]> } pub enum WireError { Tag(Tag) }",
+        )
+        .unwrap();
+        let scan = |text| {
+            codecs_of(
+                "crates/horizon-mod-vocab/src/published_forms.rs",
+                &format!("{text}\nimpl Wire for Tag {{}}"),
+            )
+            .with_types(&public.items)
+        };
+        let before = scan(published);
+        let changed = scan(&published.replace("out.knows(3)", "out.knows(4)"));
+        assert_eq!(before.reached("Screen"), 0);
+        assert_ne!(changed.reached("Screen"), 0);
+        assert_ne!(changed.reached("Screen"), changed.reached("Tag"));
+        assert_eq!(
+            changed.reached("ModContainer"),
+            before.reached("ModContainer")
+        );
+        assert_eq!(changed.shared(""), before.shared(""));
     }
 
     /// A codec written with a qualified path (`impl crate::wire::Wire for …`) is in the core

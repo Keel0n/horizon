@@ -629,7 +629,7 @@ impl Bench {
     }
 
     /// The client handles what the server sent it by now, in order.
-    fn handle(&mut self, game: &mut Game<'_>) {
+    pub(super) fn handle(&mut self, game: &mut Game<'_>) {
         while let Some((due, _)) = self.waiting.front()
             && *due <= self.ticks
         {
@@ -1083,6 +1083,11 @@ impl Bench {
         if self.heard_blocks.last() != Some(&self.ticks) {
             self.heard_blocks.push(self.ticks);
         }
+    }
+
+    /// The block at a place in the client's copy.
+    pub(super) fn block(&self, [x, y, z]: [i32; 3]) -> horizon_world::registry::BlockStateId {
+        self.world.block(x, y, z)
     }
 
     /// The anticheat's log, once the run is over.

@@ -90,13 +90,18 @@ class NetworkGuard(unittest.TestCase):
 
     def test_binary_violation_reruns_and_names_the_swallowed_refusal(self):
         binary = {"executable": str(self.probe), "cwd": self.scratch.name, "env": {}, "label": "probe"}
-        result = network_guard.run_binary(binary, {}, [], False, self.shim, run_test_binaries.run_one,
-                                          run_test_binaries.listed_tests)
-        self.addCleanup(result["output"].close)
-        self.assertEqual(result["network_tests"], ["swallowed"])
-        self.assertNotEqual(result["status"], "ok")
-        result["output"].seek(0)
-        self.assertIn("probe: swallowed", result["output"].read())
+        for timed, args, env in (
+            (False, [], {}),
+            (True, ["--shuffle"], {"RUSTC_BOOTSTRAP": "1"}),
+        ):
+            with self.subTest(timed=timed):
+                result = network_guard.run_binary(binary, env, args, timed, self.shim, run_test_binaries.run_one,
+                                                  run_test_binaries.listed_tests)
+                self.addCleanup(result["output"].close)
+                self.assertEqual(result["network_tests"], ["swallowed"])
+                self.assertNotEqual(result["status"], "ok")
+                result["output"].seek(0)
+                self.assertIn("probe: swallowed", result["output"].read())
 
     def test_unreproduced_violation_still_fails_the_binary(self):
         binary = {"executable": sys.executable, "cwd": self.scratch.name, "env": {}, "label": "shared-state"}

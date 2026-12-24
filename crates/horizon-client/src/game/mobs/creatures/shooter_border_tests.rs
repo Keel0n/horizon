@@ -36,6 +36,7 @@ fn arrow_hits_tnt(game: &mut Game<'_>, owner: Option<Who>, guest: Option<u32>) {
             reaction: BlockReaction::PrimeTnt,
             owner,
             guest,
+            owner_uuid: None,
         },
     );
 }
@@ -71,4 +72,37 @@ fn outside_the_world_border_a_players_projectile_lights_no_tnt_and_breaks_no_pot
     place(&mut game, "minecraft:tnt");
     flaming_arrow_hits_tnt(&mut game);
     assert_eq!(block(&game), "minecraft:air", "the TNT is lit");
+}
+
+/// `Projectile.mayInteract` asks `mob_griefing` for a mob's projectile only: a guest's flaming arrow lights TNT
+/// without it, though the guest's entity owns the arrow while it ticks.
+#[test]
+#[ignore = "daily"]
+fn without_mob_griefing_a_guests_flaming_arrow_lights_tnt_and_a_skeletons_does_not() {
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        let empty = horizon_client::chunk::Chunk::empty(0, 0);
+        game.world.chunks.insert((0, 0), Arc::new(empty));
+        assert!(game.ui.rules.set_string("mob_griefing", "false"));
+        for (owner, guest, left) in [
+            (Some(Who::Player), Some(13), "minecraft:air"),
+            (Some(Who::Mob(500)), None, "minecraft:tnt"),
+        ] {
+            place(game, "minecraft:tnt");
+            let kind = ProjectileKind::Arrow {
+                base_damage: 2.0,
+                critical: false,
+                effect: None,
+            };
+            let mut arrow = Projectile::new(kind, Vec3::new(4.5, 66.5, 4.5), owner);
+            arrow.guest = guest;
+            arrow.owner_uuid =
+                guest.map(|id| horizon_client::lan::playerdata::uuid_ints(id.into()));
+            arrow.velocity = Vec3::new(0.0, -2.0, 0.0);
+            arrow.arrow.as_mut().unwrap().fire_ticks = 100;
+            game.creatures.projectiles.clear();
+            game.add_projectile(arrow);
+            game.tick_projectiles_now().unwrap();
+            assert_eq!(block(game), left, "{owner:?}");
+        }
+    });
 }

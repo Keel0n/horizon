@@ -33,8 +33,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 try:
-    from . import lab, server_bench as sb, world_players as wp
+    from . import anvil_dump, lab, server_bench as sb, world_players as wp
 except ImportError:
+    import anvil_dump
     import lab
     import server_bench as sb
     import world_players as wp
@@ -59,37 +60,23 @@ DESPAWNS = {
 DIMENSIONS = {'minecraft:overworld': '', 'minecraft:the_nether': 'DIM-1', 'minecraft:the_end': 'DIM1'}
 
 
-def chunks(path, stats=None):
-    """Each chunk's NBT root (a compound) in the region file at `path`. A chunk kept in a file of its own (`.mcc`) is
-    not read: `stats['external_chunks']` counts them, so that a reader can tell that something was left out."""
-    data = path.read_bytes()
-    for i in range(1024):
-        offset, sectors = struct.unpack('>I', data[i * 4:i * 4 + 4])[0] >> 8, data[i * 4 + 3]
-        if offset == 0 or sectors == 0:
-            continue
-        start = offset * 4096
-        length = struct.unpack('>I', data[start:start + 4])[0]
-        kind = data[start + 4]
-        body = data[start + 5:start + 4 + length]
-        if kind & 0x80:
-            # Stored in a file of its own beside the region (`c.X.Z.mcc`).
-            if stats is not None:
-                stats['external_chunks'] = stats.get('external_chunks', 0) + 1
-            continue
-        if kind == 1:
-            import gzip
-            raw = gzip.decompress(body)
-        elif kind == 2:
-            raw = zlib.decompress(body)
-        elif kind == 3:
-            raw = body
-        else:
-            raise ValueError(f'{path}: chunk compression {kind} is not read here')
-        f = io.BytesIO(raw)
-        if f.read(1)[0] != 10:
-            continue
-        f.read(struct.unpack('>H', f.read(2))[0])
-        yield wp.read_payload(f, 10)
+class EntityRegionError(ValueError):
+    """A region that cannot provide a complete entity census."""
+
+
+def chunks(path):
+    """Decode entity chunk compounds from both inline and external Anvil streams."""
+    try:
+        if path.stat().st_size < 8192:
+            raise ValueError('truncated region header')
+        for pos, raw in anvil_dump.region_payloads(path):
+            f = io.BytesIO(raw)
+            if f.read(1) != b'\x0a':
+                raise ValueError(f'chunk {pos} has no NBT compound root')
+            f.read(struct.unpack('>H', f.read(2))[0])
+            yield wp.read_payload(f, 10)
+    except (OSError, EOFError, IndexError, ValueError, struct.error, zlib.error) as error:
+        raise EntityRegionError(f'could not read entity chunks in {path}: {error}') from error
 
 
 def string(payload):
@@ -125,8 +112,7 @@ def walk(tag, out):
 
 
 def read_world(world, stats=None):
-    """{dimension: [entity facts]} of a world folder. `stats`, when given, gets `files` (entity region files read) and
-    `external_chunks` (chunks not read), so that an empty result can be told from a world with no entity files."""
+    """{dimension: [entity facts]} of a world folder, with optional region-file coverage statistics."""
     world = Path(world)
     if stats is not None:
         stats.update(files=0, external_chunks=0)
@@ -152,7 +138,7 @@ def read_world(world, stats=None):
         for path in regions:
             if stats is not None:
                 stats['files'] += 1
-            for root in chunks(path, stats):
+            for root in chunks(path):
                 _, listed = wp.field(root, 'Entities')
                 for tag in (listed[2] if listed else []):
                     walk(tag, entities)
@@ -318,4 +304,7 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except EntityRegionError as error:
+        sys.exit(str(error))

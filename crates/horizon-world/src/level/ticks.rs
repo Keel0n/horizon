@@ -106,6 +106,11 @@ impl Ticks {
             last_mods_switched: 0,
         }
     }
+    /// Gives back the room the chunk tables kept from a larger view.
+    pub fn shrink_to_fit(&mut self) {
+        self.blocks.shrink_to_fit();
+        self.fluids.shrink_to_fit();
+    }
     /// Wake parked deferred block and fluid ticks across all loaded chunks.
     pub fn wake_deferred(&mut self) {
         self.blocks.wake_deferred();

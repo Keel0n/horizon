@@ -1,6 +1,8 @@
 """tools/state_dump.py's diff: alignment, first-difference naming and the volatile list
 (docs/shared-state-dump.md), on hand-written dumps with known differences."""
+import contextlib
 import copy
+import io
 import json
 import tempfile
 import unittest
@@ -167,6 +169,22 @@ class StateDumpDiffTest(unittest.TestCase):
         self.assertEqual(state_dump.run_diff(self.write([]), self.write([tick(0)]), [], False), 1)
         # no captured ticks in the selected dimensions at all is rejected, not IDENTICAL
         self.assertEqual(state_dump.run_diff(self.write([]), self.write([]), [], False), 2)
+
+    def test_diff_requires_capture_of_each_requested_dimension(self):
+        a = self.write([tick(42)])
+        b = self.write([tick(42)])
+        dimensions = ['minecraft:overworld', 'minecraft:the_nether']
+        with contextlib.redirect_stderr(io.StringIO()) as errors, contextlib.redirect_stdout(io.StringIO()):
+            code = state_dump.run_diff(a, b, dimensions, False)
+        self.assertEqual(code, 2)
+        self.assertIn('no captured ticks for dimensions minecraft:the_nether', errors.getvalue())
+
+        nether = {**tick(42), 'dimension': 'minecraft:the_nether'}
+        b = self.write([tick(42), nether])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = state_dump.run_diff(a, b, dimensions, False)
+        self.assertEqual(code, 1)
+        self.assertIn('first difference: dimension=minecraft:the_nether', out.getvalue())
 
     def test_prepare_dir_rejects_a_saved_world(self):
         folder = Path(tempfile.mkdtemp())

@@ -26,23 +26,21 @@ pub mod start;
 pub mod start_checks;
 pub mod stronghold;
 pub mod template;
+pub mod template_file;
 pub mod temple;
 
 use horizon_core::geometry::Direction;
 use processor::ProcessorList;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, RwLock},
 };
 pub mod block_entity_transform;
 
-pub use template::{BlockInfo, EntityInfo, JigsawInfo, StructureTemplate, save_nbt};
-use {
-    crate::registry::{BlockRegistry, BlockStateId},
-    horizon_core::nbt::Limits,
-};
+use crate::registry::{BlockRegistry, BlockStateId};
+pub use template::{BlockInfo, BlockRef, EntityInfo, JigsawInfo, StructureTemplate, save_nbt};
+use template_file::TemplateFile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Rotation {
@@ -284,24 +282,17 @@ impl TemplateStore {
         if let Some(found) = self.loaded.read().unwrap().get(id) {
             return found.clone();
         }
-        let bytes = match self.pack_templates.get(id) {
-            Some(resource) => resource.read().ok(),
-            None => template_path(&self.dir, id)
-                .and_then(|file| horizon_core::prepared_files::read(&file).ok()),
+        let file = match self.pack_templates.get(id) {
+            Some(resource) => TemplateFile::of(resource),
+            None => match template_path(&self.dir, id) {
+                Some(path) => TemplateFile::read(&path),
+                None => Err(std::io::ErrorKind::NotFound.into()),
+            },
         };
-        let loaded = bytes.and_then(|bytes| {
-            let mut raw = Vec::new();
-            flate2::read::GzDecoder::new(bytes.as_slice())
-                .read_to_end(&mut raw)
-                .ok()?;
-            StructureTemplate::from_bytes_upgraded(
-                &raw,
-                Limits::templates(),
-                self.registry,
-                &self.transforms,
-            )
-            .ok()
-        });
+        let loaded = file
+            .and_then(|file| file.template(self.registry, &self.transforms))
+            .inspect_err(|e| template_file::log_refusal(id, e))
+            .ok();
         // StructureTemplateManager.getOrCreate: missing templates are empty.
         let mut loaded = loaded.unwrap_or_else(StructureTemplate::empty);
         loaded.location = id.into();

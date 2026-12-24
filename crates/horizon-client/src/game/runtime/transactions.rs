@@ -9,8 +9,8 @@
 //! survive abort: the journal restores storage, not observer calls or scheduled comparator
 //! ticks that already happened.
 //!
-//! Covered here: block entities (slots, saved compound, custom name, lock, loot roll, attachments), a hopper's cooldown and
-//! cauldron and composter block states. The attachment map of every other holder (an entity, a player, a
+//! Covered here: block entities (slots, saved compound, custom name, lock, loot roll, attachments), a hopper's cooldown,
+//! a decorated pot's saved tag, and cauldron and composter block states. The attachment map of every other holder (an entity, a player, a
 //! chunk, the level) is kept on the first access to it through `attachment_map`. A block's tentative state is stored only (`World::set_stored`): the
 //! one real write, with its remesh, relight and logs, is at the root commit. A jukebox is
 //! told at the root commit from its record before and after, so a disc swapped in one
@@ -122,6 +122,15 @@ pub(super) struct Level {
     /// transaction first wrote it, for a block entity not kept whole in `block_entities`: a
     /// move through a container keeps the slot it touches, not the entity's whole saved data.
     slots: HashMap<(Pos, usize), KeptSlot>,
+    /// Each decorated pot's saved tag before this transaction first wrote it. None where
+    /// the pot had no saved entity yet. An abort puts the tag back exactly, including
+    /// provenance identity and quarantine holds stored on the item. The snapshot belongs
+    /// to the pot that was at that position when it was taken: an unjournaled block write
+    /// that replaces the pot (`note_unjournaled_block`, `same_block` false) drops the
+    /// snapshot from every open transaction of this dimension, because it belongs to the
+    /// dead pot. A later `journal_saved_pot` captures the replacement pot fresh, and an
+    /// ordinary abort with no replacement still restores.
+    saved_pots: HashMap<Pos, Option<horizon_core::nbt::Tag>>,
     /// Each block's state before this transaction first wrote it.
     blocks: HashMap<Pos, BlockStateId>,
     /// Composter-local random streams before this depth first evaluated their layers.
@@ -608,6 +617,7 @@ impl Game<'_> {
                     })
                 };
                 let slots = std::mem::take(&mut level.slots);
+                let saved_pots = std::mem::take(&mut level.saved_pots);
                 let block_entities = std::mem::take(&mut level.block_entities);
                 let removed_block_entities = std::mem::take(&mut level.removed_block_entities);
                 let unjournaled_blocks = std::mem::take(&mut level.unjournaled_blocks);
@@ -742,6 +752,11 @@ impl Game<'_> {
                             },
                             other => self.transactions[outer_idx].after.push(other),
                         }
+                    }
+                }
+                if let Some(idx) = ancestor {
+                    for (pos, kept) in saved_pots {
+                        self.transactions[idx].saved_pots.entry(pos).or_insert(kept);
                     }
                 }
                 // The nearest enclosing transaction of this level takes its entities and
@@ -937,6 +952,17 @@ impl Game<'_> {
                 level.unjournaled_blocks.insert((pos[0], pos[1], pos[2]));
             }
         }
+        // A snapshot taken before this replacement belongs to the dead pot. Drop it from
+        // every open transaction of this dimension so abort cannot restore it into a
+        // replacement pot. A later journal_saved_pot captures the replacement fresh.
+        if replaced {
+            let key = (pos[0], pos[1], pos[2]);
+            for level in self.transactions.iter_mut() {
+                if level.dimension == Some(dim) {
+                    level.saved_pots.remove(&key);
+                }
+            }
+        }
     }
     /// Removes the block entity at `pos`, kept whole by the open transaction in this level,
     /// which puts it back if it aborts: a block write in the transaction that drops it, so later
@@ -992,6 +1018,21 @@ impl Game<'_> {
                 .get(&pos)
                 .and_then(|entity| entity.slots().get(slot).cloned().flatten()),
             generation: self.world.block_entities.generation(&pos),
+        });
+    }
+    /// Keeps a decorated pot's saved tag as it is, if a transaction is open in this level
+    /// and hasn't yet. Capability writes to the pot journal this tag so an abort restores
+    /// the held stack, including provenance identity and quarantine holds. The snapshot
+    /// is tied to the pot that is there now: if an unjournaled block write later replaces
+    /// that pot, `note_unjournaled_block` drops this snapshot, and a later call here
+    /// captures the replacement pot. An abort with no replacement still restores.
+    pub(super) fn journal_saved_pot(&mut self, pos: Pos) {
+        let dim = self.dim;
+        let Some(level) = entities::open_in(&mut self.transactions, dim) else {
+            return;
+        };
+        level.saved_pots.entry(pos).or_insert_with(|| {
+            crate::game::spill::saved_entity(&self.world, [pos.0, pos.1, pos.2])
         });
     }
     /// Records `chunk`'s prior unsaved mark in the open transaction and marks it unsaved, so
@@ -1352,8 +1393,8 @@ impl Game<'_> {
                 self.notice_menu_place_write(&mod_api::ItemPlace::Mod { provider, key });
             }
             After::ProvenanceMint(event) => {
-                if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {
-                    sink.minted(&event);
+                if let Some(ledger) = (self.lan.as_ref()).and_then(|h| h.hub.provenance_host()) {
+                    ledger.report_mint(&event);
                 }
             }
             After::PlayerEquip(uuid, slot, stack) => {
@@ -1626,6 +1667,14 @@ impl Game<'_> {
                 Some(gateway) => self.be_anims.gateway_servers.insert(at, gateway),
                 None => self.be_anims.gateway_servers.remove(&at),
             };
+        }
+        for (pos, kept) in level.saved_pots {
+            // Only into a pot still standing: one that broke dropped its stack.
+            let state = self.world.block(pos.0, pos.1, pos.2);
+            if &*self.res.facts().get(state).name == "minecraft:decorated_pot" {
+                let at = [pos.0, pos.1, pos.2];
+                crate::game::spill::restore_saved_entity(&mut self.world, at, kept);
+            }
         }
         // After the whole entities: a slot kept here was kept before any whole capture of its
         // entity at this depth, so its stack is the older one. Only into the block entity it

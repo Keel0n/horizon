@@ -461,7 +461,7 @@ fn end_hash(f: &Fixture, built: &Built) -> (String, serde_json::Value) {
         for cz in -CHUNKS..CHUNKS {
             let chunk = ChunkPos::new(cx, cz);
             if let Some(c) = built.ticks.blocks.chunk(chunk) {
-                for t in c.queued() {
+                for t in c.queued().iter() {
                     pending.push((
                         0,
                         i64::from(t.pos.x),
@@ -474,7 +474,7 @@ fn end_hash(f: &Fixture, built: &Built) -> (String, serde_json::Value) {
                 }
             }
             if let Some(c) = built.ticks.fluids.chunk(chunk) {
-                for t in c.queued() {
+                for t in c.queued().iter() {
                     pending.push((
                         1,
                         i64::from(t.pos.x),

@@ -48,7 +48,7 @@ pub fn for_url(url: &str) -> Option<ureq::Proxy> {
 /// accepts (valid CA certificates). Tries PEM first; if no certificates were added from a PEM
 /// bundle (or the input is DER), falls back to DER.
 ///
-/// This is the single parsing path shared by `validate_cert_file`, `update_shared_tls_config`,
+/// This is the single parsing path shared by `validate_cert_file`, `build_tls_config`,
 /// and `downloads::build_client`, so both HTTP clients agree on which certificates from a
 /// bundle are usable.
 pub fn parse_certs(bytes: &[u8]) -> Vec<CertificateDer<'static>> {
@@ -87,7 +87,7 @@ pub fn validate_cert_file(path_str: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn update_shared_tls_config(path_str: Option<&str>) {
+fn build_tls_config(path_str: Option<&str>) -> Option<Arc<rustls::ClientConfig>> {
     let mut root_store = RootCertStore::empty();
 
     if let Ok(native_certs) = rustls_native_certs::load_native_certs() {
@@ -140,21 +140,32 @@ fn update_shared_tls_config(path_str: Option<&str>) {
         }
     }
 
-    let config = match rustls::ClientConfig::builder_with_provider(Arc::new(
+    match rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     {
-        Ok(builder) => builder
-            .with_root_certificates(root_store)
-            .with_no_client_auth(),
+        Ok(builder) => Some(Arc::new(
+            builder
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        )),
         Err(e) => {
             eprintln!("Warning: Failed to build TLS config: {e}. Using default roots.");
-            return;
+            None
         }
-    };
+    }
+}
 
-    *SHARED_TLS_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(config));
+/// Gives every part of the launcher the setting in `set`, whose lock the caller holds: of two
+/// changes at once, the one that set the setting last is also the one the agents get.
+fn publish(set: &MutexGuard<'static, ProxyState>) {
+    let (proxy, cert_path) = (**set).clone().unwrap_or_default();
+    if let Some(config) = build_tls_config(cert_path.as_deref()) {
+        *SHARED_TLS_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(config.clone());
+        horizon_port_pack::net::set_tls_config(Some(config));
+    }
+    horizon_port_pack::net::set_proxy(proxy);
 }
 
 pub fn tls_config(builder: ureq::AgentBuilder) -> ureq::AgentBuilder {
@@ -269,21 +280,9 @@ pub fn refuse(spec: &str) -> Option<String> {
 pub fn announce(proxy: Option<String>, cert_path: Option<String>) {
     let spec = proxy.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
 
-    let path_for_config = cert_path.clone();
-
-    {
-        let mut set = held();
-        *set = Some((spec.clone(), cert_path));
-    }
-
-    update_shared_tls_config(path_for_config.as_deref());
-
-    horizon_port_pack::net::set_proxy(spec);
-    let config = SHARED_TLS_CONFIG
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    horizon_port_pack::net::set_tls_config(config);
+    let mut set = held();
+    *set = Some((spec, cert_path));
+    publish(&set);
 }
 
 pub fn cert_config() -> Option<String> {
@@ -302,14 +301,10 @@ fn setting() -> Option<String> {
         .proxy
         .map(|p| p.trim().to_owned())
         .filter(|p| !p.is_empty());
-    let cert_path = settings.custom_cert_path.clone();
-
-    *set = Some((read.clone(), cert_path.clone()));
-    drop(set);
+    *set = Some((read.clone(), settings.custom_cert_path));
     // The ureq agents build their TLS config from this one, so a cert read from the settings
     // reaches them as it reaches the reqwest clients.
-    update_shared_tls_config(cert_path.as_deref());
-    horizon_port_pack::net::set_proxy(read.clone());
+    publish(&set);
     read
 }
 
@@ -534,11 +529,7 @@ v+c=
         unsafe {
             std::env::set_var("SSL_CERT_FILE", cert_path.to_str().unwrap());
         }
-        update_shared_tls_config(None);
-        assert!(SHARED_TLS_CONFIG
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some());
+        assert!(build_tls_config(None).is_some());
 
         match previous {
             Some(v) => unsafe {
@@ -602,7 +593,7 @@ v+c=
         let url = private_issuer_server();
         let get = || {
             let response = horizon_port_pack::net::agent(&url).get(&url).call();
-            response.map(|r| r.status()).map_err(drop)
+            response.map(|r| r.status()).map_err(|e| e.to_string())
         };
         let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tls/ca.pem");
 

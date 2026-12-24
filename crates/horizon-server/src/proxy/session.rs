@@ -258,6 +258,7 @@ fn finish_login(
     who: &Profile,
 ) -> Result<(), super::wire::Error> {
     let compress = inner.compression >= 0;
+    let legacy = client.older_client().is_some_and(|v| !v.is_pinned_layout());
     if compress {
         // The threshold is applied with the login finished packet's options.
         client.send(
@@ -266,6 +267,9 @@ fn finish_login(
             })
             .encode(),
         )?;
+    }
+    if compress && legacy {
+        client.set_compression(inner.compression);
     }
     client.send(
         &login::Clientbound::LoginFinished(login::LoginFinished {
@@ -282,7 +286,7 @@ fn finish_login(
     let (id, payload) = client.recv()?;
     match login::Serverbound::decode(id, &payload)? {
         login::Serverbound::LoginAcknowledged(_) => {
-            if compress {
+            if compress && !legacy {
                 client.set_compression(inner.compression);
             }
             Ok(())

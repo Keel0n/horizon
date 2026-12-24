@@ -5,10 +5,14 @@
 pub struct Haptics;
 
 impl Haptics {
-    /// The DualSense's audio device, if one is there with its four channels (USB). A phone
-    /// has none.
-    pub fn open() -> Option<Haptics> {
-        None
+    /// A phone has no audio device to open.
+    pub fn start() -> Haptics {
+        Haptics
+    }
+
+    /// Never open on iOS.
+    pub fn is_open(&self) -> bool {
+        false
     }
 
     /// Play a vibration (heavy and light levels, 0..1, each for a while), replacing the one

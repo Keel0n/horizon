@@ -151,7 +151,8 @@ impl<T: ?Sized + 'static> CapabilityKey<T> {
 /// Item slots, as NeoForge 26.3's `Capabilities.Item.BLOCK`: container slots as one side
 /// reaches them. The game answers for block entities with slots by their `WorldlyContainer`
 /// sides, including double chests as one container and a mod block's `Registrar::block_container`,
-/// plus composters without block entities. A composter has one input slot from above or without
+/// plus composters and decorated pots without block entities. A decorated pot is one slot on
+/// every side, matching hopper insertion. A composter has one input slot from above or without
 /// a side, and one output slot from below; horizontal faces give no game handler. Its input
 /// consumes one compostable item per insertion below level seven, its output holds one bone
 /// meal only at level eight, and feedback waits for the root commit. Its position-local random
@@ -168,8 +169,8 @@ pub const ITEMS: CapabilityKey<dyn ResourceHandler<ItemResource>> = CapabilityKe
     handler: PhantomData,
 };
 
-/// The game's own [`ITEMS`]: the container slots or composter port `.side` reaches, by the
-/// rules hoppers follow.
+/// The game's own [`ITEMS`]: the container slots, decorated-pot slot, or composter port
+/// `.side` reaches, by the rules hoppers follow.
 struct GameItems(BlockSide);
 impl ResourceHandler<ItemResource> for GameItems {
     fn set_max_stack_size(&self, host: &mut dyn ServerHost, tx: &Transaction, limit: u32) -> bool {

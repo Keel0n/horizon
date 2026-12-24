@@ -37,6 +37,7 @@ The journal covers writes through capability handlers to these storages:
 |---|---|
 | Block entity | Item slots, saved compound, custom name and attachments |
 | Hopper | Cooldown |
+| Decorated pot | Saved tag, including the held stack's provenance identity |
 | Cauldron | Block state |
 | Composter | Block state and composter-local random stream; fill feedback, game events and maturation scheduling wait for outer commit |
 | World fluid pickup and placement | Block state, and a block entity the new block removes |

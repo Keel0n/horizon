@@ -89,9 +89,34 @@ pub(super) fn instance_line(i: &instances::Instance, selected: bool) -> String {
     )
 }
 
+/// The time in all instances, when it is more than that of any one listed.
+pub(super) fn total_line(
+    all: &[instances::Instance],
+    total: std::time::Duration,
+) -> Option<String> {
+    let time = instances::play_time(total);
+    all.iter()
+        .all(|i| i.played < total && instances::play_time(i.played) != time)
+        .then(|| trf("{time} across all instances", &[("time", &time)]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_total_follows_the_list_only_when_it_adds_something() {
+        let hours = |h: u64| std::time::Duration::from_secs(h * 3600);
+        let mut all = [1, 2].map(|_| test_instance(instances::Channel::Stable, None, None));
+        assert_eq!(total_line(&all, hours(0)), None);
+        all[0].played = hours(3);
+        assert_eq!(total_line(&all, hours(3)), None);
+        all[1].played = hours(4);
+        assert_eq!(
+            total_line(&all, hours(7)).as_deref(),
+            Some("7 h 00 min across all instances")
+        );
+    }
 
     fn test_instance(
         channel: instances::Channel,

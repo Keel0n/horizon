@@ -4844,6 +4844,24 @@ in VertexData {{ {member} }} vIn;
         assert!(p.is_ok(), "{:?}", p.err());
     }
 
+    /// A float literal with an `f` suffix and no decimal point or exponent (`1f`, `0F`) is taken
+    /// by GL drivers and shader packs; naga's lexer splits it into an integer and `f`, which
+    /// broke whole programs (path-tracing Iris packs).
+    #[test]
+    fn float_suffixes_without_a_point_translate() {
+        let fsh = "#version 330\nout vec4 color;\nvoid main() {\n    \
+                   float a = 1f;\n    \
+                   vec3 b = vec3(0F, 2.f, 3e0f);\n    \
+                   float c = clamp(a, 0f, 1.0f);\n    \
+                   int h = 0x1f;\n    \
+                   color = vec4(b, c + float(h));\n}\n";
+        let p = program(
+            &[("composite.vsh", VSH_120), ("composite.fsh", fsh)],
+            Target::Buffers,
+        );
+        assert!(p.is_ok(), "{:?}", p.err());
+    }
+
     /// `x / 0.0` and `sqrt(-1.0)` are GL's infinity and NaN at run time; naga folds them into
     /// constants and refuses them (Mellow, Bloop). `texelFetch2D` is GL_EXT_gpu_shader4's name
     /// (Bliss).

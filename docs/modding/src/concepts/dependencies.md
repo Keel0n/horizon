@@ -16,6 +16,10 @@ API packages for the dependent and every installed dependency. Missing required 
 incompatible versions and cycles refuse resolution with the mods named. An absent optional dependency
 is permitted; an installed optional dependency must match its requirement.
 
+The game leaves out a code mod whose required library is missing, refused or too old, native or wasm, with
+every mod that needs it, content-only mods too. The log and the Mods page name the library and what to do, and
+the game starts. A native mod that patches the game can't be left out: the game stops and names it.
+
 Detailed rows also accept `side`, `order`, `reason` and `url`; see the
 [complete manifest schema](../reference/manifest.md). Side filters the declaration by installation
 before checking it: an integrated server is client, a dedicated server is server. `order = "before"`
@@ -43,6 +47,34 @@ mod_api::if_installed!(host, extra_mod, {
 Do not define these dependencies or features yourself in `Cargo.toml`.
 Public statics must use appropriate synchronization for shared and reentrant hooks; private state in
 another mod's hook object is not exposed.
+
+## Native and wasm mods depending on each other
+
+A mod can depend on a mod built for the other target: a wasm addon on a native library, or a native
+addon on a wasm library. Native and wasm code live in different address spaces, so such a dependency
+is never linked: the addon can't call the library's functions or read its statics. It reaches the
+library only through the game, and the dependency still means what it means within one target:
+
+- the library must be installed in a matching version and turned on, or the addon is refused, naming it;
+- the library's listeners, registrations and content come before the addon's (`order` applies);
+- if the library doesn't load, the addon is refused with it ("its dependency ... didn't load"). A
+  native addon that patches the game (mixins, bridges, state, loops) can't be left out once the game
+  is built with it, so its refusal stops the start, naming it.
+
+Through the game the addon can use the library's blocks, items, fluids, tags, recipes and other
+content by id, and its capabilities whose handler is a `mod_api` trait (items, fluids, energy).
+A capability whose handler trait the library defines itself, and the library's own types and
+functions, don't cross targets yet.
+
+List such a library under `[dependencies]` in `horizon-mod.toml` only. A wasm addon must not name a
+native library's crate in `Cargo.toml`: that would compile a second copy of the library into the
+addon, and `cargo horizon-mod build` refuses it, naming the library. A wasm addon may still depend
+on a wasm library and a native one at once: it links the wasm one into its group as usual. The
+launcher's native build leaves a wasm library out of the Cargo graph, so a native addon that names
+the library's crate in code fails to compile with that crate unresolved.
+
+A library's types recorded in the addon's `layouts.json` must match the installed library's, or the
+addon is refused, naming the type ([Wire types](wire-types.md)).
 
 Hook listeners run in descending priority, then resolved dependency dispatch order, with dependency-order ties kept in bundle order. Mixin injection order remains
 horizon-mixins' priority, mod ID, then injection ID for source splices. Function-slot listeners

@@ -198,6 +198,7 @@ mod tests {
                         reaction: BlockReaction::PrimeTnt,
                         owner: Some(Who::Mob(900)),
                         guest: Some(7),
+                        owner_uuid: None,
                     },
                 );
                 game.lan_acting = None;

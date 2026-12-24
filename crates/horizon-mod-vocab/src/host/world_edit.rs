@@ -134,9 +134,10 @@ pub trait WorldEditServerHost {
     /// it at `at` with `rotation` and `mirror`, without placing anything. The
     /// blocks come in vanilla's placement order (full blocks, the others, then
     /// those with a block entity, each by y, x, z), from the palette
-    /// `/place template` picks at `at`; no processor runs, and the template's
-    /// entities are left out. None for an id that doesn't parse or has a `.`
-    /// or `..` part, a template the game doesn't have, and on a client.
+    /// `/place template` picks at `at`; no processor runs. The entities are the
+    /// saved data each would be loaded from there. None for an id that doesn't parse or has a `.`
+    /// or `..` part, a template the game doesn't have, and on a client. None too, with a line in
+    /// the log, for a template that would take more than about 512 MiB loaded.
     /// API @API:structure_template@.
     #[access(WorldOnly)]
     fn structure_template(

@@ -1,0 +1,7 @@
+ids = [
+    "type:KineticLinkError",
+    "handle:KineticGraph::link",
+    "handle:KineticGraph::unlink",
+]
+why = "Additive (#27571, part of #23627): KineticGraph::link states a graph-only belt or chain connection between two existing kinetic nodes with an explicit signed, nonzero, finite ratio. The solver treats the link like an adjacency edge for speed, stress and inconsistent-cycle conflicts. Missing endpoints, a self-link, a duplicate pair and a bad ratio are refused and leave the graph unchanged; KineticGraph::unlink drops one link, and removing a node drops its links. World discovery, wire, capability, rendering and item transport are unchanged."
+migrate = "Additive. Existing adjacency-only KineticGraph networks resolve as before. A Create-style port that already knows its belts and chains calls KineticGraph::link after inserting the endpoint nodes."

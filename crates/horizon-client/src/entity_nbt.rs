@@ -3202,8 +3202,13 @@ fn item_entity_to_nbt_saved(e: &ItemEntity, uuid: [i32; 4], raw: Option<&Tag>, i
         fall_distance: e.fall_distance,
     };
     let mut tag = base.tag(raw);
+    // ItemEntity.addAdditionalSaveData only writes a nonempty stack.
+    if !e.stack.is_empty() {
+        put_tag(&mut tag, "Item", item);
+    } else if let Tag::Compound(map) = &mut tag {
+        remove_map(map, "Item");
+    }
     for (key, value) in [
-        ("Item", item),
         ("Health", Tag::Short(e.health as i16)),
         ("Fire", Tag::Short(e.fire_ticks as i16)),
         (
@@ -4614,21 +4619,19 @@ pub fn boat_to_nbt(
         fall_distance: ground.1,
     }
     .tag(raw);
+    let pending = crate::save::PendingContainerLoot::from_tag(&tag);
     if let Tag::Compound(map) = &mut tag {
         map.remove(&"Items".into());
+        crate::save::PendingContainerLoot::clear_tags(map);
         if let Some(items) = items {
-            let table = crate::save::text(map.get(&"LootTable".into()))
-                .and_then(|id| horizon_client_core::identifier::normalize_id(&id));
-            if let Some(table) = table {
-                map.insert("LootTable".into(), Tag::String(table.as_str().into()));
-            } else {
-                map.remove(&"LootTable".into());
-                map.remove(&"LootTableSeed".into());
-                map.insert("Items".into(), crate::save::encode_items(items));
+            map.insert("Items".into(), crate::save::encode_items(items));
+            match pending {
+                Some(pending) if items.iter().any(Option::is_some) => {
+                    pending.write_beside_items(map);
+                }
+                Some(pending) => pending.write_tags(map),
+                None => {}
             }
-        } else {
-            map.remove(&"LootTable".into());
-            map.remove(&"LootTableSeed".into());
         }
     }
     tag

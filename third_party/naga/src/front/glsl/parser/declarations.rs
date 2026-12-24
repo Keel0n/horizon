@@ -320,10 +320,10 @@ impl ParsingContext<'_> {
         //    type_qualifier SEMICOLON type_qualifier IDENTIFIER SEMICOLON
         //    type_qualifier IDENTIFIER identifier_list SEMICOLON
 
-        if self.peek_type_qualifier(frontend) || self.peek_type_name(frontend) {
+        if self.peek_type_qualifier(frontend) || self.peek_type_name(frontend, ctx) {
             let mut qualifiers = self.parse_type_qualifiers(frontend, ctx)?;
 
-            if self.peek_type_name(frontend) {
+            if self.peek_type_name(frontend, ctx) {
                 // This branch handles variables and function prototypes and if
                 // external is true also function definitions
                 let (ty, mut meta) = self.parse_type(frontend, ctx)?;

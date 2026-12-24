@@ -814,9 +814,10 @@ fn storage_asks_a_game_container_by_kind_and_rolls_back_with_its_transaction() {
 /// abort must put back whatever kind of container it is.
 fn whole_state(game: &super::Game<'_>, pos: (i32, i32, i32)) -> String {
     format!(
-        "{:?} {:?}",
+        "{:?} {:?} {:?}",
         game.world.block_entities.get(&pos),
-        game.hoppers.get(&pos).map(|h| h.cooldown)
+        game.hoppers.get(&pos).map(|h| h.cooldown),
+        crate::game::spill::saved_entity(&game.world, [pos.0, pos.1, pos.2])
     )
 }
 
@@ -900,13 +901,10 @@ fn storage_writes_abort_to_the_exact_state_of_every_container_kind() {
                 "minecraft:furnace",
                 "minecraft:jukebox",
                 "minecraft:brewing_stand",
+                "minecraft:decorated_pot",
             ] {
                 assert!(answered.contains(&block), "{block} answers STORAGE");
             }
-            assert!(
-                !answered.contains(&"minecraft:decorated_pot"),
-                "a pot takes items from hoppers only, never through the capability"
-            );
             assert!(game.transactions.is_empty());
         });
     });

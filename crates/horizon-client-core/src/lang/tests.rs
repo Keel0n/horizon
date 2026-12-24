@@ -5,59 +5,67 @@ impl ResourceSource for Mem {
         self.0.get(path).cloned()
     }
 }
+/// A bundled lang file, read without the code under test: proofreaders change translations at any
+/// time (docs/translations.md), so the files say what to expect.
+fn bundled(code: &str) -> HashMap<String, String> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../horizon-client/assets/horizon/lang")
+        .join(format!("{code}.json"));
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
 #[test]
 fn bundled_horizon_strings_follow_the_language() {
     // No prepared resources at all: the namespace is compiled in.
     let empty = Mem(HashMap::new());
     let en = Language::load(&[&empty], "en_us");
+    let translated = |language: &Language, code: &str, key: &str| {
+        let text = &bundled(code)[key];
+        assert_eq!(language.get(key), Some(text.as_str()), "{code}");
+        assert_ne!(en.get(key), Some(text.as_str()), "{code}");
+    };
     assert_eq!(en.get("horizon.options.controller"), Some("Controller"));
     let ru = Language::load(&[&empty], "ru_ru");
-    assert_eq!(ru.get("horizon.options.controller"), Some("Геймпад"));
+    translated(&ru, "ru_ru", "horizon.options.controller");
     // A key ru_ru.json lacks is no gap on screen: `load` layers en_us under every
     // language, so it shows the English (#12714). `tools/lang_coverage.py` lists them.
     assert_eq!(en.get("horizon.pages.mods"), Some("Mods"));
-    assert_eq!(ru.get("horizon.pages.mods"), Some("Моды"));
+    translated(&ru, "ru_ru", "horizon.pages.mods");
     let zh = Language::load(&[&empty], "zh_cn");
-    assert_eq!(zh.get("horizon.options.controller"), Some("手柄"));
-    assert_eq!(zh.get("horizon.pages.mods"), Some("模组"));
-    assert_eq!(zh.get("Preset"), Some("预设"));
-    assert_eq!(zh.get("%s chunks"), Some("%s 个区块"));
+    translated(&zh, "zh_cn", "horizon.options.controller");
+    translated(&zh, "zh_cn", "horizon.pages.mods");
+    translated(&zh, "zh_cn", "Preset");
+    translated(&zh, "zh_cn", "%s chunks");
     // Not every bundle is complete: the en_us layer is in every map, so a
     // missing key falls back to English (no bundle exists for xx_xx).
-    assert_eq!(zh.get("LOD Distance"), Some("LOD 距离"));
+    translated(&zh, "zh_cn", "LOD Distance");
     let xx = Language::load(&[&empty], "xx_xx");
     assert_eq!(xx.get("horizon.mods.not_built"), Some(" (Not built)"));
     let pl = Language::load(&[&empty], "pl_pl");
-    assert_eq!(pl.get("horizon.options.controller"), Some("Kontroler"));
-    assert_eq!(pl.get("horizon.options.vibration"), Some("Wibracje"));
+    translated(&pl, "pl_pl", "horizon.options.controller");
+    translated(&pl, "pl_pl", "horizon.options.vibration");
     let uk = Language::load(&[&empty], "uk_ua");
-    assert_eq!(
-        uk.get("horizon.options.on_screen_keyboard"),
-        Some("Екранна клавіатура")
-    );
+    translated(&uk, "uk_ua", "horizon.options.on_screen_keyboard");
     let tr = Language::load(&[&empty], "tr_tr");
-    assert_eq!(tr.get("horizon.options.controller"), Some("Kontrolcü"));
+    translated(&tr, "tr_tr", "horizon.options.controller");
     let es = Language::load(&[&empty], "es_es");
-    assert_eq!(es.get("horizon.options.controller"), Some("Mando"));
+    translated(&es, "es_es", "horizon.options.controller");
     // German and French, and their regional variants on the same file
     // (Swiss German without "ß").
     let de = Language::load(&[&empty], "de_de");
-    assert_eq!(de.get("horizon.osk.close"), Some("Schließen"));
+    translated(&de, "de_de", "horizon.osk.close");
     let fr = Language::load(&[&empty], "fr_fr");
-    assert_eq!(fr.get("horizon.osk.close"), Some("Fermer"));
+    translated(&fr, "fr_fr", "horizon.osk.close");
     for (code, base) in [("de_at", &de), ("fr_ca", &fr), ("fr_ch", &fr)] {
         let variant = Language::load(&[&empty], code);
         assert_eq!(variant.map(), base.map(), "{code}");
     }
     let de_ch = Language::load(&[&empty], "de_ch");
-    assert_eq!(de_ch.get("horizon.osk.close"), Some("Schliessen"));
+    let close = bundled("de_de")["horizon.osk.close"].replace('ß', "ss");
+    assert_eq!(de_ch.get("horizon.osk.close"), Some(close.as_str()));
     assert!(de_ch.map().values().all(|v| !v.contains('ß')));
     assert_eq!(de_ch.len(), de.len());
     let es_ve = Language::load(&[&empty], "es_ve");
-    assert_eq!(
-        es_ve.get("horizon.options.on_screen_keyboard"),
-        Some("Teclado en pantalla")
-    );
+    translated(&es_ve, "es_es", "horizon.options.on_screen_keyboard");
 }
 
 #[test]
@@ -131,7 +139,9 @@ fn a_crates_text_loads_after_the_engines_and_before_packs() {
     assert_eq!(en.get("test.crate.packed"), Some("Pack"));
     let de = load("de_de");
     assert_eq!(de.get("test.crate.hello"), Some("Grüß dich"));
-    assert_eq!(de.get("horizon.osk.close"), Some("Schließen"));
+    let close = &bundled("de_de")["horizon.osk.close"];
+    assert_eq!(de.get("horizon.osk.close"), Some(close.as_str()));
+    assert_ne!(close, "Zu");
     // Regional variants read their language's file, as the engine's do.
     assert_eq!(load("de_ch").get("test.crate.hello"), Some("Grüss dich"));
     assert_eq!(load("fr_ca").get("test.crate.hello"), Some("Bonjour"));

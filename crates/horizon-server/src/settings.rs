@@ -210,6 +210,7 @@ pub(crate) fn range(section: &str, field: &str) -> Option<std::ops::RangeInclusi
         ) => Some(0..=1_048_576),
         ("server", "max_players") => Some(1..=1000),
         ("backups", "keep") => Some(config::BACKUPS_KEEP),
+        ("backups", "replaced_keep") => Some(config::BACKUPS_REPLACED_KEEP),
         ("entities", "despawn_range_hard") => Some(1..=128),
         ("entities", "despawn_range_soft") => Some(1..=127),
         (
@@ -228,8 +229,8 @@ pub(crate) fn range(section: &str, field: &str) -> Option<std::ops::RangeInclusi
 }
 
 /// The control line that applies a setting to a running game, if there is a way to: a console command, or the
-/// management setting (`serversettings/motd/set`, `serversettings/max_players/set`) that the management
-/// protocol uses; `Some("")` for the settings the supervisor itself reads every time (backups, updates).
+/// management setting (`serversettings/motd/set` and the like) that the management protocol uses;
+/// `Some("")` for the settings the supervisor itself reads every time (backups, updates).
 pub fn live_line(section: &str, field: &str, value: &toml::Value) -> Option<String> {
     let setting = |name: &str, value: Value| {
         let request = json!({ "method": format!("serversettings/{name}/set"), "value": value });
@@ -238,7 +239,11 @@ pub fn live_line(section: &str, field: &str, value: &toml::Value) -> Option<Stri
     };
     match (section, field, value) {
         ("server", "motd", toml::Value::String(text)) => setting("motd", json!(text)),
-        ("server", "max_players", toml::Value::Integer(n)) => setting("max_players", json!(n)),
+        (
+            "server",
+            "max_players" | "view_distance" | "simulation_distance",
+            toml::Value::Integer(n),
+        ) => setting(field, json!(n)),
         _ => live_command(section, field, value).map(|line| {
             if line.is_empty() {
                 line
@@ -344,6 +349,8 @@ pub fn changeable_remotely(key: &str) -> bool {
     }
     let (section, field) = key.split_once('.').unwrap_or((key, ""));
     !matches!(section, "engine" | "panel" | "api" | "discord")
+        // Selecting a backup directory is local server administration, not a remote API setting.
+        && !(section == "backups" && field == "path")
         // Files the game writes to.
         && !(matches!(section, "anticheat" | "antidupe") && matches!(field, "log" | "strikes"))
         && !(section == "properties"
@@ -391,6 +398,8 @@ mod tests {
             "antidupe.log",
             "engine.path=x",
             "properties.rcon.password=",
+            "backups.path",
+            " backups.path",
         ] {
             assert!(!changeable_remotely(key), "{key:?}");
         }
@@ -404,6 +413,34 @@ mod tests {
     fn backups_keep_zero_is_refused() {
         let table = toml::Table::try_from(config::Config::default()).unwrap();
         assert!(parse_change(&table, "backups.keep=0").is_err());
+        assert!(parse_change(&table, "backups.replaced_keep=1001").is_err());
+        assert!(parse_change(&table, "backups.replaced_keep=0").is_ok());
+    }
+
+    #[test]
+    fn backups_path_is_saved_and_applies_live() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-backup-path-setting-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
+        let outcome = apply(
+            &dir,
+            &["backups.path=/mnt/hdd/backups"],
+            Some(&|_: &str| false),
+        )
+        .unwrap();
+        assert_eq!(outcome.saved, ["backups.path"]);
+        assert_eq!(outcome.applied, ["backups.path"]);
+        assert!(outcome.restart.is_empty());
+        assert_eq!(
+            config::Config::load(&dir).unwrap().backups.path,
+            "/mnt/hdd/backups"
+        );
+        assert!(shown(&dir).unwrap()["backups"]["path"] == "/mnt/hdd/backups");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn table() -> toml::Table {
@@ -517,22 +554,45 @@ mod tests {
             Some("")
         );
         assert_eq!(
-            live_command("server", "view_distance", &toml::Value::Integer(8)),
+            live_command("backups", "path", &s("/mnt/hdd/backups")).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            live_command("backups", "replaced_keep", &toml::Value::Integer(2)).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            live_command("server", "max_view_distance", &toml::Value::Integer(8)),
             None
         );
     }
 
     #[test]
-    fn the_message_and_the_player_limit_go_to_the_management_settings() {
+    fn the_message_and_the_limits_go_to_the_management_settings() {
         let s = |v: &str| toml::Value::String(v.into());
         assert_eq!(
             live_line("server", "motd", &s("Friends \"only\"")).as_deref(),
             Some(r#"management 0 {"method":"serversettings/motd/set","value":"Friends \"only\""}"#)
         );
-        assert_eq!(
-            live_line("server", "max_players", &toml::Value::Integer(8)).as_deref(),
-            Some(r#"management 0 {"method":"serversettings/max_players/set","value":8}"#)
-        );
+        for (field, line) in [
+            (
+                "max_players",
+                r#"management 0 {"method":"serversettings/max_players/set","value":8}"#,
+            ),
+            (
+                "view_distance",
+                r#"management 0 {"method":"serversettings/view_distance/set","value":8}"#,
+            ),
+            (
+                "simulation_distance",
+                r#"management 0 {"method":"serversettings/simulation_distance/set","value":8}"#,
+            ),
+        ] {
+            assert_eq!(
+                live_line("server", field, &toml::Value::Integer(8)).as_deref(),
+                Some(line)
+            );
+        }
         // The console ones keep their command, the supervisor's own settings need none.
         assert_eq!(
             live_line("world", "difficulty", &s("hard")).as_deref(),
@@ -540,7 +600,7 @@ mod tests {
         );
         assert_eq!(live_line("backups", "every", &s("1h")).as_deref(), Some(""));
         assert_eq!(
-            live_line("server", "view_distance", &toml::Value::Integer(8)),
+            live_line("server", "max_view_distance", &toml::Value::Integer(8)),
             None
         );
     }
@@ -562,17 +622,22 @@ mod tests {
                 "server.motd=Back at noon",
                 "server.max_players=5",
                 "server.view_distance=9",
+                "server.max_view_distance=48",
             ],
             Some(&game),
         )
         .unwrap();
-        assert_eq!(outcome.applied, ["server.motd", "server.max_players"]);
-        assert_eq!(outcome.restart, ["server.view_distance"]);
+        assert_eq!(
+            outcome.applied,
+            ["server.motd", "server.max_players", "server.view_distance"]
+        );
+        assert_eq!(outcome.restart, ["server.max_view_distance"]);
         assert_eq!(
             *sent.borrow(),
             [
                 r#"management 0 {"method":"serversettings/motd/set","value":"Back at noon"}"#,
                 r#"management 0 {"method":"serversettings/max_players/set","value":5}"#,
+                r#"management 0 {"method":"serversettings/view_distance/set","value":9}"#,
             ]
         );
         // The same values again change nothing, so nothing is sent.
@@ -738,7 +803,7 @@ mod tests {
     }
 
     /// `horizon-server help` says which settings `config set` gives a running server at once; every setting it
-    /// names has a way to apply it (`live_line`), and `view_distance`, which has none, is not named.
+    /// names has a way to apply it (`live_line`).
     #[test]
     fn the_help_names_what_config_set_applies_at_once() {
         let help = crate::HELP;
@@ -759,6 +824,13 @@ mod tests {
             ),
             ("message of the day", "server", "motd", text("Hi")),
             ("player limit", "server", "max_players", number(8)),
+            ("view distance", "server", "view_distance", number(8)),
+            (
+                "simulation distance",
+                "server",
+                "simulation_distance",
+                number(8),
+            ),
             ("backup", "backups", "keep", number(3)),
             ("update", "updates", "keep", number(2)),
         ] {
@@ -771,8 +843,6 @@ mod tests {
                 "the help names {named:?}: {paragraph}"
             );
         }
-        assert!(live_line("server", "view_distance", &number(8)).is_none());
-        assert!(!paragraph.contains("view distance"));
     }
 
     #[test]

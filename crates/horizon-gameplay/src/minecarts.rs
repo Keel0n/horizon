@@ -146,6 +146,22 @@ pub struct CartIgnition {
     pub species: Option<Species>,
 }
 
+/// Whoever rides an entity as it lands (`Entity.propagateFallToPassengers`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FallRiders {
+    /// The host's own player.
+    pub player: bool,
+    /// Server players, by connection.
+    pub guests: Vec<u32>,
+    pub mobs: Vec<u32>,
+}
+/// One landing: the riders take `distance` at `modifier`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RiderFall {
+    pub riders: FallRiders,
+    pub distance: f64,
+    pub modifier: f32,
+}
 #[derive(Clone, Debug)]
 pub struct Minecart {
     pub attachment_lifetime: horizon_mod_runtime::attachments::AttachmentLifetime,
@@ -177,6 +193,8 @@ pub struct Minecart {
     /// a landing of three blocks or more and taken by the cart's next tick
     /// step (vanilla explodes inside the move itself).
     pub fall_blast: Option<f64>,
+    /// This tick's landings and who rode the cart at each, taken once the ticked cart is stored.
+    pub rider_falls: Vec<RiderFall>,
     /// `Entity.stuckSpeedMultiplier`: set by a cobweb the cart's box is in,
     /// scaled into its next move.
     pub stuck: Vec3,
@@ -624,6 +642,7 @@ impl Minecart {
             horizontal_collision: false,
             fall_distance: 0.0,
             fall_blast: None,
+            rider_falls: Vec::new(),
             stuck: Vec3::ZERO,
             hurt_time: 0,
             hurt_dir: 1,
@@ -850,14 +869,13 @@ impl Minecart {
                 }
                 CartKind::Rideable => {}
             }
-            map.remove(&JavaString::from("LootTable"));
-            map.remove(&JavaString::from("LootTableSeed"));
-            if let Some(pending) = &self.loot {
-                let items = map.get(&"Items".into()).cloned();
-                pending.write_tags(map);
-                if self.items.iter().any(Option::is_some) {
-                    map.extend(items.map(|items| ("Items".into(), items)));
+            horizon_client::save::PendingContainerLoot::clear_tags(map);
+            match &self.loot {
+                Some(pending) if self.items.iter().any(Option::is_some) => {
+                    pending.write_beside_items(map);
                 }
+                Some(pending) => pending.write_tags(map),
+                None => {}
             }
         }
         tag
@@ -909,7 +927,7 @@ impl Minecart {
         c.first_tick = flag("HasTicked", false);
         if kind.slots() > 0 {
             c.loot = horizon_client::save::PendingContainerLoot::from_tag(tag);
-            c.items = if c.loot.is_some() {
+            c.items = if horizon_client::save::PendingContainerLoot::hides_items(tag) {
                 vec![None; kind.slots()]
             } else {
                 horizon_client::save::decode_items(tag.get("Items"), kind.slots())

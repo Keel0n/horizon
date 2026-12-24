@@ -1,11 +1,21 @@
 //! Stack count admission at the mod API conversion boundary.
 use super::*;
 
+/// Highest count a display-only menu icon may show. Inventory writes keep the item's
+/// own stack maximum.
+pub const MENU_DISPLAY_COUNT_MAX: u32 = 9999;
+
 /// Validate an output while retaining its count for a later placement policy.
 /// Item identity, components, maxima and damage retain the ordinary write checks.
 pub trait TryIntoEnginePreservingCount {
     type Engine;
     fn try_into_engine_preserving_count(
+        &self,
+        items: &Items,
+    ) -> Result<Self::Engine, StackWriteError>;
+    /// Validate as for [`Self::try_into_engine_preserving_count`], then limit the retained count to
+    /// [`MENU_DISPLAY_COUNT_MAX`] for a display-only menu icon.
+    fn try_into_engine_preserving_display_count(
         &self,
         items: &Items,
     ) -> Result<Self::Engine, StackWriteError>;
@@ -26,6 +36,19 @@ impl TryIntoEnginePreservingCount for ApiStack {
         stack.count = self.count();
         Ok(stack)
     }
+
+    fn try_into_engine_preserving_display_count(
+        &self,
+        items: &Items,
+    ) -> Result<EngineStack, StackWriteError> {
+        let stack = self.try_into_engine_preserving_count(items)?;
+        if stack.count > MENU_DISPLAY_COUNT_MAX {
+            return Err(StackWriteError::CountExceeded {
+                maximum: MENU_DISPLAY_COUNT_MAX,
+            });
+        }
+        Ok(stack)
+    }
 }
 
 impl<T: TryIntoEnginePreservingCount> TryIntoEnginePreservingCount for [T] {
@@ -38,6 +61,56 @@ impl<T: TryIntoEnginePreservingCount> TryIntoEnginePreservingCount for [T] {
         self.iter()
             .map(|value| value.try_into_engine_preserving_count(items))
             .collect()
+    }
+
+    fn try_into_engine_preserving_display_count(
+        &self,
+        items: &Items,
+    ) -> Result<Self::Engine, StackWriteError> {
+        self.iter()
+            .map(|value| value.try_into_engine_preserving_display_count(items))
+            .collect()
+    }
+}
+
+impl<T: TryIntoEnginePreservingCount> TryIntoEnginePreservingCount for Vec<T> {
+    type Engine = Vec<T::Engine>;
+
+    fn try_into_engine_preserving_count(
+        &self,
+        items: &Items,
+    ) -> Result<Self::Engine, StackWriteError> {
+        self.as_slice().try_into_engine_preserving_count(items)
+    }
+
+    fn try_into_engine_preserving_display_count(
+        &self,
+        items: &Items,
+    ) -> Result<Self::Engine, StackWriteError> {
+        self.as_slice()
+            .try_into_engine_preserving_display_count(items)
+    }
+}
+
+impl<T: TryIntoEnginePreservingCount> TryIntoEnginePreservingCount for Option<T> {
+    type Engine = Option<T::Engine>;
+
+    fn try_into_engine_preserving_count(
+        &self,
+        items: &Items,
+    ) -> Result<Self::Engine, StackWriteError> {
+        self.as_ref()
+            .map(|value| value.try_into_engine_preserving_count(items))
+            .transpose()
+    }
+
+    fn try_into_engine_preserving_display_count(
+        &self,
+        items: &Items,
+    ) -> Result<Self::Engine, StackWriteError> {
+        self.as_ref()
+            .map(|value| value.try_into_engine_preserving_display_count(items))
+            .transpose()
     }
 }
 

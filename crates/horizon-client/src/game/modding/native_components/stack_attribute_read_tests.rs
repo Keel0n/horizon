@@ -1,6 +1,7 @@
 //! Per-slot attribute modifier reads of an item type and of a stack.
 use super::ItemStack;
 use crate::game::native_entity_refs::tests::with_game;
+use horizon_core::random::RandomSource;
 use mod_api::{
     AttributeOperation, EquipmentSlot, EquipmentSlotGroup, Identifier, ItemAttributeModifier,
 };
@@ -133,5 +134,33 @@ fn attribute_modifier_reads_split_item_defaults_from_effective_per_slot() {
             game.item_stack_attribute_modifiers(&ghost, EquipmentSlot::MainHand)
                 .is_none()
         );
+    });
+}
+
+/// Only effects that need no target count, and asking does not move the level random.
+#[test]
+#[ignore = "daily"]
+fn modified_damage_needs_no_target_and_keeps_the_level_random() {
+    with_game(|game| {
+        let before = game.world.random.clone();
+        let plain = ItemStack::new("minecraft:diamond_sword", 1);
+        assert_eq!(game.item_modify_damage(&plain, 7.0), Some(7.0));
+
+        let mut sharp = plain.clone();
+        sharp.enchant("minecraft:sharpness", 3);
+        assert_eq!(game.item_modify_damage(&sharp, 7.0), Some(9.0));
+
+        let mut mixed = plain.clone();
+        mixed.enchant("minecraft:sharpness", 2);
+        for needs_a_target in ["smite", "bane_of_arthropods", "power"] {
+            mixed.enchant(&format!("minecraft:{needs_a_target}"), 5);
+        }
+        assert_eq!(game.item_modify_damage(&mixed, 7.0), Some(8.5));
+
+        let ghost = ItemStack::new("minecraft:no_such_item", 1);
+        assert_eq!(game.item_modify_damage(&ghost, 7.0), None);
+
+        let (mut before, mut after) = (before, game.world.random.clone());
+        assert_eq!(after.next_long(), before.next_long());
     });
 }

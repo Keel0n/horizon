@@ -244,6 +244,14 @@ impl States {
             }
         }
     }
+    /// Drops the states past this tick's, which are kept for the next ones to be written over:
+    /// after a larger view they are the entities that left with it (#19332).
+    pub fn shrink_to_fit(&mut self) {
+        self.list.truncate(self.len);
+        self.list.shrink_to_fit();
+        self.resolved.truncate(self.len);
+        self.resolved.shrink_to_fit();
+    }
     pub fn as_slice(&self) -> &[EntityState] {
         &self.list[..self.len]
     }
@@ -2580,6 +2588,20 @@ mod tests {
         assert_eq!(states.as_slice(), std::slice::from_ref(&fresh));
         states.extend([state(5.0), state(6.0)]);
         assert_eq!(states.as_slice(), [fresh, state(5.0), state(6.0)]);
+    }
+
+    #[test]
+    fn states_past_this_ticks_go_when_room_is_given_back() {
+        let mut states = States::default();
+        states.extend((0..100).map(|n| state(f64::from(n))));
+        states.clear();
+        states.extend([state(5.0), state(6.0)]);
+        states.shrink_to_fit();
+        assert_eq!(states.as_slice(), [state(5.0), state(6.0)]);
+        assert_eq!((states.list.len(), states.resolved.len()), (2, 2));
+        assert!(states.list.capacity() < 100);
+        states.push(state(7.0));
+        assert_eq!(states.as_slice(), [state(5.0), state(6.0), state(7.0)]);
     }
 
     /// The guest reset keeps equipment and attribute entries for an in-place rewrite.

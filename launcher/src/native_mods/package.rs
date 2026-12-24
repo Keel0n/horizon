@@ -188,32 +188,30 @@ pub(super) fn checked_bundles(folder: &Path) -> Result<Vec<Bundle>, String> {
         .filter_map(|path| horizon_platform::mod_package::Package::read(&path).ok())
         .filter(|package| package.manifest.wasm.is_some())
         .collect();
+    // A native mod may depend on a wasm mod: that dependency is never linked (the build leaves it
+    // out of the Cargo graph), but a build against another layout of its types is refused.
     for bundle in &found {
         let dependent = horizon_platform::mod_package::Package::read(&bundle.dir)?;
         for library in &wasm {
-            if !dependent
-                .manifest
-                .dependencies
-                .contains_key(&library.manifest.id)
-            {
+            if !horizon_platform::mod_package::layouts::crosses_targets(
+                &dependent.manifest,
+                &library.manifest,
+            ) {
                 continue;
             }
-            let reason = if let Some(name) = dependent
+            if let Some(name) = dependent
                 .layouts
                 .first_difference(&library.manifest.id, &library.layouts)
             {
-                crate::i18n::trf(
+                return Err(crate::i18n::trf(
                     "{mod}: layout mismatch in library {library} for type {type}",
                     &[
                         ("mod", &dependent.manifest.id),
                         ("library", &library.manifest.id),
                         ("type", name),
                     ],
-                )
-            } else {
-                crate::i18n::trf("{library} is a wasm mod; native mod {mod} depends on it: mixed native and wasm dependencies aren't supported yet", &[("library", &library.manifest.id), ("mod", &dependent.manifest.id)])
-            };
-            return Err(reason);
+                ));
+            }
         }
     }
     Ok(found)
@@ -229,10 +227,11 @@ mod mixed_tests {
         assert!(why.contains("lib: layouts.json is malformed"), "{why}");
     }
     fn refusal(hash: &str) -> String {
-        refusal_with(hash)
+        scan(hash).expect_err("mixed dependency must refuse")
     }
 
-    fn refusal_with(hash: &str) -> String {
+    /// The native `addon` depending on the wasm `lib`, with `lib`'s recorded layout `hash`.
+    fn scan(hash: &str) -> Result<Vec<Bundle>, String> {
         let home = tempfile::tempdir().unwrap();
         let addon = home.path().join("addon");
         let library = home.path().join("lib");
@@ -282,7 +281,7 @@ mod mixed_tests {
         if hash == "malformed" {
             fs::write(library.join("layouts.json"), b"{").unwrap();
         }
-        checked_bundles(home.path()).expect_err("mixed dependency must refuse")
+        checked_bundles(home.path())
     }
 
     #[test]
@@ -294,8 +293,10 @@ mod mixed_tests {
     }
 
     #[test]
-    fn native_to_wasm_matching_layout_is_still_unsupported() {
-        assert_eq!(refusal("0123456789abcdef"), "lib is a wasm mod; native mod addon depends on it: mixed native and wasm dependencies aren't supported yet");
+    fn native_to_wasm_matching_layout_is_accepted() {
+        let found = scan("0123456789abcdef").expect("a matching cross-target dependency builds");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].manifest.id, "addon");
     }
 }
 

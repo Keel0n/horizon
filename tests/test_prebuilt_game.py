@@ -50,7 +50,7 @@ def write_build_data(root: Path, identity: dict | None = None, commit: str = COM
     members = {"runtime": [f"bin/horizon-client{exe}",
                            f"deps/{lib}horizon_mod_host{so}", f"deps/{lib}horizon_mod_wasm{so}",
                            *[f"deps/{lib}{crate}{so}" for crate in ("mod_api", "mod_vocab", "mod_points")]],
-               "api": [prebuilt_game.NATIVE_MODS_TEMPLATE, "deps/libmod_api-1.rmeta", "deps/libmod_points-1.rmeta"]}
+               "api": [prebuilt_game.NATIVE_MODS_TEMPLATE, prebuilt_game.MOD_RENAMES, "deps/libmod_api-1.rmeta", "deps/libmod_points-1.rmeta"]}
     for name in members["runtime"] + members["api"]:
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_bytes(b"")
@@ -299,11 +299,11 @@ class SdkAssetTests(unittest.TestCase):
 
     def out(self, root: Path, mtime: int) -> Path:
         out = root / "prebuilt"
-        for name in self.RUNTIME + self.API + self.ENGINE + [prebuilt_game.NATIVE_MODS_TEMPLATE]:
+        for name in self.RUNTIME + self.API + self.ENGINE + [prebuilt_game.NATIVE_MODS_TEMPLATE, prebuilt_game.MOD_RENAMES]:
             (out / name).parent.mkdir(parents=True, exist_ok=True)
             (out / name).write_bytes(name.encode())
         slices = {"runtime": [prebuilt_game.IDENTITY, *self.RUNTIME],
-                  "api": [*self.API, *prebuilt_game.API_BUILD_DATA, prebuilt_game.NATIVE_MODS_TEMPLATE]}
+                  "api": [*self.API, *prebuilt_game.API_BUILD_DATA, prebuilt_game.NATIVE_MODS_TEMPLATE, prebuilt_game.MOD_RENAMES]}
         with patch.object(sys, "platform", "linux"):
             write_build_data(out, {"package_format": 6, "side": "server", "target": "x86_64-unknown-linux-gnu",
                                    "slices": slices})
@@ -348,7 +348,7 @@ class SdkAssetTests(unittest.TestCase):
                         files[kind] = sorted(m.name[2:] for m in tar.getmembers() if m.isfile())
                 self.assertEqual(files["runtime"], sorted([prebuilt_game.IDENTITY, *self.RUNTIME]))
                 self.assertEqual(files["api"], sorted([*self.API, *prebuilt_game.API_BUILD_DATA,
-                                                      prebuilt_game.NATIVE_MODS_TEMPLATE]))
+                                                      prebuilt_game.NATIVE_MODS_TEMPLATE, prebuilt_game.MOD_RENAMES]))
                 # Everything not listed is the engine's, so the three together are the whole package, once each. The
                 # function index is the engine route's alone.
                 self.assertEqual(files["engine"], sorted([*self.ENGINE, prebuilt_game.FUNCTIONS]))
@@ -388,7 +388,7 @@ class SdkAssetTests(unittest.TestCase):
             self.assertFalse((dist / "surface.json").exists())
 
     def test_check_refuses_slices_naming_absent_or_shared_files(self):
-        api = [*self.API, *prebuilt_game.API_BUILD_DATA, prebuilt_game.NATIVE_MODS_TEMPLATE]
+        api = [*self.API, *prebuilt_game.API_BUILD_DATA, prebuilt_game.MOD_RENAMES, prebuilt_game.NATIVE_MODS_TEMPLATE]
         for change, why in (({"api": [*api, "deps/libgone-1.rmeta"]}, "absent files"),
                             ({"api": [*api, "deps/libhorizon_mod_host.so"]}, "overlap"),
                             # Each slice holds the members the required inputs name (so neither is empty).
@@ -442,7 +442,7 @@ class SdkAssetTests(unittest.TestCase):
         self.assertEqual(sliced["api"], sorted([
             "deps/libhorizon-mod-api-1.rmeta", "deps/libhorizon-mod-points-1.rmeta", "deps/libvocab-1.rmeta",
             "deps/libserde-1.rmeta", "host/libmacros-1.so", *prebuilt_game.API_BUILD_DATA,
-            prebuilt_game.NATIVE_MODS_TEMPLATE]))
+            prebuilt_game.NATIVE_MODS_TEMPLATE, prebuilt_game.MOD_RENAMES]))
         # Each slice unpacks to its own folder, so a game library inside the API closure is refused.
         nodes[1]["deps"].append({"pkg": "horizon-mod-wasm", "dep_kinds": [{"kind": None}]})
         with self.assertRaisesRegex(SystemExit, "horizon-mod-wasm"):

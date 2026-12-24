@@ -35,4 +35,13 @@ impl Game<'_> {
     ) {
         self.fire_client_living_hurt(entity, causing_entity, direct_entity);
     }
+
+    /// `client_local_hurt`: the local player's health dropped by `damage` and `LocalPlayer.hurtTo`
+    /// would start its hurt flash with `hurt_time` (10). Listeners may change it.
+    pub(in crate::game) fn native_client_local_hurt(
+        &mut self,
+        call: mod_api::__private::ClientLocalHurtCall<'_>,
+    ) {
+        self.fire_client_local_hurt(call);
+    }
 }

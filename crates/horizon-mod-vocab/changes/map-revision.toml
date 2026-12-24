@@ -1,0 +1,3 @@
+ids = ["method:prelude::ClientViewClientHost::map_revision"]
+why = "Adds a revision counter for a client map's saved data so mods caching maps can check whether `map_data` changed before cloning its 16 KiB colours."
+migrate = "Additive only; existing `map_data` and `map_palette` callers are unchanged. Compare `map_revision(id)` with the last value and call `map_data(id)` only when it differs."

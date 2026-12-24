@@ -175,8 +175,10 @@ fn tab_bound_to_hotbar_follows_the_focused_creative_slot_without_mouse_hover() {
         game.inventory[10] = Some(ItemStack::new("minecraft:dirt", 2));
         game.inventory[11] = Some(ItemStack::new("minecraft:stone", 4));
 
-        let batch = game.gui_batch().unwrap();
+        let mut batch = game.gui_batch().unwrap();
         let (x, y) = game.inventory_origin(&batch);
+        game.draw_inventory_slots(&mut batch, x, y);
+        widgets::end_frame(u64::MAX - 1);
         let (sx, sy) = game.slot_position(9);
         let target = game
             .key_targets()

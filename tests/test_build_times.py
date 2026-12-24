@@ -187,6 +187,11 @@ FAKE_CARGO = textwrap.dedent('''
         probe = any(("build-times probe" in pathlib.Path(f).read_text()) for f in state["watch"])
         built = target / "built"
         cold = not built.exists()
+        failed_noop = target / "failed-noop"
+        if state.get("fail_on_noop") and not cold and not probe and not failed_noop.exists():
+            failed_noop.touch()
+            print("error: the fake compiler refuses the no-op build")
+            sys.exit(101)
         built.write_text("x")
         units = state["cold_units"] if cold else (state["edit_units"] if probe else [])
         if not state.get("no_timings"):
@@ -333,6 +338,16 @@ class RunTests(unittest.TestCase):
         self.assertIn("refuses the edit", entry["runs"][0]["error"])
         self.assertIn("FAILED", out)
         self.assertEqual(list((self.root / ".local/build-times").glob("pending-*.json")), [])
+
+    def test_a_failed_noop_build_fails_the_run_and_keeps_later_measurements(self):
+        self.state["fail_on_noop"] = True
+        self.write_state()
+        code, report, out, _ = self.report("--profiles", "dev", "--only", "incremental", "--crates", "horizon-items")
+        self.assertEqual(code, 1)
+        self.assertFalse(report["noop"]["dev"]["ok"])
+        self.assertRegex(out, r"no-op dev: .* FAILED")
+        self.assertTrue(report["incremental"]["dev"]["horizon-items"]["ok"])
+        self.assertEqual([any(call["seen_probe"]) for call in self.builds()], [False, False, True, False])
 
     def test_a_failed_edit_is_built_back_before_the_next_crate_is_measured(self):
         # else the next measurement also pays for recompiling the crate that failed
@@ -646,6 +661,27 @@ def sample(seconds, cpu="Test CPU", jobs=8, commit="aaaaaaaaa"):
 
 
 class CompareTests(unittest.TestCase):
+    def test_compare_keeps_literal_pipes_in_the_commit_cell(self):
+        timings = {"cold": 10.0, "noop": 1.0, "items": 2.0, "world": 3.0}
+        before = sample(timings)
+        after = sample(timings, commit="bbbbbbbbb")
+        before["commit"]["subject"] = "keep sky scale 0.5 | 0.25"
+        after["commit"]["subject"] = "measure build time"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_path = Path(tmp, "before.json")
+            new_path = Path(tmp, "after.json")
+            output_path = Path(tmp, "comparison.md")
+            old_path.write_text(json.dumps(before), encoding="utf-8")
+            new_path.write_text(json.dumps(after), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = bt.main(["compare", str(old_path), str(new_path), "--output", str(output_path)])
+            self.assertEqual(result, 0)
+            self.assertIn(
+                r"| Commit | `aaaaaaaaa` keep sky scale 0.5 \| 0.25 | `bbbbbbbbb` measure build time |",
+                output_path.read_text(encoding="utf-8").splitlines(),
+            )
+
     def test_shows_before_after_and_the_change(self):
         a = sample({"cold": 200.0, "noop": 1.0, "items": 20.0, "world": 80.0})
         b = sample({"cold": 150.0, "noop": 1.0, "items": 25.0, "world": 40.0}, commit="bbbbbbbbb")

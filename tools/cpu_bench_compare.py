@@ -442,6 +442,23 @@ def _find_json(text: str):
     return None
 
 
+def _json_value(candidates, key):
+    """Find the requested path in the first JSON source that has a value there (null is none)."""
+    for candidate in candidates:
+        if not candidate:
+            continue
+        data = _find_json(candidate)
+        if data is None:
+            continue
+        try:
+            value = _walk(data, key)
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        if value is not None:
+            return value
+    raise KeyError(key)
+
+
 def extract_value(run_dir: Path, stem: str, cfg: dict, what: str):
     """Extract metric (or checksum) for one run stem per cfg.
 
@@ -454,13 +471,12 @@ def extract_value(run_dir: Path, stem: str, cfg: dict, what: str):
     if jf.is_file():
         json_text = jf.read_text(errors="replace")
     if what == "metric":
-        if cfg.get("metric_json_key"):
-            for cand in (json_text, text):
-                if cand:
-                    data = _find_json(cand)
-                    if data is not None:
-                        return float(_walk(data, cfg["metric_json_key"]))
-            raise ValueError(f"{stem}: metric key {cfg['metric_json_key']!r} not found")
+        key = cfg.get("metric_json_key")
+        if key:
+            try:
+                return float(_json_value((json_text, text), key))
+            except KeyError:
+                raise ValueError(f"{stem}: metric key {key!r} not found") from None
         if cfg.get("metric_regex"):
             m = re.search(cfg["metric_regex"], text)
             if not m:
@@ -477,11 +493,10 @@ def extract_value(run_dir: Path, stem: str, cfg: dict, what: str):
         if not key and not regex:
             return None
         if key:
-            for cand in (json_text, text):
-                if cand:
-                    data = _find_json(cand)
-                    if data is not None:
-                        return str(_walk(data, key))
+            try:
+                return str(_json_value((json_text, text), key))
+            except KeyError:
+                pass
         if regex:
             m = re.search(regex, text)
             return m.group("value") if m else None
@@ -654,9 +669,11 @@ def print_table(summary: dict) -> None:
     print("\npair  order      base mean      branch mean    delta %")
     for row in summary["pairs"]:
         order = "ABBA" if row["pair"] % 2 == 1 else "BAAB"
+        delta = row.get("delta_pct", float("nan"))
+        delta_text = "n/a" if delta is None else f"{delta:.3f}"
         print(
             f"{row['pair']:>4}  {order}  {row.get('base_mean', float('nan')):>12.6g} "
-            f"{row.get('branch_mean', float('nan')):>14.6g}  {row.get('delta_pct', float('nan')):>8.3f}"
+            f"{row.get('branch_mean', float('nan')):>14.6g}  {delta_text:>8}"
         )
 
 

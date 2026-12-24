@@ -113,6 +113,8 @@ pub struct Build {
     pub pinned_unknown: bool,
     /// The mods turned on that it was built without, and why.
     pub left_out: Vec<native_mods::LeftOut>,
+    /// The mods in it made for an earlier Nightly and adjusted to this one (`About::renamed`).
+    pub renamed: Vec<String>,
 }
 
 impl Build {
@@ -131,6 +133,7 @@ impl Build {
             horizon: about.horizon,
             pinned_by: Vec::new(),
             left_out: about.left_out,
+            renamed: about.renamed,
         }
     }
 
@@ -652,6 +655,26 @@ fn record(version: &str) -> Option<serde_json::Value> {
 /// The profile native build `version` was built with (`native-mods.json`'s `profile`).
 pub fn built_profile(version: &str) -> Option<native_mods::Profile> {
     serde_json::from_value(record(version)?.get("profile")?.clone()).ok()
+}
+
+/// Whether native build `version` was made by the rules this launcher builds by
+/// (`native-mods.json`'s `rules`).
+pub fn built_by_these_rules(version: &str) -> bool {
+    record(version).is_some_and(|record| by_these_rules(&record))
+}
+
+fn by_these_rules(record: &serde_json::Value) -> bool {
+    record["rules"].as_u64() == Some(native_mods::RULES.into())
+}
+
+/// `state`, once the rules count: a build that another launcher made by other rules is made again,
+/// so a mod that those left out comes back by itself.
+pub fn in_rules(state: State, same: bool) -> State {
+    if state == State::UpToDate && !same {
+        State::Outdated
+    } else {
+        state
+    }
 }
 
 /// `state`, once the mode counts: a build made in another mode than `chosen` is not this mode's
@@ -1656,6 +1679,21 @@ capabilities = ['registries']
         // No native build, or a record naming itself: the version stands.
         assert_eq!(unmodded_base("v1", None, &installed), "v1");
         assert_eq!(unmodded_base("v1", Some("v1"), &installed), "v1");
+    }
+
+    #[test]
+    fn a_build_made_by_other_rules_needs_a_build() {
+        // The records of the launchers before the rules counted say nothing of them.
+        for (record, same) in [
+            (serde_json::json!({}), false),
+            (serde_json::json!({"rules": native_mods::RULES - 1}), false),
+            (serde_json::json!({"rules": native_mods::RULES}), true),
+        ] {
+            assert_eq!(by_these_rules(&record), same, "{record}");
+        }
+        assert_eq!(in_rules(State::UpToDate, false), State::Outdated);
+        assert_eq!(in_rules(State::UpToDate, true), State::UpToDate);
+        assert_eq!(in_rules(State::NoMods, false), State::NoMods);
     }
 
     #[test]

@@ -913,6 +913,43 @@ fn play_time_adds_up_per_instance_and_survives_a_rename() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// The total counts every instance, listed or not, and keeps the time of one deleted in the
+/// launcher or by hand; each is counted once however often the list is read.
+#[test]
+fn the_total_play_time_outlives_the_instances() {
+    let root = scratch("play-time-total");
+    let (home, data, trash) = (root.join("home"), root.join("data"), root.join("trash"));
+    player_home(&home);
+    let to_trash = |p: &Path| crate::desktop_seams::to_folder(p, &trash);
+    let total = || total_played_in(&data).as_secs();
+    assert_eq!(total(), 0);
+    create_in(&home, &data, "Survival", None, None).unwrap();
+    let creative = create_in(&home, &data, "Creative", None, None).unwrap();
+    for (id, secs) in [(DEFAULT, 1), ("survival", 20), ("creative", 300)] {
+        record_play_in(&data, id, Duration::from_secs(secs), UNIX_EPOCH).unwrap();
+    }
+    assert_eq!(total(), 321);
+    let saved = || fs::read_to_string(data.join(FILE)).unwrap();
+    assert!(!saved().contains("gone_secs"), "{}", saved());
+
+    let (_, stored) = delete_in(&home, &data, "survival", &to_trash).unwrap();
+    stored.unwrap();
+    assert_eq!(total(), 321);
+    fs::remove_dir_all(&creative.home).unwrap();
+    for _ in 0..2 {
+        assert!(find_in(&list_in(&home, &data), "Creative").is_err());
+        assert_eq!(total(), 321);
+    }
+    // A new instance by the old name starts from nothing.
+    let again = create_in(&home, &data, "Survival", None, None).unwrap();
+    assert_eq!(
+        (again.id.as_str(), again.played),
+        ("survival", Duration::ZERO)
+    );
+    assert_eq!(total(), 321);
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn play_time_reads_as_minutes_then_hours() {
     let t = |s| play_time(Duration::from_secs(s));

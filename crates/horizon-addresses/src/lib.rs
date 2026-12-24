@@ -31,6 +31,9 @@ pub const WEBSITE: &str = "https://playhorizon.dev";
 /// registered (a launcher too old to register it).
 pub const LAUNCHER_DOWNLOAD: &str = "https://playhorizon.dev/download";
 
+/// The CurseForge website, where the launcher opens a project's listing.
+pub const CURSEFORGE: &str = "https://www.curseforge.com";
+
 /// Minecraft's product links, offered by the official build's Mods screen.
 pub const MINECRAFT_WEBSITE: &str = "https://minecraft.net";
 pub const MINECRAFT_ISSUES: &str = "https://bugs.mojang.com";

@@ -31,6 +31,10 @@ Horizon's dedicated server then runs the same steps in online mode
 the same answers and log the same lines about the player as vanilla's
 ("UUID of player ...", "Disconnecting ...", "... lost connection: ...").
 
+Vanilla's server also runs with a version.json that says 26.4: both ends make
+the login's keys with the server's own protocol number, so the client must use
+778 there, not its own.
+
 Chat is unsigned here: the mock serves no Mojang public keys, so the server
 can't validate profile keys and doesn't enforce secure chat.
 """
@@ -46,6 +50,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import zipfile
 
 try:
     from . import fast_bins, lab, oracle_harness as oh, test_rust_parity as base
@@ -244,8 +249,19 @@ def wait_after(server, mark, pattern, timeout=30):
     raise AssertionError(f'no {pattern!r} after line {mark} of {server.log_path.name}')
 
 
-def run_side(label, command, binary, build, services, discovery):
-    """The six logins against one server; its checks and its log about the player."""
+def says(jar, build, name, protocol):
+    """A class path entry with the server jar's version.json, saying it is `name` with that protocol number."""
+    with zipfile.ZipFile(jar) as archive:
+        version = json.loads(archive.read('version.json'))
+    version.update(id=name, name=name, protocol_version=protocol)
+    directory = build / f'says-{name}'
+    directory.mkdir(exist_ok=True)
+    (directory / 'version.json').write_text(json.dumps(version), encoding='utf-8')
+    return directory
+
+
+def run_side(label, command, binary, build, services, discovery, signed_in_only=False):
+    """The six logins against one server, or only the first; its checks and its log about the player."""
     port = free_port()
     directory = build / label
     shutil.rmtree(directory, ignore_errors=True)
@@ -296,6 +312,8 @@ def run_side(label, command, binary, build, services, discovery):
                                                     'Tester left the game'] if k in lines], [
             f'UUID of player Tester is {dashed(PLAYER_UUID)}', 'Tester joined the game',
             '<Tester> hello from the horizon client', 'Tester left the game'])
+        if signed_in_only:
+            return checks, player_lines(server.lines, starts)
 
         # 2. A token the session service rejects: vanilla's message, no key sent.
         mark = len(server.lines)
@@ -361,18 +379,25 @@ def main():
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
                                                   cwd=lab.ROOT, text=True))
     binary = Path(metadata['target_directory']) / 'fast' / ('horizon-client.exe' if os.name == 'nt' else 'horizon-client')
-    dependencies = os.pathsep.join(map(str, [jars['server'], *libraries]))
 
     services = Services()
     discovery = services.url + '/minecraft/client'
-    vanilla = ['java', '-Xmx2g', '-Duser.timezone=UTC', f'-Dminecraft.api.discovery.host={discovery}',
-               '-cp', dependencies, 'net.minecraft.server.Main', 'nogui']
+
+    def vanilla(*first):
+        return ['java', '-Xmx2g', '-Duser.timezone=UTC', f'-Dminecraft.api.discovery.host={discovery}',
+                '-cp', os.pathsep.join(map(str, [*first, jars['server'], *libraries])),
+                'net.minecraft.server.Main', 'nogui']
+
     horizon = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
     checks, transcripts = [], {}
     try:
-        for label, command in [('vanilla', vanilla), ('horizon', horizon)]:
+        for label, command in [('vanilla', vanilla()), ('horizon', horizon)]:
             side_checks, transcripts[label] = run_side(label, command, binary, build, services, discovery)
             checks += [f'{label}: {c}' for c in side_checks]
+        older = vanilla(says(jars['server'], build, '26.4', 778))
+        side_checks, transcripts['26.4'] = run_side('26.4', older, binary, build, services, discovery,
+                                                    signed_in_only=True)
+        checks += [f'26.4: {c}' for c in side_checks]
     finally:
         services.stop()
     for label in transcripts:
@@ -393,7 +418,8 @@ def main():
         java=subprocess.check_output(['java', '--version'], text=True).splitlines()[0], checks=len(checks),
         scope='Online-mode login against vanilla\'s dedicated server and Horizon\'s, with a mock session service: '
               'server hash, RSA key packet, AES/CFB8, session join and verify, play; rejected token, forgotten '
-              'join, no account, whitelist, whitelist add by account name; the servers\' log lines about the player.'))
+              'join, no account, whitelist, whitelist add by account name; the servers\' log lines about the player; '
+              'the signed-in login to a server that says it is 26.4.'))
     print(f'online mode: {len(checks)} checks ok')
 
 

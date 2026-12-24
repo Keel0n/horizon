@@ -1,6 +1,7 @@
 //! Resident client chunk storage. Sections are reference-counted so worker
 //! threads can mesh and light immutable snapshots while the game thread edits
 //! (copy-on-write through `Arc::make_mut`).
+use horizon_client_core::block_entity_nbt::WAITING_LOOT;
 use horizon_core::nbt::{Compound, Tag};
 use horizon_core::paletted::{Kind, PalettedContainer, Strategy};
 use horizon_world::registry::BlockStateId;
@@ -1761,6 +1762,13 @@ pub struct PendingContainerLoot {
 impl PendingContainerLoot {
     /// Keep the original tags, including an absent or explicitly zero seed.
     pub fn from_tag(tag: &Tag) -> Option<Self> {
+        Self::read(tag).or_else(|| Self::read(tag.get(WAITING_LOOT)?))
+    }
+    /// Whether `tag` has a table and so no items to read (`tryLoadLootTable`).
+    pub fn hides_items(tag: &Tag) -> bool {
+        Self::read(tag).is_some()
+    }
+    fn read(tag: &Tag) -> Option<Self> {
         let table = tag.get("LootTable")?;
         let Tag::String(id) = table else { return None };
         horizon_client_core::identifier::normalize_id(&id.to_string_lossy())?;
@@ -1797,6 +1805,19 @@ impl PendingContainerLoot {
             map.insert("LootTableSeed".into(), seed.clone());
         }
         map.remove(&"Items".into());
+    }
+    /// The metadata of a container that got items while its table was missing. Both stay: the
+    /// roll fills the free slots once the table is back.
+    pub fn write_beside_items(&self, map: &mut Compound) {
+        let mut own = Compound::new();
+        self.write_tags(&mut own);
+        map.insert(WAITING_LOOT.into(), Tag::Compound(own));
+    }
+    /// Takes the metadata out of a container's saved tag, in either form.
+    pub fn clear_tags(map: &mut Compound) {
+        for key in ["LootTable", "LootTableSeed", WAITING_LOOT] {
+            map.remove(&key.into());
+        }
     }
 }
 

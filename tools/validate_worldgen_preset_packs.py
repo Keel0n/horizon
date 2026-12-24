@@ -11,7 +11,7 @@ preset wrappers stay inert until datapack world_preset records load
 (#19722).
 
 Validated against the pristine catalog by default. With --self-test,
-each of 17 mutations of a copied pack must produce errors; a missed
+each mutation of a copied pack must produce errors; a missed
 mutation (or any error on the pristine catalog) fails the run.
 """
 import argparse
@@ -242,6 +242,9 @@ def validate_pack(pack_dir):
                 if not isinstance(y, dict):
                     y = {}
 
+                provider = y.get("type")
+                if provider not in ("minecraft:uniform", "uniform", ":uniform"):
+                    errors.append(where + ": y.type must be minecraft:uniform, got " + repr(provider))
                 if y.get("min_inclusive") != {"absolute": -64}:
                     errors.append(where + ": hollow_depths caves start at y=-64")
                 if y.get("max_inclusive") != {"absolute": 200}:
@@ -294,6 +297,12 @@ def self_test(root):
          lambda d: _mutate(d / settings("summit_peaks"), lambda o: o.__setitem__("noise_router", None))),
         ("settings_unknown_key", "summit_peaks",
          lambda d: _mutate(d / settings("summit_peaks"), lambda o: o.__setitem__("bogus_key", 1))),
+        ("hollow_missing_height_provider", "hollow_depths",
+         lambda d: _mutate(d / "data/minecraft/worldgen/carver/cave.json",
+                            lambda o: o["y"].pop("type"))),
+        ("hollow_unknown_height_provider", "hollow_depths",
+         lambda d: _mutate(d / "data/minecraft/worldgen/carver/canyon.json",
+                            lambda o: o["y"].__setitem__("type", "minecraft:unifrom"))),
         ("hollow_canyon_top", "hollow_depths",
          lambda d: _mutate(d / "data/minecraft/worldgen/carver/canyon.json",
                             lambda o: o["y"].__setitem__("max_inclusive", {"absolute": 67}))),
@@ -339,7 +348,7 @@ def self_test(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="catalog directory")
-    parser.add_argument("--self-test", action="store_true", help="also run the 14-mutation self-test")
+    parser.add_argument("--self-test", action="store_true", help="also verify that the validator catches mutations of the catalog")
     args = parser.parse_args()
     errors = validate_catalog(args.root)
     for error in errors:

@@ -375,7 +375,7 @@ impl Game<'_> {
         self.player(remote.profile)
     }
 
-    fn local_client_menu(&self) -> Option<MenuRef> {
+    pub(in crate::game) fn local_client_menu(&self) -> Option<MenuRef> {
         let remote = self.remote.as_ref()?;
         let open = remote.menu.as_ref();
         Self::inventory_screen_slot(open.map_or("inventory", |entry| entry.1.as_str()), 0)?;

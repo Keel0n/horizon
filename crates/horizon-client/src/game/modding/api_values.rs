@@ -1207,6 +1207,7 @@ pub(crate) mod loot_values;
 #[path = "api_values/particle_values.rs"]
 mod particle_values;
 pub(in crate::game) use horizon_gameplay::api_values::package_snapshot::install_packages;
+pub(crate) use horizon_gameplay::api_values::package_snapshot::package_inventory;
 pub(crate) use loot_values::{dispatch_loot_condition, dispatch_loot_function};
 #[cfg(test)]
 #[path = "api_values/small_values.rs"]

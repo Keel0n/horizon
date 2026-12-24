@@ -1257,7 +1257,6 @@
   "{id}: an api listener at {library} on the other target crosses through the game, and {reason}: add #[derive(mod_api::Wire)] to it": "{id}: un listener de la API en {library} en el otro objetivo pasa por el juego, y {reason}: añade #[derive(mod_api::Wire)]",
   "{id}: internals access to {library} needs the same target: the same binary on native, the same dependency group on wasm": "{id}: accesos internos de {library} requieren el mismo objetivo: el mismo binario en nativo, el mismo grupo de dependencias en wasm",
   "{instance} is building: one build at a time.": "{instance} se está compilando: una compilación a la vez.",
-  "{library} is a wasm mod; native mod {mod} depends on it: mixed native and wasm dependencies aren't supported yet": "{library} es un mod wasm; el mod nativo {mod} depende de él: las dependencias mixtas entre nativo y wasm aún no son compatibles",
   "{loader} mods": "Mods de {loader}",
   "{mode} · stopped": "{mode} · detenido",
   "{mod} depends on the crate {crate}, so the game builds from source": "{mod} depende del crate {crate}, por lo que el juego se compila desde el código fuente",

@@ -17,7 +17,7 @@
 //! does not fit, 2 error.
 //!
 //! `horizon-stage surface-diff OLD NEW [--calls OLD_CALLS NEW_CALLS [--layouts OLD_LAYOUTS NEW_LAYOUTS]]
-//! [--historical SURFACE] [--historical-calls CALLS] [--allow-shape ID]... [--notes DIR] [--base-notes DIR]
+//! [--historical SURFACE] [--historical-calls CALLS] [--allow-shape ID]... [--published NAME SURFACE]... [--notes DIR] [--base-notes DIR]
 //! [--json OUT] [--gate] [--since-sdk]`: print what changed between two surface exports, breaking changes first.
 //! `--calls` adds the changes to the calls and core both builds' wasm mods are checked by;
 //! `--historical` supplies the previous published SDK's surface so a note for a change already
@@ -221,7 +221,7 @@ fn surface_diff(args: &[PathBuf]) -> ! {
     use horizon_mod_api_gen::surface::notes;
     let [old, new, options @ ..] = args else {
         fail(
-            "usage: horizon-stage surface-diff OLD NEW [--calls OLD_CALLS NEW_CALLS [--layouts OLD_LAYOUTS NEW_LAYOUTS]] [--historical SURFACE] [--historical-calls CALLS] [--allow-shape ID]... [--notes DIR] [--base-notes DIR] [--json OUT] [--gate] [--since-sdk]",
+            "usage: horizon-stage surface-diff OLD NEW [--calls OLD_CALLS NEW_CALLS [--layouts OLD_LAYOUTS NEW_LAYOUTS]] [--historical SURFACE] [--historical-calls CALLS] [--allow-shape ID]... [--published NAME SURFACE]... [--notes DIR] [--base-notes DIR] [--json OUT] [--gate] [--since-sdk]",
         )
     };
     let mut since_sdk = false;
@@ -229,6 +229,7 @@ fn surface_diff(args: &[PathBuf]) -> ! {
         (None, None, None, None, None, false);
     let (mut calls, mut layouts) = (None, None);
     let mut allowed = Vec::new();
+    let mut published = Vec::new();
     let mut options = options.iter();
     while let Some(option) = options.next() {
         let slot = match option.to_str() {
@@ -257,6 +258,13 @@ fn surface_diff(args: &[PathBuf]) -> ! {
             Some("--allow-shape") => {
                 let id = options.next().and_then(|id| id.to_str());
                 allowed.push(id.unwrap_or_else(|| fail("--allow-shape needs an ID")));
+                continue;
+            }
+            Some("--published") => {
+                let (Some(name), Some(surface)) = (options.next(), options.next()) else {
+                    fail("--published needs NAME and SURFACE")
+                };
+                published.push((name.display().to_string(), surface));
                 continue;
             }
             Some("--historical") => &mut historical,
@@ -336,11 +344,16 @@ fn surface_diff(args: &[PathBuf]) -> ! {
         changes
     });
     let mut stale = Vec::new();
+    let mut explained = std::collections::BTreeSet::new();
     if let Some(dir) = notes_dir {
         // Without the base's notes every older note would read as new, and stale.
         let base = base_notes.unwrap_or_else(|| fail("--notes needs --base-notes"));
         let found = notes::read(dir, base).unwrap_or_else(|e| fail(e));
         for file in found {
+            let why = file.note.breaks_published.as_deref();
+            if why.is_some_and(|why| !why.trim().is_empty()) {
+                explained.extend(file.ids.iter().cloned());
+            }
             for id in diff.attach(&file.note, &file.ids) {
                 let changed_since_previous = historical_changes.as_ref().is_some_and(|changes| {
                     changes
@@ -386,6 +399,23 @@ fn surface_diff(args: &[PathBuf]) -> ! {
                 failed = true;
             }
         }
+        let mut broken = newly_broken(&published, &old, &new);
+        broken.retain(|broken, _| {
+            !mod_surface::published::explained(&explained, &broken.id, &old, &new)
+        });
+        for (broken, (what, sdks)) in &broken {
+            eprintln!("{}: {what} (published SDK {})", broken.id, sdks.join(", "));
+        }
+        if !broken.is_empty() {
+            eprintln!(
+                "Published mods use the items above as those SDKs had them, and would stop \
+                 compiling. Keep the old form and add the new one beside it. If that can't be \
+                 done, list the items under `ids` in a change note in \
+                 crates/horizon-mod-vocab/changes/ and say why there: \
+                 `breaks_published = \"...\"`."
+            );
+            failed = true;
+        }
         for change in diff.undeclared() {
             match change.refuses_wasm {
                 true => eprintln!(
@@ -401,6 +431,38 @@ fn surface_diff(args: &[PathBuf]) -> ! {
         }
     }
     std::process::exit(i32::from(failed))
+}
+
+/// What the head breaks of each of the `published` SDKs (name, surface file) that the base kept:
+/// what happened to it, and the SDKs.
+fn newly_broken(
+    published: &[(String, &PathBuf)],
+    old: &Surface,
+    new: &Surface,
+) -> std::collections::BTreeMap<mod_surface::published::Break, (String, Vec<String>)> {
+    let found: Vec<_> = std::thread::scope(|scope| {
+        let one = |path| mod_surface::published::newly_broken(&read_surface(path), old, new);
+        let runs = published
+            .iter()
+            .map(|(name, path)| (name, scope.spawn(move || one(path))));
+        let runs: Vec<_> = runs.collect();
+        runs.into_iter()
+            .map(|(name, run)| {
+                (
+                    name,
+                    run.join().unwrap_or_else(|_| fail("a comparison panicked")),
+                )
+            })
+            .collect()
+    });
+    let mut broken = std::collections::BTreeMap::new();
+    for (name, ids) in found {
+        for (id, what) in ids {
+            let entry = broken.entry(id).or_insert_with(|| (what, Vec::new()));
+            entry.1.push(name.clone());
+        }
+    }
+    broken
 }
 
 fn main() {
@@ -422,7 +484,7 @@ fn main() {
     }
     let usage = || {
         eprintln!(
-            "usage: horizon-stage ROOT POINTS_JSON INTERNALS_JSON COMMIT [--sync-internals]\n       horizon-stage surface ROOT OUT [--calls CALLS]\n       horizon-stage surface-diff OLD NEW [--calls OLD_CALLS NEW_CALLS] [--historical SURFACE] [--historical-calls CALLS] [--allow-shape ID]... [--notes DIR] [--base-notes DIR] [--json OUT] [--gate] [--since-sdk]\n       horizon-stage uses SURFACE MOD_DIR [--build-data DIR] [--json OUT --made-for BUILD]\n       horizon-stage fits USES_JSON TARGET_SURFACE [--build-data DIR]"
+            "usage: horizon-stage ROOT POINTS_JSON INTERNALS_JSON COMMIT [--sync-internals]\n       horizon-stage surface ROOT OUT [--calls CALLS]\n       horizon-stage surface-diff OLD NEW [--calls OLD_CALLS NEW_CALLS] [--historical SURFACE] [--historical-calls CALLS] [--allow-shape ID]... [--published NAME SURFACE]... [--notes DIR] [--base-notes DIR] [--json OUT] [--gate] [--since-sdk]\n       horizon-stage uses SURFACE MOD_DIR [--build-data DIR] [--json OUT --made-for BUILD]\n       horizon-stage fits USES_JSON TARGET_SURFACE [--build-data DIR]"
         );
         std::process::exit(2)
     };

@@ -302,7 +302,10 @@ fn coverage_page_is_well_formed() {
                     row.iter().all(|cell| !cell.is_empty()),
                     "no empty cell: {row:?}"
                 );
-                assert!(matches!(row[1], "crosses" | "gap"), "a status: {row:?}");
+                assert!(
+                    matches!(row[1], "crosses" | "gap" | "traps"),
+                    "a status: {row:?}"
+                );
                 assert!(methods.insert(row[0]), "each method once: {}", row[0]);
             }
             for owner in ["Host", "ServerHost", "ClientHost", "Registrar"] {

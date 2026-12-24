@@ -49,6 +49,13 @@ impl ClientSession for Game<'_> {
         );
         self.native_client_tab_list()
     }
+    fn client_sidebar(&self) -> Option<ClientSidebar> {
+        mod_api::__private::check_access(
+            "client_sidebar",
+            mod_api::__private::LoadAccess::ClientSetup,
+        );
+        self.native_client_sidebar()
+    }
     fn client_waypoints(&self) -> Option<ClientWaypoints> {
         mod_api::__private::check_access(
             "client_waypoints",

@@ -23,6 +23,11 @@ import re
 import subprocess
 import sys
 
+if __package__:
+    from .parity_harness_settings import harness_settings
+else:
+    from parity_harness_settings import harness_settings
+
 ROOT = Path(__file__).resolve().parents[1]
 ORACLES = "mods/horizon/src/test/java/dev/horizonlab/parity"
 COMMENT_NAME = re.compile(r"\b([A-Z][A-Za-z0-9]*)(?:(?:\.|::|#)([A-Za-z][A-Za-z0-9]*))?")
@@ -217,16 +222,26 @@ def lookup(mapping, cls):
     return entry or {"rust": {}, "harnesses": []}
 
 
-def recorded_dependencies(shared):
-    """tools/parity.py's dependency records ({harness: [paths]}), from parity-shared/dependencies."""
+def recorded_dependencies(shared, root=ROOT):
+    """Merge the recorded dependencies for each local harness's current shard layout."""
     directory = Path(shared) / "dependencies"
-    found = {}
-    for path in sorted(directory.glob("*.json")) if directory.is_dir() else []:
-        try:
-            found[path.stem.split("#")[0]] = json.loads(path.read_text())["dependencies"]
-        except (ValueError, KeyError):
+    found = defaultdict(set)
+    names = {path.stem.partition("#")[0] for path in directory.glob("*.json")}
+    for name in sorted(names):
+        script = Path(root) / "tools" / f"test_{name}_parity.py"
+        if not script.is_file():
             continue
-    return found
+        count = harness_settings(script).get("PARITY_SHARDS", 1)
+        current = [f"{name}#{shard}" for shard in range(1, count + 1)] if count > 1 else [name]
+        for key in current:
+            try:
+                record = json.loads((directory / f"{key}.json").read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                continue
+            dependencies = record.get("dependencies") if isinstance(record, dict) else None
+            if isinstance(dependencies, list) and all(isinstance(dep, str) for dep in dependencies):
+                found[name].update(dependencies)
+    return {name: sorted(dependencies) for name, dependencies in found.items()}
 
 
 def default_shared():

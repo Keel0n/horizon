@@ -72,6 +72,15 @@ pub fn lock(dir: &Path) -> Result<File, String> {
     }
 }
 
+/// [`lock`] for work on the world: a restore that a crash cut short is undone first.
+pub fn lock_world(dir: &Path) -> Result<File, String> {
+    let lock = lock(dir)?;
+    if let Some(done) = backup::recover(dir)? {
+        eprintln!("horizon-server: {done}");
+    }
+    Ok(lock)
+}
+
 /// `attempt` (one that takes the folder's lock) retried for up to a second. A process another test
 /// spawns holds a copy of the lock's descriptor between its fork and exec: the lock comes back once that
 /// child has exec'd.
@@ -251,7 +260,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
     engine::check_prepared(&resources)?;
     // A game the system can't load would only crash again at every restart: say why at once.
     engine::check_starts(&program)?;
-    let _lock = lock(dir)?;
+    let _lock = lock_world(dir)?;
     let shared = Shared::new(dir);
     // This thread runs the supervise loop.
     let _ = shared.supervisor.set(thread::current());
@@ -264,6 +273,16 @@ pub fn run(dir: &Path) -> Result<(), String> {
             &shared,
             "WARN",
             &format!("Keeping the loader property: {error}"),
+        );
+    }
+    for old in backup::left_over(dir) {
+        note(
+            &shared,
+            "WARN",
+            &format!(
+                "A replaced world is still in {}: move or delete it",
+                old.display()
+            ),
         );
     }
     let _endpoint = api::start(shared.clone())?;
@@ -322,6 +341,11 @@ pub fn run(dir: &Path) -> Result<(), String> {
         // whatever ended the last game, not left for some later restart.
         if let Some(w) = apply_queued(&shared, dir, &config) {
             watch = Some(w);
+        }
+        // Only if a restore above failed and could not put the world back either.
+        if let Err(e) = backup::recover(dir) {
+            note(&shared, "ERROR", &format!("Not starting: {e}"));
+            return Err(e);
         }
         if let Ok(found) = launch::program_in(&config, dir, shared.install.as_ref())
             && let Ok(found_resources) = launch::resources(&config, dir, Some(&found))
@@ -494,10 +518,15 @@ pub fn run(dir: &Path) -> Result<(), String> {
 /// replaced and `current` moved before the next game starts. The switch's [`Watch`], if any.
 fn apply_queued(shared: &Shared, dir: &Path, config: &Config) -> Option<Watch> {
     let restore = shared.restore.lock().unwrap().take();
-    if let Some((name, dimension)) = restore {
+    if let Some(crate::api::PendingRestore {
+        name,
+        dimension,
+        backups,
+    }) = restore
+    {
         let done = match &dimension {
-            Some(d) => backup::restore_dimension(dir, config, &name, d),
-            None => backup::restore(dir, config, &name),
+            Some(d) => backup::restore_dimension_in(dir, config, &backups, &name, d),
+            None => backup::restore_in(dir, config, &backups, &name),
         };
         let name = match &dimension {
             Some(d) => format!("{name} ({d})"),
@@ -555,8 +584,8 @@ fn switch(
         shared,
         "INFO",
         &format!(
-            "Backed up the world to {}/{backup}; switching from {from} to {to}",
-            backup::DIR
+            "Backed up the world to {}; switching from {from} to {to}",
+            backup::display_path(config, &backup)
         ),
     );
     let previous = install.previous();
@@ -601,7 +630,7 @@ fn came_up(shared: &Shared, w: &Watch) {
 }
 
 /// Undoes a switch whose game never came up: `current` back on the release before, and the world as it
-/// was just before the switch (the one the new game left is kept in backups/).
+/// was just before the switch (the one the new game left is kept in the backups folder).
 fn roll_back(shared: &Shared, dir: &Path, config: &Config, w: &Watch, reason: &str) {
     note(
         shared,
@@ -947,10 +976,18 @@ fn schedule_backups(shared: Arc<Shared>) {
                 }
                 retry = false;
                 last = now;
-                match shared.back_up(&backup::auto_name(std::time::SystemTime::now())) {
-                    Ok(path) => {
-                        note(&shared, "INFO", &format!("Backed up to {}", path.display()));
-                        let pruned = backup::prune(&shared.dir, config.backups.keep as usize);
+                match shared.back_up_with_config(&backup::auto_name(std::time::SystemTime::now())) {
+                    Ok(made) => {
+                        note(
+                            &shared,
+                            "INFO",
+                            &format!("Backed up to {}", made.path.display()),
+                        );
+                        let pruned = backup::prune(
+                            &shared.dir,
+                            &made.config,
+                            made.config.backups.keep as usize,
+                        );
                         if !pruned.is_empty() {
                             note(
                                 &shared,

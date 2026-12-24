@@ -1,5 +1,6 @@
 //! Lock-file isolation for the launcher's flat native crates.
 //! The launcher stages one crate at native-api/<mod>/.
+use super::stopped::{shown, shown_error, shown_path, Stopped};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -11,7 +12,7 @@ pub(super) fn check_game_graph_names(
     stage: &Path,
     text: &str,
     game_names: &BTreeSet<String>,
-) -> Result<(), String> {
+) -> Result<(), Stopped> {
     let lock: toml::Table = text.parse().map_err(|e| format!("Cargo.lock: {e}"))?;
     let packages = lock
         .get("package")
@@ -72,11 +73,11 @@ pub(super) fn check_game_graph_names(
                         via.clone()
                     };
                     if game_names.contains(dep) {
-                        return Err(super::api::ProjectError::GameDependency {
+                        let game = super::api::ProjectError::GameDependency {
                             mod_id: mod_id.clone(),
-                            key: format!("{first} -> {dep}"),
-                        }
-                        .to_string());
+                            key: format!("{} -> {dep}", shown(&first)),
+                        };
+                        return Err(Stopped::refused(mod_id, game.to_string()));
                     }
                     todo.push((dep.to_owned(), first));
                 }
@@ -100,7 +101,7 @@ pub(super) struct Wanted {
 pub(super) fn wanted(
     stage: &Path,
     declared: &BTreeMap<&str, BTreeSet<&str>>,
-) -> Result<Vec<Wanted>, String> {
+) -> Result<Vec<Wanted>, Stopped> {
     let mut out = Vec::new();
     let staged_manifests = manifests(&stage.join(DIR))?;
     let mut pending = staged_manifests.clone();
@@ -109,11 +110,13 @@ pub(super) fn wanted(
         if !seen.insert(manifest.clone()) {
             continue;
         }
+        let refused = |why: String| Stopped::refused(&mod_id, why);
+        let name = shown_path(&manifest);
         let text =
             fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
         let value: toml::Table = text
             .parse()
-            .map_err(|e| format!("{}: {e}", manifest.display()))?;
+            .map_err(|e| refused(format!("{name}: {}", shown_error(&e))))?;
         super::Refusal::check_sections(&mod_id, &manifest, &value)?;
         let mut tables: Vec<&toml::Value> = Vec::new();
         // Cargo still reads the underscore spellings before edition 2024.
@@ -134,26 +137,23 @@ pub(super) fn wanted(
             tables.extend(kinds.iter().filter_map(|k| target.get(*k)));
         }
         for (key, dep) in tables.iter().filter_map(|t| t.as_table()).flatten() {
+            let named = shown(key);
             if dep.get("package").is_some_and(|package| !package.is_str()) {
-                return Err(format!(
-                    "{}: dependency {key} has a non-string package name",
-                    manifest.display()
-                ));
+                return Err(refused(format!(
+                    "{name}: dependency {named} has a non-string package name"
+                )));
             }
             let get = |name: &str| dep.get(name).and_then(|v| v.as_str());
             if get("package").unwrap_or(key) == "horizon-client" {
-                return Err(super::api::ProjectError::GameDependency {
+                let game = super::api::ProjectError::GameDependency {
                     mod_id: mod_id.clone(),
-                    key: key.clone(),
-                }
-                .to_string());
+                    key: named,
+                };
+                return Err(refused(game.to_string()));
             }
             if let Some(path) = dep.get("path") {
                 let path = path.as_str().ok_or_else(|| {
-                    format!(
-                        "{}: dependency {key} has a non-string path",
-                        manifest.display()
-                    )
+                    refused(format!("{name}: dependency {named} has a non-string path"))
                 })?;
                 if [
                     "git",
@@ -167,17 +167,15 @@ pub(super) fn wanted(
                 .iter()
                 .any(|source| dep.get(*source).is_some())
                 {
-                    return Err(format!(
-                        "{}: dependency {key} has conflicting source selectors",
-                        manifest.display()
-                    ));
+                    return Err(refused(format!(
+                        "{name}: dependency {named} has conflicting source selectors"
+                    )));
                 }
                 let package = match dep.get("package") {
                     Some(value) => value.as_str().ok_or_else(|| {
-                        format!(
-                            "{}: dependency {key} has a non-string package name",
-                            manifest.display()
-                        )
+                        refused(format!(
+                            "{name}: dependency {named} has a non-string package name"
+                        ))
                     })?,
                     None => key,
                 };
@@ -201,27 +199,27 @@ pub(super) fn wanted(
                     .strip_prefix(&root)
                     .map_err(|e| e.to_string())?;
                 if !path.starts_with("../") || !relative.as_os_str().is_empty() {
-                    let inside = local_path(&root, relative, path)?;
+                    let inside =
+                        local_path(&root, relative, path).map_err(|e| e.while_on(&mod_id))?;
                     let nested = root.join(inside).join("Cargo.toml");
                     if is_link_or_junction(
                         &fs::symlink_metadata(&nested).map_err(|e| e.to_string())?,
                     ) {
-                        return Err("linked dependency manifest is refused".into());
+                        return Err(refused("linked dependency manifest is refused".into()));
                     }
                     let nested_manifest: toml::Table = fs::read_to_string(&nested)
                         .map_err(|e| e.to_string())?
                         .parse()
-                        .map_err(|e| format!("Cargo.toml: {e}"))?;
+                        .map_err(|e| refused(format!("Cargo.toml: {}", shown_error(&e))))?;
                     if nested_manifest
                         .get("package")
                         .and_then(|p| p.get("name"))
                         .and_then(toml::Value::as_str)
                         != Some(package)
                     {
-                        return Err(format!(
-                            "{}: path dependency {key} has the wrong package name",
-                            manifest.display()
-                        ));
+                        return Err(refused(format!(
+                            "{name}: path dependency {named} has the wrong package name"
+                        )));
                     }
                     pending.push((mod_id.clone(), nested));
                     continue;
@@ -233,7 +231,8 @@ pub(super) fn wanted(
                     package,
                     &staged_manifests,
                     declared,
-                )?;
+                )
+                .map_err(refused)?;
                 continue;
             }
             for selector in [
@@ -246,21 +245,21 @@ pub(super) fn wanted(
                 "workspace",
             ] {
                 if dep.get(selector).is_some() {
-                    return Err(format!("{}: dependency {key}: {selector} sources are not allowed; use crates.io with Cargo.lock", manifest.display()));
+                    return Err(refused(format!("{name}: dependency {named}: {selector} sources are not allowed; use crates.io with Cargo.lock")));
                 }
             }
             let version = dep
                 .as_str()
                 .or(get("version"))
                 .ok_or_else(|| {
-                    format!(
-                        "{}: registry dependency {key} must declare a version",
-                        manifest.display()
-                    )
+                    refused(format!(
+                        "{name}: registry dependency {named} must declare a version"
+                    ))
                 })?
                 .to_owned();
-            let requirement = semver::VersionReq::parse(&version)
-                .map_err(|e| format!("{mod_id}: dependency {key}: {e}"))?;
+            let requirement = semver::VersionReq::parse(&version).map_err(|e| {
+                refused(format!("{mod_id}: dependency {named}: {}", shown_error(&e)))
+            })?;
             out.push(Wanted {
                 mod_id: mod_id.to_owned(),
                 name: get("package").unwrap_or(key).to_owned(),
@@ -321,7 +320,7 @@ fn manifests(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
 }
 
 /// Resolve a path within one mod without following links or traversing outside its root.
-pub(super) fn local_path(root: &Path, relative: &Path, path: &str) -> Result<PathBuf, String> {
+pub(super) fn local_path(root: &Path, relative: &Path, path: &str) -> Result<PathBuf, Stopped> {
     if path.contains('\\') {
         return Err("dependency path must use portable separators".into());
     }
@@ -357,8 +356,9 @@ fn validate_sibling_path(
 ) -> Result<(), String> {
     let invalid = || {
         format!(
-            "{}: dependency path {path:?} is not a declared sibling crate",
-            manifest.display()
+            "{}: dependency path \"{}\" is not a declared sibling crate",
+            shown_path(manifest),
+            shown(path)
         )
     };
     let Some(crate_id) = path.strip_prefix("../") else {
@@ -488,7 +488,7 @@ mod tests {
         .unwrap();
     }
 
-    fn wanted(stage: &Path) -> Result<Vec<Wanted>, String> {
+    fn wanted(stage: &Path) -> Result<Vec<Wanted>, Stopped> {
         let targets = [
             "same_name",
             "industrial_sim",
@@ -628,10 +628,8 @@ mod tests {
         );
         // The error names the mod, so the launcher can offer to switch it off.
         let error = wanted(stage.root()).unwrap_err();
-        let ids = ["other".to_owned(), "bake".to_owned()];
-        let (id, refusal) = super::super::refused_mod(&error, &ids).unwrap();
-        assert_eq!(id, "bake");
-        assert!(refusal.plain().contains("[patch]"), "{}", refusal.plain());
+        let why = error.why("bake").unwrap();
+        assert!(why.contains("[patch]"), "{why}");
     }
 
     #[test]

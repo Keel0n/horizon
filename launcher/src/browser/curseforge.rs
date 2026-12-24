@@ -12,6 +12,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 const API: &str = "https://api.curseforge.com/v1";
+pub(super) const SITE: &str = horizon_addresses::CURSEFORGE;
 /// Minecraft's game id on CurseForge.
 const MINECRAFT: u64 = 432;
 /// `HashAlgo` in CurseForge's schema.

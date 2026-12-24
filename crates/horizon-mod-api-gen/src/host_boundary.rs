@@ -101,10 +101,13 @@ pub(super) fn outer_type(ty: &Type, expected: &str) -> bool {
 /// limits, and any other refused value makes the method return its default. With `raw_text`
 /// (`#[raw_text]`) a `Text` argument reaches the game's method as the mod's own value instead of
 /// the engine's, for a method that must read what the engine form drops (typed payload tags).
+/// With `display_counts` (`#[display_counts]`) a stack argument keeps a display count up to 9999
+/// after ordinary item, component, maximum and damage checks.
 pub(super) fn boundary_arguments(
     sig: &syn::Signature,
     method: &str,
     raw_text: bool,
+    display_counts: bool,
 ) -> Result<(String, String, bool), String> {
     let mutable = sig
         .receiver()
@@ -142,6 +145,8 @@ pub(super) fn boundary_arguments(
             format!("crate::game::api_values::stack_value({name})")
         } else if method == "item_to_json" && option_read_only_stack(&arg.ty) {
             format!("{name}.map(crate::game::api_values::stack_value).transpose()")
+        } else if display_counts && contains_value(&arg.ty, &["ItemStack"]) {
+            format!("{name}.try_into_engine_preserving_display_count(self.items())")
         } else {
             format!("{name}.try_into_engine(self.items())")
         };

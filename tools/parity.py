@@ -83,6 +83,7 @@ try:
     from . import fast_bins
     from . import file_lock
     from . import process_tree
+    from .parity_harness_settings import harness_settings
 except ImportError:
     import parity_differences
     import parity_reach
@@ -90,6 +91,7 @@ except ImportError:
     import fast_bins
     import file_lock
     import process_tree
+    from parity_harness_settings import harness_settings
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / ".local"
@@ -115,19 +117,6 @@ MACHINE_JOBS = int(os.environ.get("PARITY_MACHINE_JOBS") or max(1, (os.cpu_count
 HOST = socket.gethostname().split(".")[0]
 DEFAULT_MEMORY = 3 << 30  # assumed peak for a harness that never ran here
 FAILURE_TAILS, FAILURE_TAIL_LINES = 10, 30  # the summary prints the end of the first failures' logs
-
-
-def harness_settings(path):
-    """PARITY_SHARDS, PARITY_RUST_SCOPE, PARITY_MANUAL and PARITY_TIER, read from a harness's source without running it."""
-    import ast
-    text = Path(path).read_text(encoding="utf-8")
-    settings = {}
-    if "PARITY_" in text:
-        for node in ast.parse(text).body:
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) \
-                    and node.targets[0].id in ("PARITY_SHARDS", "PARITY_RUST_SCOPE", "PARITY_MANUAL", "PARITY_TIER"):
-                settings[node.targets[0].id] = ast.literal_eval(node.value)
-    return settings
 
 
 SHARDS = {}  # "datafix#2" -> "2/8": the share of a sharded harness each entry runs (PARITY_SHARD)
@@ -967,11 +956,17 @@ def prebuild(artifacts, jobs, tests=()):
     environment["CARGO_BUILD_JOBS"] = str(max(1, math.ceil(jobs / len(lanes))))
     role = os.environ.get("HORIZON_COMPILE_LOCK_ROLE") or "pr"
     timings = PrebuildTimings(environment) if os.environ.get(PREBUILD_TIMINGS) == "1" else None
+    expired, stopping = threading.Event(), threading.Event()
+
+    def pause(seconds):
+        """The turn's sleep, which the lanes wait with too: a stopped prebuild waits for no turn."""
+        if stopping.wait(seconds):
+            sys.exit(1)
+
     try:
-        with compile_lock.Turn(role) as turn:
+        with compile_lock.Turn(role, sleep=pause) as turn:
             limit = PREBUILD_LIMIT.get(role)
             deadline = time.monotonic() + limit if limit else None
-            expired, stopping = threading.Event(), threading.Event()
             # One lane's bookkeeping at a time; `running` holds the lanes' Cargo runs, for the main thread to stop.
             lock, running, errors, failures = threading.RLock(), set(), {}, []
             load, stats = machine_load(), sccache_stats(environment)
@@ -1065,22 +1060,26 @@ def prebuild(artifacts, jobs, tests=()):
                             # A rerun's call keeps no report: one the failed attempt wrote isn't the call's.
                             timings.after_call(number, len(commands), summary, lines, dated, keep=not retried)
 
-            def run_beside(lane):
+            def run_beside(lane, delay):
                 try:
                     # Cargo names its timing report after the millisecond it starts in.
-                    if not stopping.wait(1):
+                    if not stopping.wait(delay):
                         run_lane(lane)
                 except BaseException as failure:  # raised again in the main thread
                     failures.append(failure)
 
-            # The first lane runs here, so a signal's exception reaches the runs it stops; it then stops the others.
-            threads = [threading.Thread(target=run_beside, args=(lane,), daemon=True) for lane in lanes[1:]]
+            # Python runs signal handlers in the main thread only, and neither a signal that another thread receives
+            # nor one that comes just before a wait ends that wait. So the main thread runs no lane, whose reads and
+            # waits have no limit; it waits in short steps, and a signal's exception then stops every run.
+            threads = [threading.Thread(target=run_beside, args=(lane, min(1, number)), daemon=True)
+                       for number, lane in enumerate(lanes)]
             try:
                 for thread in threads:
                     thread.start()
-                run_lane(lanes[0])
-                for thread in threads:
-                    thread.join()
+                while any(thread.is_alive() for thread in threads):
+                    if failures:
+                        raise failures[0]
+                    time.sleep(0.05)
             except BaseException:
                 with compile_lock.Hurry():
                     with lock:
@@ -1089,8 +1088,8 @@ def prebuild(artifacts, jobs, tests=()):
                     for process in others:
                         compile_lock.stop_group(process)
                     for thread in threads:
-                        if thread.ident:
-                            thread.join()
+                        while thread.is_alive():
+                            thread.join(0.2)
                 raise
             if failures:
                 raise failures[0]

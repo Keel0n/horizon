@@ -1902,7 +1902,8 @@ impl Game<'_> {
     /// `player_state.attachments` holds them only for the length of a turn, and a save runs
     /// outside one.
     pub(super) fn save_guest(&mut self, guest: &mut horizon_client::lan::guest::Guest) {
-        if !guest.participates_in_player_simulation() {
+        // The watchdog let the region go: its players were disconnected as their last save left them.
+        if !guest.participates_in_player_simulation() || self.region_abandoned() {
             return;
         }
         // A proxy released this record to another server, which now owns saving it.
@@ -2165,15 +2166,21 @@ impl Game<'_> {
     /// live record, independently of the dirty entries sent to their client.
     pub(super) fn save_connected_guest_statistics(&self, host: &LanHost) {
         for guest in &host.hub.guests {
-            if !guest.placed || guest.released || !guest.participates_in_player_simulation() {
+            if self.region_abandoned()
+                || !guest.placed
+                || guest.released
+                || !guest.participates_in_player_simulation()
+            {
                 continue;
             }
             let Some(uuid) = self.records_uuid(host, guest.uuid) else {
                 continue;
             };
             if let Some(play) = host.play.get(&guest.conn) {
-                play.stats
-                    .write(&super::stats::player_json(&self.world_root, "stats", uuid));
+                play.stats.write_fenced(
+                    &super::stats::player_json(&self.world_root, "stats", uuid),
+                    self.regions.abandoned.as_deref(),
+                );
             }
         }
     }
@@ -2219,11 +2226,16 @@ impl Game<'_> {
         };
         let tree = self.advancement_tree();
         let path = super::stats::player_json(&self.world_root, "advancements", uuid);
-        let saved = super::stats::read_advancements_json(&path);
+        let saved = super::stats::load_advancements_json(&path);
         let Some(host) = self.lan.as_mut() else {
             return;
         };
-        if let Some(json) = saved {
+        if saved.is_err() {
+            let _ = host
+                .hub
+                .update_guest(conn, |g| g.advancements_read_failed = true);
+        }
+        if let Ok(Some(json)) = saved {
             let _ = host.hub.update_guest(conn, |g| {
                 let mut progress = horizon_client::advancements::Progress::from_json(&json);
                 // PlayerAdvancements.applyFrom: advancements this server lacks are dropped.
@@ -2655,6 +2667,10 @@ impl Game<'_> {
         let mut timings = EventTimings::new(horizon_client::spans::NOTE_MS);
         let mut kinds = KindTotals::default();
         while let Some(event) = self.lan.as_mut().and_then(|host| host.events.pop_front()) {
+            // Let go by the watchdog meanwhile: its players are gone, and what they asked for with them.
+            if self.region_abandoned() {
+                break;
+            }
             if timed && let Some(host) = self.lan.as_ref() {
                 note_event(host, previous.take(), &mut timings, &mut kinds);
             }
@@ -2835,6 +2851,15 @@ impl Game<'_> {
                         host.hub.former_names.insert(uuid, old.name);
                     }
                     self.lan_guest_joined(conn, entities, spawn);
+                    if self
+                        .lan
+                        .as_ref()?
+                        .hub
+                        .guest(conn)
+                        .is_none_or(|g| g.disconnect_pending)
+                    {
+                        continue;
+                    }
                     // PlayerList.placeNewPlayer: the joined player is added
                     // to the nameToIdCache (and the file saved), on an
                     // integrated server's joins as on a dedicated one's, so
@@ -3706,12 +3731,17 @@ impl Game<'_> {
         let owner = host.owner.as_mut();
         let tick = host.hub.ticks;
         let (guests, provenance) = host.hub.provenance_parts();
-        let Some((known, uuid, name)) = guests.update_connection(conn, |g| {
+        let Some(loaded) = guests.update_connection(conn, |g| {
             // PlayerList.loadPlayerData: the owner gets the world's player file,
             // everyone else their own.
             let known = match owner.filter(|o| o.uuid == g.uuid) {
-                Some(o) => playerdata::load_owner(g, &root, o.saved.take().as_deref(), &prototypes),
-                None => playerdata::load_disk(g, &root, &prototypes, provenance.is_some()),
+                Some(o) => {
+                    let known =
+                        playerdata::try_load_owner(g, &root, o.saved.as_deref(), &prototypes)?;
+                    o.saved = None;
+                    known
+                }
+                None => playerdata::try_load_disk(g, &root, &prototypes, provenance.is_some())?,
             };
             // ServerRecipeBook.loadUntrusted: recipes the manager does not have are dropped.
             g.recipe_book.recipes.retain(|r| recipe_index.contains(r));
@@ -3732,9 +3762,18 @@ impl Game<'_> {
             }
             // PlayerEvent.LoadFromFile: the player's data is read and applied,
             // the player not yet placed.
-            (known, g.uuid, g.name.clone())
+            Ok((known, g.uuid, g.name.clone()))
         }) else {
             return;
+        };
+        let (known, uuid, name) = match loaded {
+            Ok(player) => player,
+            Err(error) => {
+                let reason = playerdata::load_failure(error);
+                host.hub
+                    .kick(conn, horizon_protocol::text::literal(&reason));
+                return;
+            }
         };
         self.initialize_server_player(uuid, conn);
         self.native_player_load_from_file(uuid, &name, &playerdata::directory(&root));

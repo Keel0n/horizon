@@ -177,10 +177,12 @@ struct MapMeta {
 #[derive(Default)]
 pub(crate) struct DataMaps {
     pub(super) biome_keys: std::sync::Arc<mod_api::__private::BiomeKeys>,
-    maps: BTreeMap<String, HashMap<String, MapValues>>,
+    pub(super) maps: BTreeMap<String, HashMap<String, MapValues>>,
     meta: BTreeMap<String, HashMap<String, MapMeta>>,
     pub(crate) publication: Option<Arc<horizon_client::data_maps_net::Publication>>,
     pub(super) mob_maps: std::sync::Arc<horizon_client::neoforge_mob_maps::NeoForgeMobMaps>,
+    /// `neoforge:transformables`, bound to this world's blocks.
+    pub(super) transformables: horizon_client::block_transform::Transformables,
 }
 
 /// `minecraft:` for an id written without a namespace.
@@ -509,14 +511,18 @@ impl DataMaps {
             let (ns, path) = ty.id.split_once(':').unwrap_or_default();
             let wanted = format!("data_maps/{ns}:{}/{path}", folder(&ty.registry));
             let mut map = BTreeMap::new();
+            let transformables = super::transformables::is_map(ty);
             if let Some((_, versions)) = overlay.files.iter().find(|(k, _)| *k == wanted) {
                 for bytes in versions {
-                    let file = serde_json::from_slice::<Value>(bytes).ok();
+                    let mut file = serde_json::from_slice::<Value>(bytes).ok();
                     if file
                         .as_ref()
                         .is_some_and(|file| !overlay.conditions.allows_file(file, &wanted))
                     {
                         continue;
+                    }
+                    if transformables && let Some(file) = &mut file {
+                        super::transformables::split_file(file, &wanted);
                     }
                     let applied = file.is_some_and(|file| {
                         apply_file(&mut map, &file, ty, registries, overlay.conditions, &wanted)
@@ -528,6 +534,9 @@ impl DataMaps {
                         );
                     }
                 }
+            }
+            if transformables {
+                super::transformables::join(&mut map);
             }
             registered.insert(ty.id.clone(), MapValues::Json(map));
             meta.entry(ty.registry.clone()).or_default().insert(
@@ -591,7 +600,7 @@ impl DataMaps {
         Ok(self)
     }
 
-    fn sync_snapshot(&self) -> Result<Option<SyncedDataMaps>, String> {
+    pub(super) fn sync_snapshot(&self) -> Result<Option<SyncedDataMaps>, String> {
         let mut synced_maps: BTreeMap<String, BTreeMap<String, SyncedDataMap>> = BTreeMap::new();
         let mut has_required = false;
         for (registry, reg_meta) in &self.meta {
@@ -641,7 +650,7 @@ impl DataMaps {
     }
 
     /// Build a client-side store from a synced snapshot received from the server.
-    fn from_synced(snapshot: SyncedDataMaps) -> Self {
+    pub(super) fn from_synced(snapshot: SyncedDataMaps) -> Self {
         let mut maps: BTreeMap<String, HashMap<String, MapValues>> = BTreeMap::new();
         let mut meta: BTreeMap<String, HashMap<String, MapMeta>> = BTreeMap::new();
         for (registry, reg_maps) in snapshot.maps {
@@ -737,7 +746,11 @@ impl Game<'_> {
     /// server `/reload`), replacing the client's store and firing `data_maps_updated` with
     /// [`mod_api::DataMapsUpdateCause::ClientSync`] for each synced registry in id order.
     pub(in crate::game) fn install_remote_data_maps(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let data_maps = DataMaps::from_synced(SyncedDataMaps::decode(bytes)?);
+        let mut data_maps = DataMaps::from_synced(SyncedDataMaps::decode(bytes)?);
+        data_maps.bind_synced_transformables(
+            self.pack.assets.registry,
+            self.remote.as_ref().and_then(|r| r.definitions.as_deref()),
+        );
         let remote = self.remote.as_mut().expect("a remote data map packet");
         let mut registries = data_maps.registries();
         if let Some(old) = remote.data_maps.replace(data_maps) {

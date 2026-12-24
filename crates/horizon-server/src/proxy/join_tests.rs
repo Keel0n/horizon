@@ -936,3 +936,55 @@ fn a_player_who_logged_in_no_longer_holds_a_place_before_login() {
     }
     assert_eq!(open.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn older_login_through_proxy_uses_the_clients_compression_boundary_and_profile() {
+    let dir = temp_dir("older-login");
+    let game = FakeGame::start(&super::secret(&dir).unwrap());
+    for enabled in [false, true] {
+        let mut config = Config::default();
+        config.server.online_mode = false;
+        config.server.accept_older_clients = enabled;
+        config.server.bind = "127.0.0.1".into();
+        config.server.port = free_port();
+        config.proxy.game_port = game.port;
+        let proxy = start(&dir, &config, |_, _| {}).unwrap();
+        proxy.game_up();
+        let port = config.server.port;
+        let mut c = Connection::connect("127.0.0.1", port, Duration::from_secs(5)).unwrap();
+        c.reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        c.send(
+            &handshake::Serverbound::Intention(handshake::Intention {
+                protocol: 777, // 26.3
+                host: "localhost".into(),
+                port,
+                intent: handshake::LOGIN,
+            })
+            .encode(),
+        )
+        .unwrap();
+        if !enabled {
+            assert_eq!(c.recv().unwrap().0, 0, "login disconnect");
+            continue;
+        }
+        let mut hello = wire::Writer::new();
+        hello.varint(0);
+        hello.string("Older");
+        hello.uuid(wire::offline_uuid("Older"));
+        c.send(&hello.data).unwrap();
+        let (id, payload) = c.recv().unwrap();
+        assert_eq!(id, 3);
+        let threshold = Reader::new(&payload).varint().unwrap();
+        c.set_compression(threshold);
+        let (id, profile) = c.recv().unwrap();
+        assert_eq!(id, 2);
+        let mut expected = wire::Writer::new();
+        expected.uuid(wire::offline_uuid("Older"));
+        expected.string("Older");
+        expected.varint(0);
+        expected.uuid(wire::offline_uuid("Older"));
+        assert_eq!(profile, expected.data);
+    }
+}

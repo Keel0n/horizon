@@ -1,7 +1,9 @@
 //! One section meshed on a pool worker: the `Job::Mesh` of the player's level and a viewed
 //! level's mesh job (`viewed_meshing`) run the same mesher with the same settings.
 use super::{MeshSettings, Streaming, WorkerContext};
-use crate::mesher::{MeshScratch, MeshTables, Mesher, ModelData, Region, SectionMesh, borrow};
+use crate::mesher::{
+    MeshScratch, MeshTables, Mesher, ModelData, Region, SectionMesh, borrow, packed,
+};
 use horizon_world::block_render::FaceVisibility;
 use std::sync::Arc;
 
@@ -37,6 +39,7 @@ pub(super) fn mesh_section(
         Some((tables, visibility)) if Arc::ptr_eq(&tables, &context.tables) => visibility,
         _ => context.tables.visibility.clone(),
     };
+    let flat = settings.distant && settings.merge_distant;
     let mut mesher = Mesher {
         nether_shading: settings.nether,
         shader_pack_lighting: settings.shader_pack_lighting,
@@ -45,7 +48,7 @@ pub(super) fn mesh_section(
         looks: settings.looks,
         zoom: settings.zoom,
         blend_radius: settings.blend_radius,
-        smooth_lighting: settings.smooth_lighting,
+        smooth_lighting: settings.smooth_lighting && !flat,
         cutout_leaves: settings.cutout_leaves && !settings.distant,
         opaque_ice: settings.opaque_ice,
         translucent_layers: &settings.translucent_layers,
@@ -61,12 +64,14 @@ pub(super) fn mesh_section(
     };
     scratch.better_grass_mode = settings.better_grass_mode;
     scratch.drop_small_plants = settings.distant;
+    scratch.one_variant = flat;
     // Solid leaves beside another column's cutout ones must keep the faces toward them.
     scratch.seal_leaf_borders = settings.distant && settings.cutout_leaves;
     let mut mesh = mesher.mesh_reusing(&borrow(region), sy, recycled, scratch);
     if settings.shader_pack {
         mesh.apply_block_layers(&settings.block_layers, &context.tables);
     }
+    mesh.merge = flat;
     mesh.sort_solid();
     *faces = Some((context.tables.clone(), mesher.visibility));
     mesh
@@ -92,6 +97,13 @@ impl Streaming {
             leaf_culling: self.leaf_culling,
             defer: false,
             distant: false,
+            // A shader pack's decoder and the ray scene's vertices do not take merged quads,
+            // and a pack that reads per-quad looks keeps smooth light.
+            merge_distant: !self.shader_pack
+                && !self.looks
+                && !self.ray_looks
+                && packed::packing()
+                && packed::greedy_decodable(),
         }
     }
 }
@@ -138,16 +150,8 @@ mod tests {
         }
     }
 
-    /// Section 0 of `column`, with `east` as its neighbour toward +x: (leaf quads drawn opaque,
-    /// leaf quads drawn cutout, all quads).
-    fn quads(
-        context: &WorkerContext,
-        column: &Chunk,
-        east: &Chunk,
-        cutout_leaves: bool,
-        distant: bool,
-    ) -> (usize, usize, usize) {
-        let settings = MeshSettings {
+    fn settings(cutout_leaves: bool, distant: bool) -> MeshSettings {
+        MeshSettings {
             nether: false,
             shader_pack_lighting: false,
             separate_ao: false,
@@ -164,7 +168,17 @@ mod tests {
             leaf_culling: LeafCullingMode::Off,
             defer: false,
             distant,
-        };
+            merge_distant: false,
+        }
+    }
+
+    /// Section 0 of `column`, with `east` as its neighbour toward +x.
+    fn mesh(
+        context: &WorkerContext,
+        settings: &MeshSettings,
+        column: &Chunk,
+        east: &Chunk,
+    ) -> SectionMesh {
         let empty = Arc::new(Chunk::empty(0, 0));
         let mut region: Region = std::array::from_fn(|_| std::array::from_fn(|_| None));
         region
@@ -173,16 +187,27 @@ mod tests {
             .for_each(|c| *c = Some(empty.clone()));
         region[1][1] = Some(Arc::new(column.clone()));
         region[1][2] = Some(Arc::new(east.clone()));
-        let mesh = mesh_section(
+        mesh_section(
             context,
-            &settings,
+            settings,
             &mut None,
             &mut MeshScratch::default(),
             &region,
             &[],
             0,
             SectionMesh::default(),
-        );
+        )
+    }
+
+    /// The mesh of [`mesh`]: (leaf quads drawn opaque, leaf quads drawn cutout, all quads).
+    fn quads(
+        context: &WorkerContext,
+        column: &Chunk,
+        east: &Chunk,
+        cutout_leaves: bool,
+        distant: bool,
+    ) -> (usize, usize, usize) {
+        let mesh = mesh(context, &settings(cutout_leaves, distant), column, east);
         assert!(mesh.packed.is_empty() && mesh.translucent.is_empty());
         let layer = |name: &str| context.render.sprite_layers[name] as u16;
         let leaves = layer("minecraft:block/oak_leaves");
@@ -237,5 +262,26 @@ mod tests {
         assert_eq!(quads(&context, &column, &east, true, true).0, 6);
         // With Cutout Leaves off both sides are solid, and neither draws it.
         assert_eq!(quads(&context, &column, &east, false, true).0, 5);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_distant_floor_is_flat_lit_and_merges_into_one_face_a_side() {
+        let context = context();
+        let mut column = Chunk::empty(0, 0);
+        for x in 4..8 {
+            for z in 4..8 {
+                set(&context, &mut column, x, z, "minecraft:stone");
+            }
+        }
+        let empty = Chunk::empty(1, 0);
+        let settings = MeshSettings {
+            merge_distant: true,
+            ..settings(true, true)
+        };
+        let mut mesh = mesh(&context, &settings, &column, &empty);
+        // Stone turns and mirrors at random, which would keep the faces apart.
+        mesh.greedy_merge_solid();
+        assert_eq!(mesh.solid.len() / 4, 6);
     }
 }

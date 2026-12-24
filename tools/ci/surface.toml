@@ -16,3 +16,7 @@ gate = true
 "type:Screen.armor_y" = "#27004: added in SDK c666da0ce8 and taken out again, as it stopped published mods' literals from compiling."
 "type:Screen.offhand_x" = "#27004: added in SDK c666da0ce8 and taken out again, as it stopped published mods' literals from compiling."
 "type:Screen.offhand_y" = "#27004: added in SDK c666da0ce8 and taken out again, as it stopped published mods' literals from compiling."
+
+# New items that may break the rules for new API, each with its reason.
+[allowed_new]
+"type:ScreenWithSlots" = "#28039: the c666da0 form of Screen, which the launcher names in mods made with that SDK; they write it out in full."

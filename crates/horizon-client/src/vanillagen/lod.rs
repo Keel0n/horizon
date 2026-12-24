@@ -6,6 +6,7 @@ use crate::{
     streaming::LodDetail,
 };
 use horizon_world::{
+    chunk::BlockState,
     heightmap::HeightmapState,
     registry::BlockStateId,
     worldgen::{
@@ -454,6 +455,11 @@ fn columns(chunk: &ProtoChunk, biome_map: &[u16], dimension: &str) -> Arc<[Colum
         if dimension != "minecraft:the_nether" {
             shade_sky(&mut column, states, Dampening::PerLevel);
         }
+        column.mark_snow(|y| {
+            y < max
+                && (registry.state(chunk.block(x, y, z)))
+                    .is_some_and(|block| block.name == "minecraft:snow")
+        });
         column
     }))
 }
@@ -666,6 +672,8 @@ pub(super) struct VanillaLodSampler {
     builder: Option<Builder>,
     vegetation: Arc<Vegetation>,
     islands: EndIslands,
+    /// Grass under snow, whose sides are white at the top.
+    snowy_grass: Option<BlockStateId>,
     cache: FxHashMap<(i32, i32), Arc<[Column; 256]>>,
     order: VecDeque<(i32, i32)>,
     details: Vec<LodDetail>,
@@ -682,12 +690,17 @@ impl VanillaLodSampler {
             generator.seed,
         ));
         let islands = EndIslands::new(generator.clone());
+        let snowy_grass = generator.generator.data().registry().id(&BlockState {
+            name: "minecraft:grass_block".into(),
+            properties: [("snowy".into(), "true".into())].into(),
+        });
         Self {
             generator,
             worker,
             builder,
             vegetation,
             islands,
+            snowy_grass,
             cache: FxHashMap::default(),
             order: VecDeque::new(),
             details: Vec::new(),
@@ -703,6 +716,7 @@ impl LodSampler for VanillaLodSampler {
             builder: None,
             vegetation: self.vegetation.clone(),
             islands: self.islands.fork(),
+            snowy_grass: self.snowy_grass,
             cache: FxHashMap::default(),
             order: VecDeque::new(),
             details: Vec::new(),
@@ -819,6 +833,7 @@ impl VanillaLodSampler {
         surface: Option<SurfaceSample>,
         spans: Vec<(i32, i32, BlockStateId)>,
     ) -> Column {
+        let snows = surface.is_some_and(|sample| sample.snows);
         let surface = surface.map(|sample| self.generator.client_surface(sample));
         let biome = surface.map_or(0, |surface| surface.biome);
         let registry = self.generator.generator.data().registry();
@@ -862,6 +877,16 @@ impl VanillaLodSampler {
                 self.generator.generator.data().block_states(),
                 Dampening::PerRun,
             );
+        }
+        // The snow generation lays last, on the ground or the trees over it.
+        if snows && let Some(top) = column.spans.last_mut() {
+            let name = registry.state(top.state).map_or("", |s| s.name.as_str());
+            if name == "minecraft:grass_block" {
+                top.state = self.snowy_grass.unwrap_or(top.state);
+            }
+            // As `minecraft:cannot_support_snow_layer` has it.
+            let holds = !matches!(name, "minecraft:ice" | "minecraft:packed_ice");
+            column.mark_snow(|_| holds);
         }
         column
     }
@@ -1088,6 +1113,55 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+    /// Snowy mountains beside a river: the preview and the generated columns
+    /// that replace it both have snow, nearly everywhere the same.
+    #[test]
+    #[ignore = "daily"]
+    fn far_previews_and_generated_columns_have_the_same_snow() -> crate::Result<()> {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("HORIZON_TEST_RESOURCES").expect("resources"),
+        );
+        let assets = crate::assets::Assets::load(&root)?;
+        let biomes = crate::biome::Biomes::load(
+            &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
+        )?;
+        let item_data = crate::test_resources::item_data(&root, DataLoadOrigin::ServerDataLoad)?;
+        let resources = crate::vanillagen::TerrainResources {
+            data: None,
+            dir: &root.join("worldgen"),
+            registry: assets.registry,
+            biomes: &biomes,
+            item_data: &item_data,
+        };
+        let terrain = Arc::new(VanillaTerrain::new(resources, 777)?);
+        let mut sampler = VanillaLodSampler::new(terrain.clone());
+        let mut worker = terrain.generator.worker();
+        let snowy = |column: &Column| {
+            let top = column.spans.last().expect("ground");
+            top.light & crate::lod::SNOW_ON_TOP != 0
+        };
+        let (mut layers, mut previewed, mut same) = (0, 0, 0);
+        for (x, z) in [(12, 85), (12, 90), (16, 95), (4, 90)] {
+            let chunk = decorated_region(&mut worker, (x, z), &AtomicBool::new(false))?.unwrap();
+            let real = columns(&chunk, &terrain.biome_map, &terrain.dimension);
+            let preview = sampler.grid(x * 16, z * 16, 1, 16);
+            for (index, (real, preview)) in real.iter().zip(&preview).enumerate() {
+                let top = i32::from(real.spans.last().unwrap().max);
+                let over = chunk.block((index & 15) as i32, top, (index >> 4) as i32);
+                let layer = assets.registry.state(over).unwrap().name == "minecraft:snow";
+                assert_eq!(snowy(real), layer, "chunk {x} {z} column {index}");
+                layers += usize::from(layer);
+                previewed += usize::from(snowy(preview));
+                same += usize::from(snowy(preview) == layer);
+            }
+        }
+        assert!(layers > 256, "{layers} of 1024 columns have a snow layer");
+        assert!(
+            same > 900,
+            "{same} of 1024 alike: {layers} with snow, {previewed} previewed"
+        );
         Ok(())
     }
     #[test]

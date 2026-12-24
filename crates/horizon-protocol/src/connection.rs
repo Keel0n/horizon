@@ -411,6 +411,14 @@ impl Connection {
     pub fn older_client(&self) -> Option<crate::adapter::ServerVersion> {
         self.reader.older_client.as_ref().map(|s| s.version)
     }
+    /// `SessionCommonInfo.protocolVersion`: both ends make the login's keys with the protocol number the
+    /// handshake stated, so with an older release at the other end it is that release's.
+    pub fn session_protocol(&self) -> i32 {
+        self.older_server()
+            .or(self.older_client())
+            .unwrap_or_default()
+            .protocol()
+    }
     /// `Connection.isMemoryConnection`: through a [`Pipe`] rather than a socket.
     pub fn is_memory(&self) -> bool {
         matches!(self.reader.stream, Stream::Memory(_))

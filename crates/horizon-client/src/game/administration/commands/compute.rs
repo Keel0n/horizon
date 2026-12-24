@@ -470,9 +470,13 @@ impl Game<'_> {
     /// `depth` is the calling provider's: a `random_chance` chance continues
     /// from it instead of starting over.
     fn compute_condition(&mut self, cond: &Value, c: &ComputeContext, depth: u32) -> bool {
+        let Some(_level) = horizon_world::loot::nesting::enter() else {
+            return false;
+        };
         match cond {
             Value::String(id) => match self.provider_file("minecraft:predicate", id) {
-                Some(def) => self.compute_condition(&def, c, depth),
+                Some(def) => horizon_world::loot::nesting::follow("predicate", id)
+                    .is_some_and(|_active| self.compute_condition(&def, c, depth)),
                 None => false,
             },
             Value::Array(list) => list.iter().all(|x| self.compute_condition(x, c, depth)),
@@ -641,6 +645,22 @@ mod tests {
                 Ok(3.0),
             );
         }
+        // A predicate that refers to itself is false, not an endless recursion.
+        game.fns.store.predicates.insert(
+            "minecraft:itself".into(),
+            json!({"condition": "minecraft:any_of", "terms": ["minecraft:itself", "minecraft:itself"]}),
+        );
+        assert_eq!(
+            game.provider_int(
+                &json!({
+                    "type": "minecraft:conditional", "condition": "minecraft:itself",
+                    "on_true": 1, "on_false": -1
+                }),
+                &context,
+                0,
+            ),
+            Ok(-1),
+        );
         for predicate in ["nested/true", "minecraft:nested/true"] {
             assert_eq!(
                 game.provider_int(

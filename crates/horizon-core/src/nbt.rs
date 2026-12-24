@@ -770,6 +770,15 @@ impl<'a> Reader<'a, '_> {
         self.rejected += 1;
         Ok(None)
     }
+    /// [`Self::string`] without keeping it.
+    fn skip_string(&mut self) -> Result<(), Error> {
+        let len = u16::from_be_bytes(self.number()?) as usize;
+        let bytes = self.take(len)?;
+        if !bytes.is_ascii() && modified_utf8(bytes).is_none() {
+            return Err(self.error("invalid Java modified UTF-8"));
+        }
+        Ok(())
+    }
     /// Reads past a payload without building it, with the checks [`Self::payload`] makes.
     fn skip(&mut self, id: u8, depth: usize) -> Result<(), Error> {
         if self.nodes >= self.limits.max_nodes {
@@ -794,7 +803,7 @@ impl<'a> Reader<'a, '_> {
                 let len = self.count(width)?;
                 self.take(len * width)?;
             }
-            8 => drop(self.string()?),
+            8 => self.skip_string()?,
             9 => {
                 let element_id = self.byte()?;
                 let len = self.count(0)?;
@@ -811,7 +820,7 @@ impl<'a> Reader<'a, '_> {
                 if id == 0 {
                     break;
                 }
-                self.string()?;
+                self.skip_string()?;
                 self.skip(id, depth + 1)?;
             },
             _ => return Err(self.error("unknown tag type")),
@@ -1595,6 +1604,15 @@ impl<'a> Cursor<'a> {
     /// A whole tag payload, using the tree reader.
     pub fn tag(&mut self, id: u8, depth: usize) -> Result<Tag, Error> {
         self.reader.payload(id, depth)
+    }
+    /// Reads past a tag payload without building it, with the checks [`tag`](Self::tag) makes.
+    pub fn skip(&mut self, id: u8, depth: usize) -> Result<(), Error> {
+        self.reader.skip(id, depth)
+    }
+    /// About the memory the tags read so far take as a tree: 64 bytes a tag, with its place in
+    /// its list or compound, and two for each byte of names, text and arrays.
+    pub fn tree_bytes(&self) -> usize {
+        self.reader.nodes * 64 + self.reader.offset * 2
     }
     /// A list element, unwrapped as `ListTag.addAndUnwrap` unwraps
     /// it: a compound with a single empty-named member is that member.

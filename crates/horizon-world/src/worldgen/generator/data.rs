@@ -50,6 +50,8 @@ pub struct GeneratorData {
     pub(super) biome_json: Vec<String>,
     pub(super) temperatures: Vec<BiomeTemperatureSettings>,
     pub(super) biome_carvers: Vec<Vec<Arc<WorldCarver>>>,
+    /// Per biome: whether its features place snow and ice (`freezes_top`).
+    freezes_top: OnceLock<Vec<bool>>,
     carvers: CarverCatalog,
     accepted_registries: OnceLock<RegistryCache>,
     decoded_structures: OnceLock<Option<super::super::structure::start::StructureRegistry>>,
@@ -463,6 +465,7 @@ impl GeneratorData {
             biome_json,
             temperatures,
             biome_carvers,
+            freezes_top: OnceLock::new(),
             carvers,
             accepted_registries: OnceLock::new(),
             decoded_structures: OnceLock::new(),
@@ -671,6 +674,70 @@ impl GeneratorData {
     }
     pub fn biome_id(&self, name: &str) -> Option<BiomeId> {
         self.biome_ids.get(name).copied()
+    }
+    /// Whether one of the biome's features is `minecraft:freeze_top_layer`, which lays the
+    /// snow a new chunk has. A pack's cold biome can go without it.
+    pub(super) fn freezes_top(&self, id: BiomeId) -> bool {
+        self.freezes_top
+            .get_or_init(|| self.biomes_freezing_top())
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+    fn biomes_freezing_top(&self) -> Vec<bool> {
+        const FREEZE: &str = "minecraft:freeze_top_layer";
+        let id = |name: &str| super::super::tags::identifier(name).ok();
+        let parse = |json: &str| serde_json::from_str::<Value>(json).ok();
+        let Some(resources) = &self.feature_resources else {
+            return Vec::new();
+        };
+        let placed: BTreeSet<&str> = resources
+            .placed
+            .iter()
+            .filter(|(_, json)| {
+                let feature = parse(json).map(|mut placed| placed["feature"].take());
+                let configured = match feature {
+                    Some(Value::String(name)) => id(&name)
+                        .and_then(|name| resources.features.get(&name))
+                        .and_then(|json| parse(json)),
+                    inline => inline,
+                };
+                configured
+                    .and_then(|feature| id(feature["type"].as_str()?))
+                    .is_some_and(|kind| kind == FREEZE)
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let freezes = |name: &str| id(name).is_some_and(|name| placed.contains(name.as_str()));
+        // An unreadable tag stops the decoration with its own error.
+        let mut tags = TagDefinitions::default();
+        for (name, json) in &resources.feature_tags {
+            let _ = tags.apply_json(name, "vanilla", json);
+        }
+        let tags = tags
+            .build(|name, _| resources.placed.contains_key(name).then(|| name.to_owned()))
+            .map(|built| built.tags)
+            .unwrap_or_default();
+        let step_freezes = |step: &Value| match step {
+            Value::String(name) => match name.strip_prefix('#') {
+                Some(tag) => id(tag)
+                    .and_then(|tag| tags.get(&tag))
+                    .is_some_and(|names| names.iter().any(|name| freezes(name))),
+                None => freezes(name),
+            },
+            Value::Array(names) => names.iter().filter_map(Value::as_str).any(freezes),
+            _ => false,
+        };
+        self.biome_json
+            .iter()
+            .map(|json| {
+                parse(json).is_some_and(|biome| {
+                    biome["features"]
+                        .as_array()
+                        .is_some_and(|steps| steps.iter().any(step_freezes))
+                })
+            })
+            .collect()
     }
     /// The biome's resource JSON (climate, effects such as water/sky/foliage
     /// colors, attributes, carvers and features).

@@ -2783,6 +2783,7 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "hidapi",
+ "libc",
  "libloading",
  "log",
  "windows 0.62.2",
@@ -3034,10 +3035,12 @@ name = "horizon-mod-dimension-game"
 version = "0.1.0"
 dependencies = [
  "horizon-client",
+ "horizon-core",
  "horizon-mod-api",
  "horizon-mod-host",
  "horizon-mod-wasm",
  "log",
+ "serde_json",
  "tempfile",
  "wat",
 ]

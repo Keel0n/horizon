@@ -1,5 +1,6 @@
 """Unit tests for tools/state_digest_compare.py."""
 import io
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,9 +27,10 @@ def _digest_line(
     counters='10/10',
     scheduled='0/0:0000000000000007',
     run='1',
+    dim='minecraft:overworld',
 ):
     return (
-        f'tick={tick} dim=minecraft:overworld run={run} '
+        f'tick={tick} dim={dim} run={run} '
         f'entities={entities} randoms={randoms} block_entities={block_entities} '
         f'players={players} seats={seats} retained={retained} '
         f'level_random={level_random} counters={counters} scheduled={scheduled}\n'
@@ -144,6 +146,41 @@ class StateDigestCompareTests(unittest.TestCase):
         self.assertNotIn('(only in A)', out)
         self.assertNotIn('(only in B)', out)
         self.assertNotIn('p guest:0001', out)
+
+
+class PlayerDigestCompareCliTests(unittest.TestCase):
+    def compare_runs(self, left, right):
+        players = "Alice0 Pos [16.5d, 70.0d, 9.5d]\nAlice0 Health 20.0f\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, digest in (("left", left), ("right", right)):
+                run = root / name
+                run.mkdir()
+                (run / "digest.txt").write_text(digest, encoding="utf-8")
+                (run / "players.txt").write_text(players, encoding="utf-8")
+            return subprocess.run(
+                [sys.executable, TOOLS_DIR / "state_digest_players.py", "--compare", root / "left", root / "right"],
+                cwd=root, capture_output=True, encoding="utf-8", timeout=15,
+            )
+
+    def test_requires_at_least_one_stepped_level_comparison(self):
+        for digest in ("", _digest_line(30, run="0")):
+            with self.subTest(digest=digest):
+                result = self.compare_runs(digest, digest)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("no stepped ticks were compared", result.stdout)
+
+    def test_compares_stepped_levels_alongside_frozen_ones(self):
+        frozen = _digest_line(31, run="0", dim="minecraft:the_nether")
+        stepped = _digest_line(31)
+        different = _digest_line(31, entities="2:000000000000beef")
+        for right, status, verdict in ((stepped, 0, "IDENTICAL"), (different, 1, "DIFFERENT")):
+            with self.subTest(status=status):
+                result = self.compare_runs(frozen + stepped, frozen + right)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertIn("== minecraft:the_nether\nno stepped tick digested in this level", result.stdout)
+                self.assertIn(verdict, result.stdout.splitlines())
+                self.assertNotIn("no stepped ticks were compared", result.stdout)
 
 
 if __name__ == '__main__':

@@ -5,8 +5,10 @@ import io
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 TOOL = Path(__file__).resolve().parents[1] / "tools/sync/dropped_upstream.py"
 spec = importlib.util.spec_from_file_location("dropped_upstream", TOOL)
@@ -93,6 +95,127 @@ class DroppedUpstreamTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertIn("Upstream fix", rows[0])
         self.assertIn("dropped 1/1 kept.rs", rows[0])
+
+    def test_cli_escapes_git_paths_in_tsv_and_markdown(self):
+        # Git objects can hold these names even on Windows, where they cannot be checked out.
+        def object_id(*args, data=b""):
+            return subprocess.check_output(["git", *args], input=data).strip().decode("ascii")
+
+        def tree(files):
+            entries = "".join(f"100644 blob {blob}\t{path}\0" for path, blob in files.items())
+            return object_id("mktree", "-z", data=entries.encode("utf-8"))
+
+        direct = "café\tpart\nline\r\x01.rs"
+        renamed = "source-東京\t.rs"
+        destination = "après\\t\r|<br>.rs"
+        original = object_id("hash-object", "-w", "--stdin", data=b"fn original() {}\n")
+        updated = object_id("hash-object", "-w", "--stdin", data=b"fn original() {}\nfn upstream() {}\n")
+        base = object_id("commit-tree", tree({direct: original, renamed: original}), "-m", "Unusual paths base")
+        fork_tree = tree({direct: original, destination: original})
+        fork = object_id("commit-tree", fork_tree, "-p", base, "-m", "Unusual paths fork")
+        upstream = object_id("commit-tree", tree({direct: updated}), "-p", base, "-m", "Unusual paths upstream")
+        merge = object_id("commit-tree", fork_tree, "-p", fork, "-p", upstream, "-m", "Unusual paths sync")
+        commit = self.git("rev-parse", "--short", upstream).strip()
+
+        def report(*flags):
+            return subprocess.check_output([sys.executable, str(TOOL), merge, *flags]).decode("utf-8").splitlines()
+
+        with self.subTest(format="tsv"):
+            self.assertEqual([tuple(row.split("\t")) for row in report()], [
+                ("dropped", r"café\tpart\nline\r\x01.rs", r"café\tpart\nline\r\x01.rs", "fork-unchanged", "1/1", commit),
+                ("deleted-up", r"source-東京\t.rs", r"après\\t\r|<br>.rs", "fork-unchanged", "0/0", commit),
+            ])
+        with self.subTest(format="markdown"):
+            self.assertEqual([row for row in report("--markdown") if row.startswith(f"| `{commit}`")], [
+                f"| `{commit}` Unusual paths upstream | "
+                r"dropped 1/1 café\\tpart\\nline\\r\\x01.rs<br>deleted-up 0/0 source-東京\\t.rs "
+                r"→ après\\\\t\\r\|&lt;br&gt;.rs | |",
+            ])
+
+    def test_history_names_only_commits_to_the_literal_path(self):
+        names = ("café[1].rs", "merge[2].rs")
+        siblings = ("café1.rs", "merge2.rs")
+        for path in (*names, *siblings):
+            self.write(path, "fn original() {}\n")
+        self.commit("Pathspec base")
+        self.git("branch", "pathspec-fork")
+        self.git("checkout", "-q", "-b", "pathspec-siblings")
+        for path in siblings:
+            self.write(path, "fn changed() {}\n")
+        self.commit("Matching siblings only")
+        self.git("checkout", "-q", "-b", "pathspec-upstream", "pathspec-fork")
+        self.write(names[0], "fn changed() {}\n")
+        self.commit("Literal file")
+        literal = self.git("rev-parse", "--short", "HEAD").strip()
+        self.git("merge", "-q", "--no-ff", "--no-commit", "pathspec-siblings")
+        self.write(names[1], "fn changed_in_merge() {}\n")
+        self.commit("Literal merge edit")
+        upstream = self.git("rev-parse", "--short", "HEAD").strip()
+        self.git("checkout", "-q", "pathspec-fork")
+        self.git("merge", "-q", "--no-ff", "-s", "ours", "-m", "Sync exact paths", "pathspec-upstream")
+
+        found, _ = dropped.rows("HEAD")
+        histories = {path: commits for _, path, _, _, _, _, commits in found}
+        self.assertEqual([histories[path] for path in names], [[literal], [upstream]])
+
+    def test_report_escapes_raw_path_bytes_as_utf8_text(self):
+        path = b"caf\xc3\xa9-\x85".decode("utf-8", "surrogateescape") + "\u0085.rs"
+        rows = [("dropped", path, path, "fork-unchanged", 1, 1, ["(no commit)"])]
+        for flags, escaped in (([], r"café-\x85\u0085.rs"), (["--markdown"], r"café-\\x85\\u0085.rs")):
+            with self.subTest(flags=flags), mock.patch.object(dropped, "rows", return_value=(rows, dict.fromkeys("BOT", ""))):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    dropped.main(["HEAD", *flags])
+                self.assertIn(escaped.encode("utf-8"), out.getvalue().encode("utf-8"))
+
+    def test_cli_reports_unicode_paths_in_direct_rename_and_fallback_lookups(self):
+        self.git("config", "core.quotePath", "true")
+        self.git("checkout", "-q", "-b", "unicode-fork")
+        (self.root / "crates/demo").mkdir(parents=True)
+        direct = "café.rs"
+        renamed = "avant-é.rs"
+        rename_target = "après-東京.rs"
+        by_name = "game/lumière.rs"
+        name_target = "local/lumière.rs"
+        by_content = "crates/demo/source.rs"
+        content_target = "crates/demo/port-東京.rs"
+        content_line = "fn shared_name_long_enough_to_find_by_content() {}\n"
+        second_line = "fn another_long_line_that_proves_the_best_match() {}\n"
+        for path in (direct, renamed, by_name, by_content):
+            self.write(path, "fn original() {}\n")
+        self.commit("Unicode base")
+
+        self.git("checkout", "-q", "-b", "unicode-upstream")
+        self.write(direct, "fn original() {}\nfn upstream() {}\n")
+        self.git("rm", "-q", renamed)
+        self.write(by_name, "fn original() {}\nfn upstream_relocation() {}\n")
+        self.write(by_content, "fn original() {}\n" + content_line + second_line)
+        self.commit("Unicode upstream")
+
+        self.git("checkout", "-q", "unicode-fork")
+        self.write(direct, "fn original() {}\nfn fork() {}\n")
+        self.git("mv", renamed, rename_target)
+        self.git("rm", "-q", by_name, by_content)
+        (self.root / "local").mkdir()
+        (self.root / "crates/demo").mkdir(parents=True)
+        self.write(name_target, "fn upstream_relocation() {}\n")
+        self.write(content_target, content_line + second_line)
+        self.write("crates/demo/one-hit-雪.rs", content_line)
+        self.commit("Unicode fork")
+        self.git("merge", "-q", "--no-ff", "-s", "ours", "-m", "Unicode sync", "unicode-upstream")
+
+        report = subprocess.run(
+            [sys.executable, str(TOOL), "HEAD"], capture_output=True,
+            env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+        )
+        self.assertEqual(report.returncode, 0, report.stderr.decode("utf-8", errors="replace"))
+        commit = self.git("rev-parse", "--short", "unicode-upstream").strip()
+        self.assertEqual({tuple(row.split("\t")) for row in report.stdout.decode("utf-8").splitlines()}, {
+            ("dropped", direct, direct, "fork-changed", "1/1", commit),
+            ("deleted-up", renamed, rename_target, "fork-unchanged", "0/0", commit),
+            ("guessed", by_name, name_target, "fork-changed", "0/1", commit),
+            ("guessed", by_content, content_target, "fork-changed", "0/2", commit),
+        })
 
 
 if __name__ == "__main__":

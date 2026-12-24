@@ -264,6 +264,7 @@ pub(super) struct AdvState {
     /// an earlier one for the same player and advancement, not any other pending reward.
     pending_completions: Vec<PendingCompletion>,
     pub(super) loaded: bool,
+    read_failed: bool,
     pub(super) toasts: VecDeque<Toast>,
     /// Awards skip the toast (`/advancement grant ... everything`).
     pub(super) quiet: bool,
@@ -801,9 +802,13 @@ impl Game<'_> {
         }
         self.adv.loaded = true;
         self.advancement_tree();
-        let progress = self
+        let saved = self
             .adv_path()
-            .and_then(|p| super::stats::read_advancements_json(&p))
+            .map_or(Ok(None), |p| super::stats::load_advancements_json(&p));
+        self.adv.read_failed = saved.is_err();
+        let progress = saved
+            .ok()
+            .flatten()
             .map(|v| Progress::from_json(&v))
             .unwrap_or_default();
         // The known recipes are the player's own (`recipeBook`), not the
@@ -815,7 +820,11 @@ impl Game<'_> {
         // has one (`advancements::parse`).
     }
     pub(super) fn save_advancements(&self) {
-        if !self.adv.loaded || self.remote.is_some() || self.no_player_here() {
+        if self.adv.read_failed
+            || !self.adv.loaded
+            || self.remote.is_some()
+            || self.no_player_here()
+        {
             return;
         }
         let Some(path) = self.adv_path() else {

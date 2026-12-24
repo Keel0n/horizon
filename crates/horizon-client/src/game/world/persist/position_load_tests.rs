@@ -246,3 +246,36 @@ fn a_replayed_vehicle_keeps_the_rider_only_its_copy_has() {
         });
     }
 }
+
+/// `Entity.saveWithoutId` writes the vehicle's x and z while `vehicle` is set, so a killed
+/// rider keeps them; a rider that got off saves where it is, whatever its old slot says.
+#[test]
+#[ignore = "daily"]
+fn only_a_rider_still_on_its_mount_saves_the_mounts_position() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+        game.boats.push(crate::game::boats::Boat::new(
+            50,
+            "oak".into(),
+            Vec3::new(12.5, 64.0, 14.5),
+            0.0,
+        ));
+        let mut rider = horizon_client::mobs::Mob::new(60, pig, Vec3::new(8.5, 65.0, 10.5), 0.0);
+        rider.extra.mount = Some(50);
+        rider.health = 0.0;
+        game.mobs.push(rider);
+        game.link_loaded_passenger(60, 50);
+        let saved = |game: &mut Game<'_>| {
+            let mut tag = Tag::compound([(
+                "Pos",
+                Tag::List([8.5f64, 65.0, 10.5].map(|v| Tag::Double(v.to_bits())).into()),
+            )]);
+            game.put_saved_passenger_position(&mut tag, crate::game::commands::Target::Mob(60));
+            tag.get("Pos").cloned().unwrap()
+        };
+        let pos = |v: [f64; 3]| Tag::List(v.map(|v| Tag::Double(v.to_bits())).into());
+        assert_eq!(saved(game), pos([12.5, 65.0, 14.5]), "killed, still mounted");
+        game.mobs[0].extra.mount = None;
+        assert_eq!(saved(game), pos([8.5, 65.0, 10.5]), "off, slot left behind");
+    });
+}

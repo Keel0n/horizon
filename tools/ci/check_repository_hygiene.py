@@ -56,6 +56,38 @@ def check(revision=None):
     except ImportError as error:
         print(f"repository hygiene: cannot load vendored YAML parser: {error}", file=sys.stderr)
         return 1
+
+    class WorkflowLoader(yaml.SafeLoader):
+        def __init__(self, stream):
+            super().__init__(stream)
+            self.mapping_keys = {}
+
+        def resolve(self, kind, value, implicit):
+            tag = super().resolve(kind, value, implicit)
+            # Workflow keys use YAML 1.2 boolean spellings; PyYAML also treats these strings as booleans.
+            if tag == "tag:yaml.org,2002:bool" and value.lower() in {"on", "off", "yes", "no"}:
+                return self.DEFAULT_SCALAR_TAG
+            return tag
+
+        def compose_node(self, parent, index):
+            if not isinstance(parent, yaml.MappingNode) or index is not None:
+                return super().compose_node(parent, index)
+            # Capture this occurrence before an alias resolves to its anchor's shared node and mark.
+            mark = self.peek_event().start_mark
+            key = super().compose_node(parent, index)
+            # Only authored keys count. A merge can add inherited keys that an explicit entry overrides.
+            if not isinstance(key, yaml.ScalarNode) or key.tag == "tag:yaml.org,2002:merge":
+                return key
+            seen = self.mapping_keys.setdefault(parent, set())
+            identity = (key.tag, key.value)
+            if identity in seen:
+                raise yaml.constructor.ConstructorError(
+                    "while reading a workflow mapping", parent.start_mark,
+                    f"duplicate mapping key {key.value!r}", mark,
+                )
+            seen.add(identity)
+            return key
+
     command = (["git", "ls-tree", "-r", "--name-only", "-z", revision, "--", ".github/workflows/"]
                if revision else ["git", "ls-files", "-z", "--", ".github/workflows/"])
     paths = subprocess.run(command, stdout=subprocess.PIPE, check=True).stdout.split(b"\0")
@@ -74,7 +106,7 @@ def check(revision=None):
             else:
                 source = path.open(encoding="utf-8")
             with source:
-                document = yaml.safe_load(source)
+                document = yaml.load(source, Loader=WorkflowLoader)
         except (yaml.YAMLError, UnicodeError, OSError) as error:
             mark = getattr(error, "problem_mark", None)
             line = mark.line + 1 if mark is not None else 1

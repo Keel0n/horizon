@@ -686,3 +686,136 @@ fn nested_stacks_stream_through_outer_modifiers_in_order() {
         "test seeds must distinguish streamed from buffered modifier order"
     );
 }
+
+#[test]
+fn add_table_on_an_items_engine_root_roll_adds_the_item() {
+    let root = std::env::temp_dir().join(format!(
+        "horizon-items-glm-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("data/minecraft/loot_table/gameplay")).unwrap();
+    std::fs::create_dir_all(root.join("data/test/loot_table")).unwrap();
+    std::fs::create_dir_all(root.join("data/test/loot_modifiers")).unwrap();
+    std::fs::write(
+        root.join("data/minecraft/loot_table/gameplay/piglin_bartering.json"),
+        r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:obsidian"}]}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("data/test/loot_table/barter_bonus.json"),
+        r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("data/test/loot_modifiers/barter_bonus.json"),
+        r#"{"type":"neoforge:add_table","table":"test:barter_bonus"}"#,
+    )
+    .unwrap();
+    let overlay = horizon_world::loot::PackOverlay::NONE;
+    let tables = horizon_world::loot::shared_tables(&root, &overlay).unwrap();
+    let modifiers = horizon_world::loot::load_global_loot_modifiers(&root, &overlay, &tables);
+    let mut items = Items::for_tests(HashMap::new());
+    items.set_loot_tables(tables);
+    items.set_global_loot_modifiers(modifiers);
+    let drops = items.loot_table(
+        "minecraft:gameplay/piglin_bartering",
+        false,
+        None,
+        &mut LegacyRandom::new(1),
+    );
+    let ids: Vec<&str> = drops.iter().map(|s| s.item.as_ref()).collect();
+    assert_eq!(ids, ["minecraft:obsidian", "minecraft:emerald"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn abort_pools() -> &'static str {
+    r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone"}]},{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:a","weight":2147483647},{"type":"minecraft:item","name":"minecraft:b","weight":2147483647}]},{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#
+}
+
+fn items_with_modifiers(tag: &str, files: &[(&str, &str)]) -> (std::path::PathBuf, Items) {
+    let root = std::env::temp_dir().join(format!(
+        "horizon-items-glm-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    for (rel, body) in files {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    let overlay = horizon_world::loot::PackOverlay::NONE;
+    let tables = horizon_world::loot::shared_tables(&root, &overlay).unwrap();
+    let modifiers = horizon_world::loot::load_global_loot_modifiers(&root, &overlay, &tables);
+    let mut items = Items::for_tests(HashMap::new());
+    items.set_loot_tables(tables);
+    items.set_global_loot_modifiers(modifiers);
+    (root, items)
+}
+
+#[test]
+fn aborted_base_roll_skips_global_modifiers_and_keeps_rng() {
+    let (root, items) = items_with_modifiers(
+        "base-abort",
+        &[
+            (
+                "data/minecraft/loot_table/gameplay/piglin_bartering.json",
+                abort_pools(),
+            ),
+            (
+                "data/test/loot_table/bonus.json",
+                r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]}"#,
+            ),
+            (
+                "data/test/loot_modifiers/bonus.json",
+                r#"{"type":"neoforge:add_table","condition":{"type":"minecraft:random_chance","chance":1.0},"table":"test:bonus"}"#,
+            ),
+        ],
+    );
+    let mut rng = LegacyRandom::new(3);
+    let drops = items.loot_table("minecraft:gameplay/piglin_bartering", false, None, &mut rng);
+    let ids: Vec<&str> = drops.iter().map(|s| s.item.as_ref()).collect();
+    assert_eq!(ids, ["minecraft:stone"]);
+    assert_eq!(rng.next_long(), LegacyRandom::new(3).next_long());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn aborted_add_table_keeps_pre_abort_stacks_and_skips_later_modifiers() {
+    let (root, items) = items_with_modifiers(
+        "mod-abort",
+        &[
+            (
+                "data/minecraft/loot_table/gameplay/piglin_bartering.json",
+                r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:obsidian"}]}]}"#,
+            ),
+            ("data/test/loot_table/partial.json", abort_pools()),
+            (
+                "data/test/loot_table/later.json",
+                r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]}"#,
+            ),
+            (
+                "data/test/loot_modifiers/partial.json",
+                r#"{"type":"neoforge:add_table","table":"test:partial","priority":1001}"#,
+            ),
+            (
+                "data/test/loot_modifiers/later.json",
+                r#"{"type":"neoforge:add_table","condition":{"type":"minecraft:random_chance","chance":1.0},"table":"test:later"}"#,
+            ),
+        ],
+    );
+    let mut rng = LegacyRandom::new(3);
+    let drops = items.loot_table("minecraft:gameplay/piglin_bartering", false, None, &mut rng);
+    let ids: Vec<&str> = drops.iter().map(|s| s.item.as_ref()).collect();
+    assert_eq!(ids, ["minecraft:obsidian", "minecraft:stone"]);
+    assert_eq!(rng.next_long(), LegacyRandom::new(3).next_long());
+    let _ = std::fs::remove_dir_all(&root);
+}

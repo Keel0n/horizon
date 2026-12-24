@@ -101,6 +101,30 @@ pub fn streaks(width: u32, height: u32, alpha: impl Fn(u32, u32) -> u8) -> Optio
     (rects.len() <= MAX_STREAKS && area <= width * height / 4).then_some(rects)
 }
 
+/// The rain's and the snow's sprite in the atlas.
+pub(crate) const SPRITES: [&str; 2] = ["environment/rain", "environment/snow"];
+
+/// [`streaks`] of [`SPRITES`] in the atlas `pixels`, `width` texels wide. None for a sprite that
+/// isn't there, or one that is `animated`: a pack's animated sheet changes its streaks.
+pub(crate) fn atlas_streaks(
+    pixels: &[u8],
+    (width, height): (u32, u32),
+    sprite: impl Fn(&str) -> Option<crate::hud::Rect>,
+    animated: impl Fn(&crate::hud::Rect) -> bool,
+) -> [Option<Vec<[u32; 4]>>; 2] {
+    SPRITES.map(|name| {
+        let r = sprite(name).filter(|r| !animated(r))?;
+        let (x, y) = (
+            (r.u0 * width as f32).round() as u32,
+            (r.v0 * height as f32).round() as u32,
+        );
+        let (w, h) = r.texels((width, height));
+        streaks(w, h, |i, j| {
+            pixels[((y + j) * width + x + i) as usize * 4 + 3]
+        })
+    })
+}
+
 fn union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     [
         a[0].min(b[0]),

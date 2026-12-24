@@ -109,7 +109,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for tick in ticks
                     .blocks
                     .chunk(chunk)
-                    .map(|c| c.queued())
+                    .map(|c| c.queued().into_owned())
                     .unwrap_or_default()
                 {
                     let name = &behaviours
@@ -124,7 +124,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for tick in ticks
                     .fluids
                     .chunk(chunk)
-                    .map(|c| c.queued())
+                    .map(|c| c.queued().into_owned())
                     .unwrap_or_default()
                 {
                     // 26.4 registers one water and one lava fluid; a tick's kind prints its registry name.

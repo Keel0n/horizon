@@ -6,6 +6,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -158,6 +159,35 @@ class Rendering(unittest.TestCase):
 
 
 class CommandLine(unittest.TestCase):
+    def test_explicit_non_object_counters_fail_before_writing_a_checklist(self):
+        tool = ROOT / "tools/generated_checklist.py"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            report = root / "summary.json"
+            for kind, value in (("branches", []), ("branches", False), ("instructions", ""),
+                                ("instructions", None), ("instructions", 0)):
+                with self.subTest(kind=kind, value=value):
+                    with tempfile.TemporaryDirectory(dir=root) as output_parent:
+                        out = Path(output_parent) / "out"
+                        report.write_text(json.dumps({"classes": [{"name": "a.b.C", kind: value}]}),
+                                          encoding="utf-8")
+                        result = subprocess.run([sys.executable, tool, report, "--out-dir", out, "--quiet"],
+                                                cwd=root, capture_output=True, encoding="utf-8", timeout=20)
+                        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                        self.assertIn(f"class a.b.C: {kind} must be an object", result.stderr)
+                        self.assertFalse(out.exists())
+
+            out = root / "valid"
+            report.write_text(json.dumps({"classes": [
+                {"name": "a.b.C", "branches": {"missed": 3}},
+                {"name": "a.b.D", "branches": {}, "instructions": {}},
+            ]}), encoding="utf-8")
+            result = subprocess.run([sys.executable, tool, report, "--out-dir", out, "--quiet"],
+                                    cwd=root, capture_output=True, encoding="utf-8", timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            written = json.loads((out / "checklist.json").read_text(encoding="utf-8"))
+            self.assertEqual(written["totals"]["branches"]["missed"], 3)
+
     def test_writes_both_files_from_a_folder_and_prints_the_summary(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

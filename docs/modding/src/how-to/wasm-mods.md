@@ -191,6 +191,10 @@ the Mods page. An optional dependency is built in with the Cargo feature of its 
 entry in `Cargo.toml` is `optional = true` under that id; an absent one is left out of the group at
 load, and `if_installed!` keeps the mod from calling it.
 
+A native library is the exception: list it in `horizon-mod.toml` only, never its crate in
+`Cargo.toml`. It isn't linked into the group, and the mod reaches it only through the game
+([Native and wasm mods depending on each other](../concepts/dependencies.md#native-and-wasm-mods-depending-on-each-other)).
+
 Mixins are native-only: wasm cannot declare `[[internals]]` or native transformations.
 
 ## ABI reference

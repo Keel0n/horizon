@@ -1,4 +1,5 @@
 use super::*;
+use crate::bundled_text::bundled;
 
 const SIZE: (f32, f32) = (427.0, 300.0);
 
@@ -675,16 +676,23 @@ fn locale_switch_and_pack_overrides_keep_the_same_draft() {
         press(&mut ui, "Élodie %s");
         assert!(labels(&ui).contains(&"New window".to_owned()));
     });
+    // Proofreaders change the bundled texts at any time, so the file says what to expect.
+    let fr = |key: &str| bundled("fr_fr", &format!("horizon.splitscreen.setup.{key}"));
+    let switched = |name: &str, value: &str| {
+        fr("switch")
+            .replacen("%s", name, 1)
+            .replacen("%s", value, 1)
+    };
     let draft = lang::scoped(lang::Language::load(&[], "fr_fr"), || {
-        assert!(labels(&ui).contains(&"Nouvelle fenêtre".to_owned()));
-        assert!(labels(&ui).contains(&"Appliquer".to_owned()));
-        assert!(labels(&ui).contains(&"Noms : Désactivé".to_owned()));
-        assert!(labels(&ui).contains(&"2 par fenêtre : Auto".to_owned()));
+        assert!(labels(&ui).contains(&fr("new_window")));
+        assert!(labels(&ui).contains(&fr("apply")));
+        assert!(labels(&ui).contains(&switched(&fr("names"), &fr("off"))));
+        assert!(labels(&ui).contains(&fr("layout.two").replace("%s", &fr("layout.two.0"))));
         assert!(
             labels(&ui).contains(&"Élodie %s".to_owned()),
             "player names remain literal"
         );
-        press(&mut ui, "Nouvelle fenêtre");
+        press(&mut ui, &fr("new_window"));
         let draft = ui.edit.clone().unwrap();
         assert_eq!(draft.players, [1, 2]);
         draft
@@ -704,7 +712,7 @@ fn locale_switch_and_pack_overrides_keep_the_same_draft() {
             ui.warnings()
                 .contains(&"Fenêtre principale masquée".to_owned())
         );
-        press(&mut ui, "Appliquer");
+        press(&mut ui, &fr("apply"));
         assert_eq!(ui.apply.take().unwrap().players, [2, 2]);
         ui.on = false;
         assert_eq!(
@@ -712,16 +720,16 @@ fn locale_switch_and_pack_overrides_keep_the_same_draft() {
             "off",
             "agent protocol states stay language independent"
         );
-        assert_eq!(
-            ui.status_lines().unwrap()[0],
-            "L'écran partagé est désactivé."
-        );
-        assert!(labels(&ui).contains(&"Écran partagé : Désactivé".to_owned()));
+        assert_eq!(ui.status_lines().unwrap()[0], fr("status.off"));
+        assert!(labels(&ui).contains(&switched(
+            &bundled("fr_fr", "horizon.extras.splitscreen"),
+            &fr("off")
+        )));
     });
     lang::scoped(lang::Language::load(&[], "de_de"), || {
         assert_eq!(
             ui.status_lines().unwrap()[0],
-            "Splitscreen ist aus.",
+            bundled("de_de", "horizon.splitscreen.setup.status.off"),
             "German translation"
         );
     });

@@ -61,7 +61,7 @@ impl LootData {
         };
         let mut items = Vec::new();
         c.table_raw(table, json, &mut |c, stack| c.data.split(stack, &mut items));
-        c.query.finish(Some(table));
+        c.finish_root(Some(table), &mut items);
         *random = c.random;
         items
     }
@@ -90,7 +90,7 @@ impl LootData {
         c.table_raw("<root>", table, &mut |c, stack| {
             c.data.split(stack, &mut items)
         });
-        c.query.finish(None);
+        c.finish_root(None, &mut items);
         *random = c.random;
         items
     }

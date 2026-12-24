@@ -13,7 +13,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 4] = b"HLOD";
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 const HEADER: u64 = 16;
 /// A record: chunk x and z, then the compressed columns' length.
 const RECORD: u64 = 12;

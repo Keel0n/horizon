@@ -28,6 +28,7 @@ pub struct Profile {
 /// Online mode's key pair, made once.
 pub struct Keys {
     key: KeyExchange,
+    legacy: std::sync::OnceLock<Option<(horizon_platform::protocol::rsa::RsaPrivateKey, Vec<u8>)>>,
     public_der: Vec<u8>,
 }
 
@@ -36,6 +37,7 @@ impl Keys {
         let key =
             KeyExchange::generate().map_err(|e| format!("Failed to generate key pair: {e}"))?;
         Ok(Self {
+            legacy: Default::default(),
             public_der: key.public_key_der().to_vec(),
             key,
         })
@@ -62,9 +64,23 @@ pub fn profile(
             properties: Vec::new(),
         }));
     };
-    let session = super::wire::login_server::key_exchange(c, &keys.key, &keys.public_der, name)
-        .map_err(|_| "Protocol error")?;
-    let digest = session.authentication_digest();
+    let (digest, session) = if let Some(version) =
+        c.older_client().filter(|v| !v.is_pinned_layout())
+    {
+        let pair = keys.legacy.get_or_init(|| {
+            let key = horizon_platform::protocol::rsa::RsaPrivateKey::generate(1024).ok()?;
+            let der = key.public_der();
+            Some((key, der))
+        });
+        (
+            super::wire::login_server::legacy_key_exchange(c, pair.as_ref(), version)?,
+            None,
+        )
+    } else {
+        let session = super::wire::login_server::key_exchange(c, &keys.key, &keys.public_der, name)
+            .map_err(|_| "Protocol error")?;
+        (session.authentication_digest(), Some(session))
+    };
     // Vanilla verifies the signature and runs `hasJoinedServer` before sending
     // `ApplyOptions`: a refused login goes out unencrypted.
     let profile = match has_joined(name, &digest) {
@@ -82,7 +98,9 @@ pub fn profile(
             )));
         }
     };
-    super::wire::login_server::apply_encryption(c, &session).map_err(e)?;
+    if let Some(session) = session {
+        super::wire::login_server::apply_encryption(c, &session).map_err(e)?;
+    }
     Ok(Ok(profile))
 }
 

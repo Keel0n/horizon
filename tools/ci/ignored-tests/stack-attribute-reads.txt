@@ -1,2 +1,3 @@
 # The per-slot attribute modifier reads need the prepared items and enchantments.
 horizon-client game::native_components::stack_attribute_read_tests::attribute_modifier_reads_split_item_defaults_from_effective_per_slot lib daily resources
+horizon-client game::native_components::stack_attribute_read_tests::modified_damage_needs_no_target_and_keeps_the_level_random lib daily resources

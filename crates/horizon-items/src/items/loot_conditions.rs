@@ -16,7 +16,8 @@ impl<R: RandomSource> LootContext<'_, R> {
     /// their own kinds, as this engine read every string before the registry.
     pub(super) fn named_condition(&self, id: &str, random: &mut R) -> bool {
         match self.items.predicates.get(id) {
-            Some(condition) => self.condition(condition, random),
+            Some(condition) => horizon_world::loot::nesting::follow("predicate", id)
+                .is_some_and(|_active| self.condition(condition, random)),
             None => match id {
                 "minecraft:tool/can_silk_touch" => {
                     self.enchantment_level("minecraft:silk_touch") > 0

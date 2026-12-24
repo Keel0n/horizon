@@ -134,7 +134,7 @@ fn terrain_source_arena_gpu_grow_move_recycle_and_refusal() {
             &device,
             &queue,
             arena.sources(third.0).unwrap(),
-            third.1 * 8,
+            third.1 * 2,
             8
         ),
         bytemuck::bytes_of(&source)
@@ -144,7 +144,7 @@ fn terrain_source_arena_gpu_grow_move_recycle_and_refusal() {
             &device,
             &queue,
             arena.sources(first.0).unwrap(),
-            first.1 * 8,
+            first.1 * 2,
             8
         ),
         [0; 8]
@@ -165,7 +165,8 @@ fn terrain_source_arena_gpu_grow_move_recycle_and_refusal() {
         ..Default::default()
     }))
     .unwrap();
-    let mut arena = Arena::translucent(&device, 24, GRAIN);
+    // Two bytes of sources a slot: more than the limit.
+    let mut arena = Arena::translucent(&device, 24, GRAIN * 4);
     let mut encoder = device.create_command_encoder(&Default::default());
     let mut uploads = super::super::upload::Uploads::new(&device);
     let at = arena.alloc(&device, &mut encoder, 4).unwrap();

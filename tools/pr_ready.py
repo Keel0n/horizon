@@ -457,7 +457,7 @@ def packages():
     """Workspace directories, libraries and path dependencies, including optional/build/dev dependencies."""
     try:
         output = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=ROOT,
-                                capture_output=True, text=True, check=True).stdout
+                                capture_output=True, encoding="utf-8", check=True).stdout
     except (OSError, subprocess.CalledProcessError) as error:
         sys.exit(f"pr_ready: cargo metadata failed: {getattr(error, 'stderr', error)}")
     metadata = json.loads(output)
@@ -637,7 +637,7 @@ def timings_target_dir(step, environment=None):
     workspace = ROOT / timings_workspace(step) if timings_workspace(step) else ROOT
     try:
         output = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=workspace,
-                                capture_output=True, text=True, env=env, timeout=60).stdout
+                                capture_output=True, encoding="utf-8", env=env, timeout=60).stdout
         target = json.loads(output)["target_directory"]
         if target:
             return Path(target)
@@ -1057,11 +1057,12 @@ def run_script(steps, host, verbose):
             if workspace:
                 metadata = f"(cd {shlex.quote(workspace)} && {metadata})"
             preserved = f"$timings_dir/cargo-timing-{step.timings_slug}.html"
+            # Slugs contain only single hyphens, so numbered reports have a distinct boundary.
+            numbered = f'"$timings_dir"/cargo-timing-{step.timings_slug}--*.html'
             clear = (f"timings_target=$({metadata} 2>/dev/null | python3 -c \"import json,sys; "
                      f"print(json.load(sys.stdin).get('target_directory', ''))\" 2>/dev/null); "
                      f"timings_dir=\"${{timings_target:-${{CARGO_TARGET_DIR:-{timings_base(step)}}}}}/cargo-timings\"; "
-                     f"rm -f \"$timings_dir/cargo-timing.html\" \"$timings_dir/cargo-timing-{step.timings_slug}.html\" "
-                     f"\"$timings_dir\"/cargo-timing-{step.timings_slug}-*.html\n")
+                     f'rm -f "$timings_dir/cargo-timing.html" "{preserved}" {numbered}\n')
             # A step may invoke cargo more than once on separate lines (the client clippy step runs CI's two
             # clippy commands in sequence): cargo replaces cargo-timing.html each time, so preserve each report
             # but the last between invocations, and the summary below combines every preserved report's units.
@@ -1077,14 +1078,16 @@ def run_script(steps, host, verbose):
                             kept += 1
                             rebuilt.append(f'[ -f "$timings_dir/cargo-timing.html" ] && '
                                            f'cp "$timings_dir/cargo-timing.html" '
-                                           f'"$timings_dir/cargo-timing-{step.timings_slug}-{kept}.html" '
+                                           f'"$timings_dir/cargo-timing-{step.timings_slug}--{kept}.html" '
                                            f'2>/dev/null || true; rm -f "$timings_dir/cargo-timing.html"')
                     command = "\n".join(rebuilt)
             summary = (f'if [ -f "$timings_dir/cargo-timing.html" ]; then '
                        f'cp "$timings_dir/cargo-timing.html" "{preserved}" 2>/dev/null || true; fi; '
-                       f'if ls "$timings_dir"/cargo-timing-{step.timings_slug}*.html >/dev/null 2>&1; then '
-                       f'python3 tools/ci/cargo_timings.py "$timings_dir"/cargo-timing-{step.timings_slug}*.html '
-                       f'--top {TIMINGS_TOP} | sed "s|^|@@pr_ready:timings:{index}:|" || true; fi\n:\n')
+                       f'( shopt -s nullglob; reports=({numbered}); '
+                       f'[ ! -f "{preserved}" ] || reports+=("{preserved}"); '
+                       f'if ((${{#reports[@]}})); then '
+                       f'python3 tools/ci/cargo_timings.py "${{reports[@]}}" '
+                       f'--top {TIMINGS_TOP} | sed "s|^|@@pr_ready:timings:{index}:|" || true; fi )\n:\n')
         parts.append(f"{clear}echo '@@pr_ready:begin:{index}'; started=$(date +%s)\n( {command}\n) 2>&1 < /dev/null\n"
                      f"status=$?;\n{summary}echo; echo \"@@pr_ready:end:{index}:$status:$(( $(date +%s) - started ))\"")
     script = "\n".join(parts)

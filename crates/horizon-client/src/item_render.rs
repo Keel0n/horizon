@@ -355,85 +355,102 @@ impl ItemRenderState {
         sink: (u32, Option<(Vec3, Vec3)>, u8),
         skin: &mut crate::mobs::skin::Skin,
     ) -> bool {
-        // Common 1-layer fast path: single `skin.models.item()` lookup and stack-allocated
-        // live rect buffer across all poses.
-        if let [layer] = self.layers.as_slice() {
-            let LayerGeometry::Quads(baked) = &layer.geometry else {
-                return false;
-            };
-            if layer.foil != FoilType::None {
-                return false;
-            }
-            let Some(stored) = skin.models.item(baked, skin.frame) else {
-                return false;
-            };
-            if renderer.sprites.any_translucent(&stored.runs, baked) {
-                return false;
-            }
-            let bounds = stored.bounds;
-            let frame = &mut *skin.frame;
-            let skin_bounds = &mut skin.bounds;
-            const INLINE_RUNS: usize = 8;
-            if stored.runs.len() <= INLINE_RUNS {
-                let mut rects = [None; INLINE_RUNS];
-                resolve_run_rects(stored, baked, sprites, &mut rects[..stored.runs.len()]);
-                let rects = &rects[..stored.runs.len()];
-                for &pose in poses {
-                    let m = emit_skinned_layer(layer, stored, rects, pose, sink, frame);
-                    grow_skin_bounds(skin_bounds, m, bounds);
-                }
-            } else {
-                let mut rects = vec![None; stored.runs.len()];
-                resolve_run_rects(stored, baked, sprites, &mut rects);
-                for &pose in poses {
-                    let m = emit_skinned_layer(layer, stored, &rects, pose, sink, frame);
-                    grow_skin_bounds(skin_bounds, m, bounds);
-                }
-            }
-            return true;
-        }
-        // Validate every layer and resolve its live sprite rects once across all poses.
-        let mut all_rects: Vec<Option<[f32; 4]>> = Vec::new();
-        let mut layer_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(self.layers.len());
+        let Some(plan) = self.skin_plan(renderer, sprites, skin) else {
+            return false;
+        };
+        plan.emit(poses, sink, skin);
+        true
+    }
+
+    /// What [`Self::submit_skinned_poses`] works out before any pose: the stored models, their
+    /// live sprite rects and tints. It holds for every entity that shows this state until the
+    /// frame ends. `None` when a layer cannot take the GPU path.
+    pub fn skin_plan(
+        &self,
+        renderer: &ItemRenderer,
+        sprites: &HashMap<String, Rect>,
+        skin: &mut crate::mobs::skin::Skin,
+    ) -> Option<SkinPlan> {
+        let mut plan = SkinPlan {
+            layers: Vec::with_capacity(self.layers.len()),
+            runs: Vec::new(),
+        };
+        let mut rects = Vec::new();
         for layer in &self.layers {
             let LayerGeometry::Quads(baked) = &layer.geometry else {
-                return false;
+                return None;
             };
             if layer.foil != FoilType::None {
-                return false;
+                return None;
             }
-            let Some(stored) = skin.models.item(baked, skin.frame) else {
-                return false;
-            };
+            let stored = skin.store.item(baked, skin.frame)?;
             if renderer.sprites.any_translucent(&stored.runs, baked) {
-                return false;
+                return None;
             }
-            let start = all_rects.len();
-            all_rects.resize(start + stored.runs.len(), None);
-            resolve_run_rects(stored, baked, sprites, &mut all_rects[start..]);
-            layer_ranges.push(start..all_rects.len());
+            rects.clear();
+            rects.resize(stored.runs.len(), None);
+            resolve_run_rects(stored, baked, sprites, &mut rects);
+            let start = plan.runs.len();
+            plan.runs
+                .extend(stored.runs.iter().zip(&rects).filter_map(|(run, rect)| {
+                    let color = if run.tint_index >= 0 {
+                        layer
+                            .tints
+                            .get(run.tint_index as usize)
+                            .copied()
+                            .unwrap_or(-1)
+                    } else {
+                        -1
+                    };
+                    Some(PlanRun {
+                        first: run.first,
+                        count: run.count,
+                        rect: (*rect)?,
+                        color: argb(color),
+                    })
+                }));
+            plan.layers.push(PlanLayer {
+                matrix: layer.matrix,
+                bounds: stored.bounds,
+                runs: start..plan.runs.len(),
+            });
         }
+        Some(plan)
+    }
+}
+
+/// [`ItemRenderState::skin_plan`].
+pub struct SkinPlan {
+    layers: Vec<PlanLayer>,
+    runs: Vec<PlanRun>,
+}
+struct PlanLayer {
+    matrix: Mat4,
+    bounds: (Vec3, Vec3),
+    runs: std::ops::Range<usize>,
+}
+struct PlanRun {
+    first: u32,
+    count: u32,
+    rect: [f32; 4],
+    /// The layer's tint of this run, ARGB, before shading.
+    color: u32,
+}
+impl SkinPlan {
+    /// The draws of the state under each of `poses`, in order.
+    pub fn emit(
+        &self,
+        poses: &[Mat4],
+        sink: (u32, Option<(Vec3, Vec3)>, u8),
+        skin: &mut crate::mobs::skin::Skin,
+    ) {
         for &pose in poses {
-            for (layer, range) in self.layers.iter().zip(&layer_ranges) {
-                let LayerGeometry::Quads(baked) = &layer.geometry else {
-                    continue;
-                };
-                let Some(stored) = skin.models.item(baked, skin.frame) else {
-                    continue;
-                };
-                let bounds = stored.bounds;
-                let m = emit_skinned_layer(
-                    layer,
-                    stored,
-                    &all_rects[range.clone()],
-                    pose,
-                    sink,
-                    skin.frame,
-                );
-                grow_skin_bounds(&mut skin.bounds, m, bounds);
+            for layer in &self.layers {
+                let m = pose * layer.matrix;
+                emit_skinned_layer(&self.runs[layer.runs.clone()], m, sink, skin.frame);
+                grow_skin_bounds(&mut skin.bounds, m, layer.bounds);
             }
         }
-        true
     }
 }
 
@@ -481,50 +498,58 @@ fn grow_skin_bounds(bounds: &mut Option<(Vec3, Vec3)>, m: Mat4, (lo, hi): (Vec3,
     });
 }
 
+/// [`diffuse`] of each facing under `m`, in a stored vertex's axis order
+/// (`SkinVertex::axis`: East, Up, South, then their opposites). A face and its opposite share
+/// their normal but for the sign, so three normals are worked out, not six.
+fn axis_brightness(m: Mat4, lights: (Vec3, Vec3)) -> [f32; 6] {
+    let normals = FaceNormals::new(m);
+    let mut brightness = [0.0; 6];
+    for (axis, d) in [Direction::East, Direction::Up, Direction::South]
+        .into_iter()
+        .enumerate()
+    {
+        let normal = normals.transform(direction_vector(d));
+        brightness[axis] = diffuse(normal, lights);
+        brightness[axis + 3] = diffuse(-normal, lights);
+    }
+    brightness
+}
+
 fn emit_skinned_layer(
-    layer: &LayerRender,
-    stored: &crate::mobs::skin::StoredItem,
-    rects: &[Option<[f32; 4]>],
-    pose: Mat4,
+    runs: &[PlanRun],
+    m: Mat4,
     (light, lights, tier): (u32, Option<(Vec3, Vec3)>, u8),
     frame: &mut crate::gfx::entity_skin::SkinFrame,
-) -> Mat4 {
+) {
     use crate::gfx::entity_skin::{SkinJob, SkinPart};
-    // The axes' order in a stored vertex (`SkinVertex::axis`).
-    const AXES: [Direction; 6] = [
-        Direction::East,
-        Direction::Up,
-        Direction::South,
-        Direction::West,
-        Direction::Down,
-        Direction::North,
-    ];
-    let m = pose * layer.matrix;
-    let mut normals = FaceNormals::new(m);
+    if runs.is_empty() {
+        return;
+    }
+    // Each axis's diffuse light under this pose, once for all runs; a run's colours again only
+    // when its tint differs from the last one's.
+    let brightness = lights.map_or([1.0; 6], |lights| axis_brightness(m, lights));
+    let mut last: Option<(u32, [u32; 6])> = None;
     let overlay = u32::from(tier) << 16;
-    for (run, rect) in stored.runs.iter().zip(rects) {
-        let Some(rect) = *rect else {
-            continue;
+    for run in runs {
+        let colors = match last {
+            Some((color, colors)) if color == run.color => colors,
+            // Skinned layers are cutout-only (`skin_plan` rejects translucent and foil ones),
+            // so their vertex alpha is forced opaque like a cutout quad's.
+            _ => {
+                let mut colors = [0; 6];
+                for (color, b) in colors.iter_mut().zip(brightness) {
+                    *color = cutout_vertex_color(scaled(run.color, b), false);
+                }
+                colors
+            }
         };
-        let color = if run.tint_index >= 0 {
-            layer
-                .tints
-                .get(run.tint_index as usize)
-                .copied()
-                .unwrap_or(-1)
-        } else {
-            -1
-        };
-        // Skinned layers are cutout-only (`submit_skinned_poses` rejects translucent and
-        // foil ones), so their vertex alpha is forced opaque like a cutout quad's.
-        let colors =
-            AXES.map(|d| cutout_vertex_color(shaded(argb(color), normals.face(d), lights), false));
+        last = Some((run.color, colors));
         frame.jobs.push(SkinJob {
             first: run.first,
             count: run.count,
             part: frame.parts.len() as u32,
             dst: frame.vertices,
-            rect,
+            rect: run.rect,
             light,
             overlay,
             mode: SkinJob::ITEM,
@@ -533,7 +558,6 @@ fn emit_skinned_layer(
         frame.parts.push(SkinPart::item(m, colors));
         frame.vertices += run.count;
     }
-    m
 }
 
 /// The atlas name of a sprite identifier (`minecraft:item/apple` -> `item/apple`).
@@ -683,7 +707,7 @@ fn submit_quads(
                         let name = sprite_name(&q.material.sprite);
                         let rect = match (&core_atlas, &atlas) {
                             (Some(core_atlas), _) => core_atlas.get(name).copied(),
-                            (None, Some(atlas)) => atlas.get(name).copied(),
+                            (None, Some(atlas)) => atlas.sprites.get(name).copied(),
                             (None, None) => None,
                         };
                         last_glint = Some((&q.material.sprite, rect));
@@ -918,9 +942,16 @@ pub struct ItemRenderer {
     /// The enabled packs' OptiFine CIT rules and their swapped bakes; `None`
     /// without rules.
     pub cit: Option<cit::CitModels>,
-    glint_atlas: Mutex<HashMap<String, Rect>>,
+    glint_atlas: Mutex<GlintAtlas>,
     core_gui_atlas: Mutex<HashMap<String, Rect>>,
     core_gui: std::sync::atomic::AtomicBool,
+}
+
+/// Where a GUI glint finds an item's sprite, and the texture limit and padding that was laid out for.
+#[derive(Default)]
+struct GlintAtlas {
+    laid_out: Option<(u32, u32)>,
+    sprites: HashMap<String, Rect>,
 }
 
 /// Every `items/**/*.json` client item definition, by identifier. Through
@@ -961,14 +992,19 @@ fn glint_padding(filtering: i32, bit: i32) -> usize {
 }
 
 impl ItemRenderer {
-    /// Prepare GUI glint after the device exists; propagate packing failures to pack rollback.
+    /// Lay out the GUI glint for a device's texture limit and the filtering options; propagate
+    /// packing failures to pack rollback. A layout made for the same is kept: the loader makes it
+    /// off the main thread, before the renderer asks for it.
     pub fn prepare_glint_atlas(&self, maximum: u32, filtering: (i32, i32)) -> crate::Result<()> {
-        let padding = glint_padding(filtering.0, filtering.1);
-        let sprites = glint_atlas::load(&self.sprites.root, 1 << padding, maximum)?;
-        *self
+        let wanted = (maximum, 1 << glint_padding(filtering.0, filtering.1));
+        let mut atlas = self
             .glint_atlas
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = sprites;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if atlas.laid_out != Some(wanted) {
+            atlas.sprites = glint_atlas::load(&self.sprites.root, wanted.1, maximum)?;
+            atlas.laid_out = Some(wanted);
+        }
         Ok(())
     }
 
@@ -981,7 +1017,7 @@ impl ItemRenderer {
             .glint_atlas
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let installed = install(&atlas);
+        let installed = install(&atlas.sprites);
         let enabled = !installed.is_empty();
         *self
             .core_gui_atlas
@@ -1956,7 +1992,10 @@ fn cutout_vertex_color(color: u32, translucent: bool) -> u32 {
 /// The vertex colour [`WorldSink`] gives a quad of `color` (ARGB) facing `normal`:
 /// shaded by `lights` (`None`: unshaded), as ABGR bytes.
 fn shaded(color: u32, normal: Vec3, lights: Option<(Vec3, Vec3)>) -> u32 {
-    let brightness = lights.map_or(1.0, |l| diffuse(normal, l));
+    scaled(color, lights.map_or(1.0, |l| diffuse(normal, l)))
+}
+/// `color` (ARGB) at `brightness`, as ABGR bytes.
+fn scaled(color: u32, brightness: f32) -> u32 {
     let [a, r, g, b] = color.to_be_bytes();
     let c = |v: u8| (f32::from(v) * brightness) as u32;
     u32::from(a) << 24 | c(b) << 16 | c(g) << 8 | c(r)

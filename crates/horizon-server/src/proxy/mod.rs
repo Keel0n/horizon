@@ -52,6 +52,7 @@ pub struct Inner {
     pub compression: i32,
     keys: Option<auth::Keys>,
     status_enabled: bool,
+    accept_older_clients: bool,
     /// What the game is doing for the players: see [`Gate`].
     gate: Mutex<GameGate>,
     /// How long a held player waits for the game before it is sent away.
@@ -307,6 +308,7 @@ pub fn start(
         secret,
         compression: compression_threshold(config, dir),
         keys,
+        accept_older_clients: config.server.accept_older_clients,
         status_enabled: !config
             .effective_property(dir, "enable-status")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("false")),
@@ -592,7 +594,16 @@ fn serve(stream: TcpStream, inner: &Arc<Inner>, place: Place) -> Result<(), Stri
         handshake::STATUS if !inner.status_enabled => Ok(()),
         handshake::STATUS => serve_status(&mut c, inner, connection_id.as_deref()),
         handshake::LOGIN | handshake::TRANSFER => {
-            if hello.protocol != wire::PROTOCOL_VERSION {
+            use horizon_platform::protocol::adapter::ServerVersion;
+            if let Some(version) = ServerVersion::from_protocol(hello.protocol).filter(|v| {
+                inner.accept_older_clients
+                    && v.at_most(ServerVersion::V26_4)
+                    && !v.at_most(ServerVersion::V1_20_3)
+            }) {
+                // Translate on the client connection. The backend and restart relay
+                // keep speaking the current protocol through every configuration.
+                c.serve_older(version);
+            } else if hello.protocol != wire::PROTOCOL_VERSION {
                 let reason = wire::translated_json(
                     "multiplayer.disconnect.incompatible",
                     "Incompatible client! Please use the matching version",

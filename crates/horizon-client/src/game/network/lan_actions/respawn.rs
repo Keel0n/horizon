@@ -1,4 +1,5 @@
 use super::*;
+use crate::game::api_values::TryIntoApi;
 use horizon_client::lan::guest::AfterArrival;
 
 impl Game<'_> {
@@ -37,9 +38,8 @@ impl Game<'_> {
             };
             self.bind_lan_residents();
             self.regions.conns_dirty = true;
-            self.regions
-                .tasks
-                .hand_off(crate::game::region_tasks::HandOff {
+            self.regions.tasks.hand_off(
+                crate::game::region_tasks::HandOff {
                     kit,
                     from: dim,
                     arrival: crate::game::region_tasks::Arrival {
@@ -50,7 +50,9 @@ impl Game<'_> {
                     },
                     trip: None,
                     respawn: true,
-                });
+                },
+                self.regions.abandoned.as_deref(),
+            );
             return;
         }
         let (uuid, entity_id) = (host.hub.guests[i].uuid, host.hub.guests[i].entity_id);
@@ -551,21 +553,54 @@ impl Game<'_> {
             // broadcast keeps the full message, as vanilla's does.
             let mut kill_message: Option<horizon_core::nbt::Tag> = None;
             // Hidden virtual operators never broadcast death messages or record player death logs.
-            let message = if !is_vop
+            let shown = !is_vop
                 && self
                     .ui
                     .rules
-                    .bool_at(horizon_client::gamerules::vanilla::SHOW_DEATH_MESSAGES)
+                    .bool_at(horizon_client::gamerules::vanilla::SHOW_DEATH_MESSAGES);
+            // The name is asked once: each ask runs the name format hooks.
+            let named = shown.then(|| self.player_text(&name, uuid));
+            let mut text = named.clone().map(|me| match cause {
+                Some(key) => horizon_client::text::Text::translate(&key, &[me]),
+                None if at[1] < self.world.below_world_y() => {
+                    horizon_client::text::Text::translate("death.attack.outOfWorld", &[me])
+                }
+                None => self.guest_death_message(conn, me),
+            });
+            if text.is_some()
+                && mod_api::__private::listened(mod_api::HookId::PlayerDeathMessage)
+                && let Some((damage_type, causing)) = &blow
+                && let Some(player) = self.player_handle_of(uuid, id as u32)
             {
-                let me = self.player_text(&name, uuid);
-                let display_name = me.clone();
-                let text = match cause {
-                    Some(key) => horizon_client::text::Text::translate(&key, &[me]),
-                    None if at[1] < self.world.below_world_y() => {
-                        horizon_client::text::Text::translate("death.attack.outOfWorld", &[me])
-                    }
-                    None => self.guest_death_message(conn, me),
-                };
+                let source =
+                    super::death_state::death_source(hit.as_deref(), damage_type, *causing);
+                let weapon = hit
+                    .as_ref()
+                    .and_then(|hit| hit.weapon.as_ref())
+                    .and_then(|stack| stack.try_into_api().ok());
+                let original = text.clone();
+                self.native_player_death_message(player, &source, weapon.as_ref(), &mut text);
+                // Everyone the broadcast reaches would disconnect on a text past the network's
+                // NBT limits, so a mod's goes to neither send.
+                if text.as_ref().is_some_and(|text| !deliverable(text)) && text != original {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        log::warn!(
+                            "Horizon: a mod's death message is past the network's limits; ignored"
+                        );
+                    });
+                    text = original;
+                }
+            }
+            // A listener may have removed a fake player, which moves the rows.
+            let Some(gi) = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
+            else {
+                return;
+            };
+            let message = if let Some((text, display_name)) = text.zip(named) {
                 let message = horizon_client::lan::data::component_nbt(&text.component());
                 kill_message = Some(horizon_client::lan::data::component_nbt(
                     &death_kill_message(&text, &display_name).component(),
@@ -1075,6 +1110,11 @@ impl Game<'_> {
     }
 }
 
+fn deliverable(text: &horizon_client::text::Text) -> bool {
+    let tag = horizon_client::lan::data::component_nbt(&text.component());
+    horizon_protocol::buf::check_network_nbt(&tag).is_ok()
+}
+
 /// The message in a dying player's own `ClientboundPlayerCombatKillPacket`:
 /// `ServerPlayer.die`'s `PacketSendListener.exceptionallySend` fallback
 /// (ServerPlayer.java:901-911). Vanilla builds the substitute only when
@@ -1098,8 +1138,7 @@ fn death_kill_message(
     display_name: &horizon_client::text::Text,
 ) -> horizon_client::text::Text {
     use horizon_client::text::{Style, Text, YELLOW};
-    let tag = horizon_client::lan::data::component_nbt(&text.component());
-    if horizon_protocol::buf::check_network_nbt(&tag).is_ok() {
+    if deliverable(text) {
         return text.clone();
     }
     let plain = text.plain();

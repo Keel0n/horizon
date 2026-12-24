@@ -7,6 +7,8 @@ import java.nio.file.*;
 import java.util.*;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.advancements.triggers.EnterBlockTrigger;
+import net.minecraft.advancements.triggers.EntityHurtPlayerTrigger;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.effect.*;
 import net.minecraft.world.damagesource.*;
@@ -168,6 +170,7 @@ public final class VanillaSceneMotionOracle {
         @Override public void levelEvent(int event,BlockPos p,int data){actor.events.add("level-event "+event+" "+blockPos(p)+" "+data);}
     }
     static final class Actor extends ServerPlayer {
+        private static final StackWalker CRITERION_STACK=StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
         AttributeMap attrs;byte flags;boolean preparedInput;List<String> events;
         // Query overrides only while directly exercising the complete statistics
         // method; regular resident movement keeps its actual dry pose state.
@@ -190,6 +193,7 @@ public final class VanillaSceneMotionOracle {
         @Override public boolean isChangingDimension(){return false;}
         @Override public boolean isPermanentlyInvulnerable(){return false;}
         @Override public boolean isTemporarilyInvulnerable(){return false;}
+        @Override public boolean isSilent(){return false;}
         @Override public boolean fireImmune(){return false;}
         @Override public boolean is(net.minecraft.tags.TagKey<EntityType<?>> tag){return false;} // player: neither fall immune nor freeze-extra
         @Override public boolean isSleeping(){return false;}
@@ -199,7 +203,13 @@ public final class VanillaSceneMotionOracle {
         @Override protected void removeEntitiesOnShoulder(){}
         @Override public Collection<MobEffectInstance> getActiveEffects(){return List.of();}
         @Override public CombatTracker getCombatTracker(){return tracker;}
-        @Override public net.minecraft.server.PlayerAdvancements getAdvancements(){events.add("hurt-criterion");return advancements;}
+        @Override public net.minecraft.server.PlayerAdvancements getAdvancements(){
+            var trigger=CRITERION_STACK.walk(frames->frames.map(StackWalker.StackFrame::getDeclaringClass)
+                .filter(type->type==EnterBlockTrigger.class||type==EntityHurtPlayerTrigger.class).findFirst());
+            events.add(trigger.map(type->type==EnterBlockTrigger.class?"enter-block":"hurt-criterion")
+                .orElse("advancement-lookup"));
+            return advancements;
+        }
         @Override public void onSyncedDataUpdated(EntityDataAccessor<?> key){if(key!=healthKey&&key!=absorptionKey)throw new AssertionError(key);events.add(String.format("updated %d %08x %s",key.id(),Float.floatToIntBits(getEntityData().get(key==healthKey?healthKey:absorptionKey)),getEntityData().isDirty()));}
         @Override public void gameEvent(Holder<GameEvent> event){if(event==GameEvent.ENTITY_DAMAGE)events.add("entity-damage");else if(event==GameEvent.SPLASH)events.add("splash-event");else super.gameEvent(event);}
         @Override public void die(DamageSource source){dead=true;events.add("death-request");}

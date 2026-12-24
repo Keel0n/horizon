@@ -1,0 +1,22 @@
+{
+  "horizon.controller.guide.drink": "Băutura",
+  "horizon.controller.guide.eat": "Mănâncă",
+  "horizon.controller.guide.equip": "Echipează",
+  "horizon.controller.guide.feed": "Hrană",
+  "horizon.controller.guide.fish": "Pește",
+  "horizon.controller.guide.load": "Încarcă",
+  "horizon.controller.guide.open": "Deschideți",
+  "horizon.controller.guide.place": "Loc",
+  "horizon.controller.guide.raise": "Ridică",
+  "horizon.controller.guide.ride": "Cursa",
+  "horizon.controller.guide.shoot": "Trage",
+  "horizon.controller.guide.throw": "Aruncă",
+  "horizon.controller.guide.trade": "Schimbă",
+  "horizon.controller.guide.use": "Utilizare",
+  "horizon.controller.guide.zoom": "Mărește (Zoom)",
+  "horizon.no_resources.title": "f785557c-77d7-4bf9-b403-0e44a2db12de.json",
+  "horizon.no_resources.prepare": "Pregătește-le cu pregătirea orizontului --prepar, sau trece --Xresources <folder>.",
+  "horizon.no_resources.looked_in": "Nu există fișiere pregătite pentru joc în %s",
+  "horizon.no_resources.quit": "Ieșire",
+  "horizon.get_the_game.title": "Porniți Orizon de la programul de pornire"
+}

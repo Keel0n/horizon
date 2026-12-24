@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 const API: &str = "https://api.modrinth.com/v2";
-const SITE: &str = "https://modrinth.com";
+pub(super) const SITE: &str = "https://modrinth.com";
 
 pub struct Modrinth;
 

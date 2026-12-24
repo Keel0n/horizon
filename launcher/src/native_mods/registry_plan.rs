@@ -2,51 +2,160 @@
 use super::{
     api::Project,
     crates::Wanted,
-    registry_lock::{ModEdges, RegistryLock},
+    registry_lock::{conflicts, same_crate, Identity, ModEdges, RegistryLock},
+    stopped::{shown, Stopped},
 };
+use crate::i18n::trf;
+use std::collections::BTreeSet;
 use std::path::Path;
+
+fn not_locked(mod_id: &str, name: &str, version: &str) -> String {
+    trf(
+        "{mod} is switched off here: its Cargo.lock doesn't list {crate} {version}. Its author has to renew that file.",
+        &[
+            ("mod", mod_id),
+            ("crate", &shown(name)),
+            ("version", &shown(version)),
+        ],
+    )
+}
+
+fn needs_newer(mod_id: &str, name: &str, game: &semver::Version) -> String {
+    trf(
+        "{mod} is switched off here: it needs a newer version of {crate} than {version}, the one this game has. Its author has to allow that one, or Horizon has to update it.",
+        &[
+            ("mod", mod_id),
+            ("crate", name),
+            ("version", &game.to_string()),
+        ],
+    )
+}
+
+fn needs_older(mod_id: &str, kept: &Identity) -> String {
+    trf(
+        "{mod} is switched off here: it only takes {crate} {version}, which doesn't go together with the newer one this game has. Its author has to allow that one.",
+        &[
+            ("mod", mod_id),
+            ("crate", &kept.name),
+            ("version", &kept.version.to_string()),
+        ],
+    )
+}
+
+/// A mod with crates of its own.
+struct Owned {
+    id: String,
+    /// Its crate.
+    root: String,
+    pins: RegistryLock,
+    /// The game's crates it locked at another version.
+    taken: BTreeSet<Identity>,
+}
 
 pub(super) struct Plan {
     pub game: RegistryLock,
     pub mods: RegistryLock,
     pub allowed: RegistryLock,
-    owned: Vec<(String, String, RegistryLock)>,
-    roots: std::collections::BTreeSet<String>,
+    owned: Vec<Owned>,
+    /// The crates a mod only takes at an older version than the game's.
+    kept: BTreeSet<Identity>,
+    roots: BTreeSet<String>,
+    /// The mods whose crates don't go together with the game's or another mod's as they locked
+    /// them: they take the game's versions. The others keep exactly what they locked.
+    pub moved: BTreeSet<String>,
+    /// Which crates those take at the game's version, in the words of the build log.
+    pub notes: Vec<String>,
+}
+
+/// What [`Plan::take_from_game`] changed, as the [`Plan`] keeps it.
+struct Taken {
+    kept: BTreeSet<Identity>,
+    moved: BTreeSet<String>,
+    notes: Vec<String>,
+}
+
+/// Whether `pins` hold a version of the crate a mod asks for that meets its requirement.
+fn locks(pins: &RegistryLock, request: &Wanted) -> bool {
+    pins.packages.keys().any(|id| meets(id, request))
+}
+
+fn meets(id: &Identity, request: &Wanted) -> bool {
+    id.name == request.name && request.requirement.matches(&id.version)
+}
+
+/// The versions of the crates that a mod asks for in its own Cargo.toml files, as `pins` hold them.
+fn asked_for(pins: &RegistryLock, asked: &[&Wanted]) -> Vec<Identity> {
+    let asked = |id: &&Identity| asked.iter().any(|request| meets(id, request));
+    pins.packages.keys().filter(asked).cloned().collect()
+}
+
+/// Notes in `kept` the crates that the mod asking for `asked` only takes at an older version than
+/// the game's. Refuses it when it needs a newer one.
+fn keep_older(
+    game: &RegistryLock,
+    owned: &Owned,
+    asked: &[&Wanted],
+    kept: &mut BTreeSet<Identity>,
+) -> Result<(), Stopped> {
+    // What the mod itself asks for decides whether it can take the game's version.
+    for request in asked {
+        let held = owned.pins.packages.keys().find(|id| meets(id, request));
+        let held = held.ok_or("a crate the mod locked is gone")?;
+        let mut games = game.packages.keys();
+        let own = games.find(|own| same_crate(own, held) && !meets(own, request));
+        match own {
+            Some(own) if held.version < own.version => {
+                kept.insert(held.clone());
+            }
+            Some(own) => {
+                let why = needs_newer(&owned.id, &own.name, &own.version);
+                return Err(Stopped::because(&owned.id, why));
+            }
+            None => {}
+        }
+    }
+    Ok(())
 }
 
 impl Plan {
-    pub fn read(game: &str, projects: &[Project<'_>], wanted: &[Wanted]) -> Result<Self, String> {
+    pub fn read(game: &str, projects: &[Project<'_>], wanted: &[Wanted]) -> Result<Self, Stopped> {
         let game = RegistryLock::parse(game)?;
-        let mut mods = RegistryLock::default();
-        let mut owned = Vec::new();
+        let mut owned: Vec<Owned> = Vec::new();
+        let mut asked: Vec<Vec<&Wanted>> = Vec::new();
         let roots = projects
             .iter()
             .map(|project| project.package.clone())
             .collect();
         for project in projects {
             let bundle = project.bundle;
-            let requested: Vec<_> = wanted
-                .iter()
-                .filter(|w| w.mod_id == bundle.manifest.id)
-                .collect();
+            let id = &bundle.manifest.id;
+            let requested: Vec<_> = wanted.iter().filter(|w| w.mod_id == *id).collect();
             if requested.is_empty() {
                 continue;
             }
-            let pins = RegistryLock::parse(&super::read_lock(&bundle.dir)?)?;
-            for request in requested {
-                if !pins
-                    .packages
-                    .keys()
-                    .any(|id| id.name == request.name && request.requirement.matches(&id.version))
-                {
-                    return Err(format!(
-                        "{}: Cargo.lock does not pin {} {}",
-                        request.mod_id, request.name, request.version
-                    ));
+            if !bundle.dir.join("Cargo.lock").is_file() {
+                return Err(Stopped::because(id, trf("{mod} is switched off here: it uses other crates, but has no Cargo.lock file. Its author has to add one.", &[("mod", id)])));
+            }
+            let pins = RegistryLock::parse(&super::read_lock(&bundle.dir)?)
+                .map_err(|why| Stopped::refused(id, why))?;
+            for request in &requested {
+                if !locks(&pins, request) {
+                    let why = not_locked(id, &request.name, &request.version);
+                    return Err(Stopped::because(id, why));
                 }
             }
-            mods.extend(&pins)?;
-            owned.push((bundle.manifest.id.clone(), project.package.clone(), pins));
+            asked.push(requested);
+            owned.push(Owned {
+                id: id.clone(),
+                root: project.package.clone(),
+                pins,
+                taken: BTreeSet::new(),
+            });
+        }
+        let Taken { kept, moved, notes } = Self::take_from_game(&game, &mut owned, &asked)?;
+        let mut mods = RegistryLock::default();
+        for owned in &owned {
+            mods.extend(&owned.pins)?;
         }
         let mut allowed = game.clone();
         allowed.extend(&mods)?;
@@ -55,8 +164,66 @@ impl Plan {
             mods,
             allowed,
             owned,
+            kept,
             roots,
+            moved,
+            notes,
         })
+    }
+
+    /// Gives the mods whose crates can't be built as they locked them ([`conflicts`]) the game's
+    /// versions, and nobody else: what one takes can make another conflict, so this goes on until
+    /// none does. Returns what they keep all the same, which they are and what they took.
+    fn take_from_game(
+        game: &RegistryLock,
+        owned: &mut [Owned],
+        asked: &[Vec<&Wanted>],
+    ) -> Result<Taken, Stopped> {
+        let locked: Vec<RegistryLock> = owned.iter().map(|owned| owned.pins.clone()).collect();
+        let used = |owned: &[Owned]| -> Vec<BTreeSet<Identity>> {
+            let each = owned.iter().zip(asked);
+            each.map(|(owned, asked)| owned.pins.used(asked_for(&owned.pins, asked)))
+                .collect()
+        };
+        let mut kept = BTreeSet::new();
+        let mut moving: BTreeSet<usize> = BTreeSet::new();
+        let mut notes = Vec::new();
+        loop {
+            let uses = used(owned);
+            let more: Vec<usize> = (0..owned.len())
+                .filter(|at| !moving.contains(at))
+                .filter(|&at| conflicts(game, &owned[at].pins, &uses, at))
+                .collect();
+            if more.is_empty() {
+                // The game's other crates came along for what its own need. One that a mod
+                // uses at another version, and the mod it came to doesn't, isn't for either.
+                for &at in &moving {
+                    owned[at].pins.leave_out(|id| {
+                        let elsewhere = |other: &Identity| other.name == id.name && other != id;
+                        !uses[at].contains(id) && uses.iter().flatten().any(elsewhere)
+                    });
+                }
+                let moved = moving.iter().map(|&at| owned[at].id.clone()).collect();
+                return Ok(Taken { kept, moved, notes });
+            }
+            for at in more {
+                keep_older(game, &owned[at], &asked[at], &mut kept)?;
+                moving.insert(at);
+            }
+            notes.clear();
+            for &at in &moving {
+                let owned = &mut owned[at];
+                owned.pins = locked[at].clone();
+                let moved = owned.pins.take_from_game(game, &kept);
+                owned.taken = moved.values().cloned().collect();
+                notes.extend(moved.iter().map(|(old, new)| {
+                    format!(
+                        "{}: {} {}, the game's, instead of {} from the mod's Cargo.lock",
+                        owned.id, new.name, new.version, old.version
+                    )
+                }));
+            }
+        }
     }
 
     /// Patches come only from the validated SDK identity, never from a mod manifest.
@@ -76,10 +243,21 @@ impl Plan {
 
     /// Each mod's closure is pinned by the game or its own lock; the edges each adds to
     /// game-locked packages come only from its own lock, for packages it reaches.
-    pub fn check(&self, resolved: &RegistryLock) -> Result<(), String> {
+    pub fn check(&self, resolved: &RegistryLock) -> Result<(), Stopped> {
+        self.check_pins(resolved)
+            .map_err(|error| self.misfit(resolved).unwrap_or(error))
+    }
+
+    fn check_pins(&self, resolved: &RegistryLock) -> Result<(), Stopped> {
         let mut extra = ModEdges::new();
-        for (id, root, pins) in &self.owned {
-            let mut skip_local: std::collections::BTreeSet<String> = self
+        for Owned {
+            id,
+            root,
+            pins,
+            taken,
+        } in &self.owned
+        {
+            let mut skip_local: BTreeSet<String> = self
                 .roots
                 .iter()
                 .filter(|other| *other != root)
@@ -94,10 +272,30 @@ impl Plan {
             let mut owned_pins = self.game.clone();
             owned_pins.extend(pins)?;
             resolved.check_mod(id, root, &skip_local, &owned_pins)?;
-            resolved.mod_edges(id, root, &skip_local, pins, &self.game, &mut extra)?;
+            // What this can't follow is the mod's own lock.
+            resolved
+                .mod_edges(id, root, &skip_local, pins, &self.game, taken, &mut extra)
+                .map_err(|why| Stopped::refused(id, why))?;
         }
-        self.allowed
-            .check_partial_resolution_with(resolved, &self.game, &extra)
+        let fits = &self.allowed;
+        Ok(fits.check_partial_resolution_with(resolved, &self.game, &extra)?)
+    }
+
+    /// Why a mod doesn't go together with the game's crates, when it is about their versions: it
+    /// only takes an older one, or one of its crates made Cargo look for a newer one. Of several
+    /// mods, this doesn't say which.
+    fn misfit(&self, resolved: &RegistryLock) -> Option<Stopped> {
+        let [Owned { id, taken, .. }] = &self.owned[..] else {
+            return None;
+        };
+        let newer = resolved.packages.keys().find_map(|found| {
+            let mut games = self.game.packages.keys();
+            let own = games.find(|own| taken.contains(own) && same_crate(own, found))?;
+            let new = own.version < found.version && !self.allowed.packages.contains_key(found);
+            new.then(|| needs_newer(id, &own.name, &own.version))
+        });
+        let older = || Some(needs_older(id, self.kept.first()?));
+        Some(Stopped::because(id, newer.or_else(older)?))
     }
 
     pub fn explain_resolution(&self, error: String) -> String {
@@ -137,7 +335,7 @@ impl Plan {
         directory: &Path,
         patches: &toml::Table,
         verbose: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Stopped> {
         // Resolve the validated mod workspace with its actual aliases, features
         // and defaults, rather than reconstructing package-only fetch roots.
         apply_patches(directory, patches)?;
@@ -153,7 +351,7 @@ impl Plan {
         directory: &Path,
         mut cargo: impl FnMut(&str) -> std::process::Command,
         verbose: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Stopped> {
         let mut index = cargo("update");
         index.arg("--workspace");
         super::run_verbose(index, super::culprit::RESOLVING, verbose, |_| {})
@@ -162,7 +360,12 @@ impl Plan {
         self.check(&pins)?;
         let mut fetch = cargo("fetch");
         fetch.arg("--locked");
-        super::run_verbose(fetch, super::culprit::DOWNLOADING, verbose, |_| {})
+        Ok(super::run_verbose(
+            fetch,
+            super::culprit::DOWNLOADING,
+            verbose,
+            |_| {},
+        )?)
     }
 }
 
@@ -212,9 +415,17 @@ mod tests {
             allowed,
             owned: mods
                 .iter()
-                .map(|(id, pins)| (id.to_string(), id.to_string(), pins.clone()))
+                .map(|(id, pins)| Owned {
+                    id: id.to_string(),
+                    root: id.to_string(),
+                    pins: pins.clone(),
+                    taken: BTreeSet::new(),
+                })
                 .collect(),
             roots: mods.iter().map(|(id, _)| id.to_string()).collect(),
+            kept: Default::default(),
+            moved: Default::default(),
+            notes: Vec::new(),
         }
     }
 
@@ -681,13 +892,19 @@ mod tests {
         plan.allowed
             .check_partial_resolution(&narrower, &plan.game)
             .unwrap();
-        // Without game ownership a mod's declared graph remains exact.
+        // A mod's own graph may shrink too, when only its tests turn a feature on, never grow.
+        plan.allowed
+            .check_partial_resolution(&narrower, &RegistryLock::default())
+            .unwrap();
+        let added = resolve("'unexpected'");
         assert!(plan
             .allowed
-            .check_partial_resolution(&narrower, &RegistryLock::default())
+            .check_partial_resolution(
+                &RegistryLock::parse(&added).unwrap(),
+                &RegistryLock::default()
+            )
             .unwrap_err()
             .contains("bumpalo"));
-        let added = resolve("'unexpected'");
         assert!(plan
             .allowed
             .check_partial_resolution(&RegistryLock::parse(&added).unwrap(), &plan.game)
@@ -697,9 +914,12 @@ mod tests {
         let added = RegistryLock::parse(&added).unwrap();
         let mut with_mod = Plan::read(&game, &[], &[]).unwrap();
         with_mod.allowed.extend(&added).unwrap();
-        with_mod
-            .owned
-            .push(("example".into(), "fixture".into(), added.clone()));
+        with_mod.owned.push(Owned {
+            id: "example".into(),
+            root: "fixture".into(),
+            pins: added.clone(),
+            taken: BTreeSet::new(),
+        });
         with_mod.check(&added).unwrap();
         let moved = game.replace(
             "name = \"bumpalo\"\nversion = \"1.0.0\"",
@@ -821,6 +1041,297 @@ mod tests {
         assert!(!root.join("target").exists());
     }
 
+    /// A mod's id, what it asks for and its lock.
+    type Locked<'a> = (&'a str, &'a [(&'a str, &'a str)], String);
+
+    /// [`Plan::read`] of real mod folders.
+    fn read(game: &str, mods: &[Locked<'_>]) -> Result<Plan, Stopped> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wanted = Vec::new();
+        for (id, asks, lock) in mods {
+            let folder = dir.path().join(id);
+            super::super::tests::write_bundle(&folder, id, "");
+            std::fs::write(folder.join("Cargo.toml"), format!("[package]\nname='{id}'\nversion='0.0.0'\n[dependencies]\nhorizon-mod-api={{path='.horizon/sdk/api/crates/horizon-mod-api'}}\n")).unwrap();
+            std::fs::write(folder.join("Cargo.lock"), lock).unwrap();
+            wanted.extend(asks.iter().map(|(name, version)| Wanted {
+                mod_id: (*id).into(),
+                name: (*name).into(),
+                version: (*version).into(),
+                requirement: semver::VersionReq::parse(version).unwrap(),
+            }));
+        }
+        let bundles = super::super::bundles(dir.path()).unwrap();
+        let projects: Vec<_> = bundles.iter().map(|b| Project::read(b).unwrap()).collect();
+        Plan::read(game, &projects, &wanted)
+    }
+
+    /// The text of lock records `(name, version, checksum digit, edges)`; `' '` is a local one.
+    fn text(packages: &[(&str, &str, char, &str)]) -> String {
+        let records = packages.iter().map(|(name, version, checksum, edges)| {
+            let from = match checksum {
+                ' ' => String::new(),
+                digit => format!(
+                    "source='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{}'\n",
+                    digit.to_string().repeat(64)
+                ),
+            };
+            format!("[[package]]\nname='{name}'\nversion='{version}'\n{from}dependencies=[{edges}]\n")
+        });
+        format!("version=4\n{}", records.collect::<String>())
+    }
+
+    /// The game was updated since the mod was locked: both have `parent`, at the same version, and
+    /// the game's is resolved with a newer `child`.
+    const GAME: [(&str, &str, char, &str); 2] = [
+        ("child", "1.0.5", 'c', ""),
+        ("parent", "1.0.0", 'a', "'child'"),
+    ];
+    const LOCKED: [(&str, &str, char, &str); 4] = [
+        ("child", "1.0.4", 'b', ""),
+        ("mod_a", "0.0.0", ' ', "'parent', 'own'"),
+        ("own", "0.3.1", 'd', "'child'"),
+        ("parent", "1.0.0", 'a', "'child'"),
+    ];
+
+    #[test]
+    fn a_mod_takes_the_games_compatible_version_of_a_crate_they_share_and_keeps_its_own() {
+        let asks = [("parent", "1"), ("own", "0.3"), ("child", "1")];
+        let plan = read(&text(&GAME), &[("mod_a", &asks, text(&LOCKED))]).unwrap();
+        // What Cargo starts from, and what it may come out with.
+        let seed = plan.mods.seed("version=4\npackage=[]\n").unwrap();
+        let mut resolved = LOCKED;
+        resolved[0] = GAME[0];
+        assert_eq!(
+            RegistryLock::parse(&seed)
+                .unwrap()
+                .packages
+                .keys()
+                .collect::<Vec<_>>(),
+            lock(&resolved).packages.keys().collect::<Vec<_>>()
+        );
+        plan.check(&lock(&resolved)).unwrap();
+        // The mod's own version of it, the game's from somewhere else, and another version or
+        // file of the crate only the mod has.
+        for (at, record) in [
+            (0, LOCKED[0]),
+            (0, ("child", "1.0.5", 'e', "")),
+            (0, ("child", "1.0.6", 'c', "")),
+            (2, ("own", "0.3.2", 'd', "'child'")),
+            (2, ("own", "0.3.1", 'e', "'child'")),
+        ] {
+            let mut moved = resolved;
+            moved[at] = record;
+            assert!(plan.check(&lock(&moved)).is_err(), "{record:?}");
+        }
+        // The mod locked `parent` with a `child` of another series: `parent` needs the game's, and
+        // the mod's own crate keeps the one it had.
+        let mut other = LOCKED;
+        other[0] = ("child", "2.0.0", 'b', "");
+        let plan = read(&text(&GAME), &[("mod_a", &asks[..2], text(&other))]).unwrap();
+        let resolved = |own| {
+            lock(&[
+                GAME[0],
+                other[0],
+                LOCKED[1],
+                ("own", "0.3.1", 'd', own),
+                ("parent", "1.0.0", 'a', "'child 1.0.5'"),
+            ])
+        };
+        plan.check(&resolved("'child 2.0.0'")).unwrap();
+        assert!(plan.check(&resolved("'child 1.0.5'")).is_err());
+    }
+
+    #[test]
+    fn a_mod_that_only_takes_an_older_crate_keeps_it_unless_the_game_needs_its_own() {
+        // `child` differs from the game's, and `tied` is asked for at exactly one version.
+        let tied = ("tied", "1.0.1", 'e', "");
+        let locked = |parent| {
+            let mut mod_a = LOCKED.to_vec();
+            mod_a[3] = ("parent", "1.0.0", 'a', parent);
+            [&mod_a[..], &[tied]].concat()
+        };
+        let plan = |parent| {
+            let newer = ("tied", "1.0.2", 'f', "");
+            let game = text(&[GAME[0], newer, ("parent", "1.0.0", 'a', parent)]);
+            let asks = [("parent", "1"), ("own", "0.3"), ("tied", "=1.0.1")];
+            read(&game, &[("mod_a", &asks, text(&locked(parent)))]).unwrap()
+        };
+        let resolved = |parent| {
+            let mut packages = locked(parent);
+            packages[0] = GAME[0];
+            lock(&packages)
+        };
+        plan("'child'").check(&resolved("'child'")).unwrap();
+        // The game's own `parent` was built with the newer one.
+        let both = "'child', 'tied'";
+        let refused = plan(both).check(&resolved(both)).unwrap_err();
+        let said = refused.why("mod_a").unwrap();
+        assert!(said.contains("only takes tied 1.0.1"), "{said}");
+    }
+
+    /// Three mods, of which one was locked with a `child` that the game's `parent` doesn't take. The
+    /// others have crates of the game too, at other versions than the game's.
+    #[test]
+    fn only_the_mod_in_conflict_takes_the_games_versions() {
+        let shared = ("shared", "2.1.0", 'd', "");
+        let game = [GAME[0], GAME[1], shared];
+        let asks = [("parent", "1"), ("own", "0.3")];
+        let calm = |id| {
+            text(&[
+                ("mine", "0.1.0", '7', "'shared'"),
+                ("shared", "2.0.0", '8', ""),
+                (id, "0.0.0", ' ', "'mine'"),
+            ])
+        };
+        let calm_asks = [("mine", "0.1")];
+        let mods = [
+            ("mod_b", &calm_asks[..], calm("mod_b")),
+            ("mod_a", &asks[..], text(&LOCKED)),
+            ("mod_c", &calm_asks[..], calm("mod_c")),
+        ];
+        let plan = read(&text(&game), &mods).unwrap();
+        assert_eq!(plan.moved, BTreeSet::from(["mod_a".to_owned()]));
+        assert!(plan.notes.iter().all(|note| note.starts_with("mod_a: ")));
+        let seed = |pins: &RegistryLock| pins.seed("version=4\npackage=[]\n").unwrap();
+        for owned in plan.owned.iter().filter(|owned| owned.id != "mod_a") {
+            let own = RegistryLock::parse(&calm(&owned.id)).unwrap();
+            assert_eq!(seed(&owned.pins), seed(&own), "{}", owned.id);
+            assert!(owned.taken.is_empty());
+        }
+        // The one `shared` in the build is the one those two locked, not the game's.
+        let all = seed(&plan.mods);
+        assert!(all.contains("2.0.0") && !all.contains("2.1.0"), "{all}");
+        let resolved = |shared| {
+            lock(&[
+                GAME[0],
+                ("mine", "0.1.0", '7', "'shared'"),
+                LOCKED[1],
+                ("mod_b", "0.0.0", ' ', "'mine'"),
+                ("mod_c", "0.0.0", ' ', "'mine'"),
+                LOCKED[2],
+                LOCKED[3],
+                shared,
+            ])
+        };
+        plan.check(&resolved(("shared", "2.0.0", '8', ""))).unwrap();
+        assert!(plan.check(&resolved(shared)).is_err());
+    }
+
+    /// A mod's own crate also lists what only its tests use. That crate leaves the lock when another
+    /// mod uses it at another version, and nothing may still point at it.
+    #[test]
+    fn a_crate_only_a_mods_tests_use_makes_way_for_another_mods_version() {
+        let tool = |version, digit| ("tool", version, digit, "");
+        let mut mod_a = LOCKED;
+        mod_a[1] = ("mod_a", "0.0.0", ' ', "'own', 'parent', 'tool'");
+        let mod_a = text(&[&mod_a[..], &[tool("1.0.1", '7')]].concat());
+        let mod_b = text(&[tool("1.0.2", '8'), ("mod_b", "0.0.0", ' ', "'tool'")]);
+        let asks = [("parent", "1"), ("own", "0.3")];
+        let mods = [
+            ("mod_a", &asks[..], mod_a),
+            ("mod_b", &[("tool", "1")][..], mod_b),
+        ];
+        let plan = read(&text(&GAME), &mods).unwrap();
+        assert_eq!(plan.moved, BTreeSet::from(["mod_a".to_owned()]));
+        let resolved = [
+            GAME[0],
+            LOCKED[1],
+            LOCKED[2],
+            LOCKED[3],
+            ("mod_b", "0.0.0", ' ', "'tool'"),
+            tool("1.0.2", '8'),
+        ];
+        plan.check(&lock(&resolved)).unwrap();
+    }
+
+    /// A mod that has no conflict of its own gets one when the crate it shares with another moves.
+    #[test]
+    fn a_mod_follows_when_the_crate_it_shares_with_another_moves() {
+        let alone = text(&[LOCKED[0], ("mod_b", "0.0.0", ' ', "'child'")]);
+        let asks = [("child", "1")];
+        let mods = [
+            ("mod_b", &asks[..], alone),
+            (
+                "mod_a",
+                &[("parent", "1"), ("own", "0.3")][..],
+                text(&LOCKED),
+            ),
+        ];
+        let moved = |mods| read(&text(&GAME), mods).unwrap().moved;
+        assert!(moved(&mods[..1]).is_empty());
+        let both = ["mod_a", "mod_b"].map(str::to_owned);
+        assert_eq!(moved(&mods), BTreeSet::from(both));
+    }
+
+    /// The mod's features may add a crate to the game's version of one it locked at another: only
+    /// one that is pinned.
+    #[test]
+    fn a_crate_taken_from_the_game_may_need_more_for_the_mod() {
+        let feature = ("feature-only", "1.0.0", 'f', "");
+        let game = text(&[GAME[0], feature, GAME[1]]);
+        let plan = read(
+            &game,
+            &[("mod_a", &[("parent", "1"), ("own", "0.3")], text(&LOCKED))],
+        )
+        .unwrap();
+        let resolved = |only| {
+            let child = ("child", "1.0.5", 'c', "'feature-only'");
+            lock(&[child, only, LOCKED[1], LOCKED[2], LOCKED[3]])
+        };
+        plan.check(&resolved(feature)).unwrap();
+        for other in [
+            ("feature-only", "1.0.1", 'f', ""),
+            ("feature-only", "1.0.0", 'e', ""),
+        ] {
+            assert!(plan.check(&resolved(other)).is_err(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_mod_that_needs_a_newer_crate_than_the_game_has_is_refused_with_that_reason() {
+        let mods = [("mod_a", &[("child", ">=1.0.6"), ("parent", "1")][..], {
+            let mut newer = LOCKED;
+            newer[0] = ("child", "1.0.6", 'b', "");
+            text(&newer)
+        })];
+        let refused = read(&text(&GAME), &mods).err().unwrap();
+        let said = refused.why("mod_a").unwrap();
+        assert!(said.contains("child") && said.contains("1.0.5"), "{said}");
+        // Another crate of the mod asks for it: Cargo then looks for a newer one itself.
+        let plan = read(
+            &text(&GAME),
+            &[("mod_a", &[("parent", "1"), ("own", "0.3")], text(&LOCKED))],
+        )
+        .unwrap();
+        let mut resolved = LOCKED;
+        resolved[0] = ("child", "1.0.6", 'e', "");
+        let again = plan.check(&lock(&resolved)).unwrap_err();
+        assert_eq!(again.why("mod_a"), Some(said));
+        assert_eq!(again.why("mod"), None);
+    }
+
+    #[test]
+    fn mods_that_locked_different_versions_of_a_game_crate_build_together() {
+        let game = text(&[("child", "1.0.5", 'c', "")]);
+        let locked = |id, version, digit| {
+            let packages = [("child", version, digit, ""), (id, "0.0.0", ' ', "'child'")];
+            (id, &[("child", "1")][..], text(&packages))
+        };
+        let mods = [locked("mod_a", "1.0.3", 'a'), locked("mod_b", "1.0.4", 'b')];
+        // Alone, each keeps the version it was locked with.
+        assert!(read(&game, &mods[..1]).unwrap().notes.is_empty());
+        let resolved = |version, digit| {
+            lock(&[
+                ("child", version, digit, ""),
+                ("mod_a", "0.0.0", ' ', "'child'"),
+                ("mod_b", "0.0.0", ' ', "'child'"),
+            ])
+        };
+        let plan = read(&game, &mods).unwrap();
+        plan.check(&resolved("1.0.5", 'c')).unwrap();
+        assert!(plan.check(&resolved("1.0.4", 'b')).is_err());
+    }
+
     #[test]
     fn missing_malformed_and_bad_checksum_locks_refuse_before_fetch() {
         let dir = tempfile::tempdir().unwrap();
@@ -836,7 +1347,8 @@ mod tests {
         }];
         let game = "version=4\npackage=[]\n";
         let missing = Plan::read(game, &projects, &wanted).err().unwrap();
-        assert!(missing.contains("Cargo.lock"), "{missing}");
+        let said = missing.why("example").unwrap();
+        assert!(said.contains("has no Cargo.lock file"), "{said}");
         for (text, expected) in [
             ("version=4", "missing packages"),
             (

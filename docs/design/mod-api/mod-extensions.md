@@ -345,7 +345,7 @@ None without a declaration: nothing is added to configuration or the tag loader.
 
 ## Mixed native and wasm mods
 
-Native and wasm mods can't call each other's functions: they live in different address spaces. Today a wasm mod whose dependency is a native mod is refused at load. `groups()` resolves over the wasm packages only, so it reports `MissingDependency` ("needs X, which isn't installed"), which is misleading. The reverse direction wasn't traced: whether the launcher's native build would compile a wasm library's source natively is **not checked**. This design proposes:
+Native and wasm mods can't call each other's functions: they live in different address spaces. **Implemented (horizon-rust/horizon#27537, first part):** a dependency across targets loads and is never linked. A wasm mod may list a native mod under `[dependencies]` and the reverse. The wasm loader's `groups()` leaves a native dependency the game runs out of the group and refuses the dependent (`MissingDependency`) when it doesn't run; the launcher's native build leaves a wasm dependency out of the Cargo graph; `cargo horizon-mod build` links no declared mod that isn't a wasm member and refuses a native mod's crate as a wasm mod's Cargo dependency, naming it. The game's joint resolution of both targets checks the version and orders the library first, a native mod whose library is missing, too old or refused at load is refused by name (and so are the wasm mods depending on that native mod), and a recorded layout mismatch is still refused, naming the type. What the addon reaches across targets is what already goes through the game: content by id and capabilities whose handler is a `mod_api` trait. Mod hooks, mod registries and library-defined handler traits across targets are the next parts, below. This design proposes:
 
 **Rule.** A library is loaded on exactly one target. An addon on the other target may still depend on it, but only through extension points that go through the game. It never links the library's code.
 
@@ -382,7 +382,7 @@ Sizes are estimates.
 | 3 | Mod registries: `ModRegistry`, slots through `Names`, sync during configuration, tags, saves by name. | ~900 | 1; coordinate the key space with arismoko/horizon#2332 |
 | 4 | Part kinds on the shared table, including registry scope. | ~600 | 1, 3 (for registry scope) |
 | 5 | Scoped state and `ServiceKey`; `AttachmentHolder::Server` if question 4 says yes. | ~600 | 1 |
-| 6 | Mixed targets: the cross-target refusals with clear messages (they can land early and small), then cross-target hook forwarding and registry value reads over the derive's per-mod layouts. | ~300 + ~800 | D2, 2, 3; question 1 |
+| 6 | Mixed targets: cross-target dependencies that load without linking, with the refusals named (**done**, horizon-rust/horizon#27537), then cross-target hook forwarding and registry value reads over the derive's per-mod layouts. | ~300 + ~800 | D2, 2, 3; question 1 |
 | 7 | Optional: `#[mod_api::extension]` cross-target trait calls. | large | 6; an owner decision |
 
 Each stage updates this book page into a how-to and adds rustdoc. None of them touches point machinery before arismoko/horizon#2242 merges.

@@ -1,6 +1,7 @@
 """The surface report step: which base it compares, when it passes, when it fails."""
 import contextlib
 import importlib.util
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -81,6 +82,33 @@ class BaseCommitTests(unittest.TestCase):
         sha, why = surface_report.base_commit("push", "", None, None)
         self.assertIsNone(sha)
         self.assertEqual(why, "no base for a push run")
+
+
+class PublishedTests(unittest.TestCase):
+    """The surfaces of the published SDKs, from their releases."""
+
+    def test_every_page_of_releases_is_read_and_only_published_sdks_count(self):
+        pages = {1: [("sdk-a", False), ("launcher@1", False), ("sdk-draft", True)], 2: [("sdk-b", False)]}
+
+        def api(path):
+            rows = pages[int(path.rpartition("=")[2])]
+            return [{"tag_name": tag, "draft": draft} for tag, draft in rows]
+        with mock.patch.object(surface_report, "PAGE", 3):
+            self.assertEqual([row["tag_name"] for row in surface_report.sdk_releases(api)], ["sdk-a", "sdk-b"])
+
+    def test_each_surface_is_saved_and_one_that_is_missing_or_another_is_an_error(self):
+        def release(commit, **asset):
+            return {"tag_name": f"sdk-{commit}", "assets": [{"name": "surface.json", "browser_download_url": commit, **asset}]}
+        good = [release("1" * 40, digest="sha256:" + hashlib.sha256(b"1" * 40).hexdigest()), release("2" * 40)]
+        with tempfile.TemporaryDirectory() as directory:
+            def read(releases):
+                return surface_report.published_surfaces(Path(directory), lambda: releases, str.encode)
+            found = read(good)
+            self.assertEqual([(name, path.read_bytes()) for name, path in found],
+                             [("1" * 10, b"1" * 40), ("2" * 10, b"2" * 40)])
+            for bad in ([], [release("3" * 40, digest="sha256:0")], [release("3" * 40, name="calls.json")]):
+                with self.assertRaises(ValueError):
+                    read(bad)
 
 
 class NewApiTests(unittest.TestCase):
@@ -494,7 +522,7 @@ class MainTests(unittest.TestCase):
     def test_a_report_is_printed_written_and_its_code_returned(self):
         fetched, asked = [], []
 
-        def report(tool, base, head, work, gate_on, layouts):
+        def report(tool, base, head, work, gate_on, layouts, historical, published):
             asked.append(layouts())
             return 1, "Surface: breaking\n"
 
@@ -531,9 +559,14 @@ class MainTests(unittest.TestCase):
             self.assertIn("The gate fails without that check.", out)
             code, out, _ = run(False, grown, **patches)
             self.assertEqual(code, 0)
-            self.assertIn("::warning::The last published SDK could not be read", out)
+            self.assertIn("::warning::A published SDK could not be read", out)
             # Any change to the API's code needs that SDK too: its types keep their shape.
             self.assertEqual(run(True, lambda sha: (False, False, True), **patches)[0], 1, patches)
+        # And every other published one.
+        last = {"previous_sdk": lambda sha: "sdk", "historical_surface": lambda *a: ("s", "c")}
+        code, out, _ = run(True, lambda sha: (False, False, True), published_surfaces=broken, **last)
+        self.assertEqual(code, 1)
+        self.assertIn("A published SDK could not be read", out)
         # Whether a type grew is itself not known.
         self.assertEqual(run(True, broken)[0], 1)
         # A note alone is judged against the base when that SDK cannot be read.
@@ -543,8 +576,8 @@ class MainTests(unittest.TestCase):
             base_commit=lambda *a: ("abcd", ""), unpack=lambda sha, into: None, gate_changed=lambda sha: "",
             gate=lambda _: True, notes_and_growth=grown, previous_sdk=lambda sha: "sdk",
             historical_surface=lambda *a: ("s", "c"),
-            report=lambda *a: (seen.append(a[-1]), (0, "Surface: additive\n"))[1])
-        self.assertEqual((code, seen), (0, [("s", "c")]))
+            report=lambda *a: (seen.append(a[-2:]), (0, "Surface: additive\n"))[1])
+        self.assertEqual((code, seen), (0, [(("s", "c"), [])]))
 
     def test_the_api_code_is_every_crate_the_exporter_reads(self):
         self.assertLessEqual({"crates/horizon-mod-api/src", "crates/horizon-mod-vocab/src", "crates/horizon-core/src",
@@ -620,6 +653,7 @@ class MainTests(unittest.TestCase):
             code, out, _ = self.run_main(
                 ROOT=clone, github_api=releases, base_commit=lambda *a: (base, ""), gate_changed=lambda sha: "", gate=lambda _: True,
                 historical_surface=lambda tool, sha, work: (surface_report.fetch_commit(sha), seen.append(sha)),
+                published_surfaces=lambda work: [],
                 report=lambda *a: (0, "Surface: additive\n"))
             self.assertEqual((code, seen), (0, [sdk]), out)
             self.assertEqual(git("rev-parse", "--is-shallow-repository").strip(), "false")

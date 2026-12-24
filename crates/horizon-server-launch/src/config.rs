@@ -24,6 +24,8 @@ pub const FILE: &str = "server.toml";
 
 /// The `backups.keep` values `config set` and `server.toml` both accept.
 pub const BACKUPS_KEEP: std::ops::RangeInclusive<i64> = 1..=1000;
+/// The `backups.replaced_keep` values `config set` and `server.toml` both accept (0 keeps all).
+pub const BACKUPS_REPLACED_KEEP: std::ops::RangeInclusive<i64> = 0..=1000;
 pub const PROPERTIES: &str = "server.properties";
 
 /// What `init` writes: every typed setting, with vanilla 26.4's defaults and what it means.
@@ -74,8 +76,10 @@ low_memory = false           # true: no transparent huge pages, ~60 MB less idle
 parallel_tick = false        # true: the tick shares its work among helper threads; "auto": it decides (docs/hosting.md)
 
 [backups]
+path = "backups"             # backup folder: relative to the server folder, or an absolute path on another drive
 every = "6h"                 # automatic backups while the server runs: 30m, 6h, 1d...; "0" turns them off
 keep = 12                    # automatic backups kept (backups made by hand are never deleted)
+replaced_keep = 0            # replaced worlds kept in the backups folder (0: keep all)
 
 [updates]
 keep = 1                     # other releases kept by updates, besides the one in use and the one rollback goes to
@@ -823,11 +827,66 @@ impl Transfer {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Backups {
+    /// Relative to the server folder, or absolute (for a backup drive).
+    pub path: String,
     pub every: String,
     pub keep: u32,
+    /// `replaced-<time>/` worlds kept in the backup folder; 0 keeps all.
+    pub replaced_keep: u32,
 }
 
 impl Backups {
+    fn check(&self, world: &str) -> Result<(), String> {
+        if self.path.trim().is_empty() || self.path.contains('\0') {
+            return Err(
+                "backups.path must name a folder (use \"backups\" for the folder beside the server)"
+                    .into(),
+            );
+        }
+        let path = Path::new(&self.path);
+        if !path.is_absolute() && !path.has_root() {
+            // What the relative path names from the server folder: refuse the world and the
+            // supervisor's own `.horizon` folder, which holds restore scratch space. A leading
+            // `..` that leaves the server folder is not ours to judge lexically.
+            let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+            let mut above_server = false;
+            for part in path.components() {
+                match part {
+                    std::path::Component::Normal(part) => parts.push(part),
+                    std::path::Component::ParentDir => {
+                        if parts.pop().is_none() {
+                            above_server = true;
+                        }
+                    }
+                    std::path::Component::CurDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_) => {}
+                }
+            }
+            if !above_server {
+                if parts
+                    .first()
+                    .is_some_and(|part| *part == std::ffi::OsStr::new(world))
+                {
+                    return Err(format!(
+                        "backups.path {:?} must be outside the world folder {world:?}",
+                        self.path
+                    ));
+                }
+                if parts
+                    .first()
+                    .is_some_and(|part| *part == std::ffi::OsStr::new(".horizon"))
+                {
+                    return Err(format!(
+                        "backups.path {:?} must not be inside .horizon",
+                        self.path
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The automatic backup period, or `None` when disabled.
     pub fn interval(&self) -> Result<Option<std::time::Duration>, String> {
         let every = self.every.trim();
@@ -921,8 +980,10 @@ impl Default for Engine {
 impl Default for Backups {
     fn default() -> Self {
         Self {
+            path: "backups".into(),
             every: "6h".into(),
             keep: 12,
+            replaced_keep: 0,
         }
     }
 }
@@ -1031,6 +1092,7 @@ impl Config {
                 w.generator_settings
             )
         })?;
+        self.backups.check(&w.name)?;
         self.backups.interval()?;
         self.panel.address()?;
         self.api.check()?;
@@ -1086,6 +1148,15 @@ impl Config {
             return Err(format!(
                 "backups.keep is {}: use {} to {} (to stop automatic backups, set backups.every = \"0\")",
                 self.backups.keep,
+                range.start(),
+                range.end()
+            ));
+        }
+        let range = BACKUPS_REPLACED_KEEP;
+        if !range.contains(&i64::from(self.backups.replaced_keep)) {
+            return Err(format!(
+                "backups.replaced_keep is {}: use {} to {} (0 keeps every replaced world)",
+                self.backups.replaced_keep,
                 range.start(),
                 range.end()
             ));
@@ -1304,8 +1375,10 @@ pub fn render(config: &Config) -> String {
         ("engine", "restart_on_crash"),
         ("engine", "low_memory"),
         ("engine", "parallel_tick"),
+        ("backups", "path"),
         ("backups", "every"),
         ("backups", "keep"),
+        ("backups", "replaced_keep"),
         ("updates", "keep"),
         ("panel", "bind"),
         ("panel", "allow_public"),
@@ -1908,6 +1981,50 @@ keep = {keep}
         assert!(with(1001).is_err());
         assert!(with(1).is_ok() && with(1000).is_ok());
         assert_eq!(Config::default().backups.keep, 12);
+    }
+
+    #[test]
+    fn backups_path_defaults_for_old_files_and_must_stay_clear_of_the_world() {
+        assert_eq!(Config::default().backups.path, "backups");
+        // A file written before `path` existed keeps its old behavior.
+        let old = Config::parse("[backups]\nevery = \"1d\"\nkeep = 2\n").unwrap();
+        assert_eq!(
+            (
+                old.backups.path.as_str(),
+                old.backups.every.as_str(),
+                old.backups.keep,
+                old.backups.replaced_keep,
+            ),
+            ("backups", "1d", 2, 0)
+        );
+        assert!(Config::parse("[backups]\nreplaced_keep = 1001\n").is_err());
+        assert!(Config::parse("[backups]\nreplaced_keep = 1000\n").is_ok());
+        let mut custom = Config::parse("[backups]\npath = \"/mnt/hdd/backups\"\n").unwrap();
+        custom.backups.replaced_keep = 3;
+        assert_eq!(custom.backups.path, "/mnt/hdd/backups");
+        assert_eq!(Config::parse(&render(&custom)).unwrap(), custom);
+        assert!(
+            Config::parse("[backups]\npath = \"archive\"\n")
+                .unwrap()
+                .backups
+                .path
+                == "archive"
+        );
+        // A relative path that leaves the server folder is not the server's own `world`.
+        assert!(Config::parse("[backups]\npath = \"../world/backups\"\n").is_ok());
+        for bad in [
+            "",
+            " ",
+            "world",
+            "world/archives",
+            "./world/archives",
+            "x/../world/backups",
+            ".horizon",
+            ".horizon/restore",
+        ] {
+            let text = format!("[backups]\npath = {bad:?}\n");
+            assert!(Config::parse(&text).is_err(), "{bad:?}");
+        }
     }
 
     /// The game parses these as Java ints and replaces what does not fit with its default, unannounced.

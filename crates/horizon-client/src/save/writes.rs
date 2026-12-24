@@ -332,6 +332,7 @@ impl SaveDir {
         let entity_records = self.entity_records.clone();
         let outstanding = self.outstanding.clone();
         let backend = self.backend.clone();
+        let damaged_entities = self.damaged_entities.clone();
         // Encoding a record can enter a wasm mod, which needs the guest stack.
         let thread = horizon_guest_stack::spawn("horizon-region-writer".into(), move || {
             let mut buffer: std::collections::VecDeque<Submission> =
@@ -413,6 +414,13 @@ impl SaveDir {
                                 claims.push((key, snapshot));
                             }
                         }
+                    }
+                    if kind == Folder::Entities {
+                        records.retain(|&(key, _)| {
+                            damaged_entities::keep_copy(&root, cache, &damaged_entities, key)
+                                .map_err(|error| failures.reject(folder, key, error))
+                                .is_ok()
+                        });
                     }
                     write_region_batch(
                         &root,
@@ -585,6 +593,17 @@ impl SaveDir {
         let mut errors: Vec<_> = rejected.values().map(|r| r.error.as_str()).collect();
         errors.sort_unstable();
         Err(format!("unsaved {}", errors.join("; ")).into())
+    }
+
+    /// Whether everything registered so far is on the disk: nothing waits, and nothing is rejected. A failed write of
+    /// the files rejects its records until a later write has them, so unlike [`Self::flush`] this is true again then.
+    /// Never waits.
+    pub fn settled(&self) -> bool {
+        self.outstanding.count.lock().is_ok_and(|count| *count == 0)
+            && self.pending.lock().is_ok_and(|pending| pending.is_empty())
+            && self.ensure_durable().is_ok()
+            && self.check_storage().is_ok()
+            && (self.backend.as_ref()).is_none_or(|backend| backend.write_status().is_ok())
     }
 
     /// Wait for a complete level save, not just for the writer to go idle.

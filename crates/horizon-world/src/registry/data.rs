@@ -12,6 +12,8 @@ pub(super) struct Data {
     /// States whose hash an earlier state already took (none in vanilla).
     pub(super) collided: BTreeMap<BlockState, BlockStateId>,
     pub(super) defaults: BTreeMap<String, BlockStateId>,
+    /// Mod block → the vanilla block it was made from (its `template`).
+    pub(super) templates: BTreeMap<String, String>,
 }
 
 impl Data {

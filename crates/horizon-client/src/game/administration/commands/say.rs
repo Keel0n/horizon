@@ -102,7 +102,10 @@ impl Game<'_> {
                 .as_ref()
                 .and_then(|host| host.hub.guests.get(sender))
                 .map(|guest| guest.conn);
-            let capture = conn.is_some() && conn == self.lan_acting && self.chat_capture.is_some();
+            let capture = self.cmds.record_own_chat
+                && conn.is_some()
+                && conn == self.lan_acting
+                && self.chat_capture.is_some();
             // `Hub::send_disguised` gives lines only to players who show chat; the captured
             // copies must not bring them back as command feedback.
             let shows_chat = self.lan.as_ref().is_some_and(|host| {

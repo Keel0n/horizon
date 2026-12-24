@@ -1,4 +1,5 @@
 use super::{Attack, HurtSource, names_its_projectile};
+use crate::advancements::EntityView;
 use crate::mobs::{Damage, DamageKind, Who};
 
 /// The living handle and direct entity of one damage source. `Who` is the
@@ -70,6 +71,20 @@ impl Attack {
         } else {
             0
         }
+    }
+    /// `DamageSource.getDirectEntity` as an entity predicate sees it, where the source of
+    /// `damage_type` names this hit's projectile.
+    pub fn direct_projectile(&self, damage_type: &str) -> Option<EntityView> {
+        if !self.is_projectile(self.projectile_direct(damage_type)) {
+            return None;
+        }
+        let (kind, position) = self.projectile_entity?;
+        Some(EntityView {
+            kind: kind.into(),
+            position,
+            nbt: self.direct_nbt.as_deref().cloned(),
+            ..Default::default()
+        })
     }
     /// The current player's source, shared by every phase and equipment continuation.
     pub fn player_source<'a>(&self, damage_type: &'a str, causing: i32) -> HurtSource<'a> {

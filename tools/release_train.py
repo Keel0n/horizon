@@ -178,7 +178,7 @@ def exporters():
     """The exporter and oracle sources horizon-prepare compiles: those its sources name."""
     names = set()
     for source in (ROOT / "crates" / "horizon-prepare" / "src").glob("*.rs"):
-        names.update(re.findall(r'"([A-Z]\w+\.java)"', source.read_text()))
+        names.update(re.findall(r'"([A-Z]\w+\.java)"', source.read_text(encoding="utf-8")))
     return {EXPORTERS + name for name in names}
 
 
@@ -377,12 +377,16 @@ def last_release(releases, kind):
     return max(ours, key=lambda release: tag_key(release["tag_name"]), default=None)
 
 
+def counts_for_release(pr):
+    return bool(pr["paths"]) and "skip-release" not in pr["labels"]
+
+
 def decision(kind, prs, now, paused=False, force=False, new_line=None, blockers=()):
     """Whether to release now, and why. prs: the merged pull requests since the last release, each with the
     files it changed under "paths" (player-facing ones only) and when it merged ("merged_at"). new_line: the
     release line ("0.2") when it has no release of this kind yet; its first goes out at once. blockers: the open
     release-blocker issues; they hold every release, forced ones too."""
-    counted = [pr for pr in prs if pr["paths"] and "skip-release" not in pr["labels"]]
+    counted = [pr for pr in prs if counts_for_release(pr)]
     urgent = [pr for pr in counted if "release-now" in pr["labels"]]
     merged = [pr["merged_at"] for pr in counted if pr.get("merged_at")]
     max_wait = LAUNCHER_MAX_WAIT if kind == "launcher" else MAX_WAIT
@@ -497,7 +501,7 @@ def line_intro(kind, version, previous):
 
 def notes(kind, version, prs, issues, previous=None):
     """(title, body) of a release. previous: the release before it, for a line's first release."""
-    shown = [pr for pr in prs if pr["paths"] and "skip-release" not in pr["labels"]]
+    shown = [pr for pr in prs if counts_for_release(pr)]
     new = [pr for pr in shown if "feature" in pr["labels"]]
     fixed = [pr for pr in shown if "feature" not in pr["labels"]]
     if kind == "game":
@@ -575,7 +579,7 @@ def nightly_builds_today(today):
 def nightly_decision(release, reason, prs, building, built_today, force=False, cap=NIGHTLY_CAP):
     """The train's decision held back by the Nightly build: one at a time, and at most `cap` a day unless a pull
     request is labelled release-now or the run is forced. Returns (release, reason, urgent)."""
-    urgent = force or any("release-now" in pr["labels"] for pr in prs if pr["paths"])
+    urgent = force or any("release-now" in pr["labels"] for pr in prs if counts_for_release(pr))
     if not release:
         return False, reason, urgent
     if building:

@@ -560,7 +560,10 @@ fn painting_center(p: &horizon_client::entities::Painting) -> Vec3 {
         (lo[2] + hi[2]) / 2.0,
     )
 }
-fn collect_tag_uuids(tag: &Tag, out: &mut horizon_client::fast_hash::FxHashSet<[i32; 4]>) {
+pub(super) fn collect_tag_uuids(
+    tag: &Tag,
+    out: &mut horizon_client::fast_hash::FxHashSet<[i32; 4]>,
+) {
     if let Some(u) = entity_nbt::uuid(tag) {
         out.insert(u);
     }
@@ -1435,7 +1438,12 @@ impl Game<'_> {
         &self,
         target: super::commands::Target,
     ) -> Option<[f64; 2]> {
-        let vehicle = self.passenger_vehicle_target(target)?;
+        // Live queries skip a killed rider that is still on its mount, but the mount saves it.
+        let vehicle = self.passenger_vehicle_target(target).or_else(|| {
+            let rider = super::native_entities::target_id(target)?;
+            let parent = self.passenger_object_vehicle(rider)?;
+            self.level_entity(parent as i32)
+        })?;
         let [x, _, z] = self.target_position(vehicle)?;
         Some([x, z])
     }
@@ -2980,10 +2988,11 @@ impl Game<'_> {
             .iter()
             .map(|(key, entities)| (*key, entities.len()))
             .collect();
+        let fence = self.regions.abandoned.as_deref();
         let saved = if census.is_some() {
-            self.save.save_entities_for_census(chunks, &keys, None)
+            self.save.save_entities_for_census(chunks, &keys, fence)
         } else {
-            self.save.save_entities_later(chunks)
+            self.save.save_entities_fenced(chunks, false, fence)
         };
         if let Err(e) = &saved
             && !e.is::<horizon_client::save::StorageFailed>()

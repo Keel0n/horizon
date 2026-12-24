@@ -613,6 +613,8 @@ pub struct Items {
     /// Whether the block entity type tag table is authoritative.
     pub block_entity_type_tags_available: bool,
     loot: Arc<horizon_world::loot::LootTables>,
+    /// NeoForge global loot modifiers, in the order they apply.
+    global_loot_modifiers: horizon_world::loot::GlobalLootModifiers,
     /// `Registries.PREDICATE`: what a table's string condition names, which a
     /// pack replaces or adds to (`LootItemCondition.CODEC`).
     predicates: Arc<HashMap<String, Value>>,
@@ -1402,6 +1404,8 @@ impl Items {
         // (content mods' tables, docs/modpacks.md), with the packs' over the
         // game's own: one map with the loot data of the same root and packs.
         let loot = horizon_world::loot::shared_tables(root, overlay)?;
+        let global_loot_modifiers =
+            horizon_world::loot::load_global_loot_modifiers(root, overlay, &loot);
         let predicates = horizon_world::loot::load_predicates(root, overlay)?;
         let registry_order = registry_order(root, &order);
         let enchantments = Arc::new(crate::enchant::Enchantments::load_with(
@@ -1437,6 +1441,7 @@ impl Items {
             block_entity_type_tag_order: block_entity_tag_order,
             block_entity_type_tags_available: true,
             loot,
+            global_loot_modifiers,
             predicates: Arc::new(predicates),
             songs: load_songs(root, overlay),
             instruments: load_instruments(root, overlay),
@@ -1462,6 +1467,13 @@ impl Items {
     /// Use the server's loaded loot-table snapshot for item and block drops.
     pub fn set_loot_tables(&mut self, tables: Arc<horizon_world::loot::LootTables>) {
         self.loot = tables;
+    }
+    /// Use the server's loaded global loot modifiers for item and block drops.
+    pub fn set_global_loot_modifiers(
+        &mut self,
+        modifiers: horizon_world::loot::GlobalLootModifiers,
+    ) {
+        self.global_loot_modifiers = modifiers;
     }
 
     pub fn get(&self, id: &str) -> Option<&ItemInfo> {
@@ -1534,6 +1546,7 @@ impl Items {
             block_entity_type_tag_order: HashMap::new(),
             block_entity_type_tags_available: true,
             loot: Default::default(),
+            global_loot_modifiers: Default::default(),
             predicates: Default::default(),
             songs: HashMap::new(),
             instruments: HashMap::new(),
@@ -2001,6 +2014,7 @@ impl Items {
         out
     }
 
+    #[cfg(test)]
     fn roll_block_table<R: RandomSource>(
         &self,
         table: &Value,
@@ -2009,16 +2023,16 @@ impl Items {
         roll: BlockLootRoll<'_>,
         random: &mut R,
     ) -> Vec<ItemStack> {
-        self.roll_block_table_at(table, block, properties, roll, random, roll.location)
+        self.roll_block_root(None, table, block, properties, roll, random)
     }
-    fn roll_block_table_at<R: RandomSource>(
+    fn roll_block_root<R: RandomSource>(
         &self,
+        id: Option<&str>,
         table: &Value,
         block: &str,
         properties: &horizon_world::chunk::BlockProperties,
         roll: BlockLootRoll<'_>,
         random: &mut R,
-        location: Option<&dyn Fn(&Value) -> Option<bool>>,
     ) -> Vec<ItemStack> {
         let ask = |_: &mut R, id: &str, level: u32| roll.levels.map_or(level, |ask| ask(id, level));
         let ctx = LootContext {
@@ -2026,11 +2040,14 @@ impl Items {
             explosion_radius: roll.explosion,
             this_entity: roll.breaker,
             block_levels: roll.levels.map(|_| &ask as &LootLevels<'_, R>),
-            location,
+            location: roll.location,
             keep_empty: roll.keep_empty,
             ..LootContext::new(self, block, properties)
         };
-        ctx.evaluate(table, random)
+        let mut out = Vec::new();
+        let aborted = ctx.evaluate_into(table, random, &mut out);
+        ctx.finish_root(id, aborted, random, &mut out);
+        out
     }
     /// Evaluate an entity's loot table (`minecraft:entities/<name>`).
     /// Evaluate any loot table by id (e.g. `minecraft:gameplay/chicken_lay`).
@@ -2174,9 +2191,10 @@ impl Items {
         };
         // LootTable.getRandomItemsRaw visits the table itself first.
         NESTED_ROLLS.with(|v| v.borrow_mut().push(id.to_owned()));
-        let out = ctx.roll(table, random);
-        ctx.query.finish(Some(id));
+        let mut out = Vec::new();
+        let aborted = ctx.roll_into(table, random, &mut out);
         NESTED_ROLLS.with(|v| v.borrow_mut().pop());
+        ctx.finish_root(Some(id), aborted, random, &mut out);
         Some(out)
     }
     /// The server random sequence a loot table draws from (`random_sequence`):
@@ -2188,13 +2206,13 @@ impl Items {
     }
     fn interact_roll<R: RandomSource>(
         &self,
+        id: &str,
         table: &Value,
         block: &str,
         properties: &horizon_world::chunk::BlockProperties,
         random: &mut R,
     ) -> Vec<ItemStack> {
-        let ctx = LootContext::new(self, block, properties);
-        ctx.roll(table, random)
+        LootContext::new(self, block, properties).evaluate_named_root(table, random, id)
     }
     /// `loot_table` drawing from any random (a random sequence).
     pub fn loot_table_from(
@@ -2365,29 +2383,34 @@ impl<R: RandomSource> LootContext<'_, R> {
     /// `LootTable.getRandomItems`: the table's stacks through
     /// `LootTable.createStackSplitter`, so none is larger than its stack size.
     /// The splitter draws nothing from `random`. A nested table entry rolls
-    /// `getRandomItemsRaw` ([`Self::evaluate`]), unsplit.
-    fn roll(&self, table: &Value, random: &mut R) -> Vec<ItemStack> {
-        let raw = self.evaluate(table, random);
-        let mut out = Vec::with_capacity(raw.len());
+    /// `getRandomItemsRaw` ([`Self::evaluate_into`]), unsplit. Appends to `out`; true when the
+    /// roll aborted ([`Self::evaluate_inner`]).
+    fn roll_into(&self, table: &Value, random: &mut R, out: &mut Vec<ItemStack>) -> bool {
+        let mut raw = Vec::new();
+        let aborted = self.evaluate_into(table, random, &mut raw);
         for stack in raw {
             // A `minecraft:dynamic` marker becomes the dynamic drops later, whatever its count.
             if stack.item.starts_with(DYNAMIC) {
                 out.push(stack);
             } else {
-                split_stack(self.items, stack, &mut out);
+                split_stack(self.items, stack, out);
             }
         }
-        out
+        aborted
     }
-    /// `LootTable.getRandomItemsRaw`.
+    #[cfg(test)]
     fn evaluate(&self, table: &Value, random: &mut R) -> Vec<ItemStack> {
         let mut out = Vec::new();
+        self.evaluate_into(table, random, &mut out);
+        out
+    }
+    /// `LootTable.getRandomItemsRaw`, appended to `out`; true when the roll aborted.
+    fn evaluate_into(&self, table: &Value, random: &mut R, out: &mut Vec<ItemStack>) -> bool {
         let mut sink = |_random: &mut R, stack: ItemStack, _emitted: bool| -> bool {
             out.push(stack);
             false
         };
-        self.evaluate_inner(table, random, &mut sink);
-        out
+        self.evaluate_inner(table, random, &mut sink)
     }
     /// `LootTable.getRandomItemsRaw` into `sink`: each stack goes to the
     /// sink as soon as this table's pool and table modifiers have run on
@@ -2397,7 +2420,7 @@ impl<R: RandomSource> LootContext<'_, R> {
     /// stay sunk (including a nested table's pre-throw stacks, with their
     /// modifiers applied), the throwing stack is discarded, and no later
     /// pool or roll draws -- the partial result stands in for the
-    /// exception, which `evaluate`'s callers cannot receive.
+    /// exception, which `evaluate_into`'s callers cannot receive.
     fn evaluate_inner(&self, table: &Value, random: &mut R, sink: &mut LootSink<'_, R>) -> bool {
         let ctx = self;
         for pool in table["pools"].as_array().into_iter().flatten() {
@@ -2671,6 +2694,9 @@ impl<R: RandomSource> LootContext<'_, R> {
         Self::number(v, random).round() as i32
     }
     fn condition(&self, c: &Value, random: &mut R) -> bool {
+        let Some(_level) = horizon_world::loot::nesting::enter() else {
+            return false;
+        };
         if let Some(holds) = self.stock_condition(c) {
             return holds;
         }
@@ -2877,6 +2903,9 @@ impl<R: RandomSource> LootContext<'_, R> {
         random: &mut R,
         out: &mut Vec<ItemStack>,
     ) -> std::result::Result<bool, ()> {
+        let Some(_level) = horizon_world::loot::nesting::enter() else {
+            return Ok(false);
+        };
         if !self.conditions(e, random) {
             return Ok(false);
         }
@@ -2956,6 +2985,9 @@ impl<R: RandomSource> LootContext<'_, R> {
         random: &mut R,
         out: &mut Vec<(i32, ItemStack, Value, bool)>,
     ) -> bool {
+        let Some(_level) = horizon_world::loot::nesting::enter() else {
+            return false;
+        };
         if !self.conditions(e, random) {
             return false;
         }
@@ -3142,21 +3174,27 @@ impl<R: RandomSource> LootContext<'_, R> {
     /// next stack is created, as vanilla's stream does. A table already
     /// rolling further out adds nothing.
     fn nested(&self, entry: &Value, random: &mut R, sink: &mut LootSink<'_, R>) -> bool {
+        let Some(_level) = horizon_world::loot::nesting::enter() else {
+            return false;
+        };
         let (name, table) = match &entry["value"] {
-            Value::String(name) => (name.as_str(), self.items.loot.get(name.as_str())),
-            inline @ Value::Object(_) => ("<inline>", Some(inline)),
+            Value::String(name) => (Some(name.as_str()), self.items.loot.get(name.as_str())),
+            // An inline table is its own node of the JSON that holds it: it cannot loop.
+            inline @ Value::Object(_) => (None, Some(inline)),
             _ => return false,
         };
         let Some(table) = table else {
             return false;
         };
-        let entered = NESTED_ROLLS.with(|v| {
-            let mut v = v.borrow_mut();
-            let fresh = !v.iter().any(|n| n == name);
-            if fresh {
-                v.push(name.to_owned());
-            }
-            fresh
+        let entered = name.is_none_or(|name| {
+            NESTED_ROLLS.with(|v| {
+                let mut v = v.borrow_mut();
+                let fresh = !v.iter().any(|n| n == name);
+                if fresh {
+                    v.push(name.to_owned());
+                }
+                fresh
+            })
         });
         if !entered {
             return false;
@@ -3172,7 +3210,9 @@ impl<R: RandomSource> LootContext<'_, R> {
             sink(random, stack, true)
         };
         let aborted = self.evaluate_inner(table, random, &mut entry_sink);
-        NESTED_ROLLS.with(|v| v.borrow_mut().pop());
+        if name.is_some() {
+            NESTED_ROLLS.with(|v| v.borrow_mut().pop());
+        }
         aborted
     }
     /// An enchantment function's `options` (`HolderSet`): a tag, a list or

@@ -419,8 +419,11 @@ impl FallDamageWorld for MotionWorld<'_, '_, '_> {
     type State = BlockStateId;
     fn fall_distance_multiplier(&mut self) -> Result<f32> {
         // `EntityFluidInteraction.getFallDistanceMultiplier`: water zeroes
-        // the fall, lava halves it, anything else's terrain leaves it.
-        Ok(if self.player.fluids.was_touching_water {
+        // the fall, also when this tick's moves only touched it, lava halves
+        // it, anything else's terrain leaves it.
+        let fluids = &self.player.fluids;
+        let touched = fluids.interaction.fall_distance_multiplier() == 0.0;
+        Ok(if fluids.was_touching_water || touched {
             0.0
         } else if self.player.is_in_lava() {
             0.5

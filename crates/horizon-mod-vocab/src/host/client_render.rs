@@ -114,6 +114,26 @@ pub trait ClientRenderClientHost {
         rgba: &[u8],
     ) -> Result<(), DynamicTextureError>;
     /// Side: client.
+    /// Vanilla's `TextureManager.register(id, new DynamicTexture(...))` with explicit sampling:
+    /// like [`create_dynamic_texture`](Self::create_dynamic_texture), but the standalone
+    /// `Rgba8Unorm` GPU texture uses `sampler.filter` and `sampler.address` instead of nearest
+    /// filtering and repeat addressing. [`DynamicTextureSampler::default`] or
+    /// [`DynamicTextureSampler::new`] builds the sampler; `DynamicTextureSampler::default()`
+    /// selects nearest filtering and repeat addressing. The chosen sampler stays with the texture across
+    /// [`update_dynamic_texture`](Self::update_dynamic_texture) size changes until freed.
+    ///
+    /// Refused by name, with nothing changed and nothing allocated, as [`DynamicTextureError`]
+    /// lists: `Unavailable`, `NotOwned`, `BadSize`, `TooLarge` and `NameTaken`.
+    #[access(WorldOnly)]
+    fn create_dynamic_texture_with(
+        &mut self,
+        id: &Identifier,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        sampler: DynamicTextureSampler,
+    ) -> Result<(), DynamicTextureError>;
+    /// Side: client.
     /// Vanilla's `DynamicTexture.upload` of new pixels: the calling mod's image `id` takes
     /// `rgba`, `width * height` pixels of four bytes, from the next frame on. Changing the size
     /// reallocates the underlying GPU texture in place under the same id.

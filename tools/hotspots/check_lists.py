@@ -19,6 +19,10 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+if not __package__:
+    sys.path.append(str(ROOT))
+from tools.layering.rust_text import blank  # noqa: E402
+
 EXPORTS = "crates/horizon-mod-vocab/src/exports"
 LIMIT = 12
 
@@ -43,7 +47,6 @@ RETIRED = {
 }
 
 USE = re.compile(r"\bpub(?:\s*\([^)]*\))?\s+use\s+([^;]*);")
-COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 
 
 def use_names(tree):
@@ -71,7 +74,7 @@ def use_names(tree):
 def longest_list(source):
     """Names in the longest braced `pub use` of a Rust source (0 when none has braces)."""
     best = 0
-    for m in USE.finditer(COMMENT.sub("", source)):
+    for m in USE.finditer(blank(source)):
         tree = m.group(1)
         if "{" not in tree:
             continue

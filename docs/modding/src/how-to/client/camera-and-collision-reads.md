@@ -190,6 +190,19 @@ a plain read-only value with no conversion into `LivingRef`;
 `Host::living` on a client still resolves only the local player, because
 that handle carries writes.
 
+`ClientHost::client_display_text(entity)` reads the text of a text display the server shows this
+client, such as a hologram label or timer, as the display draws it from the entity data the
+server sent (a string's legacy `§` codes are applied as colours, not kept as characters, unlike
+vanilla's `TextDisplay.getText`). It is empty
+when the server sent none (the default), and `None` for a stale handle, an entity this client is
+not shown, or another kind of entity.
+
+`ClientHost::client_entity_flags(entity)` reads whether an entity the server shows this client is
+`invisible` and `glowing`, as the server synced them (`Entity.DATA_SHARED_FLAGS_ID`): use it to tell
+an invisible armor stand that carries a label from a visible entity. An invisibility effect the
+server does not send to this client reads as visible. `None` for a stale handle, an entity this
+client is not shown (the local player included) or no client world.
+
 A client `EntityRef` supports `bounding_box(host)`, `eye_height(host)` and
 `eye_position(host)`. For the local player these use the current predicted body and pose;
 for a tracked target they use the client's displayed body. Stale handles and entities the
@@ -213,6 +226,12 @@ These read the local player as the client sees it. None of them sends packets.
   it on `minecraft:brand` (`ClientPacketListener.serverBrand`): "vanilla", "Paper", "horizon" and so
   on, the integrated server's in single player. `None` outside a world or before the server sends
   one.
+- `ClientHost::client_session().client_sidebar()` is the scoreboard sidebar as the HUD draws it:
+  `ClientSidebar { title, lines }`, each `ClientSidebarLine` with the drawn `name` (display name or
+  holder, with its team's prefix, suffix and colour), the `score` text after its number format
+  (empty for a blank one) and the `value`. Lines come highest value first, then by holder name
+  ignoring case (not the drawn `name`), without `#` holders and at most the 15 drawn. It is `None` with no objective in the sidebar
+  or outside a world.
 - `ClientHost::client_session().client_tab_list()` is the player list as the Tab overlay draws it:
   `ClientTabList { entries, header, footer }`. Each `ClientTabListEntry` has the profile `name`,
   `uuid`, `game_mode`, `latency` and the `display` text as drawn (`getNameForDisplay`: the display

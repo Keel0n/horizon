@@ -361,7 +361,7 @@
   "horizon.controller.guide.tabs": "Tabbladen",
   "horizon.controller.guide.take": "Pakken",
   "horizon.controller.guide.take_half": "Helft pakken",
-  "horizon.controller.guide.throw": "Gooien",
+  "horizon.controller.guide.throw": "Gooi",
   "horizon.controller.guide.trade": "Handelen",
   "horizon.controller.guide.use": "Gebruiken",
   "horizon.controller.guide.zoom": "Zoomen",
@@ -955,5 +955,6 @@
   "Crashed (skipped)": "Gecrasht (overgeslagen)",
   "Timed out (skipped)": "Time-out (overgeslagen)",
   "Interrupted (skipped)": "Onderbroken (overgeslagen)",
-  "Unavailable or incomplete": "Niet beschikbaar of onvolledig"
+  "Unavailable or incomplete": "Niet beschikbaar of onvolledig",
+  "horizon.no_resources.title": "47913fae-40ea-48c6-97b4-d02d132d9a9c.json"
 }

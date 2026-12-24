@@ -732,15 +732,18 @@ def harden_toml(text, bots_via=False):
 def copy_world(source, target):
     """A copy of the world folder `source` at `target` (copy-on-write where the file system has it), without its
     session lock. Returns the seconds it took."""
-    source = Path(source)
+    # The folder itself: `cp -a` copies a link as a link, and the run would then write to the original.
+    source = Path(source).resolve()
     if not (source / 'level.dat').is_file():
         raise RuntimeError(f'{source} is not a world folder (no level.dat)')
     started = time.time()
     if os.name == 'nt':
         shutil.copytree(source, target, symlinks=True)
     else:
+        # macOS's own cp by its path: a GNU one earlier in PATH has another option for the clone.
+        clone = ['/bin/cp', '-ca'] if sys.platform == 'darwin' else ['cp', '-a', '--reflink=auto']
         try:
-            subprocess.run(['cp', '-a', '--reflink=auto', str(source), str(target)], check=True)
+            subprocess.run([*clone, str(source), str(target)], check=True)
         except FileNotFoundError:
             shutil.copytree(source, target, symlinks=True)
     (target / 'session.lock').unlink(missing_ok=True)

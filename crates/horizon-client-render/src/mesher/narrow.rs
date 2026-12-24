@@ -1,8 +1,8 @@
 //! The narrow form of a section's compact layout (`packed`): a cube face's record takes 12
 //! bytes, two to an arena slot, with its sprite and its grey levels in palettes of the mesh.
 //! terrain.wgsl's `narrow_record` gives back the 24-byte record, so every pass decodes it as
-//! before. Used while nothing reads per-slot side data (shader packs, looks, the visibility
-//! buffer).
+//! before. Used while nothing reads per-slot side data (looks, the visibility buffer); a
+//! shader pack's sources go in the records themselves, below.
 //!
 //! The range holds, in slots: the records in mesh order; the palettes; the 24-byte records of
 //! the quads a narrow one does not fit (RECT, box, full and alpha-coded ones); then the wide
@@ -15,10 +15,22 @@
 //!
 //! An indirect record's word 0 is instead the slots from its own to the quad's 24-byte record.
 //!
+//! While a shader pack reads each quad's source (`TerrainSource`: block state, cell, fluid,
+//! emitted light), the records carry it (`pack_atlas::PULL_FLAT` reads them). A cube face's
+//! material is two entries, `m` even: `m`'s is as above and `m + 1`'s holds the state and
+//! the cell without its place, which is the face's. An indirect record's words 1 and 2 hold
+//! its quad's state and cell. So no per-slot buffer is needed.
+//!
+//! A pack's `separateAo` gives a face's corners their own alpha. With sources, a face holds
+//! it too: its grey entry is two words, the second the corners' alphas (`alpha_word`), and
+//! its material's tint has none. `narrow_record` reads the first word only, which is all
+//! it needs: the pack's decoder draws these meshes.
+//!
 //! The palette's base slot is the record's slot rounded down to 4, plus 4 times the distance.
 //! Grey entries (a word of four grey levels) go up from it; materials (tint with alpha, UV
 //! word, layer) go down from it, material `m` three words at `3 * (m + 1)` below. A range
 //! starts on a multiple of `arena::GRAIN` slots, so the rounding stays inside it.
+use super::TerrainSource;
 use super::packed::{BOX, FULL, RECT};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +46,18 @@ pub fn narrowing() -> bool {
     NARROW.load(Ordering::Relaxed)
 }
 
+/// Whether the narrow form carries each quad's source: set by the renderer while a shader
+/// pack draws.
+static SOURCED: AtomicBool = AtomicBool::new(false);
+
+pub fn source_quads(on: bool) {
+    SOURCED.store(on, Ordering::Relaxed);
+}
+
+pub fn sourcing() -> bool {
+    SOURCED.load(Ordering::Relaxed)
+}
+
 /// Word 2's bit of a record that points at a 24-byte one.
 pub const INDIRECT: u32 = 1 << 31;
 /// The draws' base vertex of a narrow mesh: `NARROW_BASE + 4 * r + corner` is a corner of the
@@ -43,48 +67,82 @@ const MATERIALS: usize = 1 << 8;
 const GRAYS: usize = 1 << 11;
 const DISTANCES: usize = 1 << 10;
 
+/// Renames a cube face's record after `cell`, the block it came from, where it lies on that
+/// block's side: the same plane is the low side of one block and the high side of the one
+/// before. False where `cell` is no block the face touches.
+#[inline]
+fn own_face(w: &mut [u32; 6], cell: u32) -> bool {
+    let face = w[5] >> 12;
+    let shift = 4 * (face >> 12 & 3);
+    let plane = (face >> shift & 15) + (face >> 14 & 1);
+    let block = cell >> shift & 15;
+    let others = !(15 << shift) & 0xFFF;
+    if face & others != cell & others || !(block..=block + 1).contains(&plane) {
+        return false;
+    }
+    let face = face & !(15 << shift | 1 << 14) | block << shift | (plane - block) << 14;
+    w[5] = w[5] & 0xFFF | face << 12;
+    true
+}
+
 /// An open-addressing set of palette entries, in the order first seen.
-struct Palette<const N: usize> {
-    entries: Vec<[u32; 3]>,
+pub(super) struct Palette<const W: usize, const N: usize> {
+    entries: Vec<[u32; W]>,
     /// Entry index plus one, or 0.
     table: [u16; N],
+    /// The table's places in use: clearing them alone leaves the rest of the cache be.
+    used: Vec<u16>,
     last: usize,
 }
 
-impl<const N: usize> Palette<N> {
-    const fn new() -> Self {
+impl<const W: usize, const N: usize> Palette<W, N> {
+    pub(super) const fn new() -> Self {
         Self {
             entries: Vec::new(),
             table: [0; N],
+            used: Vec::new(),
             last: 0,
         }
     }
 
-    fn clear(&mut self) {
+    pub(super) fn entries(&self) -> &[[u32; W]] {
+        &self.entries
+    }
+
+    pub(super) fn clear(&mut self) {
         self.entries.clear();
-        self.table.fill(0);
+        for at in self.used.drain(..) {
+            self.table[usize::from(at)] = 0;
+        }
         self.last = 0;
     }
 
-    /// `entry`'s index, adding it while there are fewer than `N / 2`.
+    /// `entry`'s index, adding it while there are fewer than `limit`, at most `N / 2`.
     #[inline]
-    fn index(&mut self, entry: [u32; 3]) -> Option<usize> {
+    pub(super) fn index(&mut self, entry: [u32; W], limit: usize) -> Option<usize> {
         // Neighbouring quads mostly repeat one.
         if self.entries.get(self.last) == Some(&entry) {
             return Some(self.last);
         }
-        let hash =
-            (entry[0] ^ entry[1].wrapping_mul(0x85EB_CA6B) ^ entry[2].wrapping_mul(0xC2B2_AE35))
-                .wrapping_mul(0x9E37_79B9);
+        // Each word times its own constant, so that they multiply side by side.
+        let hash = entry
+            .iter()
+            .enumerate()
+            .fold(0u32, |hash, (i, &word)| {
+                let by = [1, 0x85EB_CA6B_u32, 0xC2B2_AE35][i % 3].rotate_left(5 * (i / 3) as u32);
+                hash ^ word.wrapping_mul(by)
+            })
+            .wrapping_mul(0x9E37_79B9);
         let mut at = (hash >> (32 - N.trailing_zeros())) as usize;
         loop {
             match self.table[at] {
                 0 => {
-                    if self.entries.len() == N / 2 {
+                    if self.entries.len() == limit {
                         return None;
                     }
                     self.entries.push(entry);
                     self.table[at] = self.entries.len() as u16;
+                    self.used.push(at as u16);
                     self.last = self.entries.len() - 1;
                     return Some(self.last);
                 }
@@ -100,8 +158,10 @@ impl<const N: usize> Palette<N> {
 
 /// A mesh worker's buffers for `narrow`, kept between meshes.
 struct Scratch {
-    materials: Palette<{ 2 * MATERIALS }>,
-    grays: Palette<{ 2 * GRAYS }>,
+    /// Tint with alpha, UV word, layer, and with sources the state and cell flags.
+    materials: Palette<5, { 2 * MATERIALS }>,
+    /// Grey levels and, with sources, the corners' alphas.
+    grays: Palette<2, { 2 * GRAYS }>,
     /// Each quad's material index over its grey index, or `INDIRECT_PICK`.
     picks: Vec<u32>,
     /// The indirect quads' 24-byte records, in mesh order.
@@ -121,22 +181,37 @@ thread_local! {
     };
 }
 
-/// Whether a 24-byte record is a cube face a narrow one holds: no alpha codes.
+/// Whether a 24-byte record is a cube face a narrow one holds: without sources, one with
+/// no alpha codes.
 #[inline]
-fn is_cube(w: &[u32; 6]) -> bool {
-    w[5] & (FULL | RECT) == 0 && w[3] >> 28 == 0 && w[4] >> 24 == 0
+fn is_cube(w: &[u32; 6], sourced: bool) -> bool {
+    w[5] & (FULL | RECT) == 0 && (sourced || w[3] >> 28 == 0 && w[4] >> 24 == 0)
+}
+
+/// A cube face record's four corner alphas in one word: corner 0's byte, then, from the
+/// top, the other corners' codes where a record's words 3 and 4 have them.
+#[inline]
+fn alpha_word(w: &[u32; 6]) -> u32 {
+    w[0] >> 24 | (w[3] & 0xF000_0000) | (w[4] & 0xFF00_0000) >> 4
 }
 
 /// Rewrites `layout`, the 24-byte compact layout of `quads` quads (`packed::layout`), as the
-/// narrow one, in place. Leaves it and replies `false` where that would be no smaller.
-pub fn narrow(layout: &mut Vec<[u32; 6]>, quads: usize) -> bool {
-    if quads == 0 || layout.len() < quads {
+/// narrow one, in place. `sources`: each quad's, for the records to carry, or none. Leaves
+/// `layout` and replies `false` where it cannot, or with no sources where it would be no
+/// smaller: with them the wide form would need 8 bytes a slot beside it.
+pub fn narrow(layout: &mut Vec<[u32; 6]>, quads: usize, sources: &[TerrainSource]) -> bool {
+    if quads == 0 || layout.len() < quads || !(sources.is_empty() || sources.len() == quads) {
         return false;
     }
-    SCRATCH.with_borrow_mut(|scratch| narrow_with(layout, quads, scratch))
+    SCRATCH.with_borrow_mut(|scratch| narrow_with(layout, quads, sources, scratch))
 }
 
-fn narrow_with(layout: &mut Vec<[u32; 6]>, quads: usize, scratch: &mut Scratch) -> bool {
+fn narrow_with(
+    layout: &mut Vec<[u32; 6]>,
+    quads: usize,
+    sources: &[TerrainSource],
+    scratch: &mut Scratch,
+) -> bool {
     let Scratch {
         materials,
         grays,
@@ -147,12 +222,26 @@ fn narrow_with(layout: &mut Vec<[u32; 6]>, quads: usize, scratch: &mut Scratch) 
     grays.clear();
     picks.clear();
     indirect.clear();
-    for w in &layout[..quads] {
-        let pick = is_cube(w)
+    let sourced = !sources.is_empty();
+    // A material's words in the palette, the indices of its records between them, and a
+    // grey entry's words.
+    let (stride, step, gray_words) = if sourced { (6, 2, 2) } else { (3, 1, 1) };
+    for (i, w) in layout[..quads].iter().enumerate() {
+        let source = sources.get(i).copied().unwrap_or_default();
+        // A face's place stands for its source's cell. `layout` stays as it is until
+        // nothing can reject it, so this only asks.
+        let pick = (is_cube(w, sourced) && (!sourced || own_face(&mut { *w }, source.cell)))
             .then(|| {
-                let m = materials.index([w[0], w[2], w[3] & 0xFFFF])?;
-                let g = grays.index([w[1], 0, 0])?;
-                Some((m << 16 | g) as u32)
+                // With sources the alpha is the grey entry's.
+                let (tint, alpha) = if sourced {
+                    (w[0] & 0x00FF_FFFF, alpha_word(w))
+                } else {
+                    (w[0], 0)
+                };
+                let entry = [tint, w[2], w[3] & 0xFFFF, source.state, source.cell >> 12];
+                let m = materials.index(entry, MATERIALS / step)?;
+                let g = grays.index([w[1], alpha], GRAYS / gray_words)?;
+                Some(((m * step) << 16 | (g * gray_words)) as u32)
             })
             .flatten();
         if pick.is_none() {
@@ -163,13 +252,13 @@ fn narrow_with(layout: &mut Vec<[u32; 6]>, quads: usize, scratch: &mut Scratch) 
     // Where the wide layout's vertices and box slots start, after its records' padding.
     let tail = quads.next_multiple_of(4).min(layout.len());
     let records = quads.div_ceil(2);
-    let base = (records * 6 + 3 * materials.entries.len())
+    let base = (records * 6 + stride * materials.entries.len())
         .div_ceil(6)
         .next_multiple_of(4);
-    let wide = (base + grays.entries.len().div_ceil(6)).next_multiple_of(4);
+    let wide = (base + (gray_words * grays.entries.len()).div_ceil(6)).next_multiple_of(4);
     let moved = (wide + indirect.len()).next_multiple_of(4);
     let len = moved + (layout.len() - tail);
-    if len >= layout.len() || base / 4 >= DISTANCES {
+    if (!sourced && len >= layout.len()) || base / 4 >= DISTANCES {
         return false;
     }
     // Indirect records first, their distances counted from where they go.
@@ -190,6 +279,12 @@ fn narrow_with(layout: &mut Vec<[u32; 6]>, quads: usize, scratch: &mut Scratch) 
             }
         }
     }
+    // Only sources can make it longer: the vertices then move up, clear of all written below.
+    let old = layout.len();
+    if len > old {
+        layout.resize(len, [0; 6]);
+        layout.copy_within(tail..old, moved);
+    }
     // Forwards: record `i` is written at or before where it was read.
     let words: &mut [u32] = bytemuck::cast_slice_mut(layout);
     let mut next = wide;
@@ -197,9 +292,18 @@ fn narrow_with(layout: &mut Vec<[u32; 6]>, quads: usize, scratch: &mut Scratch) 
         let slot = i / 2;
         let record = if pick == INDIRECT_PICK {
             next += 1;
-            [(next - 1 - slot) as u32, 0, INDIRECT]
+            let source = sources.get(i).copied().unwrap_or_default();
+            [
+                (next - 1 - slot) as u32,
+                source.state,
+                source.cell | INDIRECT,
+            ]
         } else {
             let (m, g) = (pick >> 16, pick & 0xFFFF);
+            if sourced {
+                let w: &mut [u32; 6] = (&mut words[6 * i..6 * i + 6]).try_into().expect("6 words");
+                own_face(w, sources[i].cell);
+            }
             let [w3, w4, w5] = [words[6 * i + 3], words[6 * i + 4], words[6 * i + 5]];
             [
                 (w3 >> 16 & 0xFFF) | (w4 & 0xFFF) << 12 | m << 24,
@@ -212,21 +316,27 @@ fn narrow_with(layout: &mut Vec<[u32; 6]>, quads: usize, scratch: &mut Scratch) 
     // Everything written from here ends before `moved`, short of `tail`.
     words[3 * quads..6 * moved].fill(0);
     for (m, entry) in materials.entries.iter().enumerate() {
-        let at = 6 * base - 3 * (m + 1);
-        words[at..at + 3].copy_from_slice(entry);
+        let at = 6 * base - stride * (m + 1);
+        if sourced {
+            words[at..at + 3].copy_from_slice(&[entry[3], entry[4], 0]);
+        }
+        words[at + stride - 3..at + stride].copy_from_slice(&entry[..3]);
     }
     for (g, entry) in grays.entries.iter().enumerate() {
-        words[6 * base + g] = entry[0];
+        let at = 6 * base + gray_words * g;
+        words[at..at + gray_words].copy_from_slice(&entry[..gray_words]);
     }
     layout[wide..wide + indirect.len()].copy_from_slice(indirect);
-    layout.copy_within(tail.., moved);
-    layout.truncate(len);
+    if len <= old {
+        layout.copy_within(tail..old, moved);
+        layout.truncate(len);
+    }
     true
 }
 
 /// The 24-byte record of quad `q` of a narrow layout, and the slot its distances count from,
-/// as terrain.wgsl's `narrow_record` reads them.
-pub fn wide_record(layout: &[[u32; 6]], q: usize) -> ([u32; 6], usize) {
+/// as terrain.wgsl's `narrow_record` reads them, or with `sourced` as the pack's decoder.
+pub fn wide_record(layout: &[[u32; 6]], q: usize, sourced: bool) -> ([u32; 6], usize) {
     let words: &[u32] = bytemuck::cast_slice(layout);
     let [w0, w1, w2] = [words[3 * q], words[3 * q + 1], words[3 * q + 2]];
     let slot = q / 2;
@@ -237,12 +347,13 @@ pub fn wide_record(layout: &[[u32; 6]], q: usize) -> ([u32; 6], usize) {
     let base = 6 * ((slot & !3) + 4 * (w2 >> 21 & 0x3FF) as usize);
     let material = base - 3 * ((w0 >> 24) as usize + 1);
     let gray = base + (w1 >> 24 | (w2 >> 18 & 7) << 8) as usize;
+    let alpha = if sourced { words[gray + 1] } else { 0 };
     let record = [
-        words[material],
+        words[material] | alpha << 24,
         words[gray],
         words[material + 1],
-        words[material + 2] | (w0 & 0xFFF) << 16,
-        (w0 >> 12 & 0xFFF) | (w1 & 0xFFF) << 12,
+        words[material + 2] | (w0 & 0xFFF) << 16 | (alpha & 0xF000_0000),
+        (w0 >> 12 & 0xFFF) | (w1 & 0xFFF) << 12 | (alpha & 0x0FF0_0000) << 4,
         (w1 >> 12 & 0xFFF) | (w2 & 0x3_FFFF) << 12,
     ];
     (record, slot)
@@ -289,10 +400,10 @@ mod tests {
         let quads = solid.len() / 4;
         let mut records = layout(&solid, &vec![super::super::packed::WHITE; quads]);
         let wide_len = records.len();
-        assert!(narrow(&mut records, quads));
+        assert!(narrow(&mut records, quads, &[]));
         assert!(records.len() < wide_len * 2 / 3, "{}", records.len());
         for (q, quad) in solid.as_chunks::<4>().0.iter().enumerate() {
-            let (words, at) = wide_record(&records, q);
+            let (words, at) = wide_record(&records, q, false);
             for (corner, want) in quad.iter().enumerate() {
                 let got = if words[5] & FULL == 0 {
                     packed_vertex(&words, corner)
@@ -306,6 +417,63 @@ mod tests {
                     bytemuck::bytes_of(want),
                     "quad {q} corner {corner}"
                 );
+            }
+        }
+    }
+
+    /// Quads no narrow record fits, with sources: faces whose source's cell is not their
+    /// block, and a quad kept as vertices. The range grows by their records, what follows
+    /// them moves up whole, and each record carries its quad's source.
+    #[test]
+    fn a_layout_longer_with_sources_moves_its_vertices_whole() {
+        let mut solid: Vec<TerrainVertex> = (0..4).flat_map(face).collect();
+        solid[14].pos[1] += 0.3;
+        solid[14].pos[0] += 0.2;
+        let sources: Vec<_> = (0..4)
+            .map(|q| TerrainSource::new(70_000 + q, [q as i32, 5, 0], 3, true))
+            .collect();
+        let mut records = layout(&solid, &[super::super::packed::WHITE; 4]);
+        let wide_len = records.len();
+        assert!(narrow(&mut records, 4, &sources));
+        assert!(records.len() > wide_len);
+        let words: &[u32] = bytemuck::cast_slice(&records);
+        for (q, quad) in solid.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(words[3 * q + 1], sources[q].state);
+            assert_eq!(words[3 * q + 2], sources[q].cell | INDIRECT);
+            let (record, at) = wide_record(&records, q, true);
+            for (corner, want) in quad.iter().enumerate() {
+                let got = if record[5] & FULL == 0 {
+                    packed_vertex(&record, corner)
+                } else {
+                    bytemuck::cast(records[at + record[0] as usize + corner])
+                };
+                assert_eq!(bytemuck::bytes_of(&got), bytemuck::bytes_of(want));
+            }
+        }
+    }
+    /// With sources, a face on either side of its own block stays a 12-byte record, as does
+    /// one whose corners have their own alpha (`separateAo`).
+    #[test]
+    fn faces_on_their_blocks_high_side_keep_narrow_records() {
+        let mut solid: Vec<TerrainVertex> = (0..64).flat_map(face).collect();
+        for (i, v) in solid.iter_mut().enumerate() {
+            v.color = v.color & 0x00FF_FFFF | (51 * ((i as u32 / 4 + i as u32 % 4) % 5 + 1)) << 24;
+        }
+        let quads = solid.len() / 4;
+        // `face(n)` is the top of the block at `n`'s place.
+        let sources: Vec<_> = (0..quads as i32)
+            .map(|n| TerrainSource::new(1, [n % 16, n / 16 % 16, 0], 0, false))
+            .collect();
+        let mut records = layout(&solid, &vec![super::super::packed::WHITE; quads]);
+        assert!(narrow(&mut records, quads, &sources));
+        for (q, quad) in solid.as_chunks::<4>().0.iter().enumerate() {
+            let words: &[u32] = bytemuck::cast_slice(&records);
+            assert_eq!(words[3 * q + 2] & INDIRECT, 0, "quad {q}");
+            let (record, _) = wide_record(&records, q, true);
+            assert_eq!(record[5] >> 12 & 0xFFF, sources[q].cell & 0xFFF);
+            for (corner, want) in quad.iter().enumerate() {
+                let got = packed_vertex(&record, corner);
+                assert_eq!(bytemuck::bytes_of(&got), bytemuck::bytes_of(want));
             }
         }
     }

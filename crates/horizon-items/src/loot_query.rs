@@ -1,4 +1,5 @@
 use super::*;
+use horizon_world::loot::modifiers::ModifierKind;
 impl<R: RandomSource> LootContext<'_, R> {
     pub(super) fn stock_condition(&self, c: &Value) -> Option<bool> {
         // NeoForge's block loot asks the `shears_dig` ability where vanilla's asks for the
@@ -37,14 +38,42 @@ impl<R: RandomSource> LootContext<'_, R> {
         random: &mut R,
         id: &str,
     ) -> Vec<ItemStack> {
-        let items = self.roll(table, random);
-        self.query.finish(Some(id));
+        let mut items = Vec::new();
+        let aborted = self.roll_into(table, random, &mut items);
+        self.finish_root(Some(id), aborted, random, &mut items);
         items
     }
     pub(super) fn evaluate_root(&self, table: &Value, random: &mut R) -> Vec<ItemStack> {
-        let items = self.roll(table, random);
-        self.query.finish(None);
+        let mut items = Vec::new();
+        let aborted = self.roll_into(table, random, &mut items);
+        self.finish_root(None, aborted, random, &mut items);
         items
+    }
+    /// The end of a root roll (`LootTable.getRandomItems`): its table id is known, and the
+    /// global loot modifiers run on what it dropped. An `aborted` roll keeps its stacks and
+    /// runs no further modifier.
+    pub(super) fn finish_root(
+        &self,
+        id: Option<&str>,
+        mut aborted: bool,
+        random: &mut R,
+        items: &mut Vec<ItemStack>,
+    ) {
+        self.query.finish(id);
+        for modifier in self.items.global_loot_modifiers.entries() {
+            if aborted {
+                return;
+            }
+            if (modifier.condition.as_ref()).is_some_and(|c| !self.condition(c, random)) {
+                continue;
+            }
+            let ModifierKind::AddTable { table } = &modifier.kind;
+            if let Some(json) = self.items.loot.get(table) {
+                NESTED_ROLLS.with(|v| v.borrow_mut().push(table.clone()));
+                aborted = self.roll_into(json, random, items);
+                NESTED_ROLLS.with(|v| v.borrow_mut().pop());
+            }
+        }
     }
     /// The context a mod's own loot kind sees in this engine: the block and
     /// the tool it has, and a seed from the roll's random. The entity, the
@@ -113,9 +142,23 @@ impl Items {
                 sequences,
             ) {
                 let random = sequences.0.get(seq, sequences.1);
-                return self.roll_block_table(table, &block.name, &block.properties, roll, random);
+                return self.roll_block_root(
+                    Some(&id),
+                    table,
+                    &block.name,
+                    &block.properties,
+                    roll,
+                    random,
+                );
             }
-            self.roll_block_table(table, &block.name, &block.properties, roll, random)
+            self.roll_block_root(
+                Some(&id),
+                table,
+                &block.name,
+                &block.properties,
+                roll,
+                random,
+            )
         })
     }
     /// `Block.dropFromBlockInteractLootTable`: the `block_interact` table `id`
@@ -137,9 +180,9 @@ impl Items {
             match table.get("random_sequence").and_then(Value::as_str) {
                 Some(sequence) => {
                     let random = sequences.get(sequence, seed);
-                    self.interact_roll(table, &block.name, &block.properties, random)
+                    self.interact_roll(id, table, &block.name, &block.properties, random)
                 }
-                None => self.interact_roll(table, &block.name, &block.properties, random),
+                None => self.interact_roll(id, table, &block.name, &block.properties, random),
             }
         })
     }

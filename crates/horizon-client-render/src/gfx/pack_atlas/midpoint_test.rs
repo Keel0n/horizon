@@ -749,10 +749,9 @@ fn sample_page(
         bytemuck::bytes_of(&[0., 0., 0., scale]),
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
     );
-    let mut slots_data = vec![TerrainSource::default(); 4 * sources.len().max(1)];
-    for (q, &source) in sources.iter().enumerate() {
-        slots_data[q * 4] = source;
-    }
+    // One source a quad, by its first vertex over 4.
+    let mut slots_data = sources.to_vec();
+    slots_data.resize(sources.len().max(1), TerrainSource::default());
     let ids = buffer(
         bytemuck::cast_slice(&slots_data),
         wgpu::BufferUsages::STORAGE,

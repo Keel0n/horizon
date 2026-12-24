@@ -63,6 +63,11 @@ To find a clash before players meet it, look through the list `cargo horizon-mod
 struct listed at a line that really names the mod's own type is one. `built field by field` after it means a
 literal counts as building it too, so one new field in the API's struct is enough to refuse the mod.
 
+A hook's name right after a `.` is a method's: `stack.use_animation(host)` calls `ItemStack`'s method and does not
+count the `use_animation` hook. Anywhere else the name counts as the hook, also as a function or variable of the
+mod's own, so rename that one if a mod is refused over a hook it does not have. Inside a macro body, and in a file
+with a macro, derive or attribute from outside the mod and the API, it counts after a `.` too.
+
 What the parser cannot see counts as doubt, which refuses rather than guesses:
 - inside a macro body, an API struct name followed by `{` or `(` is a build, in full unless it ends in `..`,
   wherever it stands (`a < Pos(1, 2)`, `for Pos(x, y) in v`). A tuple or unit struct's name with no bracket

@@ -57,14 +57,16 @@ def parse_time(text):
 
 
 def waiting_jobs(jobs, now, hours):
-    """The jobs queued for a self-hosted runner for at least `hours`, in pools where no job runs at all (a busy
-    pool works through its queue; an idle one with jobs waiting is offline): [{name, labels, waited_h, url}]."""
+    """Return old queued self-hosted jobs with no running job that covers their required labels."""
     hosted = [job for job in jobs if "self-hosted" in (job.get("labels") or [])]
-    running = {pool(job["labels"]) for job in hosted if job.get("status") == "in_progress"}
+    running = [{label.casefold() for label in job["labels"]} for job in hosted if job.get("status") == "in_progress"]
     out = []
     for job in hosted:
+        if job.get("status") != "queued" or not job.get("created_at"):
+            continue
         labels = job["labels"]
-        if job.get("status") != "queued" or pool(labels) in running or not job.get("created_at"):
+        required = {label.casefold() for label in labels}
+        if any(required <= active for active in running):
             continue
         waited = (now - parse_time(job["created_at"])).total_seconds() / 3600
         if waited >= hours:

@@ -1,5 +1,6 @@
 use super::*;
 use crate::lan::{Joined, PlayerSender};
+use crate::save::read_dat;
 use horizon_protocol::packets::configuration::ClientInformation;
 use std::sync::{Arc, atomic::AtomicI32, mpsc};
 
@@ -838,6 +839,56 @@ fn write_player_copies_aside_a_destination_no_load_backed_up() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn an_io_error_refuses_login_before_fallback_and_allows_a_later_join() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path();
+    let mut level = Level {
+        player_uuid: Some(uuid_ints(45)),
+        ..Level::default()
+    };
+    level.write(world).unwrap();
+    assert!(save(&holding(45, "minecraft:diamond", 5), world));
+    let file = path(world, 45);
+    let held = file.with_extension("held");
+    std::fs::rename(&file, &held).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let fallback = file.with_extension("dat_old");
+    let before = std::fs::read(&fallback).unwrap();
+    let mut g = guest();
+    g.uuid = 45;
+    let error = try_load_disk(&mut g, world, &Default::default(), false).unwrap_err();
+    assert!(error.to_string().contains(&file.display().to_string()));
+    assert!(Level::try_read_with_registry(world, Default::default(), true).is_err());
+    assert!(
+        Level::try_read_with_registry(world, Default::default(), false)
+            .unwrap()
+            .is_some()
+    );
+    assert!(backups(world, 45).is_empty());
+    assert_eq!(std::fs::read(&fallback).unwrap(), before);
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&held, &file).unwrap();
+    assert!(try_load_disk(&mut g, world, &Default::default(), false).unwrap());
+    assert_eq!(first_item(&g), Some(("minecraft:diamond", 5)));
+}
+
+#[test]
+fn non_compound_player_data_is_preserved_before_loading_the_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = path(dir.path(), 45);
+    assert!(save(&holding(45, "minecraft:diamond", 5), dir.path()));
+    write_dat(&file, Tag::Int(17)).unwrap();
+    let before = std::fs::read(&file).unwrap();
+    let mut g = guest();
+    g.uuid = 45;
+    assert!(load(&mut g, dir.path(), &Default::default()));
+    assert_eq!(first_item(&g), Some(("minecraft:diamond", 5)));
+    let copies = backups(dir.path(), 45);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(std::fs::read(&copies[0]).unwrap(), before);
+}
+
 /// `PlayerDataStorage.backup` copies without `REPLACE_EXISTING`: a file
 /// already standing at the `_corrupted_<time>` destination (the stamp has
 /// one-second resolution) is left alone, not truncated by the backup.
@@ -846,26 +897,25 @@ fn a_planted_corrupted_backup_destination_is_not_clobbered() {
     let dir = world("corrupted-guest-planted");
     save(&holding(44, "minecraft:diamond", 5), &dir);
     let file = path(&dir, 44);
+    let fallback = file.with_extension("dat_old");
+    std::fs::copy(&file, &fallback).unwrap();
+    let before = std::fs::read(&fallback).unwrap();
     std::fs::write(&file, b"cut short").unwrap();
     let players = file.parent().unwrap();
-    let base = chrono::Local::now();
-    let mut planted = Vec::new();
-    for ahead in 0..=5 {
-        let stamp = (base + chrono::Duration::seconds(ahead)).format("%Y-%m-%d_%H-%M-%S");
-        let destination = players.join(format!("{}_corrupted_{stamp}.dat", uuid_string(44)));
-        std::fs::write(&destination, b"planted").unwrap();
-        planted.push(destination);
-    }
+    let destination = players.join(format!(
+        "{}_corrupted_2026-01-01_00-00-00.dat",
+        uuid_string(44)
+    ));
+    std::fs::write(&destination, b"planted").unwrap();
     let mut g = guest();
     g.uuid = 44;
-    assert!(!load(&mut g, &dir, &Default::default()));
-    for destination in &planted {
-        assert_eq!(
-            std::fs::read(destination).unwrap(),
-            b"planted",
-            "{destination:?}"
-        );
-    }
+    let error = try_load_disk(&mut g, &dir, &Default::default(), false).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(first_item(&g), None, "the fallback must not be applied");
+    assert!(!g.placed);
+    assert_eq!(std::fs::read(&file).unwrap(), b"cut short");
+    assert_eq!(std::fs::read(&fallback).unwrap(), before);
+    assert_eq!(std::fs::read(destination).unwrap(), b"planted");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -996,6 +1046,39 @@ fn opening_under_the_account_moves_an_offline_owners_files() {
     assert!(load_owner(&mut g, &dir, Some(&saved), &Default::default()));
     assert_eq!(first_item(&g), Some(("minecraft:diamond", 5)));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migration_compares_the_recovered_inventory_timestamp() {
+    use std::time::{Duration, SystemTime};
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path();
+    let (old, new) = (48, 49);
+    let mut level = Level {
+        player_uuid: Some(uuid_ints(old)),
+        ..Level::default()
+    };
+    store(&holding(old, "minecraft:diamond", 5), &mut level, None);
+    level.write(world).unwrap();
+    let offline = path(world, old);
+    let fallback = offline.with_extension("dat_old");
+    std::fs::rename(&offline, &fallback).unwrap();
+    std::fs::write(&offline, b"cut short").unwrap();
+    assert!(save(&holding(new, "minecraft:emerald", 9), world));
+    for (file, seconds) in [(fallback, 100), (path(world, new), 200), (offline, 300)] {
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+    let mut read = Level::read_with_registry(world, Default::default()).unwrap();
+    assert!(try_migrate_owner(world, &mut read, old, new).unwrap());
+    let mut g = guest();
+    g.uuid = new;
+    assert!(load_owner(&mut g, world, Some(&read), &Default::default()));
+    assert_eq!(first_item(&g), Some(("minecraft:emerald", 9)));
 }
 
 #[test]
@@ -1801,16 +1884,40 @@ fn an_older_player_file_is_upgraded_as_it_loads() {
     )
     .unwrap()
     .0;
-    write_dat(&path(&dir, 9), old).unwrap();
-    let mut g = guest();
-    g.uuid = 9;
-    assert!(load(&mut g, &dir, &Default::default()));
-    let slot = |i: usize| {
-        let s = g.inventory[i].as_ref().expect("a stack");
-        (s.item.to_string(), s.count, s.damage)
+    let file = path(&dir, 9);
+    write_dat(&file, old).unwrap();
+    let check_inventory = || {
+        let mut g = guest();
+        g.uuid = 9;
+        assert!(load(&mut g, &dir, &Default::default()));
+        let slot = |i: usize| {
+            let s = g.inventory[i].as_ref().expect("a stack");
+            (s.item.to_string(), s.count, s.damage)
+        };
+        assert_eq!(slot(0), ("minecraft:diamond".to_owned(), 5, 0));
+        assert_eq!(slot(1), ("minecraft:diamond_sword".to_owned(), 1, 5));
     };
-    assert_eq!(slot(0), ("minecraft:diamond".to_owned(), 5, 0));
-    assert_eq!(slot(1), ("minecraft:diamond_sword".to_owned(), 1, 5));
+    check_inventory();
+
+    // A real upgrade skips the broken primary and leaves the older fallback
+    // for the same read-time item conversion on the next join.
+    let fallback = file.with_extension("dat_old");
+    std::fs::rename(&file, &fallback).unwrap();
+    let before = std::fs::read(&fallback).unwrap();
+    let broken = &before[..before.len() / 2];
+    std::fs::write(&file, broken).unwrap();
+    write_dat(
+        &dir.join("level.dat"),
+        Tag::compound([("Data", Tag::compound([("DataVersion", Tag::Int(5136))]))]),
+    )
+    .unwrap();
+    crate::save::upgrade_older_world(&dir).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), broken);
+    assert_eq!(std::fs::read(&fallback).unwrap(), before);
+    check_inventory();
+    let kept = backups(&dir, 9);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(std::fs::read(&kept[0]).unwrap(), broken);
 }
 
 /// #20903: migrating an offline owner's older player file upgrades it as it

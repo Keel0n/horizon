@@ -19,22 +19,23 @@ import memory_swarm_bench as bench  # noqa: E402
 
 
 class MemorySwarmBenchTests(unittest.TestCase):
-    def write_results(self, root, *, pairs, checksum="abc123"):
-        """Strictly alternating base/branch runs; branch's alloc is lower."""
+    def write_results(self, root, *, pairs, checksum="abc123", missing=()):
+        """ABBA/BAAB runs as on the box, with any missing sequence IDs omitted."""
         runs = root / "runs"
         runs.mkdir(parents=True)
-        seq = 0
-        for _ in range(pairs):
-            for side, alloc in (("base", 100), ("branch", 90)):
-                payload = {"alloc_bytes": alloc}
-                if checksum is not None:
-                    payload["checksum"] = checksum
-                rec = {"seq": seq, "side": side, "exit": 0,
-                       "wall_s": 1.0, "maxrss_kib": 1000}
-                (runs / f"{seq:02d}-{side}.json").write_text(json.dumps(rec))
-                (runs / f"{seq:02d}-{side}.stdout").write_text(
-                    f"BENCH {json.dumps(payload)}\n")
-                seq += 1
+        sequence = ("base", "branch", "branch", "base", "branch", "base", "base", "branch")
+        for seq in range(2 * pairs):
+            if seq in missing:
+                continue
+            side = sequence[seq % len(sequence)]
+            payload = {"alloc_bytes": 100 if side == "base" else 90}
+            if checksum is not None:
+                payload["checksum"] = checksum
+            rec = {"seq": seq, "side": side, "exit": 0,
+                   "wall_s": 1.0, "maxrss_kib": 1000}
+            (runs / f"{seq:02d}-{side}.json").write_text(json.dumps(rec))
+            (runs / f"{seq:02d}-{side}.stdout").write_text(
+                f"BENCH {json.dumps(payload)}\n")
         return root
 
     def run_compare(self, root):
@@ -77,6 +78,14 @@ class MemorySwarmBenchTests(unittest.TestCase):
             root = self.write_results(Path(tmp), pairs=1)
             self.assertEqual(self.run_compare(root), (0, False))
 
+    def test_only_complete_planned_pairs_count_after_a_partial_download(self):
+        for missing, wins in (((1, 5), False), ((1,), True)):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+                root = self.write_results(Path(tmp), pairs=5, missing=missing)
+                # Losing runs 1 and 5 leaves three complete pairs even though
+                # eight successful records with matching checksums remain.
+                self.assertEqual(self.run_compare(root), (0, wins))
+
     def test_compare_no_win_without_complete_hash(self):
         # 4 winning pairs but no run prints a hash: no identity evidence,
         # so no win.
@@ -101,6 +110,21 @@ class MemorySwarmBenchTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 code = bench.compare_callgrind(root)
             self.assertEqual(code, 0)
+
+    def test_compare_callgrind_recognizes_both_totals_headings(self):
+        cli = Path(bench.__file__).with_name("memory_compare.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for heading in ("PROGRAM TOTALS", "PROGRAMME TOTALS"):
+                for layout in ("{count:,} (100.0%)  {heading}\n", "{heading}\nIr  {count:,}\n"):
+                    with self.subTest(heading=heading, layout=layout):
+                        for side, count in (("base", 1_000), ("branch", 900)):
+                            (root / f"callgrind-{side}.txt").write_text(
+                                layout.format(heading=heading, count=count), encoding="utf-8")
+                        result = subprocess.run([sys.executable, cli, "--callgrind-only", root], cwd=root,
+                                                capture_output=True, encoding="utf-8", timeout=20)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn("base: Ir=1000\nbranch: Ir=900\nIr delta: -10.00%", result.stdout)
 
     def test_copy_back_only_unreachable_box_is_not_still_running(self):
         # ssh exits 255 when it cannot connect (reclaimed box): that is a

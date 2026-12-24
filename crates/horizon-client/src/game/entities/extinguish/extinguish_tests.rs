@@ -168,3 +168,102 @@ fn outside_the_border_a_cauldron_keeps_its_level_but_the_fire_goes_out() {
     assert_eq!(level.as_deref(), Some("3"), "it keeps its level");
     assert_eq!(heard(&game), 1, "the hiss still plays");
 }
+
+/// `LayeredCauldronBlock.entityInside` and `PowderSnowBlock.entityInside` for burning entities other than players:
+/// the cauldron loses a level (`lowerFillLevel`; a powder snow cauldron leaves water) and the snow melts, the fire
+/// goes out and hisses. Without `mob_griefing` nothing melts, and only a mob's projectile, by its
+/// `Projectile.mayInteract`, leaves the cauldron alone.
+#[test]
+#[ignore = "daily"]
+fn burning_items_and_projectiles_lower_cauldrons_and_melt_powder_snow() {
+    use crate::game::{native_entity_refs::tests::with_game, trident::ThrownTrident};
+    use horizon_client::entities::ItemEntity;
+    use horizon_client::projectiles::{Projectile, ProjectileKind};
+    const POS: [i32; 3] = [8, 64, 8];
+    const ABOVE: Vec3 = Vec3::new(8.5, 66.5, 8.5);
+    let down = Vec3::new(0.0, -2.0, 0.0);
+    let shoot = move |game: &mut Game<'_>, kind, owner| {
+        let mut p = Projectile::new(kind, ABOVE, owner);
+        p.velocity = down;
+        p.fire_ticks = 100;
+        if let Some(arrow) = &mut p.arrow {
+            arrow.fire_ticks = 100;
+        }
+        game.add_projectile(p);
+        game.tick_projectiles_now().unwrap();
+        game.creatures.projectiles.clear();
+    };
+    let arrow = ProjectileKind::Arrow {
+        base_damage: 2.0,
+        critical: false,
+        effect: None,
+    };
+    let burn = |game: &mut Game<'_>, what: &str| match what {
+        "item" => {
+            let stack = horizon_client::items::ItemStack::new("minecraft:diamond", 1);
+            let at = Vec3::new(8.5, 64.5, 8.5);
+            let mut item = ItemEntity::new(900, stack, at, Vec3::ZERO, 0.0);
+            item.fire_ticks = 100;
+            game.dropped.push(item);
+            game.tick_items();
+            assert_eq!(game.dropped[0].fire_ticks, 0, "the item is out");
+            game.dropped.clear();
+        }
+        "trident" => {
+            let mut t = ThrownTrident::remote(83, ABOVE, 0.0, 0.0);
+            t.velocity = down;
+            t.fire_ticks = 100;
+            game.tridents.push(t);
+            game.tick_tridents();
+            game.tridents.clear();
+        }
+        "arrow" => shoot(game, arrow.clone(), None),
+        "mob's arrow" => shoot(game, arrow.clone(), Some(Who::Mob(5))),
+        "mob's fireball" => shoot(game, ProjectileKind::SmallFireball, Some(Who::Mob(5))),
+        _ => shoot(game, ProjectileKind::Snowball, None),
+    };
+    with_game(|game| {
+        let empty = horizon_client::chunk::Chunk::empty(0, 0);
+        game.world.chunks.insert((0, 0), std::sync::Arc::new(empty));
+        // The forced chunk ticks entities once its ticket is applied.
+        game.tickets.update(None);
+        for griefing in [true, false] {
+            assert!(
+                game.ui
+                    .rules
+                    .set_string("mob_griefing", &griefing.to_string())
+            );
+            for what in [
+                "item",
+                "trident",
+                "arrow",
+                "snowball",
+                "mob's arrow",
+                "mob's fireball",
+            ] {
+                let lowers = griefing || !what.starts_with("mob's");
+                for (from, to, changes) in [
+                    (("water_cauldron", "3"), ("water_cauldron", "2"), lowers),
+                    (
+                        ("powder_snow_cauldron", "3"),
+                        ("water_cauldron", "2"),
+                        lowers,
+                    ),
+                    (("powder_snow", ""), ("air", ""), griefing),
+                ] {
+                    let id = |(name, level): (&str, &str)| {
+                        state(game, &format!("minecraft:{name}"), level)
+                    };
+                    let (before, after) = (id(from), id(to));
+                    game.world.set(POS[0], POS[1], POS[2], before).unwrap();
+                    let hisses = heard(game);
+                    burn(game, what);
+                    let left = game.world.block(POS[0], POS[1], POS[2]);
+                    let case = format!("{what} in {from:?}, mob_griefing {griefing}");
+                    assert_eq!(left, if changes { after } else { before }, "{case}");
+                    assert_eq!(heard(game), hisses + 1, "{case}: one hiss");
+                }
+            }
+        }
+    });
+}

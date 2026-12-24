@@ -757,7 +757,7 @@ fn a_failed_replacement_puts_the_saved_file_back() {
     let path = root.path().join("data.dat");
     let missing = root.path().join("data.dat_new");
     fs::write(&path, b"saved").unwrap();
-    assert!(put_in_place(&path, &missing).is_err());
+    assert!(put_in_place(&path, &missing, || true).is_err());
     assert_eq!(fs::read(&path).unwrap(), b"saved");
     assert!(replace_unreadable(&path, "damaged", &path, &missing).is_err());
     assert_eq!(fs::read(&path).unwrap(), b"saved");
@@ -2795,6 +2795,59 @@ fn records_compressed_on_helpers_match_one_thread_in_order() {
             want.as_ref().map(|r| (&r.compressed, r.timestamp))
         );
     }
+}
+
+#[test]
+fn world_upgrade_skips_player_recovery_copies_and_damaged_json() {
+    use super::*;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write_dat(
+        &dir.join("level.dat"),
+        Tag::compound([("Data", Tag::compound([("DataVersion", Tag::Int(5136))]))]),
+    )
+    .unwrap();
+    let player = dir.join("players/data/a.dat");
+    write_dat(&player, Tag::compound([("DataVersion", Tag::Int(5136))])).unwrap();
+    let before = fs::read(&player).unwrap();
+    let intact = player.with_file_name("a_corrupted_1.dat");
+    let broken = player.with_file_name("a_corrupted_2.dat");
+    fs::write(&intact, &before).unwrap();
+    fs::write(&broken, &before[..5]).unwrap();
+    let json =
+        ["stats", "advancements"].map(|folder| dir.join("players").join(folder).join("a.json"));
+    for path in &json {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, br#"{"DataVersion":"#).unwrap();
+    }
+
+    upgrade_older_world(dir).unwrap();
+    assert_eq!(fs::read(intact).unwrap(), before);
+    assert_eq!(fs::read(broken).unwrap(), before[..5]);
+    for path in json {
+        assert_eq!(fs::read(path).unwrap(), br#"{"DataVersion":"#);
+    }
+    assert_eq!(
+        read_dat(&player).unwrap().get("DataVersion"),
+        Some(&Tag::Int(WORLD_DATA_VERSION))
+    );
+    assert!(!needs_world_upgrade(dir));
+}
+
+#[test]
+fn world_upgrade_refuses_a_truncated_level_before_touching_player_data() {
+    use super::*;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let level = dir.join("level.dat");
+    let player = dir.join("players/data/a.dat");
+    write_dat(&player, Tag::compound([("DataVersion", Tag::Int(5136))])).unwrap();
+    let before = fs::read(&player).unwrap();
+    fs::write(&level, &before[..5]).unwrap();
+    let error = upgrade_older_world(dir).unwrap_err();
+    assert!(error.to_string().contains("level.dat"), "{error}");
+    assert_eq!(fs::read(level).unwrap(), before[..5]);
+    assert_eq!(fs::read(player).unwrap(), before);
 }
 
 #[test]
@@ -7011,11 +7064,38 @@ fn queued_world_metadata_writes_land_in_order_and_flush() {
         tag: tag(n),
         atomic: false,
         remove_after_write: None,
+        set_on_failure: None,
     };
     let mut writes = DatWrites::default();
     writes.write(dat(1)).unwrap();
     writes.write(dat(2)).unwrap();
     writes.flush().unwrap();
+    assert_eq!(super::read_dat(&path), Some(tag(2)));
+}
+
+#[test]
+fn a_durable_metadata_file_replaces_the_old_one_and_tells_when_it_could_not() {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("arrivals.dat");
+    let failed = Arc::new(AtomicBool::new(false));
+    let tag = |n| Tag::compound([("n", Tag::Int(n))]);
+    let dat = |n| LevelDat::durable(path.clone(), tag(n)).set_on_failure(Arc::clone(&failed));
+    let mut writes = DatWrites::default();
+    for n in 1..=2 {
+        writes.write(dat(n)).unwrap();
+        writes.flush().unwrap();
+        assert_eq!(super::read_dat(&path), Some(tag(n)));
+    }
+    let blocker = dir.path().join("arrivals.dat_new");
+    std::fs::create_dir(&blocker).unwrap();
+    writes.write(dat(3)).unwrap();
+    // The next file's success hides the error from the writer's own report.
+    let other = LevelDat::durable(dir.path().join("level.dat"), tag(0));
+    writes.write(other).unwrap();
+    writes.flush().unwrap();
+    assert!(failed.load(Ordering::Acquire));
     assert_eq!(super::read_dat(&path), Some(tag(2)));
 }
 
@@ -7032,6 +7112,7 @@ fn failed_world_metadata_write_stays_failed_until_a_later_write_succeeds() {
         tag: tag(n),
         atomic: false,
         remove_after_write: None,
+        set_on_failure: None,
     };
     let mut writes = DatWrites::default();
     writes.write(dat(1)).unwrap();
@@ -7063,6 +7144,7 @@ fn level_dat_remove_after_write_keeps_legacy_file_on_failure_and_drops_on_succes
             tag: Tag::compound([("n", Tag::Int(n))]),
             atomic: false,
             remove_after_write: None,
+            set_on_failure: None,
         }
         .remove_after_write(legacy.clone())
     };
@@ -7183,8 +7265,8 @@ fn failed_entity_erase_stays_eligible_for_retry_until_persisted() {
     assert_eq!(backend.delete_attempts.load(Ordering::SeqCst), 2);
 }
 
-/// `try_load_entities` distinguishes a genuinely absent record (`Ok(vec![])`) from a corrupt or
-/// unreadable stored record (`Err`), keeps the corrupt record protected in `failed_entity_reads`,
+/// `try_load_entities` distinguishes a genuinely absent record (`Ok(vec![])`) from one that this
+/// version cannot read (`Err`), keeps that record protected in `failed_entity_reads`,
 /// and clears the failure mark once a subsequent read succeeds.
 #[test]
 fn try_load_entities_distinguishes_missing_from_read_failure() {
@@ -7194,30 +7276,30 @@ fn try_load_entities_distinguishes_missing_from_read_failure() {
     // Absent chunk in a separate region file returns Ok(empty).
     assert!(save.try_load_entities(32, 0).unwrap().is_empty());
 
-    // Write a corrupt entity region file for chunk (0, 0) before reading r.0.0.mca: valid
-    // location header pointing to sector 2 with invalid zlib payload.
+    // Write an entity region file for chunk (0, 0) before reading r.0.0.mca: valid
+    // location header pointing to sector 2 with a compression type this version does not know.
     let entities_dir = tmp.path().join("entities");
     std::fs::create_dir_all(&entities_dir).unwrap();
     let region_path = entities_dir.join("r.0.0.mca");
-    let mut corrupt = vec![0u8; 3 * 4096];
+    let mut unknown = vec![0u8; 3 * 4096];
     // Chunk (0, 0) at offset 2 sectors, length 1 sector.
-    corrupt[0..4].copy_from_slice(&((2u32 << 8) | 1u32).to_be_bytes());
-    // Sector 2: length 16 bytes, compression type 2 (zlib), invalid zlib payload.
+    unknown[0..4].copy_from_slice(&((2u32 << 8) | 1u32).to_be_bytes());
+    // Sector 2: length 16 bytes, compression type 127.
     let s2 = 2 * 4096;
-    corrupt[s2..s2 + 4].copy_from_slice(&16u32.to_be_bytes());
-    corrupt[s2 + 4] = 2;
-    corrupt[s2 + 5..s2 + 20].fill(0xFF);
-    std::fs::write(&region_path, &corrupt).unwrap();
+    unknown[s2..s2 + 4].copy_from_slice(&16u32.to_be_bytes());
+    unknown[s2 + 4] = 127;
+    unknown[s2 + 5..s2 + 20].fill(0xFF);
+    std::fs::write(&region_path, &unknown).unwrap();
 
     assert!(
         save.try_load_entities(0, 0).is_err(),
-        "corrupt entity record must return Err, not Ok(empty)"
+        "an entity record of unknown compression must return Err, not Ok(empty)"
     );
-    // Writing an empty list must not clobber the protected corrupt file.
+    // Writing an empty list must not clobber the protected record.
     save.save_entities(vec![((0, 0), Vec::new())]).unwrap();
-    assert_eq!(std::fs::read(&region_path).unwrap(), corrupt);
+    assert_eq!(std::fs::read(&region_path).unwrap(), unknown);
 
-    // Once the corrupt file is removed and its cached handle evicted, a fresh read succeeds
+    // Once the file is removed and its cached handle evicted, a fresh read succeeds
     // and clears `failed_entity_reads`, allowing subsequent writes to persist.
     std::fs::remove_file(&region_path).unwrap();
     save.entity_regions.lock().unwrap().regions.clear();
@@ -7232,6 +7314,64 @@ fn try_load_entities_distinguishes_missing_from_read_failure() {
 }
 
 #[test]
+fn a_save_folder_is_settled_again_once_a_failed_write_has_been_made_good() {
+    let tmp = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(tmp.path().to_path_buf(), LevelShape::OVERWORLD);
+    let cow = || vec![Tag::compound([("id", Tag::String("minecraft:cow".into()))])];
+    // A folder where the region file belongs.
+    let in_the_way = tmp.path().join("entities/r.0.0.mca");
+    std::fs::create_dir_all(&in_the_way).unwrap();
+    save.save_entities_later(vec![((0, 0), cow())]).unwrap();
+    save.flush().unwrap_err();
+    assert!(!save.settled());
+    std::fs::remove_dir(&in_the_way).unwrap();
+    save.save_entities_later(vec![((1, 0), cow())]).unwrap();
+    let _ = save.flush();
+    assert!(!save.settled(), "the first chunk is still not written");
+    save.save_entities_later(vec![((0, 0), cow())]).unwrap();
+    let _ = save.flush();
+    assert!(save.settled());
+    let opened = SaveDir::new(tmp.path().to_path_buf(), LevelShape::OVERWORLD);
+    assert_eq!(opened.try_load_entities(0, 0).unwrap(), cow());
+}
+
+#[test]
+fn a_save_folder_is_not_settled_while_a_replacement_is_registered_but_not_submitted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(tmp.path().to_path_buf(), LevelShape::OVERWORLD);
+    let register = |n| {
+        let root = NamedTag {
+            name: "".into(),
+            tag: Tag::compound([
+                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                (
+                    "Entities",
+                    Tag::List(vec![Tag::compound([("n", Tag::Int(n))])]),
+                ),
+            ]),
+        };
+        let record = Record::Tag(Arc::new(root));
+        save.register_fenced_with_poi_and_callbacks(
+            Folder::Entities,
+            vec![((0, 0), record, None)],
+            Vec::new(),
+            None,
+        )
+        .unwrap()
+    };
+    let (first, second) = (register(1), register(2));
+    save.submit(first).unwrap();
+    save.flush().unwrap();
+    assert!(!save.settled(), "neither is on the disk");
+    save.submit(second).unwrap();
+    save.flush().unwrap();
+    assert!(save.settled());
+    let opened = SaveDir::new(tmp.path().to_path_buf(), LevelShape::OVERWORLD);
+    let saved = opened.try_load_entities(0, 0).unwrap();
+    assert_eq!(saved, [Tag::compound([("n", Tag::Int(2))])]);
+}
+
+#[test]
 fn write_dat_fenced_aborts_before_rename_and_cleans_staged_file() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("ender_dragon_fight.dat");
@@ -7241,7 +7381,7 @@ fn write_dat_fenced_aborts_before_rename_and_cleans_staged_file() {
 
     // First check passes (staging runs), second check right before rename rejects.
     let calls = std::cell::Cell::new(0usize);
-    let committed = write_dat_fenced(&path, stale, || {
+    let committed = write_dat_fenced(&path, stale, false, || {
         let n = calls.get();
         calls.set(n + 1);
         n == 0
@@ -7250,10 +7390,106 @@ fn write_dat_fenced_aborts_before_rename_and_cleans_staged_file() {
     assert!(!committed);
     assert_eq!(calls.get(), 2);
     assert_eq!(read_saved_dat(&path), Some(newer));
-    assert!(
-        !tmp.path().join("ender_dragon_fight.dat_new").exists(),
+    assert_eq!(
+        std::fs::read_dir(tmp.path()).unwrap().count(),
+        1,
         "rejected fenced commit must remove its staged temporary file"
     );
+}
+
+/// A region hangs with its player's file staged, is let go, and wakes up while the one that took over writes the same
+/// file: neither touches the other's staged file, and the file stays the newer one's.
+#[test]
+fn a_fenced_write_that_wakes_late_leaves_the_file_to_the_writer_that_took_over() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let names = |suffix: &str| {
+        let mut names: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains(suffix))
+            .collect();
+        names.sort();
+        names
+    };
+    std::fs::write(tmp.path().join("player.dat_new-1-7"), b"cut off").unwrap();
+    let (let_go, live) = (AtomicBool::new(false), AtomicBool::new(false));
+    let write = |ext: &str, n: i8, abandoned: Option<&AtomicBool>| {
+        let path = tmp.path().join(format!("player.{ext}"));
+        if ext == "dat" {
+            let ours = || !abandoned.is_some_and(|a| a.load(Ordering::Acquire));
+            write_dat_fenced(&path, Tag::compound([("n", Tag::Byte(n))]), false, ours).unwrap()
+        } else {
+            write_durable_fenced(&path, &[n as u8], abandoned).unwrap()
+        }
+    };
+    for ext in ["dat", "json"] {
+        let_go.store(false, Ordering::Release);
+        assert!(write(ext, 0, Some(&live)));
+        // All of them wait to put their staged file in place.
+        let turn = turn_at(&tmp.path().join(format!("player.{ext}")));
+        let stalled = turn.lock().unwrap();
+        std::thread::scope(|scope| {
+            let late = scope.spawn(|| write(ext, 1, Some(&let_go)));
+            let newer = scope.spawn(|| write(ext, 2, Some(&live)));
+            let start = std::time::Instant::now();
+            while names("_new-").len() < 2 {
+                assert!(start.elapsed().as_secs() < 30, "staged: {:?}", names(""));
+                std::thread::yield_now();
+            }
+            let_go.store(true, Ordering::Release);
+            drop(stalled);
+            assert!(!late.join().unwrap(), "the late write went through");
+            assert!(newer.join().unwrap());
+        });
+    }
+    assert_eq!(
+        read_saved_dat(&tmp.path().join("player.dat")),
+        Some(Tag::compound([("n", Tag::Byte(2))]))
+    );
+    assert_eq!(std::fs::read(tmp.path().join("player.json")).unwrap(), [2]);
+    assert_eq!(names("_new"), [""; 0], "left behind");
+}
+
+/// The commit of one player's file is stuck on the disk: the files of other players are written meanwhile, by a region
+/// and by the server's own game.
+#[test]
+fn a_commit_that_is_stuck_holds_up_no_other_file() {
+    use std::sync::{atomic::AtomicBool, mpsc};
+    let tmp = tempfile::tempdir().unwrap();
+    let file = |name: &str| tmp.path().join(name);
+    let tag = || Tag::compound([("n", Tag::Byte(1))]);
+    let live = AtomicBool::new(false);
+    let (stuck, is_stuck) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let (written, all_written) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let looks = std::cell::Cell::new(0);
+            // The last look is the commit's.
+            let hang = || {
+                looks.set(looks.get() + 1);
+                if looks.get() == 2 {
+                    stuck.send(()).unwrap();
+                    let _ = released.recv();
+                }
+                true
+            };
+            write_dat_fenced(&file("stuck.dat"), tag(), false, hang).unwrap()
+        });
+        is_stuck.recv().unwrap();
+        scope.spawn(|| {
+            assert!(write_dat_fenced(&file("region.dat"), tag(), false, || true).unwrap());
+            assert!(write_durable_fenced(&file("region.json"), b"1", Some(&live)).unwrap());
+            write_dat(&file("server.dat"), tag()).unwrap();
+            write_durable(&file("server.json"), b"1").unwrap();
+            written.send(()).unwrap();
+        });
+        let others = all_written.recv_timeout(std::time::Duration::from_secs(20));
+        release.send(()).unwrap();
+        others.expect("the other files waited for the one that is stuck");
+    });
+    assert!(file("stuck.dat").exists());
 }
 
 #[test]

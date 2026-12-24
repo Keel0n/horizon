@@ -227,6 +227,17 @@ class SessionCheckTests(unittest.TestCase):
         self.assertEqual(identity.build_checks(self.dir, ['visbuffer']),
                          ["change: visbuffer: the visibility buffer didn't run"])
 
+    def test_lavapipe_skips_the_visibility_buffer_only_where_neither_build_ran_it(self):
+        for label in ('base', 'change'):
+            (self.dir / label).mkdir()
+            for scene in identity.SESSIONS['visbuffer'][2]:
+                encode(self.dir / label / f'visbuffer.{scene}.png', 4, 4, 8, self.rows, 0)
+        self.assertEqual(identity.build_checks(self.dir, ['visbuffer'], soft=True), [])
+        self.assertEqual(len(identity.build_checks(self.dir, ['visbuffer'])), 2)
+        (self.dir / 'base' / 'visbuffer.log').write_text('Horizon: solid terrain through a visibility buffer')
+        self.assertEqual(identity.build_checks(self.dir, ['visbuffer'], soft=True),
+                         ["change: visbuffer: the visibility buffer didn't run"])
+
     def test_each_build_is_held_to_the_load_line_of_its_own_pack(self):
         # 🤖 Agent: the base draws its own version of a pack where it has one (pack_dir), and its log names that one.
         change = identity.pack_dir('frame_identity_terrain')
@@ -365,7 +376,7 @@ class HdrGateTests(unittest.TestCase):
         def word(code):
             code = max(round(code) - darker, 0)
             return (code << 6 | code >> 4).to_bytes(2, 'big')
-        return [b''.join(word(c) for x in range(4) for c in identity.hdr10(
+        return [b''.join(word(c) for x in range(len(row) // 3) for c in identity.hdr10(
             [4.0] * 3 if (x, y) in sun else [(v / 255) ** 2.2 for v in row[3 * x:3 * x + 3]], 203))
             for y, row in enumerate(rows)]
 
@@ -384,6 +395,16 @@ class HdrGateTests(unittest.TestCase):
         moved_problems = self.unlit(moved, self.hdr(moved))
         self.assertEqual(len(moved_problems), scenes)
         self.assertTrue(all('the SDR screenshot isn\'t HDR off\'s within rounding' in p for p in moved_problems))
+
+    def test_on_lavapipe_a_hundredth_of_the_vanilla_look_may_be_three_steps_off(self):
+        def problems(step, count, soft):
+            for name, off in (('vanilla', 0), ('float_unlit', step)):
+                row = bytes(100 + off * (x < count) for x in range(200) for _ in range(3))
+                encode(self.dir / f'{name}.glass.png', 200, 1, 8, [row], 0)
+            encode(self.dir / 'float_unlit.glass-hdr.png', 200, 1, 16, self.hdr([row]), 0)
+            return [p for p in identity.hdr_gates(self.dir, ['vanilla', 'float_unlit'], soft) if 'rounding' in p]
+        self.assertEqual([len(problems(*case)) for case in ((3, 2, True), (3, 3, True), (4, 1, True), (3, 1, False))],
+                         [0, 1, 1, 1])
 
     def test_only_where_the_sun_passes_white_is_the_hdr_shot_brighter_and_hdr_off_not_the_picture(self):
         sun = {(0, 0), (1, 0), (0, 1), (1, 1)}
@@ -490,6 +511,15 @@ class LookGateTests(unittest.TestCase):
             '(100, 100, 100) against (100, 102, 100) (240x64)',
             'horizon_hdr.nether-hdr.png: 2 pixels differ from float_hdr by more than 2, largest step 3, first at 2,0: '
             '(400, 400, 400) against (400, 400, 403) (240x64)'])
+
+    def test_on_lavapipe_one_pixel_in_ten_thousand_may_be_a_step_further_off(self):
+        # 🤖 Agent: 240x64 less the HUD's boxes is more than 10 000 pixels and less than 20 000.
+        def gate(*far):
+            self.shots({('nether', '.png'): {(x, 0): (100, 100, v) for x, v in enumerate(far)}})
+            return len(identity.look_gates(self.dir, ['float_hdr', 'horizon_hdr'], soft=True))
+        self.assertEqual([gate(102), gate(102, 102), gate(103)], [0, 1, 1])
+        self.shots({('nether', '.png'): {(0, 0): (100, 100, 102)}})
+        self.assertEqual(len(self.gate()), 1)
 
     def test_what_the_pack_does_not_reach_is_not_held(self):
         (_, y, x, _), (hx, _, _, hy) = identity.hud_boxes(self.WIDTH, self.HEIGHT)

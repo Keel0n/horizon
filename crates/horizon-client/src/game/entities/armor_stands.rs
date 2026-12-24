@@ -1990,8 +1990,8 @@ impl Game<'_> {
     ///   stand reaching into snow with its head freezes and is put out,
     ///   measured against the server);
     /// - a burning stand melts that snow (`runBefore(EXTINGUISH)`:
-    ///   `destroyBlock` under `mobGriefing`, a stand being no player), and
-    ///   EXTINGUISH's `clearFire` puts it out;
+    ///   `destroyBlock` under `mobGriefing`, a stand being no player) or takes
+    ///   a level out of a cauldron, and EXTINGUISH's `clearFire` puts it out;
     /// - FREEZE adds a tick (up to `getTicksRequiredToFreeze`) while the stand
     ///   can freeze; otherwise it thaws by two. A fire block (`CLEAR_FREEZE`)
     ///   or lava (`igniteForTicks`) clears the freeze first, so it ends at 0.
@@ -2011,19 +2011,26 @@ impl Game<'_> {
                 &*facts.get(self.world.block(p.x, p.y, p.z)).name == "minecraft:powder_snow"
             })
         };
-        if !snow.is_empty() {
-            if a.fire_ticks > 0
-                && self
-                    .ui
-                    .rules
-                    .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING)
-            {
-                for &pos in &snow {
-                    self.powder_snow_melt_nonplayer(pos);
-                }
+        let put_out_by = if a.fire_ticks > 0 && !Entity::no_physics(a, a.no_physics) {
+            let registry = self.pack.assets.registry;
+            let fall = a.enchantment_fall_distance;
+            horizon_client::block_contact::put_out_by(
+                a.previous,
+                a.position,
+                a.bounds(),
+                fall,
+                |p| registry.state(self.world.block(p.x, p.y, p.z)),
+            )
+        } else {
+            Vec::new()
+        };
+        if !put_out_by.is_empty() {
+            let at = [a.position.x, a.position.y, a.position.z];
+            self.armor_stands[i].fire_ticks = 0;
+            for pos in put_out_by {
+                self.put_out_by_block(pos);
             }
-            let a = &mut self.armor_stands[i];
-            a.fire_ticks = a.fire_ticks.min(0);
+            self.extinguish_sound(at);
         }
         let a = &self.armor_stands[i];
         let id = a.id;
@@ -2884,16 +2891,22 @@ impl Game<'_> {
             let light = self.world.light(probe[0], probe[1], probe[2]);
             let packed = a.render_light(light);
             let at = p.as_vec3();
+            // Simple Distant Decorations: past it the hands are empty.
+            let far = self.distant_entities.borrow_mut().is_far(
+                a.id,
+                p.length_squared(),
+                self.settings.horizon.simple_distant_decorations,
+            );
             let skinned = if let Some(epoch) = &epoch {
                 let mut models = self.skin_models.borrow_mut();
                 let mut frame = self.skin_frame.borrow_mut();
                 let mark = frame.mark();
                 let mut skin = horizon_client::mobs::skin::Skin::new(&mut models, &mut frame);
-                self.kept_armor_stand(a, (at, local), packed, epoch, &mut skin, out);
+                self.kept_armor_stand(a, (at, local), packed, far, epoch, &mut skin, out);
                 Some((mark, skin.bounds))
             } else {
                 let base = glam::Mat4::from_translation(at) * local;
-                self.armor_stand_vertices(a, base, packed, None, out);
+                self.armor_stand_vertices(a, base, packed, far, None, out);
                 None
             };
             if culling.rays_only() {
@@ -2912,6 +2925,8 @@ impl Game<'_> {
         a: &ArmorStand,
         base: glam::Mat4,
         packed: u32,
+        // Simple Distant Decorations: empty hands.
+        far: bool,
         mut skin: Option<&mut horizon_client::mobs::skin::Skin>,
         out: &mut Vec<Vertex>,
     ) {
@@ -2925,7 +2940,7 @@ impl Game<'_> {
             self.armor_stand_items(
                 a,
                 &|name| part_matrix(model, base, &poses, name, 0.0),
-                packed,
+                packed, far,
                 skin.as_deref_mut(),
                 out,
             );
@@ -2954,6 +2969,7 @@ impl Game<'_> {
         // Camera-relative position, and `setupRotations` without it.
         (at, local): (glam::Vec3, glam::Mat4),
         packed: u32,
+        far: bool,
         epoch: &StandEpoch,
         skin: &mut horizon_client::mobs::skin::Skin,
         out: &mut Vec<Vertex>,
@@ -2972,7 +2988,7 @@ impl Game<'_> {
         };
         // A model the GPU path cannot take draws into `out`, so is drawn anew each frame.
         let Some((body, armor)) = &kept.draws else {
-            self.armor_stand_vertices(a, base, packed, Some(skin), out);
+            self.armor_stand_vertices(a, base, packed, far, Some(skin), out);
             return;
         };
         skin.replay(body, at);
@@ -2982,7 +2998,7 @@ impl Game<'_> {
                 let i = STAND_ANCHORS.iter().position(|&n| n == name)?;
                 kept.anchors[i].map(|m| place * m)
             };
-            self.armor_stand_items(a, &anchor, packed, Some(&mut *skin), out);
+            self.armor_stand_items(a, &anchor, packed, far, Some(&mut *skin), out);
         }
         skin.replay(armor, at);
         if kept.wings {
@@ -3300,7 +3316,7 @@ impl Game<'_> {
             * glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0))
             * glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.501, 0.0));
         let mut verts = Vec::new();
-        self.armor_stand_vertices(&stand, base, 240 | 240 << 8, None, &mut verts);
+        self.armor_stand_vertices(&stand, base, 240 | 240 << 8, false, None, &mut verts);
         // ARMOR_STAND_ANGLE: rotationXYZ(0.43633232, 0, PI).
         let gui =
             glam::Mat4::from_translation(glam::Vec3::new((x0 + x1) / 2.0, (y0 + y1) / 2.0, 0.0))
@@ -3805,6 +3821,7 @@ impl Game<'_> {
         // The posed matrix of a part by name (`STAND_ANCHORS`).
         anchor: &dyn Fn(&str) -> Option<glam::Mat4>,
         light: u32,
+        far: bool,
         mut skin: Option<&mut horizon_client::mobs::skin::Skin>,
         out: &mut Vec<Vertex>,
     ) {
@@ -3835,7 +3852,7 @@ impl Game<'_> {
             (0usize, false, DisplayContext::ThirdPersonRightHand),
             (1, true, DisplayContext::ThirdPersonLeftHand),
         ] {
-            let Some(stack) = &a.equipment[slot] else {
+            let Some(stack) = a.equipment[slot].as_ref().filter(|_| !far) else {
                 continue;
             };
             let arm = if left { "left_arm" } else { "right_arm" };

@@ -2481,9 +2481,12 @@ fn game_event_sources(w: &World) -> Vec<(&'static str, BlockPos, bool)> {
 #[test]
 #[ignore = "daily"]
 fn neighbour_updates_post_game_events_without_a_source() {
-    // #20789: `LeverBlock.pull` posts `gameEvent(player, BLOCK_ACTIVATE)`, but the note
-    // block its wire powers plays `playNote(null, …)` from `NoteBlock.neighborChanged`, and
-    // a torch that loses its support goes through `Level.destroyBlock(pos, true, null)`.
+    // #20789: the note block its wire powers plays `playNote(null, …)` from
+    // `NoteBlock.neighborChanged`, a torch that loses its support goes through
+    // `Level.destroyBlock(pos, true, null)`, and the clicked lever itself calls
+    // `pull(state, level, pos, null)` (`LeverBlock.useWithoutItem` and
+    // `onExplosionHit`, read from the 26.3 and 26.4.1 jars' bytecode), so the
+    // player is null in all of their game events.
     let mut w = world!();
     w.floor(0, 8, "stone");
     let note = BlockPos::new(3, 1, 0);
@@ -2527,8 +2530,8 @@ fn neighbour_updates_post_game_events_without_a_source() {
     );
     let events = game_event_sources(&w);
     assert!(
-        events.contains(&("minecraft:block_activate", lever, false)),
-        "the lever's own event names the player: {events:?}"
+        events.contains(&("minecraft:block_activate", lever, true)),
+        "the lever's own event has no source: {events:?}"
     );
     assert!(
         events.contains(&("minecraft:note_block_play", note, true)),
@@ -4251,6 +4254,7 @@ fn jukebox_update_shape_syncs_playlist_mode() {
         above,
         w.id("chest", &[("facing", "north"), ("type", "single")]),
     );
+    w.level.containers.insert(above);
     f.behaviours
         .handle_neighbor_changed(&mut w.level, &mut w.ticks, pos, air_block);
     assert_eq!(w.get(pos), playing, "container above: playlist stays on");

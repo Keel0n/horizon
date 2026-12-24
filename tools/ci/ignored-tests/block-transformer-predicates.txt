@@ -1,0 +1,2 @@
+# Data pack block transformer predicates on the tool-use path; needs the prepared resources.
+horizon-client game::block_transformer_predicate_tests::a_packs_tool_rules_ask_the_level lib daily resources

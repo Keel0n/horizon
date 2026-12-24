@@ -658,11 +658,12 @@ fn a_generated_chunk_keeps_an_entity_record_it_could_not_read() {
     let region = cached_region(&save.entity_regions, (0, 0), &path, true)
         .unwrap()
         .unwrap();
-    let unreadable = ChunkRecord {
-        compression: Compression::Gzip,
-        compressed: vec![0xff; 16],
-        timestamp: 7,
+    // Of a newer version, and without what this one reads.
+    let newer = NamedTag {
+        name: "".into(),
+        tag: Tag::compound([("DataVersion", Tag::Int(WORLD_DATA_VERSION + 1))]),
     };
+    let unreadable = ChunkRecord::from_nbt(&newer, Compression::Zlib, 7, Limits::saved()).unwrap();
     {
         let mut region = region.lock().unwrap();
         region.write(ChunkPos::new(0, 0), &unreadable).unwrap();
@@ -1560,4 +1561,32 @@ fn save_later_on_persisted_waits_for_durable_write_and_skips_failed_or_supersede
     );
     assert!(!save2.has_pending_region_write((1, 0)));
     assert!(!save2.has_pending_region_write((2, 0)));
+}
+
+#[test]
+fn a_native_store_keeps_an_entity_record_without_a_list_and_reads_a_missing_one_as_empty() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = Arc::new(MemoryBackend::default());
+    let save = SaveDir::with_backend(
+        root.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+        backend.clone(),
+    );
+    let invalid = NamedTag {
+        name: "".into(),
+        tag: Tag::compound([("Entities", Tag::Int(3))]),
+    };
+    backend.seed_tag("entities", (0, 0), invalid.clone());
+    let entity = Tag::compound([("id", string("example:entity"))]);
+
+    assert!(save.try_load_entities(0, 0).is_err());
+    assert!(save.try_load_entities(1, 0).unwrap().is_empty());
+    save.save_entities(vec![
+        ((0, 0), vec![entity.clone()]),
+        ((1, 0), vec![entity.clone()]),
+    ])
+    .unwrap();
+    let stored = backend.read_tag("entities", 0, 0).unwrap().unwrap();
+    assert_eq!(stored.tag, invalid.tag);
+    assert_eq!(save.load_entities(1, 0), vec![entity]);
 }

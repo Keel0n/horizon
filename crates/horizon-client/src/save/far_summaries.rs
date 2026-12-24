@@ -8,7 +8,7 @@
 //! blocks a column) read only each chunk's `16`-wide column
 //! ([`FarSummaries::read_coarsest`]) and aggregate the `2x2` or `4x4` saved
 //! chunks covering the cell with `Column::reduced_square`, keeping the
-//! on-disk per-chunk [`FORMAT`] = 2 layout unchanged.
+//! on-disk per-chunk [`FORMAT`] layout unchanged.
 //!
 //! Far terrain writes a chunk's summary when it first reads the chunk at a
 //! stride a summary has and finds none (`SaveDir::lod_saved`, on its own
@@ -41,7 +41,7 @@ const FOLDER: &str = "data/horizon_far_summaries";
 const OPEN_REGIONS: usize = 64;
 /// The layout of the records, under [`FORMAT_KEY`]. 1 (under
 /// `HorizonFarTerrain`) kept every column at one block wide, as ints.
-const FORMAT: i32 = 2;
+const FORMAT: i32 = 3;
 const FORMAT_KEY: &str = "HorizonFarSummary";
 /// The record of a chunk with no far columns (a proto chunk).
 const NO_COLUMNS: &str = "HorizonFarNone";
@@ -803,9 +803,9 @@ mod tests {
         ours.write(2, 3, 100, Some(&reduced));
         ours.write(4, 3, 100, None);
 
-        // Existing FORMAT = 2 record reads back cleanly through `read_coarsest`.
+        // A record of the current FORMAT reads back cleanly through `read_coarsest`.
         let CoarseSummary::Column(Some(read)) = ours.read_coarsest(2, 3, 100) else {
-            panic!("expected FORMAT = 2 coarsest column");
+            panic!("expected a coarsest column");
         };
         assert_eq!(read, *reduced.column(0, 0, 16).unwrap());
         // Proto chunk marker reads as `Column(None)`.

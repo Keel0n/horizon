@@ -974,6 +974,17 @@ struct BoxTest {
     phase2: [wgpu::ComputePipeline; 3],
 }
 
+/// GPU culling's compute stages write their workgroup memory before they read it. Vulkan leaves
+/// the zeroing WGSL asks for to the driver, and AMD's compiler for GCN 5 does it in every
+/// wave of a workgroup with no barrier after it: among 256 lanes, four waves there, a late
+/// wave can erase what an earlier one stored. The scan then counts wrong, and
+/// draws can come from slots no section filled this frame (#27799).
+const WORKGROUP_WRITTEN_FIRST: wgpu::PipelineCompilationOptions<'static> =
+    wgpu::PipelineCompilationOptions {
+        constants: &[],
+        zero_initialize_workgroup_memory: false,
+    };
+
 fn with_subgroups(source: &str, subgroups: bool) -> String {
     if !subgroups {
         return source.to_owned();
@@ -990,7 +1001,10 @@ fn with_subgroups(source: &str, subgroups: bool) -> String {
         var acc = vec4<u32>(0u);
         for (var base = 0u; base < num_sg; base += sg_size) {
             let idx = base + sg_lane;
-            let v = select(vec4<u32>(0u), partial[idx], idx < num_sg);
+            var v = vec4<u32>(0u);
+            if idx < num_sg {
+                v = partial[idx];
+            }
             acc += subgroupAdd(v);
         }
         if sg_lane == 0u {
@@ -1016,7 +1030,10 @@ fn wg_exclusive_scan(vals: vec4<u32>, lane: u32, sg_lane: u32, sg_size: u32) -> 
         var acc = vec4<u32>(0u);
         for (var base = 0u; base < num_sg; base += sg_size) {
             let idx = base + sg_lane;
-            let v = select(vec4<u32>(0u), partial[idx], idx < num_sg);
+            var v = vec4<u32>(0u);
+            if idx < num_sg {
+                v = partial[idx];
+            }
             let excl_v = subgroupExclusiveAdd(v);
             if idx < num_sg {
                 partial[idx] = acc + excl_v;
@@ -1224,7 +1241,7 @@ impl BoxTest {
                 layout: Some(&compute_layout),
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: WORKGROUP_WRITTEN_FIRST,
                 cache: None,
             })
         });
@@ -1397,7 +1414,7 @@ impl GpuCulling {
                 layout: Some(&pipeline_layout),
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: WORKGROUP_WRITTEN_FIRST,
                 cache: None,
             })
         });

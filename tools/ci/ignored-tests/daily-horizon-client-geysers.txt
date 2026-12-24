@@ -1,0 +1,4 @@
+# A player in a geyser is predicted like vanilla moves it; needs prepared client resources.
+horizon-client game::prediction_geyser_tests::a_geyser_throws_a_player_up_as_predicted lib daily resources
+horizon-client game::prediction_geyser_tests::an_erupting_geyser_is_predicted_as_it_starts_and_stops lib daily resources
+horizon-client game::prediction_geyser_tests::geysers_side_by_side_and_a_velocity_over_one_are_predicted lib daily resources

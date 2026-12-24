@@ -1640,6 +1640,11 @@ impl Game<'_> {
             colors: map.colors.clone(),
         })
     }
+    /// For a client mod: a counter for map `id` that changes whenever its client data
+    /// is created or changes. None in the same cases as `map_data`.
+    pub(super) fn map_revision(&self, id: i32) -> Option<u64> {
+        self.maps.data.get(id).map(|map| map.revision)
+    }
     /// For a client mod: the 62 vanilla map base colours (`MAP_COLORS`) as ARGB, indexed
     /// by the upper six bits of a packed pixel. Transparent entry 0 stays 0; the rest are opaque.
     pub(super) fn map_palette(&self) -> Vec<u32> {

@@ -2,7 +2,10 @@
 //! apart near a village 32 blocks from a player standing in it.
 use crate::custom_spawner::{CustomSpawnerLevel, section, sections_to_village};
 use horizon_client::mobs::{Species, spawn_rules};
-use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_core::{
+    geometry::{Vec3, trig::Mth},
+    random::RandomSource,
+};
 use std::collections::HashSet;
 
 /// `VillageSiege`: whether tonight is a siege, whether the spot is chosen,
@@ -141,12 +144,7 @@ pub fn try_to_setup<L: SiegeLevel + ?Sized>(l: &mut L) -> bool {
             continue;
         }
         for _ in 0..10 {
-            let angle = l.parts().world.random.next_float() * std::f32::consts::TAU;
-            let spot = [
-                center[0] + (angle.cos() * 32.0).floor() as i32,
-                center[1],
-                center[2] + (angle.sin() * 32.0).floor() as i32,
-            ];
+            let spot = random_spot(center, &mut l.parts().world.random);
             if let Some(attempted_pos) = l.find_siege_spawn_pos(&centers, spot) {
                 if l.village_siege_cancelled(player.uuid, attempted_pos) {
                     return false;
@@ -161,6 +159,16 @@ pub fn try_to_setup<L: SiegeLevel + ?Sized>(l: &mut L) -> bool {
         return true;
     }
     false
+}
+
+/// The spot a siege tries: 32 blocks from `center`, at a random angle.
+fn random_spot(center: [i32; 3], random: &mut impl RandomSource) -> [i32; 3] {
+    let angle = random.next_float() * std::f32::consts::TAU;
+    [
+        center[0] + (angle.mcos() * 32.0).floor() as i32,
+        center[1],
+        center[2] + (angle.msin() * 32.0).floor() as i32,
+    ]
 }
 
 /// `VillageSiege.trySpawn`: one zombie, finalized where `new Zombie` stands
@@ -211,4 +219,18 @@ pub fn find_spawn_pos<L: SiegeLevel + ?Sized>(
 
 fn block_of(p: Vec3) -> [i32; 3] {
     [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_core::random::LegacyRandom;
+
+    /// The spot the game's own `RandomSource`, `Mth.cos` and `Mth.sin` give for this seed. The
+    /// angle, 4.7436514, is one where a plain sine ends up a block further along x.
+    #[test]
+    fn a_siege_draws_its_spot_from_the_games_sine_table() {
+        let spot = random_spot([100, 64, 200], &mut LegacyRandom::new(276));
+        assert_eq!(spot, [100, 64, 168]);
+    }
 }

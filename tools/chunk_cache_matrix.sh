@@ -14,7 +14,6 @@ cd "$(dirname "$0")/.."
 
 rounds=$1 out=$2 sides=$3
 shift 3
-mkdir -p "$out"
 warmup=${WARMUP:-30}
 seconds=${SECONDS_MEASURED:-120}
 
@@ -37,6 +36,12 @@ args_for() {
     *) echo "unknown scenario $1" >&2; return 1 ;;
   esac
 }
+
+# Reject a typo in any position before creating reports or starting a server.
+for scenario in "$@"; do
+  args_for "$scenario" >/dev/null || exit 1
+done
+mkdir -p "$out"
 
 for round in $(seq 1 "$rounds"); do
   for scenario in "$@"; do

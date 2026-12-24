@@ -77,8 +77,8 @@ fn shaders_translate_to_hlsl_for_directx_12_and_glsl_for_opengl() {
                 path,
                 super::entity_shader() + include_str!("../prepared_model.wgsl"),
             ));
-        } else if name == "visbuffer.wgsl" {
-            // Appended to terrain.wgsl (gfx/visbuffer.rs).
+        } else if name == "visbuffer.wgsl" || name == "quad_cull.wgsl" {
+            // Appended to terrain.wgsl (gfx/visbuffer.rs, gfx/quad_cull.rs).
             sources.push((path, super::terrain_shader() + &text));
         } else if name == "oit_border.wgsl" {
             let base = super::border_shader() + include_str!("../oit.wgsl");
@@ -445,6 +445,38 @@ fn chunk_fade_is_vanillas_get_visibility() {
     assert_eq!(chunk_visibility(0, 0), 1.0, "Off: whole at once");
     assert_eq!(chunk_visibility(u64::MAX, 750), 1.0);
 }
+#[test]
+fn section_compiled_and_visible_gates_on_compile_and_visibility_threshold() {
+    use super::section_fade::section_compiled_and_visible;
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    // Uncompiled sections never pass, even if no fade or past threshold.
+    assert!(!section_compiled_and_visible(false, None, 0, t0));
+    assert!(!section_compiled_and_visible(
+        false,
+        Some(&t0),
+        750,
+        t0 + Duration::from_millis(750),
+    ));
+    // Compiled with fade disabled (0 ms) passes immediately.
+    assert!(section_compiled_and_visible(true, Some(&t0), 0, t0));
+    // Compiled with 1000 ms fade waits until elapsed / fade >= 0.3 (300 ms).
+    assert!(!section_compiled_and_visible(
+        true,
+        Some(&t0),
+        1000,
+        t0 + Duration::from_millis(299),
+    ));
+    assert!(section_compiled_and_visible(
+        true,
+        Some(&t0),
+        1000,
+        t0 + Duration::from_millis(300),
+    ));
+    // Compiled section without an upload timestamp (e.g. fading over LOD) is visible.
+    assert!(section_compiled_and_visible(true, None, 1000, t0));
+}
 /// Iris 1.11.7's terrain `gl_Vertex`, read back by a probe pack of ours, is each block's
 /// position minus the camera with its fraction rounded to 1/65536 block: these are the
 /// fractions (in 65536ths) it implied, for eyes at y 69.62 and 82.92, at x 100.3 and
@@ -509,6 +541,8 @@ pub(super) fn section(
         packed: false,
         sides: crate::mesher::Sides::unsorted(solid),
         translucent,
+        translucent_slots: u64::from(translucent) * 4,
+        translucent_packed: false,
         has_opaque_translucent: translucent > 0,
         sort: super::translucency::SortState::new(Vec::new()),
         sorted_indices: None,
@@ -922,7 +956,7 @@ fn packed_corner_shift_div_255_and_axis_unpack_are_bit_exact() {
     for g in 0u32..=255 {
         for ch in 0u32..=255 {
             let x = g * ch;
-            let fast = (x + 1 + (x >> 8)) >> 8;
+            let fast = ((x + 1) * 257) >> 16;
             assert_eq!(fast, x / 255, "g={g} ch={ch}");
         }
     }

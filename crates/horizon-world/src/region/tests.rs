@@ -302,6 +302,8 @@ pub(super) mod sim {
         /// The write that stores only its first `.1` bytes and then
         /// fails, once.
         pub(crate) tear: Option<(usize, usize)>,
+        /// What other threads do while a sync waits for this drive.
+        pub(crate) meanwhile: Option<Rc<dyn Fn()>>,
     }
     impl Drive {
         pub(crate) fn new(cut: Option<(usize, u64)>, folder: PathBuf) -> Self {
@@ -389,6 +391,7 @@ pub(super) mod sim {
     }
 
     /// A handle on a [`Drive`], with its own position.
+    #[derive(Clone)]
     pub(crate) struct Handle {
         drive: Rc<RefCell<Drive>>,
         at: u64,
@@ -444,6 +447,10 @@ pub(super) mod sim {
             Ok(self.at)
         }
         pub(crate) fn sync_data(&self) -> io::Result<()> {
+            let meanwhile = self.drive.borrow().meanwhile.clone();
+            if let Some(meanwhile) = meanwhile {
+                meanwhile();
+            }
             let mut drive = self.drive.borrow_mut();
             if let Err(e) = drive.before_op() {
                 // As Linux after a failed fsync: what was written since
@@ -565,7 +572,7 @@ fn untag_record(record: &ChunkRecord) -> Option<(usize, u32)> {
 
 #[derive(Clone, Copy)]
 enum Order {
-    /// `write`, `clear` and `sync`.
+    /// `write`, `clear` and `sync_shared`, as the game saves.
     Synced,
     /// The order before it: the header written after each chunk's sectors
     /// with no sync between, the old sectors free at once, one sync a batch.
@@ -708,7 +715,11 @@ fn power_cut_run(
             }
         }
         match order {
-            Order::Synced => region.sync().unwrap(),
+            Order::Synced => {
+                let shared = Mutex::new(region);
+                RegionFile::sync_shared(&shared).unwrap();
+                region = shared.into_inner().unwrap();
+            }
             Order::Unsynced => region.file.sync_data().unwrap(),
         }
         for &(s, v, _) in &writes {
@@ -1070,6 +1081,53 @@ fn slot_0(codec: Compression, version: u32, oversized: bool) -> ChunkRecord {
         compressed: codec.encode(&tagged(0, version, len)).unwrap(),
         timestamp: version,
     }
+}
+
+/// Chunks load and generate while the disk works on a batch: a reader gets in
+/// during both syncs and finds what the region was given. Nobody else may
+/// change the region then.
+#[test]
+fn a_shared_sync_lets_readers_in_and_writers_not() {
+    let folder = scratch_folder();
+    let (mut region, drive) = sim_region(&folder);
+    let chunk = |slot| position(ChunkPos::new(0, 0), slot);
+    let record = |slot, version| ChunkRecord {
+        compression: Compression::None,
+        compressed: tagged(slot, version, 5000),
+        timestamp: version,
+    };
+    region.write(chunk(0), &record(0, 1)).unwrap();
+    region.sync().unwrap();
+    region.write(chunk(1), &record(1, 2)).unwrap();
+    let region = Rc::new(Mutex::new(region));
+    let syncs = Rc::new(std::cell::Cell::new(0));
+    let (shared, counted) = (region.clone(), syncs.clone());
+    drive.borrow_mut().meanwhile = Some(Rc::new(move || {
+        let mut region = shared.try_lock().expect("locked while the disk works");
+        let found: Vec<_> = (0..3)
+            .map(|slot| region.read(chunk(slot)).unwrap())
+            .map(|record| record.as_ref().and_then(untag_record))
+            .collect();
+        assert_eq!(found, [Some((0, 1)), Some((1, 2)), None]);
+        assert!(region.write(chunk(2), &record(2, 3)).is_err());
+        assert!(region.clear(chunk(0), 3).is_err());
+        assert!(region.flush().is_err());
+        assert!(region.sync().is_err());
+        counted.set(counted.get() + 1);
+    }));
+    RegionFile::sync_shared(&region).unwrap();
+    drive.borrow_mut().meanwhile = None;
+    assert_eq!(syncs.get(), 2, "the chunk's sectors, then the header");
+    assert_eq!(
+        read_image_slots(&folder, drive.borrow().synced_bytes(), 3),
+        [(Some((0, 1)), 1), (Some((1, 2)), 2), (None, 0)]
+    );
+    // And it can be written again.
+    region
+        .lock()
+        .unwrap()
+        .write(chunk(2), &record(2, 3))
+        .unwrap();
 }
 
 /// A sync whose header reached the file but whose own sync failed: the
@@ -1457,4 +1515,47 @@ fn a_read_only_handle_reads_a_pending_header_without_taking_its_commit() {
         read_image_slots(&folder, synced, 3),
         [(Some((0, 3)), 3), (Some((1, 1)), 1), (Some((2, 1)), 1)]
     );
+}
+
+/// A damaged chunk's place reaches into a healthy one's: replacing the first must not give the second's sector away.
+#[test]
+fn replacing_a_chunk_leaves_a_sector_another_chunk_shares() {
+    let folder = scratch_folder();
+    let path = folder.join("r.0.0.mca");
+    let record = |byte: u8| ChunkRecord {
+        compression: Compression::None,
+        compressed: vec![byte; 100],
+        timestamp: 1,
+    };
+    let [damaged, healthy] = [0, 1].map(|x| ChunkPos::new(x, 0));
+    let mut region = RegionFile::open_writable(&path, true).unwrap();
+    region.write(damaged, &record(1)).unwrap();
+    region.write(healthy, &record(2)).unwrap();
+    region.sync().unwrap();
+    drop(region);
+    // The first chunk claims sectors 2 and 3; the second is in 3.
+    let mut bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes[..8], [0, 0, 2, 1, 0, 0, 3, 1]);
+    bytes[3] = 2;
+    fs::write(&path, bytes).unwrap();
+
+    let mut region = RegionFile::open_writable(&path, false).unwrap();
+    region.write(damaged, &record(3)).unwrap();
+    region.sync().unwrap();
+    for x in 2..6 {
+        region
+            .write(ChunkPos::new(x, 0), &record(x as u8 + 2))
+            .unwrap();
+    }
+    region.sync().unwrap();
+    drop(region);
+    let mut region = RegionFile::open(&path).unwrap();
+    let read = |region: &mut RegionFile, x| region.read(ChunkPos::new(x, 0)).unwrap().unwrap();
+    assert_eq!(read(&mut region, 1).compressed, vec![2; 100]);
+    assert_eq!(read(&mut region, 0).compressed, vec![3; 100]);
+    for x in 2..6 {
+        assert_eq!(read(&mut region, x).compressed, vec![x as u8 + 2; 100]);
+    }
+    // The sector only the damaged chunk had is used again.
+    assert_eq!(region.offsets[2] >> 8, 2);
 }

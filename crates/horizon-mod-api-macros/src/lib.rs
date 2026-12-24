@@ -66,11 +66,39 @@ fn cfg_attributes(method: &ImplItemFn) -> Vec<syn::Attribute> {
         .collect()
 }
 
-/// A method's `#[listener(priority = …, receive_cancelled)]`, removed from the method.
+/// Packet type ids a `serverbound_packet_body` listener selects.
+struct PacketSelection {
+    paths: Vec<syn::LitStr>,
+    /// The option's span, for the error when it is put on another hook.
+    span: proc_macro2::Span,
+}
+
+impl syn::parse::Parse for PacketSelection {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let paths = if input.peek(syn::LitStr) {
+            vec![input.parse()?]
+        } else if input.peek(syn::token::Bracket) {
+            let content;
+            syn::bracketed!(content in input);
+            syn::punctuated::Punctuated::<syn::LitStr, syn::Token![,]>::parse_terminated(&content)?
+                .into_iter()
+                .collect()
+        } else {
+            return Err(input.error("expected a packet type id or a list of them"));
+        };
+        Ok(Self {
+            paths,
+            span: proc_macro2::Span::call_site(),
+        })
+    }
+}
+
+/// A method's `#[listener(priority = …, receive_cancelled, packets = …)]`, removed from the method.
 struct ListenerOptions {
     priority: syn::Expr,
     /// The attribute's span, for the error when the hook has no cancel to receive.
     receive_cancelled: Option<proc_macro2::Span>,
+    packets: Option<PacketSelection>,
 }
 
 /// Takes `method`'s `#[listener]`, if it has one.
@@ -96,6 +124,7 @@ fn take_listener(method: &mut ImplItemFn) -> syn::Result<Option<ListenerOptions>
     let mut options = ListenerOptions {
         priority: syn::parse_quote!(0),
         receive_cancelled: None,
+        packets: None,
     };
     attr.parse_nested_meta(|meta| {
         if meta.path.is_ident("priority") {
@@ -104,25 +133,70 @@ fn take_listener(method: &mut ImplItemFn) -> syn::Result<Option<ListenerOptions>
         } else if meta.path.is_ident("receive_cancelled") {
             options.receive_cancelled = Some(meta.path.get_ident().unwrap().span());
             Ok(())
+        } else if meta.path.is_ident("packets") {
+            let span = meta
+                .path
+                .get_ident()
+                .map(|ident| ident.span())
+                .unwrap_or_else(proc_macro2::Span::call_site);
+            let mut selection: PacketSelection = meta.value()?.parse()?;
+            selection.span = span;
+            options.packets = Some(selection);
+            Ok(())
         } else {
-            Err(meta.error("expected `priority = <i32>` or `receive_cancelled`"))
+            Err(meta.error("expected `priority = <i32>`, `receive_cancelled` or `packets = [...]`"))
         }
     })?;
     Ok(Some(options))
+}
+
+/// A `screen` or `menu_screen` hook that answers `Option<ScreenWithSlots>`, the form an earlier SDK's `Screen` had
+/// (the launcher writes that name into the mods made with it), answers today's `Screen` instead:
+/// the body stays as it is, and what it gives is converted.
+fn answer_screen_of_today(method: &mut ImplItemFn) {
+    let syn::ReturnType::Type(_, answer) = &method.sig.output else {
+        return;
+    };
+    let syn::Type::Path(option) = &**answer else {
+        return;
+    };
+    let Some(syn::PathSegment {
+        ident,
+        arguments: syn::PathArguments::AngleBracketed(inner),
+    }) = option.path.segments.last()
+    else {
+        return;
+    };
+    let old_form = |argument: &syn::GenericArgument| {
+        matches!(argument, syn::GenericArgument::Type(syn::Type::Path(path))
+            if path.path.segments.last().is_some_and(|last| last.ident == "ScreenWithSlots"))
+    };
+    if (method.sig.ident != "screen" && method.sig.ident != "menu_screen")
+        || ident != "Option"
+        || !inner.args.iter().all(old_form)
+    {
+        return;
+    }
+    let answer = answer.clone();
+    let body = &method.block;
+    method.block = syn::parse_quote!({
+        let answer: #answer = (|| #body)();
+        answer.map(::core::convert::Into::into)
+    });
+    method.sig.output = syn::parse_quote!(-> ::core::option::Option<mod_api::Screen>);
 }
 
 fn uninspectable(item: &ImplItem) -> bool {
     matches!(item, ImplItem::Macro(_) | ImplItem::Verbatim(_))
 }
 
-fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
+fn expand(mut implementation: ItemImpl, export: bool) -> proc_macro2::TokenStream {
     let Some((_, trait_path, _)) = &implementation.trait_ else {
         return syn::Error::new_spanned(
             &implementation,
             "expected an impl of Hooks or a Part trait",
         )
-        .into_compile_error()
-        .into();
+        .into_compile_error();
     };
     let name = &trait_path.segments.last().unwrap().ident;
     let part = match name.to_string().as_str() {
@@ -135,8 +209,7 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
         "EntityPart" => Some("entity_subscribed"),
         _ => {
             return syn::Error::new_spanned(name, "expected a hook or part trait")
-                .into_compile_error()
-                .into();
+                .into_compile_error();
         }
     };
     if part.is_some()
@@ -147,8 +220,12 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
             item,
             format!("uninspectable items in impl {trait_path} for {ty} are not supported by horizon_part; write hook methods explicitly", trait_path = quote!(#trait_path), ty = quote!(#ty)),
         )
-        .into_compile_error()
-        .into();
+        .into_compile_error();
+    }
+    for item in &mut implementation.items {
+        if let ImplItem::Fn(method) = item {
+            answer_screen_of_today(method);
+        }
     }
     let mut methods = Vec::new();
     let mut cfgs = Vec::new();
@@ -168,14 +245,22 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
                         &method.sig.ident,
                         "#[listener] orders a trait mod's hooks; a part's are called for its own thing",
                     )
-                    .into_compile_error()
-                    .into();
+                    .into_compile_error();
                 }
                 Ok(Some(options)) => {
+                    if let Some(selection) = &options.packets
+                        && method.sig.ident != "serverbound_packet_body"
+                    {
+                        return syn::Error::new(
+                            selection.span,
+                            "`packets` selects packet types for `serverbound_packet_body` listeners only",
+                        )
+                        .into_compile_error();
+                    }
                     listeners.push((method.sig.ident.clone(), cfg_attributes(method), options))
                 }
                 Ok(None) => {}
-                Err(error) => return error.into_compile_error().into(),
+                Err(error) => return error.into_compile_error(),
             }
             methods.push(method.sig.ident.clone());
             cfgs.push(cfg_attributes(method));
@@ -218,7 +303,7 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
         });
         // A part impl carries no `#[listener]` (refused above) and no guest
         // export (Hooks only), so the shared tail has nothing left to add.
-        return quote!(#implementation).into();
+        return quote!(#implementation);
     }
     let subscribed = {
         syn::parse_quote! {
@@ -247,6 +332,30 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
             }
         });
     }
+    let packet_errors: Vec<_> = listeners
+        .iter()
+        .filter_map(|(_, cfgs, options)| {
+            options.packets.as_ref().map(|_| {
+                quote! {
+                    #(#cfgs)*
+                    #[cfg(target_arch = "wasm32")]
+                    compile_error!("`#[listener(packets = ...)]` is only available to native `serverbound_packet_body` listeners");
+                }
+            })
+        })
+        .collect();
+    for (_, cfgs, options) in &listeners {
+        if let Some(selection) = &options.packets {
+            let paths = &selection.paths;
+            implementation.items.push(syn::parse_quote! {
+                #(#cfgs)*
+                #[doc(hidden)]
+                fn serverbound_packet_body_packets(&self) -> Option<&'static [&'static str]> {
+                    Some(&[#(#paths),*])
+                }
+            });
+        }
+    }
     let export = if export && part.is_none() {
         let ty = &implementation.self_ty;
         quote! {
@@ -261,7 +370,7 @@ fn expand(mut implementation: ItemImpl, export: bool) -> TokenStream {
     } else {
         quote!()
     };
-    quote!(#implementation #export).into()
+    quote!(#(#packet_errors)* #implementation #export)
 }
 
 /// Generate host area defaults from each method's access declaration.
@@ -327,6 +436,7 @@ pub fn host_area(_attribute: TokenStream, input: TokenStream) -> TokenStream {
                 && !attr.path().is_ident("service")
                 && !attr.path().is_ident("game_method")
                 && !attr.path().is_ident("raw_text")
+                && !attr.path().is_ident("display_counts")
                 && !attr.path().is_ident("forward_api_inputs")
                 && !attr.path().is_ident("forward_api_output")
                 && !attr.path().is_ident("default_on_unavailable")
@@ -357,14 +467,16 @@ pub fn host_area(_attribute: TokenStream, input: TokenStream) -> TokenStream {
 
 /// Mark a trait mod and derive its hook subscriptions.
 ///
-/// A hook method may carry `#[listener(priority = <i32>, receive_cancelled)]`, both optional:
-/// mods run by descending priority (0 when omitted), then in dependency order, and a mod that
-/// receives cancelled events is still called after an earlier mod cancels, with
+/// A hook method may carry `#[listener(priority = <i32>, receive_cancelled, packets = [...])]`,
+/// all optional: mods run by descending priority (0 when omitted), then in dependency order, and
+/// a mod that receives cancelled events is still called after an earlier mod cancels, with
 /// `event.cancelled` to read and clear. `receive_cancelled` compiles only on a hook a mod may
-/// cancel.
+/// cancel. On a native `serverbound_packet_body` listener, `packets` selects the packet type ids
+/// the listener hears (`minecraft:sign_update`, or `sign_update`); omitted means every play
+/// packet. Unknown ids select nothing.
 #[proc_macro_attribute]
 pub fn horizon_mod(_attribute: TokenStream, input: TokenStream) -> TokenStream {
-    expand(parse_macro_input!(input as ItemImpl), true)
+    expand(parse_macro_input!(input as ItemImpl), true).into()
 }
 
 /// Mark a part implementation and derive the scoped hooks it overrides.
@@ -381,7 +493,7 @@ pub fn horizon_mod(_attribute: TokenStream, input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_attribute]
 pub fn horizon_part(_attribute: TokenStream, input: TokenStream) -> TokenStream {
-    expand(parse_macro_input!(input as ItemImpl), false)
+    expand(parse_macro_input!(input as ItemImpl), false).into()
 }
 
 /// `#[horizon_loop(name = "…", side = "server" | "client")]` on a published loop's entry function
@@ -420,7 +532,7 @@ pub fn horizon_loop(attribute: TokenStream, input: TokenStream) -> TokenStream {
 #[doc(hidden)]
 #[proc_macro_attribute]
 pub fn __subscriptions(_attribute: TokenStream, input: TokenStream) -> TokenStream {
-    expand(parse_macro_input!(input as ItemImpl), false)
+    expand(parse_macro_input!(input as ItemImpl), false).into()
 }
 
 /// `if_installed!(host, other_mod, { other_mod::call(); })`: runs the block only where the optional
@@ -494,9 +606,121 @@ pub fn replaceable(args: TokenStream, item: TokenStream) -> TokenStream {
 mod tests {
     use super::*;
 
+    fn expanded(source: &str) -> syn::File {
+        let implementation: ItemImpl = syn::parse_str(source).unwrap();
+        syn::parse2(expand(implementation, false)).unwrap()
+    }
+
+    fn packet_methods(file: &syn::File) -> Vec<String> {
+        file.items
+            .iter()
+            .flat_map(|item| match item {
+                syn::Item::Impl(item) => item
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        ImplItem::Fn(method)
+                            if method.sig.ident == "serverbound_packet_body_packets" =>
+                        {
+                            Some(quote!(#method).to_string().replace(' ', ""))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
     #[test]
     fn verbatim_items_are_uninspectable() {
         let item = ImplItem::Verbatim(quote!(future syntax));
         assert!(uninspectable(&item));
+    }
+
+    #[test]
+    fn listener_packets_accepts_other_options_and_a_trailing_comma() {
+        for attribute in [
+            r#"#[listener(packets = ["minecraft:sign_update"], priority = 10)]"#,
+            r#"#[listener(packets = "minecraft:sign_update",)]"#,
+            r#"#[listener(priority = 10, packets = ["minecraft:sign_update"])]"#,
+        ] {
+            let file = expanded(&format!(
+                "impl mod_api::Hooks for M {{ {attribute} fn serverbound_packet_body(&self) {{}} }}"
+            ));
+            let methods = packet_methods(&file);
+            assert_eq!(methods.len(), 1, "{attribute}");
+            assert!(
+                methods[0].contains(r#"Some(&["minecraft:sign_update"])"#),
+                "{attribute}: {}",
+                methods[0]
+            );
+        }
+    }
+
+    #[test]
+    fn packet_selection_accessor_keeps_listener_cfg_guards() {
+        let file = expanded(
+            r#"
+            impl mod_api::Hooks for M {
+                #[cfg(unix)]
+                #[listener(packets = ["a"])]
+                fn serverbound_packet_body(&self) {}
+                #[cfg(windows)]
+                #[listener(packets = ["b"])]
+                fn serverbound_packet_body(&self) {}
+                #[cfg(target_os = "macos")]
+                fn serverbound_packet_body(&self) {}
+            }
+            "#,
+        );
+        let methods = packet_methods(&file);
+        assert_eq!(methods.len(), 2);
+        assert!(methods[0].contains("#[cfg(unix)]"), "{}", methods[0]);
+        assert!(methods[0].contains(r#"Some(&["a"])"#), "{}", methods[0]);
+        assert!(methods[1].contains("#[cfg(windows)]"), "{}", methods[1]);
+        assert!(methods[1].contains(r#"Some(&["b"])"#), "{}", methods[1]);
+    }
+
+    #[test]
+    fn wasm_packet_errors_keep_listener_cfg_guards() {
+        let file = expanded(
+            r#"
+            impl mod_api::Hooks for M {
+                #[cfg(not(target_arch = "wasm32"))]
+                #[listener(packets = ["a"])]
+                fn serverbound_packet_body(&self) {}
+                #[listener(packets = ["b"])]
+                fn serverbound_packet_body(&self) {}
+            }
+            "#,
+        );
+        let errors: Vec<String> = file
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                syn::Item::Macro(item) if item.mac.path.is_ident("compile_error") => {
+                    Some(quote!(#item).to_string().replace(' ', ""))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 2);
+        assert!(
+            errors[0].contains(r#"#[cfg(not(target_arch="wasm32"))]"#),
+            "{}",
+            errors[0]
+        );
+        assert!(
+            errors[0].contains(r#"#[cfg(target_arch="wasm32")]"#),
+            "{}",
+            errors[0]
+        );
+        assert!(
+            errors[1].contains(r#"#[cfg(target_arch="wasm32")]"#),
+            "{}",
+            errors[1]
+        );
+        assert!(!errors[1].contains("not("), "{}", errors[1]);
     }
 }

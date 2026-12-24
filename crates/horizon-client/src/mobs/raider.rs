@@ -278,12 +278,6 @@ pub fn heightmap_pos(w: &MobWorld, x: i32, z: i32) -> [i32; 3] {
     [x, y, z]
 }
 
-/// `Vec3.yRot` (the angle is in radians, and the patrol goal passes 90).
-fn y_rot(v: Vec3, angle: f32) -> Vec3 {
-    let (cos, sin) = (f64::from(angle.cos()), f64::from(angle.sin()));
-    Vec3::new(v.x * cos + v.z * sin, v.y, v.z * cos - v.x * sin)
-}
-
 /// `PatrollingMonster.LongDistancePatrolGoal`: walk toward the patrol target
 /// in 10 block hops (curving around it), the leader dragging its companions.
 #[derive(Clone, Debug)]
@@ -358,7 +352,8 @@ impl Goal for LongDistancePatrol {
             );
             let own = m.position;
             let distance = own.subtract(to);
-            let to = y_rot(distance, 90.0).scale(0.4).add_vector(to);
+            // `Vec3.yRot` takes radians, and vanilla passes 90.
+            let to = distance.rotate_y(90.0).scale(0.4).add_vector(to);
             let hop = to.subtract(own).normalize().scale(10.0).add_vector(own);
             let at = heightmap_pos(cx.w, hop.x.floor() as i32, hop.z.floor() as i32);
             let speed = if leader {
@@ -901,11 +896,10 @@ mod tests {
     }
     #[test]
     fn long_distance_patrol_turns_by_ninety_radians() {
-        // PatrollingMonster passes 90.0F to Vec3.yRot (radians).
-        let v = y_rot(Vec3::new(10.0, 3.0, 0.0), 90.0);
-        let (c, s) = (90f64.cos(), 90f64.sin());
-        assert!((v.x - 10.0 * c).abs() < 1e-4 && (v.z + 10.0 * s).abs() < 1e-4);
-        assert_eq!(v.y, 3.0);
+        // PatrollingMonster passes 90.0F to Vec3.yRot (radians); the result is the game's own.
+        let v = Vec3::new(10.0, 3.0, 0.0).rotate_y(90.0);
+        let expected = [-4.480691850185394, 3.0, -8.939988613128662];
+        assert_eq!([v.x, v.y, v.z], expected);
     }
     #[test]
     fn closer_to_center_uses_block_centres() {

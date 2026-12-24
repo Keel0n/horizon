@@ -991,8 +991,9 @@ pub fn put_record(w: &mut W, record: &Record) {
         near_dropped,
         log: _,
         lag,
-        // A window keeps no lids.
+        // A window keeps no lids and no geysers.
         lids: _,
+        geysers: _,
     } = record;
     put_tick(w, current);
     w.len(ticks.len());
@@ -1084,6 +1085,7 @@ pub fn get_record(r: &mut R, template: &Attributes) -> Result<Record> {
         log: None,
         lag,
         lids: None,
+        geysers: Vec::new(),
     })
 }
 
@@ -1317,5 +1319,7 @@ pub fn get_replay(r: &mut R, mut template: PlayerMotion) -> Result<Replay> {
         boundaries: Default::default(),
         lids: None,
         lid_met: 0,
+        heard: None,
+        blown: Vec::new(),
     })
 }

@@ -250,7 +250,28 @@ fn a_slot_written_outside_a_click_is_one_set_slot_at_the_next_sync() {
 fn a_menus_items_are_replaced_in_one_packet_without_reopening() {
     with_game(|game| {
         let rx = watched_guest(game);
-        let window = open(game, 1, "shop", MenuReplace::CloseFirst);
+        let api = |stack: &ItemStack| stack.clone().try_into_api().unwrap();
+        let hundred = ItemStack::new("minecraft:stone", 100);
+        let host: &mut dyn ServerHost = game;
+        let window = host
+            .open_menu(
+                123,
+                1,
+                mod_api::Text::literal("shop"),
+                vec![Some(api(&hundred))],
+                MenuReplace::CloseFirst,
+            )
+            .unwrap()
+            .unwrap();
+        let packets = sent(&rx);
+        let opened = packets
+            .iter()
+            .find_map(|packet| match packet {
+                C::ContainerSetContent(content) => Some(content),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{packets:?}"));
+        assert_eq!(opened.items[0].as_ref().map(|item| item.count), Some(100));
         let stone = ItemStack::new("minecraft:stone", 3);
         let cursor = ItemStack::new("minecraft:dirt", 2);
         game.lan
@@ -260,7 +281,6 @@ fn a_menus_items_are_replaced_in_one_packet_without_reopening() {
             .guests
             .update(0, |g| g.carried = Some(cursor.clone()));
         sent(&rx);
-        let api = |stack: &ItemStack| stack.clone().try_into_api().unwrap();
         let host: &mut dyn ServerHost = game;
         // Two stacks, then enough empty slots to be cut at the menu's nine.
         let mut items = vec![None, Some(api(&stone))];
@@ -290,6 +310,75 @@ fn a_menus_items_are_replaced_in_one_packet_without_reopening() {
         assert!(content.carried.is_some(), "the cursor is sent with it");
         let host: &mut dyn ServerHost = game;
         assert!(host.menu(123, window).is_some(), "still the open menu");
+    });
+}
+
+/// A count above the item's limit is only shown: the client gets the number, and take-all,
+/// shift-click and a mod's own transaction get no more than the real stack.
+#[test]
+#[ignore = "daily"]
+fn a_shown_menu_count_is_never_a_stack_count() {
+    with_game(|game| {
+        let rx = watched_guest(game);
+        let stone = ItemStack::new("minecraft:stone", 9999)
+            .try_into_api()
+            .unwrap();
+        let host: &mut dyn ServerHost = game;
+        let window = host
+            .open_menu(
+                123,
+                1,
+                mod_api::Text::literal("shop"),
+                vec![Some(stone.clone())],
+                MenuReplace::CloseFirst,
+            )
+            .unwrap()
+            .unwrap();
+        let count_sent = |packets: &[C]| {
+            packets.iter().find_map(|packet| match packet {
+                C::ContainerSetContent(content) => {
+                    Some(content.items[0].as_ref().map(|item| item.count))
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(count_sent(&sent(&rx)), Some(Some(9999)));
+        // PICKUP, then QUICK_MOVE: the click is the mod's to answer, and the menu goes back.
+        for input in [0, 1] {
+            game.lan_guest_packet(
+                1,
+                S::ContainerClick(play::ContainerClick {
+                    container: window,
+                    state: 1,
+                    slot: 0,
+                    button: 0,
+                    input,
+                    changed: Vec::new(),
+                    carried: None,
+                }),
+            );
+            assert_eq!(count_sent(&sent(&rx)), Some(Some(9999)));
+        }
+        let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+        assert_eq!(guest.carried, None);
+        assert!(guest.inventory.iter().all(Option::is_none));
+        assert_eq!(guest.native_menu[0].as_ref().map(|s| s.count), Some(64));
+        let resource = mod_api::ItemResource::of(&stone);
+        let host: &mut dyn ServerHost = game;
+        let menu = host.menu(123, window).unwrap();
+        let slot = ItemPlace::MenuSlot { menu, slot: 0 };
+        let taken =
+            host.transaction(|host, tx| Ok::<_, ()>(slot.extract(host, tx, &resource, 9999)));
+        assert_eq!(taken, Ok(64));
+        game.lan.as_mut().unwrap().hub.sync_containers(&game.world);
+        let cleared = sent(&rx);
+        assert!(
+            cleared.iter().any(|packet| matches!(
+                packet,
+                C::ContainerSetSlot(set) if set.slot == 0 && set.item.is_none()
+            )),
+            "{cleared:?}"
+        );
     });
 }
 
@@ -323,12 +412,26 @@ fn each_menu_items_refusal_has_its_own_name_and_sends_nothing() {
             Err(MenuItemsRefusal::NoPlayer)
         );
         let mut too_many = api(ItemStack::new("minecraft:stone", 1));
-        too_many.set_count(65).unwrap();
+        too_many.set_count(10000).unwrap();
         assert_eq!(
             host.menu_set_items(123, window, vec![Some(too_many)]),
             Err(MenuItemsRefusal::Stack(StackWriteError::CountExceeded {
-                maximum: 64
+                maximum: 9999
             }))
+        );
+        let mut malformed = api(ItemStack::new("minecraft:stone", 100));
+        malformed
+            .set_components(
+                [(
+                    horizon_core::nbt::JavaString::from("minecraft:max_stack_size"),
+                    horizon_core::nbt::Tag::Int(-1),
+                )]
+                .into(),
+            )
+            .unwrap();
+        assert_eq!(
+            host.menu_set_items(123, window, vec![Some(malformed)]),
+            Err(MenuItemsRefusal::Stack(StackWriteError::InvalidMaximum))
         );
         assert!(sent(&rx).is_empty(), "nothing was sent");
         assert_eq!(
@@ -336,6 +439,17 @@ fn each_menu_items_refusal_has_its_own_name_and_sends_nothing() {
             before,
             "nothing was changed"
         );
+        let mut most = api(ItemStack::new("minecraft:stone", 1));
+        most.set_count(9999).unwrap();
+        {
+            let host: &mut dyn ServerHost = game;
+            assert_eq!(host.menu_set_items(123, window, vec![Some(most)]), Ok(()));
+        }
+        let packets = sent(&rx);
+        let C::ContainerSetContent(content) = &packets[0] else {
+            panic!("{packets:?}");
+        };
+        assert_eq!(content.items[0].as_ref().map(|item| item.count), Some(9999));
         game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
         let (client, _server) = horizon_protocol::connection::Pipe::pair();
         game.connect_local(client, "MenuItemsRefusalTest").unwrap();

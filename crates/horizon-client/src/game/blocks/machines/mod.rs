@@ -450,7 +450,8 @@ impl Containers<'_> {
     /// The saved decorated-pot slot as a container: `DecoratedPotBlockEntity`
     /// is a `ContainerSingleItem`, but Horizon keeps pots out of generic
     /// container discovery (`world.block_entities`), so this is built on demand.
-    /// A pot with pending loot is left to its existing unpacking path.
+    /// A pot with pending loot is left to its existing unpacking path: hoppers,
+    /// comparators and the item capability all answer nothing until unpacked.
     fn saved_pot_view(&self, pos: Pos) -> Option<View> {
         if self.name(self.world.block(pos.0, pos.1, pos.2)) != "minecraft:decorated_pot"
             || spill::saved_entity(self.world, [pos.0, pos.1, pos.2])
@@ -598,7 +599,7 @@ impl Containers<'_> {
         if !self.accepts(view, slot, stack) {
             return false;
         }
-        let held = self.get(view, slot);
+        let held = self.insertion_item(view, slot);
         let is_bucket = |s: &ItemStack| &*s.item == "minecraft:bucket";
         match view.kind {
             _ if view.container.is_some() => true,
@@ -610,7 +611,7 @@ impl Containers<'_> {
                     // fuel is fuel, so it may go onto a bucket already there.
                     || horizon_client::providers::cooking_fuel(self.items, stack).is_some()
                     || !is_bucket(stack)
-                    || !held.is_some_and(is_bucket)
+                    || !held.as_deref().is_some_and(is_bucket)
             }
             Kind::Crafter => match self.world.block_entities.get(&view.parts[0].0) {
                 Some(BlockEntity::Crafter(c)) => {
@@ -643,7 +644,7 @@ impl Containers<'_> {
         }
         room(
             self.capacity(view, slot, stack),
-            self.get(view, slot),
+            self.insertion_item(view, slot).as_deref(),
             stack,
         )
     }
@@ -1236,15 +1237,28 @@ impl Game<'_> {
     }
     /// `ContainerSingleItem.removeItem(0, 1)` on a decorated pot's saved slot.
     fn pot_take_one(&mut self, pos: Pos) -> Option<ItemStack> {
+        self.pot_take_amount(pos, 1)
+    }
+    /// Up to `amount` from a decorated pot's saved slot. A partial take leaves
+    /// the remaining stack's provenance identity in the pot, matching `one_of`.
+    pub(super) fn pot_take_amount(&mut self, pos: Pos, amount: u32) -> Option<ItemStack> {
+        if amount == 0 {
+            return None;
+        }
         let mut tag = spill::saved_entity(&self.world, [pos.0, pos.1, pos.2])?;
         let mut item = self.pot_item_for_transfer(&tag)?;
         if item.count == 0 || self.quarantine_holds(&item) {
             return None;
         }
-        let one = Self::one_of(&item);
-        item.count -= 1;
+        let take = amount.min(item.count);
+        let mut out = item.clone();
+        out.count = take;
+        if take < item.count {
+            out.stack_id = horizon_core::provenance::StackId::NONE;
+        }
+        item.count -= take;
         self.pot_store(pos, &mut tag, (item.count > 0).then_some(item));
-        Some(one)
+        Some(out)
     }
     /// Undo `pot_take_one` after a failed move.
     fn pot_put_back(&mut self, pos: Pos, one: ItemStack) {
@@ -4034,14 +4048,9 @@ mod hopper_cart_transfer_tests {
                         })
                         .unwrap();
                     assert_eq!(items[12], sentinel);
-                    // Horizon-only mixed state: never fill even the free slots.
-                    assert_eq!(items.iter().flatten().count(), occupied);
-                    assert!(
-                        items
-                            .iter()
-                            .flatten()
-                            .all(|item| Some(item) == sentinel.as_ref())
-                    );
+                    // `LootTable.fill`: what is there stays, and the roll takes free slots.
+                    assert_eq!(items.iter().filter(|s| **s == sentinel).count(), occupied);
+                    assert_eq!(items.iter().flatten().count() > occupied, occupied < 27);
                     assert!(game.persist.raw[&id].get("LootTable").is_none());
                     assert!(game.persist.raw[&id].get("LootTableSeed").is_none());
                     assert_eq!(game.boats.last().unwrap().items, items);
@@ -4352,6 +4361,10 @@ mod pot_hopper_insertion_tests {
 #[cfg(test)]
 #[path = "machines_pot_signal_tests.rs"]
 mod pot_signal_tests;
+
+#[cfg(test)]
+#[path = "pot_capability_tests.rs"]
+mod pot_capability_tests;
 
 #[cfg(test)]
 mod tests {

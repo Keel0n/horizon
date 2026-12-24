@@ -1,0 +1,8 @@
+ids = [
+    "type:DynamicTextureAddress",
+    "type:DynamicTextureFilter",
+    "type:DynamicTextureSampler",
+    "method:prelude::ClientRenderClientHost::create_dynamic_texture_with",
+]
+why = "Client mods can opt a standalone dynamic texture into linear filtering and/or clamp-to-edge addressing at creation (`DynamicTextureSampler`, built with `new(filter, address)` or `default()`, with `DynamicTextureFilter` and `DynamicTextureAddress`). `create_dynamic_texture` keeps its nearest filtering and repeat addressing defaults."
+migrate = "Additive only; existing `create_dynamic_texture` callers are unchanged. Use `create_dynamic_texture_with` with a `DynamicTextureSampler` for linear filtering or clamp-to-edge addressing."

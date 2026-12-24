@@ -250,6 +250,10 @@ pub(super) struct Loaded {
     /// itself on the synchronous launch.
     pub(super) entity_models: Option<Arc<horizon_client::mobs::EntityModelDocument>>,
     pub(super) renderer_cpu: Option<horizon_client::gfx::PreparedTextures>,
+    /// `renderer_cpu` on its way to the menu's GPU ([`Self::upload_textures`]).
+    pub(super) renderer_upload: Option<TextureUpload>,
+    /// The sound events of the pack's root, for the game's `Audio`.
+    pub(super) sounds: Option<horizon_client::sound_events::SoundRegistry>,
     pub(super) root: PathBuf,
     pub(super) pack_error: Option<String>,
     pub(super) resources: Arc<Resources>,
@@ -261,6 +265,46 @@ pub(super) struct Loaded {
     /// The menu bundle, for the synchronous launch; the loading screen receives
     /// it earlier through its own channel.
     pub(super) gui: Option<UiResources>,
+}
+
+impl Loaded {
+    /// Hand the world's textures to `renderer`'s GPU on a thread of their own while the menu
+    /// draws: the world renderer finds them there instead of the menu standing still (#27765).
+    pub(super) fn upload_textures(&mut self, renderer: &Renderer) {
+        let Some(textures) = self.renderer_cpu.take() else {
+            return;
+        };
+        let gpu = renderer.gpu();
+        let render = &self.pack.render;
+        let (size, layers) = (render.sprite_size, render.texture_layers);
+        let upload = std::thread::Builder::new()
+            .name("Texture upload".into())
+            .spawn(move || {
+                startup::time("handoff.texture_upload", || {
+                    textures.uploaded(&gpu, size, layers)
+                })
+            });
+        self.renderer_upload = upload.ok().map(|thread| TextureUpload(Some(thread)));
+    }
+}
+/// The thread of [`Loaded::upload_textures`].
+pub(super) struct TextureUpload(Option<JoinHandle<horizon_client::gfx::PreparedTextures>>);
+impl TextureUpload {
+    pub(super) fn is_finished(&self) -> bool {
+        self.0.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+    /// The uploaded textures; none if the thread panicked.
+    pub(super) fn join(mut self) -> Option<horizon_client::gfx::PreparedTextures> {
+        self.0.take()?.join().ok()
+    }
+}
+impl Drop for TextureUpload {
+    /// Waits for the thread, so that it lets go of a lost device, and of the GPU before an exit.
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// What the background loader publishes: the menu bundle as soon as it is
@@ -386,6 +430,7 @@ pub(super) fn run_loading(
         ui_at: None,
         title_drawn: false,
         menu,
+        device_recoveries: 0,
         error: None,
     };
     // As in `run_event_loop`, which only automated runs go through: before AppKit's loop runs.

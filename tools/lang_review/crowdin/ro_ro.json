@@ -1,0 +1,22 @@
+[
+  "horizon.controller.guide.drink",
+  "horizon.controller.guide.eat",
+  "horizon.controller.guide.equip",
+  "horizon.controller.guide.feed",
+  "horizon.controller.guide.fish",
+  "horizon.controller.guide.load",
+  "horizon.controller.guide.open",
+  "horizon.controller.guide.place",
+  "horizon.controller.guide.raise",
+  "horizon.controller.guide.ride",
+  "horizon.controller.guide.shoot",
+  "horizon.controller.guide.throw",
+  "horizon.controller.guide.trade",
+  "horizon.controller.guide.use",
+  "horizon.controller.guide.zoom",
+  "horizon.no_resources.title",
+  "horizon.no_resources.prepare",
+  "horizon.no_resources.looked_in",
+  "horizon.no_resources.quit",
+  "horizon.get_the_game.title"
+]

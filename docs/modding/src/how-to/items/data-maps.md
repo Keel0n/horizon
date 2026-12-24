@@ -176,7 +176,39 @@ back to a block it already passed. A block the oxidation map names (as a stage o
 copper for the strike, so a mod's own chain is cleaned too. Lightning's waxed check, the carved pumpkin and the copper chest
 keep vanilla's own lists. A block the maps don't name keeps vanilla's behaviour.
 
-`generate_block_transform`, `neoforge:transformables` and `block_transform_appenders` are not read
+`neoforge:transformables` adds a block's own uses of an axe, a hoe, a shovel or any tool whose
+`minecraft:block_transformer` component names a transformer. The value names one transformer, or
+several under `transformers`:
+
+```json
+{ "values": {
+    "mymod:tin_log": {
+      "transformer": "minecraft:axe",
+      "transform_data": {
+        "block_state_provider": {
+          "type": "minecraft:copy_properties",
+          "source": { "id": "mymod:stripped_tin_log" }
+        },
+        "sound": "minecraft:item.axe.strip",
+        "item_damage_per_use": 1
+      }
+    }
+} }
+```
+
+`transform_data` has every field of an entry in `data/<ns>/block_transformer/<path>.json`: the state
+provider with its predicates, `disallowed_faces`, `sound`, `particle`, `loot`, `drop_strategy`,
+`item_damage_per_use` and the rest.
+
+- The transformer's own list comes first; the block's entry counts where nothing there matched.
+- An entry applies only to the block it is attached to, even where its provider would match others.
+  A tag as the key is refused.
+- Files merge by transformer: a later pack's hoe entry leaves an earlier pack's axe entry alone. A
+  removal's `remover` is the id of the transformer to take away.
+- An entry that can't be read is left out with an error in the log; the others still load.
+- Horizon clients get the map, so they predict the use.
+
+`generate_block_transform` and `block_transform_appenders` are not read
 yet ([arismoko/horizon#3359](https://github.com/arismoko/horizon/issues/3359)).
 
 `host.biome_key("minecraft:plains")` resolves a `BiomeKey` in the installed

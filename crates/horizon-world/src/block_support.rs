@@ -189,7 +189,7 @@ impl<'r> BlockSupportRegistry<'r> {
         for id in 0..registry.len() {
             let id = BlockStateId(id as u32);
             if cached.cached_shape(id)?.is_none()
-                && let Some(behavior) = DynamicSupport::from_state(registry.state(id).unwrap())?
+                && let Some(behavior) = DynamicSupport::of(registry, id)?
             {
                 dynamic.insert(id, behavior);
             }

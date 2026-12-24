@@ -653,8 +653,12 @@ def main(argv: list[str] | None = None) -> int:
             print(error, file=sys.stderr)
             return 2
         result["launcher"] = {"files": launcher}
-    if codes and not game and not launcher and not any(rows for *_, rows in crates):
+    game_coverage = game + [row for *_, rows in crates for row in rows]
+    if codes and not game_coverage and not launcher:
         print(f"no lang file is named {' or '.join(sorted(codes))}", file=sys.stderr)
+        return 2
+    if args.fail_under is not None and not game_coverage:
+        print("--fail-under needs at least one game language in the selection", file=sys.stderr)
         return 2
 
     if args.json:
@@ -693,8 +697,7 @@ def main(argv: list[str] | None = None) -> int:
             print_launcher_keys(launcher)
 
     if args.fail_under is not None:
-        every = game + [row for *_, rows in crates for row in rows]
-        under = [row for row in every if 100 * row["coverage"] + 1e-9 < args.fail_under]
+        under = [row for row in game_coverage if 100 * row["coverage"] + 1e-9 < args.fail_under]
         for row in under:
             print(f"{row['code']}: {100 * row['coverage']:.1f}% < {args.fail_under:g}%", file=sys.stderr)
         if under:

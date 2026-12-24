@@ -180,6 +180,9 @@ fn part_names() {
         ("ghast", "tentacle1", "tentacle0"),
         ("blaze", "stick12", "part11"),
         ("camel", "back_left_leg", "left_hind_leg"),
+        ("hoglin", "front_right_leg", "right_front_leg"),
+        ("ravager", "leg2", "left_hind_leg"),
+        ("ravager", "back_left_leg", "left_hind_leg"),
         ("villager", "headwear2", "hat_rim"),
         ("wither", "head2", "right_head"),
         ("strider", "hair_left_top", "left_top_bristle"),
@@ -709,6 +712,50 @@ fn this_is_a_replacing_entrys_own_bone() {
     // `this.tx` writes the pack's bone; the vanilla head it replaces stays put.
     assert_eq!(poses.get("cem#0")[0], 7.0);
     assert_eq!(poses.get("head")[0], 0.0);
+}
+
+/// Fresh Animations' ravager empties the vanilla legs (`leg2`) and animates its own bones,
+/// named `back_left_leg` and so on, below the body.
+#[test]
+fn a_quadrupeds_bone_may_be_named_like_another_models_leg() {
+    let ravager = r#"{"models": [
+            {"part": "leg2"},
+            {"part": "body", "submodels": [{"id": "back_left_leg",
+                "boxes": [{"coordinates": [-4, 0, -4, 8, 37, 8], "uvNorth": [8, 8, 16, 16]}]}],
+            "animations": [{"back_left_leg.ty": "24"}]}]}"#;
+    let tree = plane(
+        "root",
+        vec![plane("body", vec![]), plane("left_hind_leg", vec![])],
+    );
+    let files = [("optifine/cem/ravager.jem", ravager)];
+    let models = models("quadruped-bone", &files, &["ravager#main"], &tree);
+    let layer = models.layer("ravager#main").unwrap();
+    let mut poses = super::super::anim::Poses::new(&layer.model);
+    let animation = layer.animation.as_ref().unwrap();
+    animation.run_with(1, 1, |_| {}, &mut poses);
+    let written: Vec<&str> = ["cem#0", "cem#1", "cem#2", "left_hind_leg"]
+        .into_iter()
+        .filter(|name| poses.get(name)[1] == 24.0)
+        .collect();
+    assert_eq!(written, ["cem#2"]);
+}
+
+/// An entry may target a quadruped's leg by another model's name for it.
+#[test]
+fn a_quadrupeds_leg_may_be_targeted_by_another_models_name() {
+    let ravager = r#"{"models": [{"part": "back_left_leg", "id": "leg",
+        "boxes": [{"coordinates": [-4, 0, -4, 8, 37, 8], "uvNorth": [8, 8, 16, 16]}],
+        "animations": [{"back_left_leg.ty": "24"}]}]}"#;
+    let tree = plane("root", vec![plane("left_hind_leg", vec![])]);
+    let files = [("optifine/cem/ravager.jem", ravager)];
+    let models = models("quadruped-target", &files, &["ravager#main"], &tree);
+    let layer = models.layer("ravager#main").unwrap();
+    let mut poses = super::super::anim::Poses::new(&layer.model);
+    let animation = layer.animation.as_ref().unwrap();
+    animation.run_with(1, 1, |_| {}, &mut poses);
+    let leg = &layer.model.children[0];
+    assert_eq!(leg.children.len(), 1, "the pack's bone hangs on the leg");
+    assert_eq!(poses.get("left_hind_leg")[1], 24.0);
 }
 
 /// Fresh Animations' horse armour reads `neck.ty` to tell rearing from standing: in the

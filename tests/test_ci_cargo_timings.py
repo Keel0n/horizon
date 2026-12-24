@@ -47,6 +47,27 @@ class CargoTimingsTests(unittest.TestCase):
             ],
         )
 
+    def test_the_command_line_sums_wall_time_across_sequential_reports(self):
+        def unit(name, start, duration):
+            return {"name": name, "target": "lib", "mode": "build", "start": start, "duration": duration}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "first.html", Path(tmp) / "second.html"
+            first.write_text(f"const UNIT_DATA = {json.dumps([unit('a', 0, 7), unit('b', 0, 5)])};",
+                             encoding="utf-8")
+            second.write_text(f"const UNIT_DATA = {json.dumps([unit('c', 1, 3)])};", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/ci/cargo_timings.py"), str(first), str(second), "--top", "2"],
+                text=True, capture_output=True,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            "units=3 wall=11.0s summed=15.0s",
+            "     7.0s start=    0.0s a lib (build)",
+            "     5.0s start=    0.0s b lib (build)",
+        ])
+
     def test_the_command_line_rejects_a_negative_top_with_an_argument_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "cargo-timing.html"

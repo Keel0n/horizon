@@ -39,11 +39,14 @@ impl Hooks for Protection {
 ## Order between mods
 
 Mods run in dependency order: a mod after the mods it depends on. A hook method may carry
-`#[listener(priority = <i32>, receive_cancelled)]`, both optional:
+`#[listener(priority = <i32>, receive_cancelled, packets = [...])]`, all optional:
 
 - mods run by descending `priority` (0 when omitted), then in dependency order;
 - with `receive_cancelled`, the mod is called even after an earlier mod cancels the event, and can read and
   clear `event.cancelled`. It compiles only on a hook a mod may cancel.
+- on a native `serverbound_packet_body` listener, `packets` selects the packet type ids the listener hears
+  (`minecraft:sign_update`, or `sign_update`); omitted means every play packet. Wasm mods cannot use it.
+  Selection does not change order, edits or cancellation, and `serverbound_packet` listeners stay independent.
 
 Every cancellable hook's event has a `cancelled` field: a mod without `receive_cancelled` always sees `false`,
 because it is not called once the event is cancelled. A mod that receives cancelled events and sets the field

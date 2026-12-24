@@ -9,6 +9,7 @@
 use super::Game;
 use horizon_client::{
     block_entity_render::vertex_light,
+    fast_hash::{FxHashMap, FxHashSet},
     hud::{HudAtlas, HudBatch, HudVertex},
     mesher::Vertex,
     mobs::{Mob, Who},
@@ -16,6 +17,7 @@ use horizon_client::{
     scoreboard as sb,
     text::Text,
 };
+use std::borrow::Cow;
 
 /// The world size of one text pixel in a name tag: `Matrix4f.scale(0.025F, -0.025F, 0.025F)`.
 pub(super) const NAME_TAG_UNIT: f32 = 0.025;
@@ -67,10 +69,12 @@ impl NameTagLayouts {
         alpha: u32,
         background: bool,
     ) -> usize {
-        // At most 512 * 512 HUD vertices (~10 MiB), plus short text keys. Longer tags and
+        // At most 2048 * 512 HUD vertices (~40 MiB worst-case ceiling at 40 bytes/vertex; typical
+        // 16-character tags use ~96 vertices / ~3.8 KiB each), covering 1000+ visible players across
+        // both normal and see-through passes without per-frame cache eviction. Longer tags and
         // excess lines still render normally. Animated/random glyphs and live inline skins
         // must go through the font each time, including legacy formatting supplied by hooks.
-        const MAX_LINES: usize = 512;
+        const MAX_LINES: usize = 2048;
         const MAX_VERTICES: usize = 512;
         let slot = self.next;
         self.next += 1;
@@ -176,7 +180,7 @@ impl Game<'_> {
         Some(t)
     }
     /// The other players' models and names: the players a server sends.
-    fn other_players(&self) -> Vec<(&Mob, String)> {
+    fn other_players(&self) -> Vec<(&Mob, &str)> {
         let remote_players = self.remote_player_names();
         if remote_players.is_empty() {
             return Vec::new();
@@ -246,6 +250,11 @@ impl Game<'_> {
         }
         let players = self.other_players();
         let own = self.own_name_tag();
+        let has_below_name = self
+            .score
+            .board
+            .display_objective(sb::SLOT_BELOW_NAME)
+            .is_some();
         let has_mob_candidates = hooks
             || !players.is_empty()
             || own.is_some()
@@ -277,22 +286,24 @@ impl Game<'_> {
                 }
                 // A mannequin with no name still shows its description.
                 let name = match &m.custom_name {
-                    Some(name) => name.as_str(),
-                    None if hooks || m.species() == horizon_client::mobs::Species::Mannequin => "",
+                    Some(name) => Cow::Borrowed(name.as_str()),
+                    None if hooks || m.species() == horizon_client::mobs::Species::Mannequin => {
+                        Cow::Borrowed("")
+                    }
                     None => return None,
                 };
                 // The tag's per-entity distance (vanilla's default is 64) is
-                // measured to the entity: copy the name only for a mob the frame
-                // can show it on.
+                // measured to the entity: check distance before emitting the mob.
                 let at = glam::DVec3::new(m.position.x, m.position.y, m.position.z);
                 let max = m.name_tag_distance();
-                (at.distance_squared(camera) < max * max).then(|| (m, name.to_owned(), false))
+                (at.distance_squared(camera) < max * max).then_some((m, name, false))
             });
             let own_id = own.as_ref().map(|(m, _)| m.id);
             let players = players
                 .into_iter()
                 .filter(|(m, _)| !self.render_canceled(m.id))
-                .chain(own)
+                .map(|(m, name)| (m, Cow::Borrowed(name)))
+                .chain(own.map(|(m, name)| (m, Cow::Owned(name))))
                 .map(|(m, name)| (m, name, true));
             // Who is riding whom: asked once per tag below, and rescanning every entity
             // for each tag made this quadratic in the number of loaded entities.
@@ -333,11 +344,6 @@ impl Game<'_> {
                     None => p,
                 };
                 // A player's scores and team go by name, a mob's by UUID.
-                let holder = if player {
-                    Some(name.clone())
-                } else {
-                    self.persist.uuids.get(&m.id).map(|u| uuid_text(*u))
-                };
                 let team = if player {
                     self.score.board.players_team(&name)
                 } else {
@@ -410,11 +416,11 @@ impl Game<'_> {
                 }
                 // getDisplayName: the name in the team's prefix, suffix and colour.
                 let member = if player {
-                    Text::untrusted(&name)
+                    Text::untrusted(&*name)
                 } else {
                     m.custom_name_text
                         .clone()
-                        .unwrap_or_else(|| Text::untrusted(&name))
+                        .unwrap_or_else(|| Text::untrusted(&*name))
                 };
                 // StringDecomposer.iterateFormatted: `§` codes a server leaves
                 // inside the team prefix or the name itself apply at draw time.
@@ -442,11 +448,20 @@ impl Game<'_> {
                         lines.push((text, 0.0));
                         lift = f64::from(9.0f32 * 1.15 * 0.025);
                     }
-                } else if distance_sqr < m.below_name_distance().powi(2)
-                    && let Some(score) = holder.and_then(|h| self.below_name_text(&h))
-                {
-                    lines.push((score.resolve_legacy(), 0.0));
-                    lift = f64::from(9.0f32 * 1.15 * 0.025);
+                } else if has_below_name && distance_sqr < m.below_name_distance().powi(2) {
+                    // A player's scores go by name, a mob's by UUID.
+                    let score = if player {
+                        self.below_name_text(&name)
+                    } else {
+                        self.persist
+                            .uuids
+                            .get(&m.id)
+                            .and_then(|u| self.below_name_text(&uuid_text(*u)))
+                    };
+                    if let Some(score) = score {
+                        lines.push((score.resolve_legacy(), 0.0));
+                        lift = f64::from(9.0f32 * 1.15 * 0.025);
+                    }
                 }
                 lines.push((shown, lift));
                 let l = self.world.light(
@@ -990,8 +1005,8 @@ fn name_tag_in_view(
         && frustum.is_none_or(|view| view.intersects(min, max))
 }
 
-fn first_mob_indices(mobs: &[Mob]) -> std::collections::HashMap<u32, usize> {
-    let mut indices = std::collections::HashMap::with_capacity(mobs.len());
+fn first_mob_indices(mobs: &[Mob]) -> FxHashMap<u32, usize> {
+    let mut indices = FxHashMap::with_capacity_and_hasher(mobs.len(), Default::default());
     for (index, mob) in mobs.iter().enumerate() {
         // Match iter().find even if a transient snapshot contains duplicate IDs.
         indices.entry(mob.id).or_insert(index);
@@ -1017,8 +1032,8 @@ fn collect_vehicle_ids(
     passenger_vehicles: impl IntoIterator<Item = u32>,
     local_riding: Option<u32>,
     local_entity_id: Option<u32>,
-) -> std::collections::HashSet<u32> {
-    let mut ridden: std::collections::HashSet<u32> = mobs
+) -> FxHashSet<u32> {
+    let mut ridden: FxHashSet<u32> = mobs
         .iter()
         .filter_map(|o| o.extra.mount)
         .chain(mobs.iter().filter_map(|m| m.extra.rider.map(|_| m.id)))
@@ -1047,10 +1062,8 @@ fn collect_vehicle_ids(
 ///
 /// Built whether or not native mods are loaded. It was briefly built only with
 /// them, as a fast path, and without them both tags were drawn on top of each
-/// other on every server that names its players this way. The set is small --
-/// the players in view -- and `other_players` has already allocated a name
-/// string for each, so skipping it saved very little.
-fn named_by_player_list(players: &[(&Mob, String)]) -> std::collections::HashSet<u32> {
+/// other on every server that names its players this way.
+fn named_by_player_list(players: &[(&Mob, &str)]) -> FxHashSet<u32> {
     players.iter().map(|(player, _)| player.id).collect()
 }
 /// `EntityAttachment.NAME_TAG` of the entity's current pose

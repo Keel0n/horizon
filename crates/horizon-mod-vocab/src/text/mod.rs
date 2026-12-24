@@ -1212,6 +1212,7 @@ impl TryFrom<TextForm> for Text {
     }
 }
 
+pub(crate) mod death_message;
 pub(crate) mod json;
 
 #[cfg(test)]

@@ -1,7 +1,96 @@
 //! The types a published SDK lets mods write out in full keep their field and variant sets
 //! (`docs/design/mod-api/struct-kinds.md`).
+use crate::diff::{ChangeKind, Class, container, diff};
 use crate::{Surface, Type, TypeKind, leaf};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Something mods of a published SDK use that is gone or has another form.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Break {
+    /// The item, as a change note names it.
+    pub id: String,
+    /// The public path that is gone, when the item itself is still there.
+    pub path: Option<String>,
+}
+
+/// What the head `new` breaks of the SDK `published` that its base `old` still kept, with what
+/// happened to it. The mods made with that SDK compiled on the base and don't any more. What the
+/// base had broken already is no fault of the head.
+pub fn newly_broken(published: &Surface, old: &Surface, new: &Surface) -> BTreeMap<Break, String> {
+    let before = breaks(published, old);
+    let mut now = breaks(published, new);
+    // A change that brings back a part of what the base had dropped doesn't break the rest.
+    let had: BTreeSet<&str> = old.entries().map(|(id, _)| id).collect();
+    let paths = public_paths(old);
+    now.retain(|broken, _| {
+        let whole = container(&broken.id).unwrap_or_else(|| broken.id.clone());
+        let kept = match &broken.path {
+            Some(path) => paths.get(&*broken.id).is_some_and(|p| p.contains(path)),
+            None => had.contains(&*whole),
+        };
+        kept && !before.contains_key(broken)
+    });
+    now
+}
+
+/// What of `published` a mod can use that `now` lacks or has in another form.
+fn breaks(published: &Surface, now: &Surface) -> BTreeMap<Break, String> {
+    let item = |id: String| Break { id, path: None };
+    let had: BTreeSet<&str> = published.entries().map(|(id, _)| id).collect();
+    let mut broken = BTreeMap::new();
+    for change in diff(published, now).changes {
+        let gone = change.kind == ChangeKind::Removed;
+        // A method that moved to a supertrait is gone for a call written by trait path.
+        if change.class != Class::Breaking && !gone {
+            continue;
+        }
+        let what = match change.class {
+            Class::Breaking if gone => "is gone".to_owned(),
+            _ => change.what.join("; "),
+        };
+        // A container's change has its members' in it: each is a break of its own.
+        let members = change.members.into_iter().filter(|id| had.contains(&**id));
+        broken.extend(members.map(|id| (item(id), what.clone())));
+        broken.insert(item(change.id), what);
+    }
+    let shapes = broken_shapes(published, now).into_iter();
+    broken.extend(shapes.map(|(id, what)| (item(id), what.to_owned())));
+    let paths = public_paths(now);
+    for (id, was) in public_paths(published) {
+        let Some(kept) = paths.get(id) else { continue };
+        for path in was.iter().filter(|path| !kept.contains(path)) {
+            let what = format!("`mod_api::{path}` is no longer exported");
+            let (id, path) = (id.to_owned(), Some(path.clone()));
+            broken.insert(Break { id, path }, what);
+        }
+    }
+    broken
+}
+
+/// The public paths of every item that has some, by id.
+fn public_paths(surface: &Surface) -> BTreeMap<&str, &[String]> {
+    let functions = surface.handles.iter().chain(&surface.functions);
+    (surface.traits.iter().map(|r| (&*r.id, &*r.paths)))
+        .chain(functions.map(|r| (&*r.id, &*r.paths)))
+        .chain(surface.macros.iter().map(|r| (&*r.id, &*r.paths)))
+        .chain(surface.types.iter().map(|r| (&*r.id, &*r.paths)))
+        .collect()
+}
+
+/// Whether the change notes that say why published mods lose something ([`breaks_published`])
+/// name `id` among their `ids`. A note for a whole item covers its members only when the item is
+/// gone from `new`, and what no surface lists, which no note can name.
+///
+/// [`breaks_published`]: crate::diff::Note::breaks_published
+pub fn explained(ids: &BTreeSet<String>, id: &str, old: &Surface, new: &Surface) -> bool {
+    if ids.contains(id) {
+        return true;
+    }
+    let lists = |surface: &Surface, id: &str| surface.entries().any(|(entry, _)| entry == id);
+    container(id).is_some_and(|owner| {
+        ids.contains(&owner) && (!lists(new, &owner) || !(lists(old, id) || lists(new, id)))
+    })
+}
 
 /// What in `new` breaks a literal or a `match` written for the SDK `published`: (the id of the
 /// field, variant or type, what happened to it), by id. An event type, which mods only receive,
@@ -154,6 +243,83 @@ mod tests {
             vec![],
             vec![],
         )
+    }
+
+    /// A surface with one function, exported at `paths`.
+    fn exported(paths: &[&str]) -> Surface {
+        let contract = FunctionContract {
+            signature: "fn give()".into(),
+            impl_generics: String::new(),
+            wasm: true,
+            refs: vec![],
+        };
+        let mut function = Function::new("fn:give", "", contract);
+        function.paths = paths.iter().map(|path| (*path).to_owned()).collect();
+        Surface::new(
+            vec![],
+            vec![],
+            vec![],
+            vec![function],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
+    }
+
+    #[test]
+    fn a_public_path_that_goes_breaks_the_mods_that_name_it() {
+        let published = exported(&["give", "items::give", "old::give"]);
+        // The base has dropped `old` already.
+        let base = exported(&["give", "items::give"]);
+        let broken = newly_broken(&published, &base, &exported(&["give", "new::give"]));
+        let paths: Vec<_> = broken.keys().map(|b| (&*b.id, b.path.as_deref())).collect();
+        assert_eq!(paths, [("fn:give", Some("items::give"))]);
+    }
+
+    #[test]
+    fn bringing_back_a_part_of_what_was_gone_breaks_nothing() {
+        let none = surface(&[]);
+        let published = exported(&["give", "items::give"]);
+        assert!(newly_broken(&published, &none, &exported(&["give"])).is_empty());
+        let screen = |members| {
+            surface(&[Shape {
+                name: "Screen",
+                kind: TypeKind::Struct,
+                open: true,
+                members,
+                hidden: "",
+            }])
+        };
+        let (published, back) = (screen(&["a", "b"]), screen(&["a", "c"]));
+        assert!(newly_broken(&published, &none, &back).is_empty());
+        assert!(!newly_broken(&published, &published, &back).is_empty());
+    }
+
+    #[test]
+    fn a_note_covers_what_it_names_and_the_members_of_what_is_gone() {
+        let screen = |members| {
+            surface(&[Shape {
+                name: "Screen",
+                kind: TypeKind::Struct,
+                open: true,
+                members,
+                hidden: "",
+            }])
+        };
+        let (old, less) = (screen(&["a", "b"]), screen(&["a"]));
+        let covers = |note: &str, new: &Surface| {
+            explained(
+                &BTreeSet::from([note.to_owned()]),
+                "type:Screen.b",
+                &old,
+                new,
+            )
+        };
+        assert!(covers("type:Screen.b", &less));
+        assert!(!covers("type:Screen", &less));
+        assert!(!covers("type:Screen.a", &less));
+        assert!(covers("type:Screen", &surface(&[])));
     }
 
     #[test]

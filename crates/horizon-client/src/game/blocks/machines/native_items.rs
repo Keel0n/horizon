@@ -1,5 +1,6 @@
 //! The game's own item capability (`mod_api::ITEMS`, NeoForge's `Capabilities.Item.BLOCK`):
-//! container slots and the composter's state-backed input/output, by the rules hoppers follow.
+//! container slots, the composter's state-backed input/output, and a decorated pot's saved
+//! one-slot stack, by the rules hoppers follow.
 //! Side-local slots are numbered from zero. It acts where the world is simulated, never on
 //! a client's copy, and only on the level in place.
 use super::{Game, Kind, Pos, Slots, View};
@@ -13,7 +14,7 @@ impl View {
     /// Composter capability ports keep one slot as their level changes; hopper views retain
     /// vanilla's level-dependent slot enumeration.
     fn capability_slots(&self, face: Option<Direction>) -> Slots<'_> {
-        if matches!(self.kind, Kind::Composter(_)) {
+        if matches!(self.kind, Kind::Composter(_) | Kind::Pot) {
             Slots::Range(0..1)
         } else {
             self.slots_for_face_iter(face)
@@ -21,8 +22,9 @@ impl View {
     }
 
     /// Canonical backing identity for side-local `slot` reached through `face`: the owning
-    /// block entity's position and local slot index. Composters have no block entity and build
-    /// their container per access, so they return `None` on every face.
+    /// block entity's position and local slot index, a decorated pot's one slot included.
+    /// Composters have no block entity and build their container per access, so they return
+    /// `None` on every face.
     fn slot_backing(
         &self,
         level: LevelRef,
@@ -88,7 +90,17 @@ pub(in crate::game) fn world_has_item_capability(
         block_name,
         block_entity_kind,
         block_entity_ref,
-        || builtin_has_item_capability(world, registry, block_name, engine_state, entity, side),
+        || {
+            builtin_has_item_capability(
+                world,
+                registry,
+                block_name,
+                engine_state,
+                entity,
+                pos,
+                side,
+            )
+        },
     ))
 }
 
@@ -98,6 +110,7 @@ fn builtin_has_item_capability(
     block_name: &str,
     engine_state: horizon_world::registry::BlockStateId,
     entity: Option<&horizon_client::containers::BlockEntity>,
+    pos: [i32; 3],
     side: Option<Direction>,
 ) -> bool {
     if super::is_composter(block_name) {
@@ -107,6 +120,16 @@ fn builtin_has_item_capability(
             .and_then(|l| l.parse::<u8>().ok())
             .is_some();
         return has_level && matches!(side, None | Some(Direction::Up | Direction::Down));
+    }
+    if block_name == "minecraft:decorated_pot" {
+        // Every side answers, like vanilla hoppers. Pending loot answers nothing
+        // until unpacked, matching `saved_pot_view`.
+        return !crate::game::spill::saved_entity(world, pos).is_some_and(|tag| {
+            matches!(
+                tag.get("LootTable"),
+                Some(horizon_core::nbt::Tag::String(_))
+            )
+        });
     }
     let Some(entity) = entity else {
         return false;
@@ -215,6 +238,9 @@ impl Game<'_> {
             let (x, y, z) = view.parts[0].0;
             return self.composter_capability_extract([x, y, z], count);
         }
+        if view.kind == Kind::Pot {
+            return self.pot_take_amount(view.parts[0].0, count);
+        }
         let target = self.slot_mut_at(view, slot)?;
         let current = target.as_mut()?;
         let taken = count.min(current.count);
@@ -235,9 +261,14 @@ impl Game<'_> {
         if !self.level_in_place(at.level) {
             return None;
         }
+        let pos = (at.pos[0], at.pos[1], at.pos[2]);
+        // Generic discovery finds no pot: the saved-pot view is the same one-slot
+        // container hoppers insert into. A pot with pending loot answers nothing
+        // until unpacked, matching hopper insertion and comparator reads.
         let mut view = self
             .containers()
-            .view((at.pos[0], at.pos[1], at.pos[2]), false)?;
+            .view(pos, false)
+            .or_else(|| self.containers().saved_pot_view(pos))?;
         if let Kind::Composter(level) = view.kind {
             view.kind = Kind::Composter(match at.side {
                 None | Some(Direction::Up) if level < 7 => level,
@@ -264,7 +295,8 @@ impl Game<'_> {
         let Some(view) = self.capability_view(at) else {
             return false;
         };
-        if matches!(view.kind, Kind::Composter(_)) {
+        // Neither keeps its slot in a modeled block entity, which stores the limit.
+        if matches!(view.kind, Kind::Composter(_) | Kind::Pot) {
             return false;
         }
         for &(pos, _) in &view.parts {
@@ -283,7 +315,9 @@ impl Game<'_> {
     pub(in crate::game) fn container_stack(&self, at: BlockSide, slot: usize) -> Option<ItemStack> {
         let view = self.capability_view(at)?;
         let slot = view.capability_slots(at.side).nth(slot)?;
-        self.containers().get(&view, slot).cloned()
+        self.containers()
+            .insertion_item(&view, slot)
+            .map(std::borrow::Cow::into_owned)
     }
     /// The canonical backing slot reached by `at` at side-local `slot` (`container_size`):
     /// resolves through the same `View` as the side's slots so each double-chest slot reports
@@ -301,6 +335,12 @@ impl Game<'_> {
     /// write there changes nothing else, else each block entity of the view whole.
     fn journal_view_slot(&mut self, view: &View, slot: usize) {
         if matches!(view.kind, Kind::Composter(_)) {
+            return;
+        }
+        if view.kind == Kind::Pot {
+            if let Some((pos, _)) = view.locate(slot) {
+                self.journal_saved_pot(pos);
+            }
             return;
         }
         let slot_only = match view.kind {
@@ -370,6 +410,7 @@ impl Game<'_> {
             });
         }
         let fits = self.containers().fits(&view, slot, &stack);
+        let mut accepted = 0;
         if fits > 0 {
             let some = ItemStack {
                 count: fits,
@@ -377,12 +418,15 @@ impl Game<'_> {
             };
             self.journal_view_slot(&view, slot);
             // A jukebox's disc starts at the root commit (`JukeboxBlockEntity.setTheItem`).
-            if self.move_in_item(None, &view, some, slot).1 {
+            let (remainder, moved) = self.move_in_item(None, &view, some, slot);
+            let remainder_count = remainder.as_ref().map(|left| left.count).unwrap_or(0);
+            accepted = fits.saturating_sub(remainder_count);
+            if moved {
                 self.view_told(&view);
             }
         }
-        (fits < stack.count).then(|| ItemStack {
-            count: stack.count - fits,
+        (accepted < stack.count).then(|| ItemStack {
+            count: stack.count - accepted,
             ..stack
         })
     }
@@ -399,7 +443,7 @@ impl Game<'_> {
         };
         let c = self.containers();
         view.capability_slots(at.side)
-            .filter_map(|slot| c.get(&view, slot))
+            .filter_map(|slot| c.insertion_item(&view, slot))
             .filter(|held| held.same_item_same_components(resource))
             .try_fold(0u64, |total, held| total.checked_add(u64::from(held.count)))
     }
@@ -440,7 +484,10 @@ impl Game<'_> {
             view.capability_slots(at.side)
                 .skip(from)
                 .take(limit.min(mod_api::MAX_STORAGE_PAGE))
-                .map(|slot| c.get(&view, slot).cloned())
+                .map(|slot| {
+                    c.insertion_item(&view, slot)
+                        .map(std::borrow::Cow::into_owned)
+                })
                 .collect(),
         )
     }
@@ -472,7 +519,7 @@ impl Game<'_> {
                 if left == 0 {
                     break;
                 }
-                let pick = match self.containers().get(&view, slot) {
+                let pick = match self.containers().insertion_item(&view, slot) {
                     Some(held) => holding && held.same_item_same_components(resource),
                     None => !holding,
                 };
@@ -492,8 +539,13 @@ impl Game<'_> {
                     count: fits,
                     ..resource.clone()
                 };
-                if self.move_in_item(None, &view, some, slot).1 {
-                    left -= u64::from(fits);
+                let (remainder, moved) = self.move_in_item(None, &view, some, slot);
+                let remainder_count = remainder.as_ref().map(|left| left.count).unwrap_or(0);
+                let accepted = fits.saturating_sub(remainder_count);
+                if accepted > 0 {
+                    left -= u64::from(accepted);
+                }
+                if moved {
                     told = true;
                 }
             }
@@ -524,13 +576,13 @@ impl Game<'_> {
                 break;
             }
             let c = self.containers();
-            let Some(held) = c.get(&view, slot) else {
+            let Some(held) = c.insertion_item(&view, slot) else {
                 continue;
             };
             if !held.same_item_same_components(resource)
                 || at
                     .side
-                    .is_some_and(|face| !c.can_take(&view, slot, held, face))
+                    .is_some_and(|face| !c.can_take(&view, slot, &held, face))
             {
                 continue;
             }
@@ -577,11 +629,11 @@ impl Game<'_> {
         let view = self.capability_view(at)?;
         let slot = view.capability_slots(at.side).nth(slot)?;
         let c = self.containers();
-        let stack = c.get(&view, slot)?;
+        let stack = c.insertion_item(&view, slot)?;
         if max == 0
             || at
                 .side
-                .is_some_and(|face| !c.can_take(&view, slot, stack, face))
+                .is_some_and(|face| !c.can_take(&view, slot, &stack, face))
         {
             return None;
         }
@@ -734,14 +786,16 @@ mod tests {
                 "minecraft:stone": 1,
                 "minecraft:chest": 2,
                 "minecraft:composter": 3,
-                "minecraft:lodestone": 4
+                "minecraft:lodestone": 4,
+                "minecraft:decorated_pot": 5
             },
             "states": [
                 ["minecraft:air", true, false, "air", "minecraft:air"],
                 ["minecraft:stone", false, false, "stone", "minecraft:stone"],
                 ["minecraft:chest", false, false, "chest", "minecraft:chest"],
                 ["minecraft:composter", false, false, "composter", {"id": "minecraft:composter", "properties": {"level": "0"}}],
-                ["minecraft:lodestone", false, false, "lodestone", "minecraft:lodestone"]
+                ["minecraft:lodestone", false, false, "lodestone", "minecraft:lodestone"],
+                ["minecraft:decorated_pot", false, false, "decorated_pot", "minecraft:decorated_pot"]
             ]
         }"#;
         let registry = BlockRegistry::from_facts_json(facts_json.as_bytes()).unwrap();
@@ -750,6 +804,7 @@ mod tests {
         let chest = registry.default_state("minecraft:chest").unwrap();
         let composter = registry.default_state("minecraft:composter").unwrap();
         let lodestone = registry.default_state("minecraft:lodestone").unwrap();
+        let pot = registry.default_state("minecraft:decorated_pot").unwrap();
 
         let built = Arc::new(AtomicUsize::new(0));
         let panics = Arc::new(AtomicUsize::new(0));
@@ -776,6 +831,7 @@ mod tests {
             world.set(3, 64, 3, stone).unwrap();
             world.set(4, 64, 4, lodestone).unwrap();
             world.set(5, 64, 5, lodestone).unwrap();
+            world.set(6, 64, 6, pot).unwrap();
 
             let unloaded = [512, 64, 512];
             assert!(!world.loaded(unloaded[0], unloaded[2]));
@@ -804,6 +860,20 @@ mod tests {
             assert_eq!(
                 level.has_item_capability([2, 64, 2], Some(Direction::North)),
                 Some(false)
+            );
+            // Built-in decorated pot offers items on every side and unsided.
+            assert_eq!(level.has_item_capability([6, 64, 6], None), Some(true));
+            assert_eq!(
+                level.has_item_capability([6, 64, 6], Some(Direction::Up)),
+                Some(true)
+            );
+            assert_eq!(
+                level.has_item_capability([6, 64, 6], Some(Direction::Down)),
+                Some(true)
+            );
+            assert_eq!(
+                level.has_item_capability([6, 64, 6], Some(Direction::North)),
+                Some(true)
             );
             // Resident stone has no item handler.
             assert_eq!(level.has_item_capability([3, 64, 3], None), Some(false));

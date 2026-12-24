@@ -134,7 +134,7 @@ impl ParsingContext<'_> {
         ctx: &mut Context,
         stmt: &mut StmtContext,
     ) -> Result<Handle<HirExpr>> {
-        let mut base = if self.peek_type_name(frontend) {
+        let mut base = if self.peek_type_name(frontend, ctx) {
             let (mut handle, mut meta) = self.parse_type_non_void(frontend, ctx)?;
 
             self.expect(frontend, TokenValue::LeftParen)?;

@@ -334,6 +334,17 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertIn(train.EXPORTERS + "VanillaMobDataExporter.java", found)
         self.assertTrue(all(path.endswith(".java") for path in found))
 
+    def test_the_exporters_are_read_as_utf8_whatever_the_code_page(self):
+        def read_text(path, encoding=None, **_):
+            return path.read_bytes().decode(encoding or "cp932")
+
+        with scratch_dir() as root, mock.patch.object(train, "ROOT", root), \
+                mock.patch.object(Path, "read_text", read_text):
+            sources = root / "crates/horizon-prepare/src"
+            sources.mkdir(parents=True)
+            (sources / "java.rs").write_bytes('// Runs it — once.\nconst EXPORTER: &str = "MobExporter.java";\n'.encode("utf-8"))
+            self.assertEqual(train.exporters(), {train.EXPORTERS + "MobExporter.java"})
+
     def test_game_tags_count_up_within_a_day(self):
         today = dt.date(2026, 10, 15)
         self.assertEqual(train.next_game_tag(["v2026.10.14", "launcher-v0.1.4"], today), "v2026.10.15")
@@ -592,6 +603,15 @@ class NightlyTrainTests(unittest.TestCase):
         self.assertEqual(train.nightly_decision(True, "release-now: #2", urgent, None, 12), (True, "release-now: #2", True))
         self.assertTrue(train.nightly_decision(True, "forced", self.PRS, None, 30, force=True)[0])
         self.assertFalse(train.nightly_decision(True, "forced", self.PRS, 7, 0, force=True)[0])
+
+    def test_skip_release_does_not_make_another_nightly_urgent(self):
+        excluded = {"number": 2, "labels": ["release-now", "skip-release"], "paths": ["crates/hidden.rs"]}
+        release, reason, urgent = train.nightly_decision(
+            True, "an older change is ready", [*self.PRS, excluded], None, train.NIGHTLY_CAP,
+        )
+        self.assertFalse(release)
+        self.assertFalse(urgent)
+        self.assertIn(f"{train.NIGHTLY_CAP} Nightlies today", reason)
 
     def listing(self, runs):
         """`gh run list` over `runs` (newest first), as GitHub answers it; records each call."""

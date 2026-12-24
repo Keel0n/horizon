@@ -1,6 +1,8 @@
 import json
 import os
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
@@ -66,6 +68,24 @@ class WorldPlayersTests(unittest.TestCase):
         self.assertEqual(result['Tester']['dim'], 'minecraft:the_end')
         # The bots take the most recent of the rest.
         self.assertEqual([result['Bot0']['source'], result['Bot1']['source']], [self.players[4], self.players[3]])
+
+    def test_duplicate_destinations_fail_before_writing_clones(self):
+        original_files = sorted(p.relative_to(self.world) for p in self.world.rglob('*') if p.is_file())
+        target = self.world.parent / 'bot-sources.json'
+        for name, options in (
+            ('Clone0', ['--prefix', 'Clone', '--extra', 'Clone0=minecraft:the_end']),
+            ('Tester', ['--extra', 'Tester=minecraft:the_end', '--extra', 'Tester=minecraft:overworld']),
+        ):
+            with self.subTest(name=name):
+                result = subprocess.run(
+                    [sys.executable, str(wp.ROOT / 'tools' / 'world_players.py'), str(self.world), '1', *options],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f'duplicate destination name: {name}', result.stderr)
+                self.assertEqual(sorted(p.relative_to(self.world) for p in self.world.rglob('*') if p.is_file()),
+                                 original_files)
+                self.assertFalse(target.exists())
 
     def test_a_second_run_copies_players_not_bots(self):
         wp.assign(self.world, 2)

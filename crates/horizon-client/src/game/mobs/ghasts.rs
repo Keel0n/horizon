@@ -507,6 +507,13 @@ mod ghastling_hatch_tests {
             assert!(!catalog.collidable(ghost_slot));
 
             super::super::native_entity_refs::tests::with_game(|game| {
+                game.player = Some(
+                    horizon_client::motion::PlayerMotion::new(
+                        game.motion,
+                        Vec3::new(0.5, 65.0, 0.5),
+                    )
+                    .unwrap(),
+                );
                 let make_row = |id: u32, type_slot: usize, position: Vec3| GeneralRow {
                     id,
                     uuid: [id as i32, 0, 0, 1],

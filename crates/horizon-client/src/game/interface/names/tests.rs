@@ -339,7 +339,7 @@ fn a_listed_player_is_named_once_whatever_custom_name_a_server_sets() {
     unlisted.id = 9;
     unlisted.custom_name = Some("Shopkeeper".to_owned());
     // The player list names 7 and knows nothing of 9.
-    let players = vec![(&listed, "Steve".to_owned())];
+    let players = vec![(&listed, "Steve")];
     let named = named_by_player_list(&players);
     assert!(
         named.contains(&listed.id),

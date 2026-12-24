@@ -12,7 +12,22 @@ class ParityIssuesTests(unittest.TestCase):
             "light": {"status": "fail", "finished": "2026-10-14T03:30:00"},
             "copied": {"status": "pass", "finished": "2026-10-15T03:30:00", "shared": True},
         }}
-        self.assertEqual(issues.results(state, "2026-10-15T03:00:00"), {"food": "pass", "datafix": "fail"})
+        entries = ["food", "datafix#1", "datafix#2", "light", "copied"]
+        self.assertEqual(issues.results(state, "2026-10-15T03:00:00", entries), {"food": "pass", "datafix": "fail"})
+
+    def test_a_partial_pass_cannot_close_a_sharded_harness_issue(self):
+        state = {"harnesses": {
+            "datafix#1": {"status": "pass", "finished": "2026-10-15T03:20:00"},
+            "datafix#2": {"status": "fail", "finished": "2026-10-14T03:20:00"},
+        }}
+        entries = ["datafix#1", "datafix#2"]
+        since = "2026-10-15T03:00:00"
+        previous, open_issues = {"datafix": "fail"}, {"datafix": 16500}
+        self.assertEqual(issues.plan(issues.results(state, since, entries), previous, open_issues), [])
+
+        state["harnesses"]["datafix#2"] = {"status": "pass", "finished": "2026-10-15T03:21:00"}
+        self.assertEqual(issues.plan(issues.results(state, since, entries), previous, open_issues),
+                         [("close", "datafix")])
 
     def test_plan_opens_comments_and_closes(self):
         now = {"a": "fail", "b": "fail", "c": "pass", "d": "fail", "e": "pass"}

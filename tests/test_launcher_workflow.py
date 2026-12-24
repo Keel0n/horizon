@@ -12,9 +12,9 @@ import unittest
 from pathlib import Path
 
 if __package__:
-    from .environment import workflow_bash
+    from .environment import bash_at_least, workflow_bash
 else:
-    from environment import workflow_bash
+    from environment import bash_at_least, workflow_bash
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
@@ -394,6 +394,7 @@ class BranchBuilds(unittest.TestCase):
                 self.assertEqual([job["job"] for job in jobs if job["writes"]], ["tag", "publish"])
                 self.assert_writers_run_no_checkout(jobs)
 
+    @unittest.skipUnless(bash_at_least(BASH, 4, 1), "the step ends on a failed [[ under set -e: needs bash 4.1")
     def test_the_release_takes_the_tag_made_before_the_build(self):
         # GitHub refuses the run's token a new tag, or a --target, on a commit whose workflow files differ from
         # main's: each job's script runs here against a `gh` that has that one rule.

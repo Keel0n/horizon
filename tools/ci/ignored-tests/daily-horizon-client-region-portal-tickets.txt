@@ -1,0 +1,4 @@
+# A portal's ticket goes with its ground through a split, a merge and a landing, is saved once with its level, and runs out at a region's edge.
+horizon-client game::regions::portal_ticket_tests::a_portals_ticket_follows_its_ground_through_a_split_a_merge_and_a_landing lib daily resources
+horizon-client game::regions::portal_ticket_tests::the_servers_portal_ticket_goes_to_the_region_on_its_ground_and_is_saved lib daily resources
+horizon-client game::region_teleport_tests::a_portals_hold_at_the_edge_of_an_empty_region_runs_out_and_the_region_ends lib daily resources

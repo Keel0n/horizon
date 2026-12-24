@@ -1,0 +1,3 @@
+ids = ["method:prelude::ClientViewClientHost::client_entity_flags", "type:ClientEntityFlags"]
+why = "Client mods can tell whether an entity they see is invisible or glowing, as the server synced it to this client, so a HUD mod can tell invisible armor stands that carry labels from visible entities. ClientLivingSnapshot carries neither flag."
+migrate = "Additive. Read ClientHost::client_entity_flags(entity); None means a stale handle, an entity this client is not shown (the local player included), or no client world. An invisibility effect the server does not sync to this client reads as visible."

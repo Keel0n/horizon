@@ -40,6 +40,7 @@ mod flood;
 pub mod forwarding;
 #[cfg(test)]
 pub(crate) mod fuzz_rng;
+pub mod geysers;
 pub mod guest;
 pub mod guest_list;
 pub mod handoff;
@@ -1101,6 +1102,8 @@ impl RosterEntry {
 pub struct RosterPlace {
     pub dimension: horizon_core::LevelName,
     pub position: [f64; 3],
+    /// Their eyes above `position`, by their pose.
+    pub eye_height: f64,
     pub rotation: [f32; 2],
     /// Their health and game mode then, for the native mods of the other hubs (`FarPlayer`).
     pub health: f32,

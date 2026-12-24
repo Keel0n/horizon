@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 pub mod wasm;
 
 /// The registry's pages on the website, `<SITE>/<id>`.
-const SITE: &str = "https://playhorizon.dev/mods";
+pub(super) const SITE: &str = "https://playhorizon.dev/mods";
 /// The report form of a project.
 const REPORT: &str = "https://github.com/horizon-rust/horizon-mods/issues/new?template=report.yml";
 /// The loader name the browser gives registry versions, so `support` and `pick` know them.

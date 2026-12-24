@@ -16,14 +16,12 @@ use horizon_core::position::BlockPos;
 use horizon_protocol::packets::play;
 use std::collections::HashSet;
 use {
-    horizon_core::{
-        nbt,
-        nbt::{Compound, Limits, NamedTag, Tag},
-    },
+    horizon_core::nbt::{Compound, NamedTag, Tag},
     horizon_world::{
-        compression::Compression,
         level::{TemplateSettings, flags},
-        worldgen::structure::{BlockInfo, EntityInfo, StructureTemplate, save_nbt},
+        worldgen::structure::{
+            BlockInfo, EntityInfo, StructureTemplate, save_nbt, template_file::TemplateFile,
+        },
     },
 };
 
@@ -253,24 +251,27 @@ impl Game<'_> {
     /// `StructureTemplateManager.get`: the cache (misses included), else the
     /// world's saved structures, else the game's own.
     pub(super) fn template_entry(&mut self, name: &str) -> Option<TemplateEntry> {
+        self.cached_template(name).cloned()
+    }
+
+    /// [`template_entry`](Self::template_entry) without copying it out of the cache.
+    pub(super) fn cached_template(&mut self, name: &str) -> Option<&TemplateEntry> {
         if self.regions.worker && self.fns.refresh_resources(&self.regions.global) {
             self.structure_templates.clear();
         }
-        if let Some(cached) = self.structure_templates.get(name) {
-            return cached.clone();
+        if !self.structure_templates.contains_key(name) {
+            let loaded = self.read_template_tag(name).map(|tag| TemplateEntry {
+                tag,
+                author: "?".to_owned(),
+            });
+            self.structure_templates.insert(name.to_owned(), loaded);
         }
-        let loaded = self.read_template_tag(name).map(|tag| TemplateEntry {
-            tag,
-            author: "?".to_owned(),
-        });
-        self.structure_templates
-            .insert(name.to_owned(), loaded.clone());
-        loaded
+        self.structure_templates.get(name)?.as_ref()
     }
 
     /// `StructureTemplateManager.save`: the file under the world's
     /// `generated` folder.
-    fn write_template(&self, name: &str, tag: &Tag) -> bool {
+    fn write_template(&self, name: &str, template: &TemplateFile) -> bool {
         let (ns, path) = name.split_once(':').unwrap_or(("minecraft", name));
         if !portable_path(path) || !portable_path(ns) {
             return false;
@@ -284,14 +285,7 @@ impl Game<'_> {
         let Some(parent) = file.parent() else {
             return false;
         };
-        let named = NamedTag {
-            name: "".into(),
-            tag: tag.clone(),
-        };
-        let Ok(raw) = nbt::write_named(&named, Limits::templates()) else {
-            return false;
-        };
-        let Ok(bytes) = Compression::Gzip.encode(&raw) else {
+        let Ok(bytes) = template.stored() else {
             return false;
         };
         std::fs::create_dir_all(parent).is_ok() && std::fs::write(file, bytes).is_ok()
@@ -456,11 +450,23 @@ impl Game<'_> {
                 |e| e.tag,
             )
         };
-        let saved = !to_disk || self.write_template(name, &tag);
+        // One too large to be read again is not saved, nor kept.
+        let named = NamedTag {
+            name: "".into(),
+            tag,
+        };
+        let template = match TemplateFile::save(&named) {
+            Ok(template) => template,
+            Err(e) => {
+                log::warn!("Horizon: structure template {name} was not saved: {e}");
+                return false;
+            }
+        };
+        let saved = !to_disk || self.write_template(name, &template);
         self.structure_templates.insert(
             name.to_owned(),
             Some(TemplateEntry {
-                tag,
+                tag: named.tag,
                 author: author.to_owned(),
             }),
         );

@@ -1,11 +1,12 @@
-//! `ClientRenderClientHost::create_dynamic_texture`, `update_dynamic_texture`,
-//! `update_dynamic_texture_region`, `free_dynamic_texture` and `dynamic_texture_budget` (#11138,
-//! #19396): a client mod's dynamic textures (vanilla's `DynamicTexture` in the `TextureManager`),
-//! each owning a standalone `Rgba8Unorm` GPU texture keyed by id with no atlas slot budget.
-//! `game.dynamic_textures` queues commands on the client thread and shares its GPU store across
-//! resource reloads and renderer rebuilds on the same device until released.
+//! `ClientRenderClientHost::create_dynamic_texture`, `create_dynamic_texture_with`,
+//! `update_dynamic_texture`, `update_dynamic_texture_region`, `free_dynamic_texture` and
+//! `dynamic_texture_budget` (#11138, #19396, #27870): a client mod's dynamic textures (vanilla's
+//! `DynamicTexture` in the `TextureManager`), each owning a standalone `Rgba8Unorm` GPU texture
+//! keyed by id with no atlas slot budget. `game.dynamic_textures` queues commands on the client
+//! thread and shares its GPU store across resource reloads and renderer rebuilds on the same
+//! device until released.
 use super::Game;
-use mod_api::{DynamicTextureBudget, DynamicTextureError, Identifier};
+use mod_api::{DynamicTextureBudget, DynamicTextureError, DynamicTextureSampler, Identifier};
 
 impl Game<'_> {
     /// Creates the calling mod's standalone GPU dynamic texture `id` from `rgba` (`width * height`
@@ -17,12 +18,31 @@ impl Game<'_> {
         height: u32,
         rgba: &[u8],
     ) -> Result<(), DynamicTextureError> {
+        self.create_dynamic_texture_with(id, width, height, rgba, DynamicTextureSampler::default())
+    }
+
+    /// Creates the calling mod's standalone GPU dynamic texture `id` with explicit `sampler`
+    /// filtering and addressing, uploaded on the next frame.
+    pub(in crate::game) fn create_dynamic_texture_with(
+        &mut self,
+        id: &Identifier,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        sampler: DynamicTextureSampler,
+    ) -> Result<(), DynamicTextureError> {
         if self.is_logical_server() {
             return Err(DynamicTextureError::Unavailable);
         }
         let owner = mod_api::content::crash::current_native_mod();
-        self.dynamic_textures
-            .create(&self.gui.atlas, owner, id, [width, height], rgba)?;
+        self.dynamic_textures.create_with_sampler(
+            &self.gui.atlas,
+            owner,
+            id,
+            [width, height],
+            rgba,
+            sampler,
+        )?;
         let name = id.to_string();
         let (handle, _) = self.dynamic_textures.lookup(&name).expect("just created");
         self.gui.atlas.dynamic_sprites.insert(name, handle);

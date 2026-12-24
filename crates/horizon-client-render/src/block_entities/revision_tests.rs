@@ -125,3 +125,28 @@ fn unloading_others_keeps_the_revision() {
     assert_eq!(b.revision(&(17, 64, 0)), None);
     assert_eq!(b.revision(&kept), rev);
 }
+
+#[test]
+fn giving_room_back_keeps_every_entity_and_its_revision() {
+    let mut b = store();
+    let kept = [(0, 64, 0), (1, 64, 0), (17, 64, 0)];
+    let before = kept.map(|pos| (b.revision(&pos), b.generation(&pos)));
+    // A larger view's block entities come and go.
+    for z in 1..=1000 {
+        b.insert((0, 64, 16 * z), chest(27));
+    }
+    b.unload(|pos| pos.2 != 0);
+    let full = b.map.capacity();
+    b.shrink_to_fit();
+    assert!(
+        b.map.capacity() < full / 100,
+        "{} of {full}",
+        b.map.capacity()
+    );
+    assert_eq!(
+        kept.map(|pos| (b.revision(&pos), b.generation(&pos))),
+        before
+    );
+    assert_eq!(b.iter().count(), 3);
+    assert_eq!(b.in_chunk((0, 0)).count(), 2);
+}

@@ -2872,3 +2872,62 @@ fn progress_done_and_counts_match_empty_and_partial_states() {
     assert!(progress.done(a));
     assert_eq!(progress.counts(a), (1, 1));
 }
+
+/// A chain of predicates naming each other, too long to walk, is refused, not followed.
+#[test]
+fn an_endless_predicate_chain_is_refused() {
+    struct Chain(BTreeMap<String, Value>);
+    impl World for Chain {
+        fn predicate(&self, id: &str) -> Option<&Value> {
+            self.0.get(id)
+        }
+        fn dimension(&self) -> &str {
+            unimplemented!()
+        }
+        fn weather(&self) -> (bool, bool) {
+            unimplemented!()
+        }
+        fn biome(&self, _: [i32; 3]) -> String {
+            unimplemented!()
+        }
+        fn structures(&self, _: [i32; 3]) -> Vec<String> {
+            unimplemented!()
+        }
+        fn block(&self, _: [i32; 3]) -> (String, BTreeMap<String, String>) {
+            unimplemented!()
+        }
+        fn fluid(&self, _: [i32; 3]) -> Option<String> {
+            unimplemented!()
+        }
+        fn can_see_sky(&self, _: [i32; 3]) -> bool {
+            unimplemented!()
+        }
+        fn light(&self, _: [i32; 3]) -> i32 {
+            unimplemented!()
+        }
+        fn smokey(&self, _: [i32; 3]) -> bool {
+            unimplemented!()
+        }
+        fn in_tag(&self, _: &str, _: &str, _: &str) -> bool {
+            unimplemented!()
+        }
+    }
+    let mut chain: BTreeMap<String, Value> = (0..100_000)
+        .map(|i| {
+            let next = Value::String(format!("minecraft:{}", i + 1));
+            (format!("minecraft:{i}"), next)
+        })
+        .collect();
+    let always = serde_json::json!({"condition": "minecraft:all_of", "terms": []});
+    chain.insert("minecraft:100000".into(), always);
+    let ctx = Entities {
+        this: None,
+        origin: [0.0; 3],
+        tool: None,
+        block_pos: None,
+    };
+    let world = Chain(chain);
+    let holds = |id: &str| conditions(&Value::String(id.into()), &ctx, &world);
+    assert!(holds("minecraft:99900"));
+    assert!(!holds("minecraft:0"));
+}

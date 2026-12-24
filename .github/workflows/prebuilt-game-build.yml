@@ -165,8 +165,8 @@ jobs:
             os: macos-15-intel
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
-    # A cold hosted Intel build and pack took 155 minutes.
-    timeout-minutes: 180
+    # A cold hosted Intel build and pack has taken 170 minutes.
+    timeout-minutes: 240
     defaults:
       run:
         shell: bash

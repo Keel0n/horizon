@@ -37,9 +37,18 @@ type Change = (Holder, String, Option<i32>);
 /// Every synced change `c` is sent up to and including `last`.
 fn changes_until(c: &mut Connection, last: &Change) -> Vec<Change> {
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut reported = Instant::now();
     let mut seen = Vec::new();
     while !seen.contains(last) {
         assert!(Instant::now() < deadline, "no {last:?} in {seen:?}");
+        // A client standing still reports its position every second (`LocalPlayer.sendPosition`), and
+        // only then does the server look again who it sees in the chunks it was sent since.
+        if reported.elapsed() >= Duration::from_secs(1) {
+            reported = Instant::now();
+            let still = play::MovePlayerStatus { flags: 1 };
+            c.send(&play::Serverbound::MovePlayerStatus(still).encode())
+                .unwrap();
+        }
         let (id, body) = match c.recv() {
             Ok(packet) => packet,
             Err(error) if error.is_timed_out() => continue,

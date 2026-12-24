@@ -1,0 +1,3 @@
+ids = ["method:prelude::ScreensClientHost::open_pause_screen"]
+why = "A mod could close its own screen or open the inventory, but not open the pause menu, so a full-screen mod menu that keeps Escape for itself left the player no way to the options or to leave the world."
+migrate = "Additive. Call host.open_pause_screen() from the mod's screen."

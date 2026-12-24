@@ -33,6 +33,14 @@ class WaitingJobs(unittest.TestCase):
         jobs = [job(GAME, 7, name="parity"), job(GAME, 0.5, status="in_progress"), job(MAC_NIGHTLY, 5, name="mac")]
         self.assertEqual([j["name"] for j in rw.waiting_jobs(jobs, NOW, 2)], ["mac"])
 
+    def test_linux_game_job_does_not_hide_a_mac_only_wait(self):
+        jobs = [
+            job(GAME, 0.5, status="in_progress", name="running parity"),
+            job(["self-hosted", "horizon-game", "macOS"], 4, name="mac nightly"),
+            job(["horizon-game", "self-hosted"], 4, name="generic parity"),
+        ]
+        self.assertEqual([j["name"] for j in rw.waiting_jobs(jobs, NOW, 2)], ["mac nightly"])
+
 
 class Plan(unittest.TestCase):
     def test_opens_once_then_updates_then_closes(self):

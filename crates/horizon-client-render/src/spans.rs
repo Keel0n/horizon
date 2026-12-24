@@ -546,10 +546,14 @@ pub mod timeline {
                 HELD.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
+            // The end is cut to whole microseconds as the start is, and the length is what lies
+            // between: cutting the length on its own could end a span 1 us before one inside it.
+            let start = started.saturating_duration_since(*origin);
+            let dur = (start + elapsed).as_micros() - start.as_micros();
             let event = Event {
                 name,
-                start_us: started.saturating_duration_since(*origin).as_micros() as u64,
-                dur_us: elapsed.as_micros().min(u128::from(u32::MAX)) as u32,
+                start_us: start.as_micros() as u64,
+                dur_us: dur.min(u128::from(u32::MAX)) as u32,
                 depth,
             };
             let mut thread = thread.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1274,6 +1278,41 @@ mod tests {
         };
         assert!(slept.as_millis() < 25, "{slept:?} while asleep");
         assert!(worked.as_millis() >= 10, "{worked:?} while busy");
+    }
+
+    #[test]
+    fn a_span_never_ends_after_the_one_it_ran_inside() {
+        use super::timeline;
+        use std::time::{Duration, Instant};
+        let _switch = spans_switch();
+        let origin = Instant::now();
+        assert!(timeline::start(origin));
+        std::thread::Builder::new()
+            .name("tl-round".into())
+            .spawn(move || {
+                // Parent and child end together, the child starting at every part of a microsecond.
+                let at = |ns| origin + Duration::from_nanos(ns);
+                for start in 1_000..2_000 {
+                    timeline::span("child", at(start), at(6_200) - at(start), 1);
+                    timeline::span("parent", at(700), at(6_200) - at(700), 0);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        let mut threads = timeline::finish();
+        threads.retain(|t| t.thread == "tl-round");
+        let [thread] = &threads[..] else {
+            panic!("{} threads", threads.len());
+        };
+        assert_eq!(thread.events.len(), 2_000);
+        for pair in thread.events.chunks(2) {
+            let [child, parent] = pair else {
+                unreachable!()
+            };
+            let end = |e: &timeline::Event| e.start_us + u64::from(e.dur_us);
+            assert!(end(child) <= end(parent), "{child:?} {parent:?}");
+        }
     }
 
     /// Each thread's finished spans reach the timeline with their depth and nesting in time; threads alive together under one name get labels of their own, ones after another share a lane.

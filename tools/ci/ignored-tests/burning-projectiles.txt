@@ -1,0 +1,5 @@
+horizon-client game::projectile_block_impacts::tests::burning_tridents_and_fireballs_light_tnt_campfires_and_candles lib daily resources
+horizon-client game::region_entities_tests::a_projectile_keeps_the_limits_of_a_thrower_in_another_dimension_or_region lib daily resources
+horizon-client game::creatures::shooter_border_tests::without_mob_griefing_a_guests_flaming_arrow_lights_tnt_and_a_skeletons_does_not lib daily resources
+horizon-client game::extinguish::extinguish_tests::burning_items_and_projectiles_lower_cauldrons_and_melt_powder_snow lib daily resources
+horizon-client-lib mobs::ai::burn_and_rose_tests::a_burning_zombie_lowers_a_cauldron_and_melts_all_the_snow_it_touches lib daily resources

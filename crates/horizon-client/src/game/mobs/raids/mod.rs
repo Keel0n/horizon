@@ -1389,10 +1389,7 @@ impl Game<'_> {
     }
     /// `BehaviorUtils.throwItem`: a hero's gift tossed toward the player.
     pub(super) fn throw_gift(&mut self, table: &str, from: [f64; 3], to: [f64; 3]) {
-        let drops = self
-            .res
-            .items()
-            .loot_table(table, false, None, &mut self.world.random);
+        let drops = world_items!(self).loot_table(table, false, None, &mut self.world.random);
         let d = Vec3::new(to[0] - from[0], to[1] - from[1], to[2] - from[2]).normalize();
         for stack in drops {
             self.spawn_item(stack, from, [d.x * 0.3, d.y * 0.3, d.z * 0.3], 10);
@@ -1539,10 +1536,11 @@ impl Game<'_> {
     fn run_siege_night(&mut self, region: u64) {
         let dim = self.dim;
         let global = std::sync::Arc::clone(&self.regions.global);
-        let mut claim = || global.claim_night(dim, region);
+        let abandoned = self.regions.abandoned.clone();
+        let mut claim = || global.claim_night(dim, region, abandoned.as_deref());
         horizon_gameplay::village_siege::run_claiming(self, &mut claim);
         if self.raiding.siege.is_over() {
-            global.finish_night(dim);
+            global.finish_night(dim, abandoned.as_deref());
         }
     }
     /// `ServerLevel.isVillage`: within one section of a village.

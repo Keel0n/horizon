@@ -84,6 +84,44 @@ impl std::fmt::Display for Refusal {
 /// The sections of a mod's Cargo.toml files that reach past the mod itself.
 const SECTIONS: [&str; 3] = ["patch", "replace", "workspace"];
 
+/// The keys a mod's own `[workspace]` may have: they only change how its author's folder is read,
+/// and the table never enters the build ([`leave_out_unused`]).
+const WORKSPACE_KEYS: [&str; 2] = ["exclude", "resolver"];
+
+fn refused_section(manifest: &toml::Table, section: &str) -> bool {
+    match manifest.get(section) {
+        None => false,
+        Some(toml::Value::Table(table)) if section == "workspace" => table
+            .keys()
+            .any(|key| !WORKSPACE_KEYS.contains(&key.as_str())),
+        Some(_) => true,
+    }
+}
+
+/// Takes out of the launcher's copy of a mod's Cargo.toml what only its author uses: the crates of
+/// its tests, which would otherwise be downloaded and could switch on features of a crate the
+/// build shares, build profiles, and a `[workspace]` that holds nothing else ([`WORKSPACE_KEYS`]).
+pub(super) fn leave_out_unused(manifest: &mut toml::Table) {
+    if !refused_section(manifest, "workspace") {
+        manifest.remove("workspace");
+    }
+    manifest.remove("profile");
+    let tests = |table: &mut toml::Table| {
+        table.remove("dev-dependencies");
+        table.remove("dev_dependencies");
+    };
+    tests(manifest);
+    if let Some(targets) = manifest
+        .get_mut("target")
+        .and_then(toml::Value::as_table_mut)
+    {
+        targets
+            .iter_mut()
+            .filter_map(|(_, target)| target.as_table_mut())
+            .for_each(tests);
+    }
+}
+
 /// What the build log says of `section` in a mod's Cargo.toml.
 pub(super) fn section_reason(section: &str) -> String {
     format!("[{section}] is not allowed in a native mod")
@@ -108,14 +146,16 @@ impl Refusal {
         mod_id: &str,
         path: &Path,
         manifest: &toml::Table,
-    ) -> Result<(), String> {
-        match SECTIONS.into_iter().find(|s| manifest.contains_key(*s)) {
+    ) -> Result<(), super::Stopped> {
+        match SECTIONS.into_iter().find(|s| refused_section(manifest, s)) {
             Some(section) => {
                 let refusal = Self::Section {
                     mod_id: mod_id.into(),
                     section,
                 };
-                Err(format!("{refusal}\n{}", path.display()))
+                let path = super::stopped::shown_path(path);
+                let text = format!("{refusal} ({path})");
+                Err(super::Stopped::explained(mod_id, text, refusal.left_out()))
             }
             None => Ok(()),
         }
@@ -138,10 +178,29 @@ impl Refusal {
         .chain(sections)
     }
 
+    /// What the player reads about the mod when the build goes on without it.
+    pub(super) fn left_out(&self) -> Option<String> {
+        let stays = tr("It stays switched off until its author changes that.");
+        self.why().map(|why| format!("{why} {stays}"))
+    }
+
     /// What the player reads about it, in the words of a mod that doesn't compile: the code and
     /// its remedy for the mod's author stay in the build log ([`Display`](std::fmt::Display)).
     pub fn plain(&self) -> String {
-        let why = match self {
+        match self.why() {
+            Some(why) => format!(
+                "{why} {}",
+                tr(
+                    "The problem is in the mod, not in your game. Switch it off to play, or send the log to its author."
+                )
+            ),
+            None => self.to_string(),
+        }
+    }
+
+    /// Why the mod can't be built, when it is about a mod.
+    pub(super) fn why(&self) -> Option<String> {
+        Some(match self {
             Self::BuildScript { mod_id } => trf(
                 "{mod} can't be built here: it brings build steps of its own, which Horizon doesn't run.",
                 &[("mod", mod_id)],
@@ -156,14 +215,8 @@ impl Refusal {
                 "{mod} can't be built here: its Cargo.toml has a [{section}] section, which Horizon doesn't allow.",
                 &[("mod", mod_id), ("section", section)],
             ),
-            Self::Sdk(refusal) => return refusal.to_string(),
-        };
-        format!(
-            "{why} {}",
-            tr(
-                "The problem is in the mod, not in your game. Switch it off to play, or send the log to its author."
-            )
-        )
+            Self::Sdk(_) => return None,
+        })
     }
 }
 
@@ -835,7 +888,7 @@ pub(super) fn compile(
     on_timings: &dyn Fn(Option<PathBuf>),
     // Each mod is its own library: told which one starts, and how far through them.
     on_mod: &dyn Fn(&str, usize, usize),
-) -> Result<(PathBuf, Vec<PathBuf>), String> {
+) -> Result<(PathBuf, Vec<PathBuf>), super::Stopped> {
     let mut names = std::collections::HashSet::new();
     names.insert(dylib_name("horizon_patch").to_ascii_lowercase());
     for item in fs::read_dir(package.runtime.join("deps")).map_err(|e| e.to_string())? {
@@ -851,7 +904,8 @@ pub(super) fn compile(
             &mut names,
             &dylib_name(&project.crate_name()),
             &project.bundle.manifest.id,
-        )?;
+        )
+        .map_err(|error| super::Stopped::from(error).while_on(&project.bundle.manifest.id))?;
     }
     // Every route's outputs are kept per SDK build (its files, the toolchain and the launcher's
     // settings): a library reused across builds was always compiled from the same SDK inputs.
@@ -885,6 +939,7 @@ pub(super) fn compile(
         // Stamped before it fills, so a build that fails still leaves an aged unit.
         fs::create_dir_all(&kept).map_err(|e| e.to_string())?;
         crate::storage::mark_used(&kept).map_err(super::cache_error)?;
+        let moved = Default::default();
         let stage = kept.join(format!("stage-{}", short_hash(&mods_key(mods)?)));
         let built = super::registry_compile::compile(
             rust,
@@ -899,8 +954,13 @@ pub(super) fn compile(
                 adapter: &std::env::current_exe().map_err(|e| e.to_string())?,
                 diagnostics,
                 on_timings,
+                moved: &moved,
             },
-        )?;
+        )
+        .map_err(|mut error| {
+            error.moved = moved.take();
+            error
+        })?;
         // The Storage page's Build files row ages this unit by its last use.
         crate::storage::mark_used(&kept).map_err(super::cache_error)?;
         return Ok(built);
@@ -981,7 +1041,8 @@ pub(super) fn compile(
             ),
             sdk.commit(),
             diagnostics.verbose,
-        )?;
+        )
+        .map_err(|error| super::Stopped::from(error).while_on(id))?;
         rlibs.insert(id, rlib);
         crate_names.insert(id, krate);
     }
@@ -1327,17 +1388,19 @@ pub fn compiling(id: &str) -> String {
     trf("Compiling {mod}", &[("mod", id)])
 }
 
-/// The launcher's settings for a kept registry build: bumped whenever the launcher changes the
-/// cargo arguments, the compiler plan or how it stages, so a build made the old way is not reused.
-const KEPT_BUILD_FLAGS: u32 = 2;
+/// The launcher's rules for a native build: raised whenever the launcher changes which mods it
+/// builds, with which crates, the cargo arguments, the compiler plan or how it stages. A build
+/// made by other rules is not used again, neither cargo's output nor the finished one: the next
+/// Play builds anew, and a mod those rules left out gets its chance.
+pub(crate) const RULES: u32 = 4;
 
 /// The folder a registry build's cargo output is kept in, under `native/prebuilt-build`: one per
-/// game build, Rust toolchain and launcher settings ([`KEPT_BUILD_FLAGS`]). Inside one, cargo's
+/// game build, Rust toolchain and launcher settings ([`RULES`]). Inside one, cargo's
 /// own fingerprints decide what to rebuild.
 fn kept_build(rust: &Toolchain, package: &Package) -> Result<String, String> {
     let sdk = identity(&package.runtime)?;
     let mut hasher = Sha256::new();
-    hasher.update(KEPT_BUILD_FLAGS.to_le_bytes());
+    hasher.update(RULES.to_le_bytes());
     hasher.update(rust_toolchain::VERSION.as_bytes());
     hasher.update(rust.host.target.as_bytes());
     // The package's files reach rustc and the linker through the compiler plan, which cargo

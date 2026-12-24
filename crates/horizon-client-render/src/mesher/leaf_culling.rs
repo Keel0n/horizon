@@ -15,6 +15,9 @@
 //! the section, preserving boundaries and cavity faces. `Hidden` drops only
 //! those whose faced leaf has another leaf or an opaque cube behind it
 //! ([`backed`]), so the layer seen through the canopy's outer holes stays.
+//!
+//! `Hollow` and `Hidden` also apply to the side faces mangrove roots share
+//! ([`roots_backed`]); vanilla itself skips only the up and down ones.
 
 use super::{B, P, Padded, StateFlags, pi};
 use crate::{blocks::RenderShape, chunk::Chunk, graphics::LeafCullingMode};
@@ -340,6 +343,21 @@ pub(super) fn backed(
         && known(region, base_y, x, y, z)
 }
 
+/// `Hidden` for mangrove roots: as [`backed`], where more roots count too.
+#[inline]
+pub(super) fn roots_backed(
+    pad: &Padded,
+    flags: &[StateFlags],
+    region: &[[Option<&Chunk>; 3]; 3],
+    base_y: i32,
+    [x, y, z]: [i32; 3],
+) -> bool {
+    flags
+        .get(pad.blocks[pi(x, y, z)] as usize)
+        .is_some_and(|f| f.is_roots() || f.is_leaf_or_opaque())
+        && known(region, base_y, x, y, z)
+}
+
 /// Whether the padded cell `(x, y, z)` has real block data. A missing chunk
 /// does not count: `Padded::fill` copies the centre's edge column into it, which
 /// would make a canopy look enclosed. A Y outside the column counts as unknown
@@ -446,6 +464,7 @@ mod tests {
             ice: false,
             opaque_ice: false,
             small_plant: false,
+            roots: false,
             sturdy: 0,
             face: [0; 6],
             cover: [0.0; 6],

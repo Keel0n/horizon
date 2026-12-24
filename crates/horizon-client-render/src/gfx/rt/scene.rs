@@ -59,6 +59,9 @@ const LOOK: u64 = std::mem::size_of::<QuadLook>() as u64;
 const FIRST_STORE: u64 = 1 << 20;
 /// Vertices the store holds at most: an instance's custom data holds its first quad in 24 bits.
 const MOST_STORE: u64 = 1 << 26;
+/// Vertices a store past this size grows by at a time (48 MB): doubling left up to half of a
+/// large store unused.
+const STORE_STEP: u64 = 1 << 21;
 /// Chunks around the camera the TLAS spans, unless `HORIZON_RT_CHUNKS` says otherwise (at most
 /// `MAX_REACH`). The #1180 spike's TLAS over every section cost 2-7 ms of CPU a frame at render
 /// distance 32.
@@ -832,6 +835,24 @@ impl RayScene {
                 return;
             }
         }
+        // One growth a frame, for all it builds: each store before the last one stays in memory
+        // until the frame is submitted.
+        let mut counted = FxHashSet::default();
+        let added = (self.dirty.iter())
+            .filter(|part| counted.insert(**part))
+            .filter_map(|&(key, layer)| {
+                let s = sections.find(key).filter(|_| near(&(key, layer)))?;
+                let vertices = u64::from(layer.quads(s)) * 4;
+                let old = self.slots.slot((key, layer)).map_or(0, |slot| slot.1);
+                (vertices > 0).then(|| vertices.saturating_sub(old))
+            })
+            .take(BUILDS_PER_FRAME)
+            .sum();
+        let mut grew = self.slots.reserve(added, |vertices| {
+            let grown = (self.unpacker).fit(device, encoder, vertices, look_buffer);
+            self.generation += u64::from(grown);
+            grown
+        });
         let mut builds: Vec<Build<'_>> = Vec::new();
         let mut deferred = Vec::new();
         // A part with nothing to build (most sections have no translucent quads) costs a
@@ -850,6 +871,12 @@ impl RayScene {
             {
                 Some(s) => {
                     let quads = layer.quads(s);
+                    // No free range left takes it: it waits for the next frame, which may grow
+                    // the store again.
+                    if grew && !self.slots.fits(u64::from(quads) * 4) {
+                        taken -= 1;
+                        break;
+                    }
                     // A part meshed again leaves its old slot: its old BLAS goes from the
                     // TLAS below, before anything traces the part written over it. A store
                     // too small grows here, before this frame's unpack pass writes into it.
@@ -859,6 +886,7 @@ impl RayScene {
                         // Asked only for a larger store: true is a new one.
                         let grown = unpacker.fit(device, encoder, vertices, look_buffer);
                         *generation += u64::from(grown);
+                        grew |= grown;
                         grown
                     });
                     // Only with a slot: a full store makes no BLAS each frame a part waits.
@@ -1585,10 +1613,36 @@ impl<K: Copy + Eq + std::hash::Hash> Slots<K> {
         }
     }
 
+    /// A store larger by at least `vertices`, made by `grow`: twice as large, past `STORE_STEP`
+    /// that much more. False where it is at its largest or `grow` found no video memory.
+    fn grow_by(&mut self, vertices: u64, grow: impl FnOnce(u64) -> bool) -> bool {
+        let capacity = (self.capacity + self.capacity.min(STORE_STEP))
+            .max(self.capacity + vertices)
+            .min(self.most);
+        if capacity <= self.capacity || !grow(capacity) {
+            return false;
+        }
+        self.release((self.capacity, capacity - self.capacity));
+        self.capacity = capacity;
+        true
+    }
+
+    /// Grows the store once where its free ranges together hold fewer than `vertices`. Without
+    /// the video memory for that it stays, and `alloc` asks for what one part needs. Whether it
+    /// grew.
+    fn reserve(&mut self, vertices: u64, grow: impl FnOnce(u64) -> bool) -> bool {
+        let free: u64 = self.free.iter().map(|r| r.1).sum();
+        vertices > free && self.grow_by(vertices - free, grow)
+    }
+
+    /// Whether a free range takes a slot of `vertices`.
+    fn fits(&self, vertices: u64) -> bool {
+        self.free.iter().any(|r| r.1 >= vertices)
+    }
+
     /// A slot of `vertices` for part `key` in place of its old one, the first that fits, in
-    /// a store twice as large (at least large enough) when none does: `grow` makes that store,
-    /// and false from it (no video memory) makes the current size the largest. None at the
-    /// largest: `key` then keeps its old slot.
+    /// a larger store when none does (`grow_by`): false from `grow` (no video memory) makes the
+    /// current size the largest. None at the largest: `key` then keeps its old slot.
     fn alloc(&mut self, key: K, vertices: u64, grow: impl FnOnce(u64) -> bool) -> Option<u64> {
         let old = self.taken.remove(&key);
         if let Some(old) = old {
@@ -1597,15 +1651,10 @@ impl<K: Copy + Eq + std::hash::Hash> Slots<K> {
         let fits = |free: &[(u64, u64)]| free.iter().find(|r| r.1 >= vertices).map(|r| r.0);
         let mut at = fits(&self.free);
         if at.is_none() {
-            let capacity = (self.capacity * 2)
-                .max(self.capacity + vertices)
-                .min(self.most);
-            if capacity > self.capacity && !grow(capacity) {
-                self.most = self.capacity;
-            } else if capacity > self.capacity {
-                self.release((self.capacity, capacity - self.capacity));
-                self.capacity = capacity;
+            if self.grow_by(vertices, grow) {
                 at = fits(&self.free);
+            } else {
+                self.most = self.capacity;
             }
         }
         let slot = match at {
@@ -1883,6 +1932,42 @@ mod tests {
         assert_eq!(slots.alloc(C, 100, grows), Some(24));
         assert_eq!(slots.capacity, 132);
         assert_eq!((slots.first(A), slots.first(B)), (Some(0), Some(16)));
+    }
+
+    #[test]
+    fn a_large_store_grows_by_a_step() {
+        let first = 2 * STORE_STEP;
+        let mut slots = Slots::new(first, MOST_STORE);
+        slots.alloc(A, first, grows);
+        assert_eq!(slots.alloc(B, 8, grows), Some(first));
+        assert_eq!(slots.capacity, first + STORE_STEP);
+    }
+
+    #[test]
+    fn a_store_reserved_for_a_frame_grows_once() {
+        let mut slots = Slots::new(2 * STORE_STEP, MOST_STORE);
+        assert!(slots.reserve(5 * STORE_STEP, grows));
+        for part in [A, B, C, A_CLEAR] {
+            let at = slots.alloc(part, STORE_STEP, |_| panic!("grown again"));
+            assert!(at.is_some());
+        }
+        // Refused, it may still grow for a single part.
+        assert!(!slots.reserve(9 * STORE_STEP, |_| false));
+        let more = slots.alloc(((3, 0, 0), Layer::Solid), 2 * STORE_STEP, grows);
+        assert_eq!(more, Some(4 * STORE_STEP));
+    }
+
+    #[test]
+    fn room_in_pieces_does_not_fit_a_part() {
+        let mut slots = Slots::new(32, 32);
+        for part in [A, B, C] {
+            slots.alloc(part, 8, grows);
+        }
+        slots.free(B);
+        // 8 free between A and C, 8 after C.
+        assert!(!slots.reserve(16, |_| panic!("enough in all")));
+        assert!(slots.fits(8));
+        assert!(!slots.fits(16));
     }
 
     #[test]

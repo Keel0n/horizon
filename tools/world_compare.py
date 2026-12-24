@@ -22,7 +22,8 @@ deletes it), or with `tools/vanilla_world_check.py` for vanilla's.
 
 A non-overworld --dimension is read only from its own dimensions/minecraft/<dimension>/region folder;
 if that folder is missing the comparison fails instead of silently falling back to the overworld.
-An empty comparison domain (no chunks/biomes/terrain actually compared) also fails.
+An empty comparison domain (no chunks/biomes/terrain actually compared) also fails, as does a
+pair of biome sections with different known resolutions.
 
 Exit status 1 when the spawn, a biome or a structure start differs, or stone, deepslate or water
 overlap under 99%, the requested dimension is missing, or the comparison domain is empty.
@@ -54,6 +55,9 @@ TERRAIN = ['minecraft:stone', 'minecraft:deepslate', 'minecraft:water']
 TERRAIN_FLOOR = 0.99
 # Before these a chunk has no biomes of its own.
 NO_BIOMES = {'minecraft:empty', 'minecraft:structure_starts', 'minecraft:structure_references'}
+# Datafix 5116 introduced block-resolution biome palettes (see save.rs).
+BLOCK_BIOME_DATA_VERSION = 5116
+EARLY_HORIZON_QUART_STAMP = 5136
 AIR = ('minecraft:air', ())
 
 
@@ -203,10 +207,21 @@ def blocks(chunk):
 
 def biomes(chunk):
     out = {}
+    version = chunk.get('DataVersion') or 0
+    per_block = version >= BLOCK_BIOME_DATA_VERSION
     for sec in chunk.get('sections', []):
-        values = container(sec.get('biomes'), 64, 1)
-        if values is not None:
-            out[sec['Y']] = [v[0] for v in values]
+        saved = sec.get('biomes')
+        if not saved:
+            continue
+        count = 4096 if per_block else 64
+        data, palette_size = saved.get('data'), len(saved['palette'])
+        if per_block and data is not None and palette_size > 1:
+            # Like the game's reader, recognize quart palettes from early 26.4 saves.
+            per_word = 64 // (palette_size - 1).bit_length()
+            if len(data) == (64 + per_word - 1) // per_word:
+                count = 64
+        ambiguous = version == EARLY_HORIZON_QUART_STAMP and palette_size == 1
+        out[sec['Y']] = [value[0] for value in container(saved, count, 1)], ambiguous
     return out
 
 
@@ -220,12 +235,13 @@ def full_pairs(a, b):
 
 
 def overlap(a, b):
-    """{block: (both, only in a, only in b)} over the chunks both saved as full."""
+    """{block: (both, only in a, only in b)} over the chunks both saved as full. Missing sections are air."""
     count = {w: [0, 0, 0] for w in WATCH}
+    air = [AIR[0]] * 4096
     for key in full_pairs(a, b):
         sa, sb = blocks(a[key]), blocks(b[key])
-        for y in set(sa) & set(sb):
-            for x, z in zip(sa[y], sb[y]):
+        for y in sa.keys() | sb.keys():
+            for x, z in zip(sa.get(y, air), sb.get(y, air)):
                 if x == z:
                     if x in count:
                         count[x][0] += 1
@@ -243,7 +259,7 @@ def share(v):
 
 
 def compare_biomes(a, b):
-    chunks = same = cells = wrong = 0
+    chunks = same = cells = wrong = mixed = 0
     for key in sorted(set(a) & set(b)):
         if a[key].get('Status') in NO_BIOMES or b[key].get('Status') in NO_BIOMES:
             continue
@@ -251,11 +267,26 @@ def compare_biomes(a, b):
         if not ba or not bb:
             continue
         chunks += 1
-        d = sum(x != z for y in set(ba) & set(bb) for x, z in zip(ba[y], bb[y]))
-        cells += 64 * len(set(ba) & set(bb))
-        wrong += d
-        same += d == 0
-    return chunks, same, cells, wrong
+        chunk_wrong = chunk_mixed = 0
+        for y in ba.keys() & bb.keys():
+            left, left_uniform = ba[y]
+            right, right_uniform = bb[y]
+            if len(left) != len(right):
+                # The early version stamp did not distinguish uniform quart and block palettes.
+                # Their single biome can be compared at the other palette's known resolution.
+                if left_uniform:
+                    left = left[:len(right)]
+                elif right_uniform:
+                    right = right[:len(left)]
+                else:
+                    chunk_mixed += 1
+                    continue
+            cells += len(left)
+            chunk_wrong += sum(x != z for x, z in zip(left, right))
+        wrong += chunk_wrong
+        mixed += chunk_mixed
+        same += chunk_wrong == 0 and chunk_mixed == 0
+    return chunks, same, cells, wrong, mixed
 
 
 def compare_structures(a, b):
@@ -313,10 +344,12 @@ def main():
             print('MISMATCH: %s overlaps %.1f%%, under %.0f%%' % (w, 100 * s, 100 * TERRAIN_FLOOR))
             ok = False
 
-    n, same, cells, wrong = compare_biomes(chunks['A'], chunks['B'])
+    n, same, cells, wrong, mixed = compare_biomes(chunks['A'], chunks['B'])
     print()
     print('Biomes: %d chunks with biomes in both, %d identical, %d of %d cells differ' % (n, same, wrong, cells))
-    if wrong:
+    if mixed:
+        print(f'MISMATCH: biome resolution differs in {mixed} common sections (quart and per-block)')
+    if wrong or mixed:
         ok = False
     sa, sb = compare_structures(chunks['A'], chunks['B'])
     print('Structure starts in the common chunks: A %d, B %d, in both %d' % (len(sa), len(sb), len(sa & sb)))

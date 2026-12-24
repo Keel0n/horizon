@@ -52,6 +52,27 @@ pub(super) fn link_dir(from: &Path, to: &Path) {
     );
 }
 
+/// Starts at the same moment all mark a new folder as used. macOS tells all but one of them that
+/// the stamp they create doesn't exist, which refused a launch for a folder that is there.
+#[test]
+fn several_starts_can_mark_a_new_folder_at_once() {
+    let home = Home::new();
+    for round in 0..100 {
+        let folder = home.0.join(round.to_string());
+        fs::create_dir(&folder).unwrap();
+        let ready = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    ready.wait();
+                    mark_used(&folder).unwrap();
+                });
+            }
+        });
+        assert!(folder.join(".last-used").is_file());
+    }
+}
+
 /// #17911: the game links what a resource pack leaves untouched into the pack's mirror in its
 /// cache. Such a link counts nothing and is never followed; where none is expected, one still
 /// refuses the measurement.

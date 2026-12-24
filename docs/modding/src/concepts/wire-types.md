@@ -76,8 +76,9 @@ Private types without a public path and uninstantiated generic declarations are
 not listed; a public re-export can give a private module's type a public path.
 
 A mixed-target dependent with a different layout is refused naming the library
-and differing type. Matching layouts do not enable dependencies between native
-and wasm mods: the loader refuses those edges explicitly.
+and differing type. With matching layouts (or none recorded) a native mod and a
+wasm mod may depend on each other, but only through the game: neither links the
+other's code ([Dependencies between mods](dependencies.md#native-and-wasm-mods-depending-on-each-other)).
 
 ## Hand-written implementations
 

@@ -13,6 +13,9 @@ pub mod query;
 #[path = "loot_query.rs"]
 mod query_context;
 pub use fill::ContainerLootContext;
+#[path = "loot/modifiers.rs"]
+pub mod modifiers;
+pub use modifiers::{GlobalLootModifiers, load as load_global_loot_modifiers};
 #[path = "loot/tags.rs"]
 mod loot_tags;
 use horizon_core::random::{InvalidBound, LegacyRandom, RandomSource};
@@ -160,7 +163,7 @@ pub struct LootTool {
 /// loot engine; each is None in the other. A table without a mod's kinds
 /// draws nothing and stays bit-for-bit the same.
 pub struct LootContext<'a> {
-    /// First id wins; written after the root and all nested rolls, before arismoko/horizon#1270's modifier pass.
+    /// First id wins; written after the root and all nested rolls, before the global modifier pass.
     /// Unset reads as `UNKNOWN_LOOT_TABLE`; nested rolls never write it.
     pub queried_table_id: Option<String>,
     /// Stack whose data is queried; unchanged through nested rolls, absent in existing callers.
@@ -435,6 +438,8 @@ impl Enchantment {
     }
 }
 
+#[path = "loot/context_validation.rs"]
+mod context_validation;
 #[path = "loot/holder_sets.rs"]
 mod holder_sets;
 
@@ -460,6 +465,8 @@ pub struct LootData {
     damage_types: Option<crate::damage_source::Catalog>,
     /// Smelting recipes in recipe id order: (ingredient, result, result count).
     smelting: Vec<(Value, String, i32)>,
+    /// NeoForge global loot modifiers, in the order they apply.
+    global_loot_modifiers: GlobalLootModifiers,
 }
 
 /// An entity a loot context names (`this`, `attacker`, `direct_attacker`,
@@ -1642,7 +1649,7 @@ fn int_value(v: &Value) -> Option<i64> {
 /// own loot tables.
 #[path = "loot_conditions.rs"]
 mod loot_conditions;
-use loot_conditions::overlay_map;
+use loot_conditions::{overlay_map, overlay_recipes};
 mod predicates;
 pub use predicates::load_predicates;
 
@@ -1761,6 +1768,9 @@ pub fn native_loot_table_load(context: &LoadContext, id: &str, table: &mut Value
 mod enchantment_answers;
 #[path = "loot/load_resources.rs"]
 mod load_resources;
+pub mod nesting;
+#[cfg(test)]
+mod roll_depth_tests;
 use load_resources::{hash_files, load_kind};
 
 fn cost(v: &Value) -> (i32, i32) {
@@ -1796,6 +1806,7 @@ impl LootData {
     ) -> io::Result<Self> {
         let all = root.join("data");
         let tables = shared_tables(root, overlay)?;
+        let global_loot_modifiers = modifiers::load(root, overlay, &tables);
         let mut modifiers = HashMap::new();
         load_kind(&all, "item_modifier", &mut modifiers, overlay)?;
         overlay_map(overlay, "item_modifier", &mut modifiers);
@@ -1877,11 +1888,16 @@ impl LootData {
                 }
             })
             .collect();
-        let binding = holder_sets::Binding::load(root, overlay, &items, &enchantments)?;
+        let mut binding = holder_sets::Binding::load(root, overlay, &items, &enchantments)?;
+        for (registry, entries) in [("predicate", &predicates), ("item_modifier", &modifiers)] {
+            let mut ids: Vec<_> = entries.keys().cloned().collect();
+            ids.sort_unstable();
+            binding.universes.insert(registry, ids);
+        }
         let (tags, frozen_tag_registries) = loot_tags::bind(root, overlay, &binding)?;
         let mut recipes = HashMap::new();
         load_kind(&all, "recipe", &mut recipes, overlay)?;
-        overlay_map(overlay, "recipe", &mut recipes);
+        overlay_recipes(overlay, &items, &tags, &mut recipes);
         let mut ids: Vec<&String> = recipes.keys().collect();
         ids.sort();
         let smelting = ids
@@ -1908,6 +1924,7 @@ impl LootData {
             frozen_tag_registries,
             damage_types,
             smelting,
+            global_loot_modifiers,
         };
         binding.snapshot(&mut loaded)?;
         loaded.qualify_enchantments();
@@ -1917,6 +1934,10 @@ impl LootData {
     /// The table snapshot used by this loot data.
     pub fn tables(&self) -> &Arc<LootTables> {
         &self.tables
+    }
+    /// The loaded global loot modifiers of this snapshot.
+    pub fn global_loot_modifiers(&self) -> &GlobalLootModifiers {
+        &self.global_loot_modifiers
     }
 
     /// Apply native load hooks to a private server snapshot, leaving shared raw tables unchanged.
@@ -2137,7 +2158,7 @@ impl LootData {
         };
         let mut items = Vec::new();
         c.table_raw(table, json, &mut |c, stack| c.data.split(stack, &mut items));
-        c.query.finish(Some(table));
+        c.finish_root(Some(table), &mut items);
         *random = c.random;
         items
     }
@@ -2771,6 +2792,9 @@ impl<R: RandomSource> Context<'_, R> {
         }
     }
     fn condition(&mut self, c: &Value) -> bool {
+        let Some(_level) = nesting::enter() else {
+            return false;
+        };
         if let Some(holds) =
             query::condition(c, &self.query, self.query.tool.as_ref(), |item, ability| {
                 crate::native_load_hooks::item_ability_default(item, ability, self.data)
@@ -2783,7 +2807,9 @@ impl<R: RandomSource> Context<'_, R> {
             Value::Null => true,
             Value::Array(list) => list.iter().all(|c| self.condition(c)),
             Value::String(id) => match data.predicates.get(id) {
-                Some(p) => self.condition(p),
+                Some(p) => {
+                    nesting::follow("predicate", id).is_some_and(|_active| self.condition(p))
+                }
                 None => false,
             },
             Value::Object(_) => match c["type"].as_str().unwrap_or("") {
@@ -2883,6 +2909,10 @@ impl<R: RandomSource> Context<'_, R> {
     /// in the chain draws: vanilla's exception unwinds straight out, so
     /// the random stays exactly where the throw left it.
     fn modify(&mut self, m: &Value, stack: LootStack) -> LootStack {
+        // A skipped modifier leaves the stack as it came.
+        let Some(_level) = nesting::enter() else {
+            return stack;
+        };
         if self.thrown {
             return stack;
         }
@@ -2890,10 +2920,15 @@ impl<R: RandomSource> Context<'_, R> {
         match m {
             Value::Null => stack,
             Value::Array(list) => list.iter().fold(stack, |s, f| self.modify(f, s)),
-            Value::String(id) => match data.modifiers.get(id) {
-                Some(f) => self.modify(f, stack),
-                None => stack,
-            },
+            Value::String(id) => {
+                let Some(f) = data.modifiers.get(id) else {
+                    return stack;
+                };
+                let Some(_active) = nesting::follow("modifier", id) else {
+                    return stack;
+                };
+                self.modify(f, stack)
+            }
             Value::Object(_) => {
                 if !m["condition"].is_null() && !self.condition(&m["condition"]) {
                     return stack;
@@ -3981,10 +4016,18 @@ impl<R: RandomSource> Context<'_, R> {
     }
     /// LootTable.getRandomItemsRaw.
     fn table_raw(&mut self, name: &str, table: &Value, sink: &mut Sink<'_, R>) {
-        if self.thrown || self.visited.iter().any(|v| v == name) {
+        let Some(_level) = nesting::enter() else {
+            return;
+        };
+        // Only a named table can form a loop: an inline one is its own node of the JSON that
+        // holds it, so nothing tracks it.
+        let named = name != "<inline>";
+        if self.thrown || named && self.visited.iter().any(|v| v == name) {
             return;
         }
-        self.visited.push(name.to_owned());
+        if named {
+            self.visited.push(name.to_owned());
+        }
         let table_modifier = &table["modifier"];
         for pool in table["pools"].as_array().into_iter().flatten() {
             if self.thrown {
@@ -4019,7 +4062,9 @@ impl<R: RandomSource> Context<'_, R> {
                 });
             }
         }
-        self.visited.pop();
+        if named {
+            self.visited.pop();
+        }
     }
     /// LootPool.addRandomItem.
     fn add_random_item(&mut self, pool: &Value, sink: &mut Sink<'_, R>) {
@@ -4072,6 +4117,9 @@ impl<R: RandomSource> Context<'_, R> {
     /// produces nothing. Returns whether the entry produced, for
     /// `alternatives`. `dynamic` and `slots` entries are not expanded.
     fn contents_entry(&mut self, entry: &Value, out: &mut Vec<LootStack>) -> bool {
+        let Some(_level) = nesting::enter() else {
+            return false;
+        };
         if self.thrown {
             return false;
         }
@@ -4152,6 +4200,9 @@ impl<R: RandomSource> Context<'_, R> {
         }
     }
     fn expand<'v>(&mut self, entry: &'v Value, out: &mut Vec<Choice<'v>>) -> bool {
+        let Some(_level) = nesting::enter() else {
+            return false;
+        };
         if !entry["condition"].is_null() && !self.condition(&entry["condition"]) {
             return false;
         }
@@ -4660,6 +4711,72 @@ mod namespace_tests {
         let filled = data.fill("kaisyn:village/forest/house", 1, 27, None);
         let count: i32 = filled.iter().flatten().map(|s| s.count).sum();
         assert_eq!(count, 3);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Furnace drops read the recipes too: a mod's recipe that asks for an item or a tag is
+    /// answered from the load's own items, and leaves no error that would refuse the world.
+    #[test]
+    fn furnace_drops_answer_recipe_conditions_about_items() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-loot-smelting-{}", std::process::id()));
+        for (name, text) in [
+            (
+                "items.json",
+                r#"{"minecraft:raw_iron": {}, "gem:ore": {}, "gem:ingot": {}}"#,
+            ),
+            (
+                "data/gem/tags/item/ores.json",
+                r#"{"values": ["gem:ore", {"id": "gem:absent", "required": false}]}"#,
+            ),
+            (
+                "data/gem/tags/item/none.json",
+                r#"{"values": [{"id": "gem:absent", "required": false}]}"#,
+            ),
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let recipe = |name: &str, condition: Value| {
+            let file = serde_json::json!({"type": "minecraft:smelting", "neoforge:conditions": [condition],
+                "ingredient": format!("gem:from_{name}"), "result": {"id": "gem:ingot"}});
+            (format!("recipe/gem:{name}"), vec![file.to_string().into()])
+        };
+        let files = [
+            recipe(
+                "present",
+                serde_json::json!({"type": "neoforge:item_exists", "item": "gem:ore"}),
+            ),
+            recipe(
+                "absent",
+                serde_json::json!({"type": "neoforge:item_exists", "item": "gem:absent"}),
+            ),
+            recipe(
+                "empty",
+                serde_json::json!({"type": "neoforge:tag_empty", "tag": "gem:none"}),
+            ),
+            recipe(
+                "filled",
+                serde_json::json!({"type": "neoforge:tag_empty", "tag": "gem:ores"}),
+            ),
+        ];
+        let conditions = crate::conditions::LoadConditions::new(["gem"]).with_diagnostics();
+        let overlay = PackOverlay {
+            conditions: &conditions,
+            ..PackOverlay::new(&files)
+        };
+        let defaults = crate::item_defaults::read(&root).unwrap();
+        let data = LootData::load(&root, &overlay, &defaults).unwrap();
+        let smelted: Vec<_> = data.smelting.iter().map(|(from, ..)| from).collect();
+        assert_eq!(
+            smelted,
+            [
+                &serde_json::json!("gem:from_empty"),
+                &serde_json::json!("gem:from_present")
+            ]
+        );
+        assert_eq!(conditions.check_resource_errors("recipe"), Ok(()));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -7798,6 +7915,10 @@ mod custom_data_predicate_tests {
 #[cfg(test)]
 #[path = "loot_fill_tests.rs"]
 mod fill_tests;
+
+#[cfg(test)]
+#[path = "loot/modifiers_tests.rs"]
+mod modifiers_tests;
 
 #[cfg(test)]
 mod slots_predicate_tests {

@@ -74,7 +74,7 @@ def main():
         if name == "vanilla harnesses":
             # Stream the runner's own progress; it keeps per-harness logs.
             run_id = uuid.uuid4().hex
-            subprocess.run(command, cwd=ROOT, env=dict(os.environ, PARITY_RUN_ID=run_id))
+            runner = subprocess.run(command, cwd=ROOT, env=dict(os.environ, PARITY_RUN_ID=run_id))
             summary = ROOT / ".local/parity-runner/last-run.json"
             finished = json.loads(summary.read_text()) if summary.exists() else {}
             if finished.get("run") != run_id:
@@ -86,7 +86,11 @@ def main():
                 new = sorted(name for name in failing if name not in known and name.split("#")[0] not in known)  # shards
                 if failing:
                     print(f"Failing harnesses: {', '.join(sorted(failing))}; new: {', '.join(new) or 'none'}")
-                status = 1 if new else 0
+                # Status 1 can be explained by listed harness failures. Other exits are runner errors.
+                runner_error = runner.returncode not in (0, 1) or (runner.returncode == 1 and not failing)
+                if runner_error:
+                    print(f"tools/parity.py runner exited with status {runner.returncode}")
+                status = int(bool(new) or runner_error)
         else:
             with log.open("w") as stream:
                 status = subprocess.run(command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT).returncode

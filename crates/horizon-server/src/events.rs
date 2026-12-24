@@ -283,6 +283,8 @@ mod tests {
                 Err(error) => panic!("timed out accepting control client: {error}"),
             }
         };
+        // On macOS an accepted connection takes over the listener's non-blocking mode.
+        stream.set_nonblocking(false).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut auth = String::new();
         reader.read_line(&mut auth).unwrap();

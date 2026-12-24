@@ -219,27 +219,41 @@ def capture(pid, child, interval, duration, proc=PROC):
 
 
 def series_summary(runs, comms):
-    totals = []
-    counts = []
-    by_name = defaultdict(dict)
-    for index, run in enumerate(runs):
-        counts.append(sum(row["matches_process_name"] for row in run["threads"]))
-        names = defaultdict(int)
-        selected = (row for row in run["threads"] if not comms or row["comm"] in comms)
-        for row in selected:
-            if row["cpu_ns"] is not None:
-                names[row["comm"]] += row["cpu_ns"]
-        totals.append(sum(names.values()) / 1e9)
-        for name, cpu_ns in names.items():
-            by_name[name][index] = cpu_ns / 1e9
+    selected = set(comms or ())
+    names = selected.copy()
+    totals, counts, measured_runs = [], [], []
+    for run in runs:
+        rows = run["threads"]
+        counts.append(sum(row["matches_process_name"] for row in rows))
+        cpu_by_name = defaultdict(int)
+        missing = set()
+        for row in rows:
+            name, cpu_ns = row["comm"], row["cpu_ns"]
+            if selected and name not in selected:
+                continue
+            if cpu_ns is None:
+                missing.add(name)
+            else:
+                cpu_by_name[name] += cpu_ns
+        cpu_by_name.update(dict.fromkeys(missing))
+        names.update(cpu_by_name)
+        # Absence counts as zero only in a capture with a usable CPU reading.
+        if any(row["cpu_ns"] is not None for row in rows):
+            measured_runs.append(cpu_by_name)
+            if not missing:
+                totals.append(sum(cpu_by_name.values()) / 1e9)
     return {
         "runs": len(runs), "cpu_s": stats(totals), "unnamed_helpers": counts,
-        "cpu_s_by_comm": {name: stats([samples.get(i, 0) for i in range(len(runs))])
-                          for name, samples in sorted(by_name.items())},
+        "cpu_s_by_comm": {
+            name: stats([value / 1e9 for run in measured_runs if (value := run.get(name, 0)) is not None])
+            for name in sorted(names)
+        },
     }
 
 
 def stats(samples):
+    if not samples:
+        return None
     median = statistics.median(samples)
     mad = statistics.median(abs(value - median) for value in samples)
     ratio = mad / median if median else None
@@ -329,8 +343,9 @@ def main(argv=None):
         print(json.dumps(report, indent=2))
         return int(args.check_thread_names and any(report["unnamed_helpers"]))
     else:
-        report = compare(series_summary(load_runs(args.before), args.comm),
-                         series_summary(load_runs(args.after), args.comm))
+        before, after = load_runs(args.before), load_runs(args.after)
+        comms = args.comm or {row["comm"] for run in before + after for row in run["threads"]}
+        report = compare(series_summary(before, comms), series_summary(after, comms))
     print(json.dumps(report, indent=2))
     child = report.get("child")
     if not child:

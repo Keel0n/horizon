@@ -1,5 +1,9 @@
 //! The launcher's generated executable for trait mods.
-use super::{internals, Bundle};
+use super::{
+    internals,
+    stopped::{shown, shown_error},
+    Bundle,
+};
 use horizon_platform::mod_package::index::native::{
     all_dependencies, check_sdk_dependency, dependency_tables, has_mod_api_dependency,
 };
@@ -130,10 +134,12 @@ pub(super) enum ProjectError {
 impl std::fmt::Display for ProjectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use crate::i18n::trf;
+        // The reason quotes the mod's Cargo.toml.
         let message = match self {
-            Self::Cargo { mod_id, reason } => {
-                trf("{mod}: {error}", &[("mod", mod_id), ("error", reason)])
-            }
+            Self::Cargo { mod_id, reason } => trf(
+                "{mod}: {error}",
+                &[("mod", mod_id), ("error", &shown_error(reason))],
+            ),
             Self::PackageName { mod_id } => {
                 trf("{mod}: Cargo.toml has no package name.", &[("mod", mod_id)])
             }
@@ -143,7 +149,7 @@ impl std::fmt::Display for ProjectError {
             ),
             Self::GameDependency { mod_id, key } => trf(
                 "E_GAME_DEPENDENCY: {mod}: Cargo.toml depends on the game ({key}). Declare game internals through horizon-internals instead.",
-                &[("mod", mod_id), ("key", key)],
+                &[("mod", mod_id), ("key", &shown(key))],
             ),
         };
         f.write_str(&message)
@@ -163,10 +169,11 @@ impl<'a> Project<'a> {
 
     pub(super) fn read(bundle: &'a Bundle) -> Result<Self, ProjectError> {
         let mod_id = || bundle.manifest.id.clone();
-        let cargo = read(&bundle.dir.join("Cargo.toml")).map_err(|reason| ProjectError::Cargo {
-            mod_id: mod_id(),
-            reason,
-        })?;
+        let mut cargo =
+            read(&bundle.dir.join("Cargo.toml")).map_err(|reason| ProjectError::Cargo {
+                mod_id: mod_id(),
+                reason,
+            })?;
         for section in ["patch", "replace"] {
             if cargo.contains_key(section) {
                 return Err(ProjectError::Cargo {
@@ -246,6 +253,7 @@ impl<'a> Project<'a> {
         if !has_mod_api_dependency(&cargo) {
             return Err(ProjectError::ApiDependency { mod_id: mod_id() });
         }
+        super::prebuilt::leave_out_unused(&mut cargo);
         Ok(Self {
             bundle,
             cargo,
@@ -611,6 +619,10 @@ mod tests {
             (
                 "{ git = 'https://github.com/horizon-rust/horizon', rev = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }",
                 Some("example: E_SDK_SOURCE: horizon-mod-api: the SDK is no longer named by git; write horizon-mod-api = { path = \".horizon/sdk/api/crates/horizon-mod-api\" }"),
+            ),
+            (
+                "'1'\n\"bad\\nother: refused\" = { git = 'x' }",
+                Some("example: bad\\nother: refused: git source is refused"),
             ),
             (
                 "'0.1'",

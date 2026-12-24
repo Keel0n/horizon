@@ -16,6 +16,7 @@ fn data(tables: Vec<(&str, Value)>) -> LootData {
         frozen_tag_registries: Default::default(),
         damage_types: Default::default(),
         smelting: vec![],
+        global_loot_modifiers: Default::default(),
     }
 }
 fn table(id: &str) -> Value {

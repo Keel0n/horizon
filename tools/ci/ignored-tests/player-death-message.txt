@@ -1,0 +1,7 @@
+# A mod reads and changes a server player's death message: the test game reads the prepared data.
+# PACKAGE TEST TARGET daily REASON, sorted.
+horizon-client game::native_player_death_message_tests::a_death_message_the_network_refuses_keeps_vanillas lib daily resources
+horizon-client game::native_player_death_message_tests::a_death_without_a_message_asks_no_mod lib daily resources
+horizon-client game::native_player_death_message_tests::a_mod_replaces_a_players_death_message lib daily resources
+horizon-client game::native_player_death_message_tests::a_mod_silences_a_players_death_message lib daily resources
+horizon-client game::native_player_death_message_tests::an_oversized_death_message_keeps_vanillas lib daily resources

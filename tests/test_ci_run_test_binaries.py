@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 import unittest.mock
 from tests.environment import patched_environment
@@ -102,6 +103,17 @@ class RunTestBinariesTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(runner.report(result), ["a::bad", "a::plain"])
 
+    def test_test_binaries_run_without_wait4(self):
+        binary = {"label": "child", "executable": sys.executable, "cwd": str(ROOT), "env": {}}
+        for code, expected in ((0, "ok"), (17, "exit 17")):
+            with self.subTest(code=code), unittest.mock.patch.object(runner, "os", SimpleNamespace(environ=os.environ)):
+                result = runner.run_one(binary, {}, ["-c", f"print('child output'); raise SystemExit({code})"])
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    runner.report(result)
+                self.assertEqual(result["status"], expected)
+                self.assertIn("child output", output.getvalue())
+                self.assertIn("max RSS unavailable", output.getvalue())
+
     def test_the_log_gives_each_tests_status_and_time(self):
         # The records libtest writes (an ignored test's message follows `ignored:` and may hold spaces and colons).
         self.assertEqual(runner.read_log(
@@ -119,20 +131,48 @@ class RunTestBinariesTests(unittest.TestCase):
         self.assertEqual(runner.untimed({**result, "status": "exit 101"}), [])
         self.assertEqual(runner.untimed({**result, "listed": None}), ["(its tests could not be listed)"])
 
-    def test_a_harness_false_target_is_run_untimed(self):
+    def test_custom_harnesses_are_classified_from_the_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             manifest = Path(directory) / "Cargo.toml"
-            manifest.write_text('[package]\nname = "p"\n[[test]]\nname = "probe"\nharness = false\n[[test]]\nname = "plain"\n')
+            manifest.write_text('[package]\nname = "p"\n[lib]\nharness = false\n'
+                                '[[test]]\nname = "probe"\nharness = false\n[[test]]\nname = "plain"\n')
             self.assertFalse(runner.uses_libtest(str(manifest), {"name": "probe", "kind": ["test"]}))
             self.assertTrue(runner.uses_libtest(str(manifest), {"name": "plain", "kind": ["test"]}))
+            for kind in ("lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"):
+                with self.subTest(kind=kind):
+                    self.assertFalse(runner.uses_libtest(str(manifest), {"name": "p", "kind": [kind]}))
+            # A library with no `harness = false` is libtest's, so it is timed.
+            manifest.write_text('[package]\nname = "p"\n')
             self.assertTrue(runner.uses_libtest(str(manifest), {"name": "p", "kind": ["lib"]}))
-            binary = Path(directory) / "probe"
-            binary.write_text("#!/bin/sh\necho \"args=$*\"\n")
+
+    def test_an_untimed_binary_gets_only_the_callers_arguments(self):
+        # Python stands in for the custom harness, so this runs on every system: a libtest flag before `-c` would stop it.
+        binary = {"executable": sys.executable, "cwd": str(ROOT), "env": {}, "libtest": False}
+        result = runner.run_one(binary, {}, ["-c", "import sys; print(sys.argv[1:])", "--report-time"], timed=True)
+        with result["output"] as output:
+            output.seek(0)
+            self.assertEqual(output.read().strip(), "['--report-time']")
+        self.assertEqual(result["status"], "ok")
+        self.assertNotIn("listed", result)
+        self.assertEqual(runner.untimed(result), [])
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "requires a POSIX shell")
+    def test_a_custom_library_harness_keeps_only_caller_arguments_with_timing_enabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "crates/horizon-world"
+            package.mkdir(parents=True)
+            (package / "Cargo.toml").write_text('[lib]\nharness = false\n')
+            binary = root / "custom"
+            binary.write_text('#!/bin/sh\necho "args=$*"\n[ "$#" = 1 ] && [ "$1" = "--report-time" ]\n')
             binary.chmod(0o755)
-            result = runner.run_one({"executable": str(binary), "cwd": directory, "env": {}, "libtest": False},
-                                    {}, ["-Z", "unstable-options", "--report-time"], timed=True)
-            self.assertNotIn("listed", result)
-            self.assertEqual(runner.untimed(result), [])
+            cargo = self.fake_toolchain(root, [binary])
+
+            code, output = self.run_main("--jobs", "1", "--time-limits", "2,5", "--",
+                                         str(cargo), "test", "--", "--report-time")
+            self.assertEqual(code, 0, output)
+            self.assertIn("args=--report-time\n", output)
+            self.assertIn("0 tests timed", output)
 
     def test_a_listing_counts_only_when_it_is_the_plain_form_with_its_own_total(self):
         binary = {"executable": "x", "cwd": "."}

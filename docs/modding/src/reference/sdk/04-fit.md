@@ -40,8 +40,8 @@ contract, as for any library.
 `cargo horizon-mod build` packs `uses.json` beside `horizon-mod.toml` in every code mod's package, except a mod with
 a `[native.*]` table or an `internals` list, or one whose source the scan cannot judge (the build says so and packs none). The list holds
 every surface item whose name occurs as an identifier in the mod's source or that its manifest names, then every
-item those items' signatures reference, transitively. A member counts only when its owner is reached. How the scan
-reads source, and what it counts as doubt, is in
+item those items' signatures reference, transitively. A member counts only when its owner is reached, and a hook's
+name after a `.` is a method's, not the hook. How the scan reads source, and what it counts as doubt, is in
 [Checking a mod against a build](../../how-to/native-mods/14-checking-a-mod-against-a-build.md).
 
 | Field | What it is |

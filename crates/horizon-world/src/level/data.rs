@@ -1335,9 +1335,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
     for (id, fact) in facts.iter().enumerate() {
         if fact.shape < 0 {
             let state = BlockStateId(id as u32);
-            if let Some(support) =
-                crate::dynamic_support::DynamicSupport::from_state(registry.state(state).unwrap())?
-            {
+            if let Some(support) = crate::dynamic_support::DynamicSupport::of(registry, state)? {
                 dynamic.insert(state, support);
             }
         }

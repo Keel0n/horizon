@@ -288,5 +288,10 @@
     "type": "std::cell::RefCell<PhaseRefusalState>",
     "category": "scoped dispatch state",
     "reason": "Latches the refusal for the active world-phase callback so its caller can report it. The guard restores the outer scope after the callback."
+  },
+  "text/death_message.rs::limit_death_message::WARNED": {
+    "type": "Mutex<Option<HashSet<&str>>>",
+    "category": "diagnostic latch",
+    "reason": "Mods already warned about an over-long death message, so each is logged once per process. It only gates the log line, never the message a player sees."
   }
 }

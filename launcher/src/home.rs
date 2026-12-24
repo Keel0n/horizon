@@ -125,7 +125,12 @@ impl Launcher {
                     ),
             )
             .children(instance.map(|i| {
-                shell::text(night::UI, c(n.ink_soft)).child(instances_page::played_line(i))
+                let mut line = instances_page::played_line(i);
+                if let Some(total) = self.total_played_text() {
+                    line.push(' ');
+                    line.push_str(&total);
+                }
+                shell::text(night::UI, c(n.ink_soft)).child(line)
             }));
         // A Java instance (no Horizon tag) isn't offered Horizon's updates; a Stable one is offered
         // its channel's build, as in the glass look.

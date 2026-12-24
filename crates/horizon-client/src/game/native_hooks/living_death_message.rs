@@ -10,4 +10,14 @@ impl Game<'_> {
     ) {
         self.fire_living_death_message(entity, kind, message);
     }
+    /// A server player's death message, built and not yet sent (`ServerPlayer.die`).
+    pub(in crate::game) fn native_player_death_message(
+        &mut self,
+        player: PlayerRef,
+        source: &HurtSource<'_>,
+        weapon: Option<&mod_api::ItemStack>,
+        message: &mut Option<Text>,
+    ) {
+        self.fire_player_death_message(player, source, weapon, message);
+    }
 }

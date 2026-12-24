@@ -23,10 +23,12 @@ nothing.
 
 Usage: check_process_tests.py [--list]   (--list: tab-separated `path line test packages how` of every offender)
 """
+import itertools
 import re
 import subprocess
 import sys
 import tomllib
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -41,6 +43,8 @@ COMMAND = re.compile(r"\bCommand\b")
 # Kept unblanked by rust_tests.functions(keep=...), so `#[cfg(target_os = "windows")]` is seen.
 WINDOWS = frozenset({"windows"})
 WINDOWS_ONLY = re.compile(r"#\s*\[\s*cfg\s*\(\s*(?:windows|target_os\s*=\s*\"windows\")\s*\)\s*\]")
+# Any attribute `Function.is_test` accepts. A file without one has no test to report, and is not parsed.
+TEST_HINT = re.compile(r"#\s*\[\s*(?:\w+\s*::\s*)*test\b")
 # The crates/horizon-client tree also builds horizon-client-lib (its [lib] path reaches into it).
 SHARED = {"crates/horizon-client": ("horizon-client", "horizon-client-lib")}
 
@@ -66,24 +70,32 @@ def local_call(name):
 
 def offenders_in(source, listed):
     """(test function, how it starts a process) for every un-ignored test in `source` that starts one."""
+    if not TEST_HINT.search(source):
+        return []
     # A listed helper imported under another name (`use crate::leases::isolated_test as isolated;`) is listed too.
-    names = [*listed, *(alias for name in listed
-                        for alias in re.findall(rf"\b{re.escape(name.rsplit('::', 1)[-1])}\s+as\s+(\w+)", source))]
+    names = [*listed, *(alias for name in listed if (short := name.rsplit("::", 1)[-1]) in source
+                        # `\b` written as a lookbehind after the name, so the search can jump from name to name.
+                        for alias in re.findall(rf"{re.escape(short)}(?<!\w{re.escape(short)})\s+as\s+(\w+)", source))]
     # A `Command` in a comment or a string literal is not a constructed process (the bodies checked below are
     # already blanked by rust_tests.functions), so decide this on a comment/string-free view of the source.
-    command = bool(COMMAND.search(rust_tests.blank(source)))
-    if not SPAWN.search(source) and not command and not any(
+    # Plain substrings first, as `rust_tests.blank` is slow and most test files have nothing to find.
+    spawns = "spawn" in source and bool(SPAWN.search(source))
+    command = "Command" in source and bool(COMMAND.search(rust_tests.blank(source)))
+    if not spawns and not command and not any(
             all(part in source for part in name.split("::")) for name in names):
         return []
-    patterns = {name: check_game_boot_tests.call(name) for name in names}
+    # A regex search per function and name is most of the scan's time: a body without the name's last part can't match.
+    patterns = {name: (name.rsplit("::", 1)[-1], check_game_boot_tests.call(name)) for name in names}
     found = rust_tests.functions(source, WINDOWS)
     starting = {}
 
     def how(function):
         if SPAWN.search(function.body) or command and FINISH.search(function.body) and BUILDS.search(function.body):
             return "runs a Command"
-        return next((name for name, pattern in patterns.items() if pattern.search(function.body)), None) or next(
-            (f"{name} -> {chain}" for name, chain in starting.items() if local_call(name).search(function.body)), None)
+        return next((name for name, (short, pattern) in patterns.items()
+                     if short in function.body and pattern.search(function.body)), None) or next(
+            (f"{name} -> {chain}" for name, chain in starting.items()
+             if name in function.body and local_call(name).search(function.body)), None)
 
     changed = True
     while changed:
@@ -97,6 +109,11 @@ def offenders_in(source, listed):
             and (chain := how(function))]
 
 
+def scan(path, listed):
+    """`offenders_in` of one file, for the process pool."""
+    return offenders_in(Path(path).read_text(errors="replace"), listed)
+
+
 def offenders(root=ROOT):
     """(path, function, how, packages) for every un-ignored test of the game workspace that starts a process."""
     listed = spawn_names()
@@ -105,13 +122,16 @@ def offenders(root=ROOT):
         folders[member] = SHARED.get(member, (tomllib.loads((root / member / "Cargo.toml").read_text())["package"]["name"],))
     tracked = subprocess.run(["git", "ls-files", "-z", "--", "*.rs"], cwd=root, capture_output=True,
                              text=True, check=True).stdout.split("\0")
-    found = []
+    files = []
     for path in sorted(filter(None, tracked)):
         folder = max((member for member in folders if path.startswith(member + "/")), key=len, default=None)
         if folder is not None:
-            for function, chain in offenders_in((root / path).read_text(errors="replace"), listed):
-                found.append((path, function, chain, folders[folder]))
-    return found
+            files.append((path, folders[folder]))
+    # A file is read on its own, so the scan runs on every core.
+    with ProcessPoolExecutor() as pool:
+        results = pool.map(scan, [str(root / path) for path, _ in files], itertools.repeat(listed), chunksize=16)
+        return [(path, function, chain, packages)
+                for (path, packages), found in zip(files, results) for function, chain in found]
 
 
 def main(arguments):

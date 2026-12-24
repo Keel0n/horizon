@@ -82,6 +82,18 @@ fn block_names() -> &'static horizon_mod_runtime::registry_keys::Names {
         .unwrap_or(&crate::parts::requested_keys().blocks)
 }
 
+/// What the start stops with when mod `mod_id` asks for a block that isn't there: by then others know of the
+/// mod, so it can't be left out any more.
+fn unknown_block(mod_id: &'static str, id: &str) -> String {
+    match id.split_once(':') {
+        Some((namespace, _)) if namespace != "minecraft" && namespace != mod_id => format!(
+            "mod {mod_id} needs the block {id}, which no installed mod adds: install the mod that adds it \
+             (likely {namespace}), or remove {mod_id}"
+        ),
+        _ => format!("mod {mod_id} requested unknown block {id}"),
+    }
+}
+
 /// Publish completed identities and immutable definitions together before constructing mesh tables.
 /// World-number mappings remain owning-thread data.
 pub fn resolve_block_keys<'a>(
@@ -93,9 +105,7 @@ pub fn resolve_block_keys<'a>(
 ) -> Result<(), Vec<String>> {
     let names = crate::parts::requested_keys()
         .blocks
-        .complete(ids, |mod_id, id| {
-            format!("mod {mod_id} requested unknown block {id}")
-        })?;
+        .complete(ids, unknown_block)?;
     let blocks = horizon_mod_runtime::block_definitions::Blocks::prepare(names, definition)?;
     let _ = resolved_block_keys().set(blocks);
     Ok(())

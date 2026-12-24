@@ -336,6 +336,7 @@ impl Launcher {
             prepare_job: None,
             download_seen: None,
             home_tab: home_tabs::HomeTab::from_env(),
+            mods_back_home: false,
             home_menu: Default::default(),
             folder_hovered: false,
             list_hover: None,

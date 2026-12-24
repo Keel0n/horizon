@@ -374,9 +374,14 @@ mod tests {
         let lang = Language::load(&[&mem], "zh_cn");
         let zh = |key: &str| lang.get(key).unwrap_or(key).to_owned();
         assert_eq!(zh("multiplayer.disconnect.server_shutdown"), "服务器已关闭");
+        // Proofreaders change Horizon's own texts at any time, so the file says what to expect.
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../horizon-client/assets/horizon/lang/zh_cn.json");
+        let file: HashMap<String, String> =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
         assert_eq!(
             zh("horizon.multiplayer.not_signed_in"),
-            "该服务器为在线模式服务器。请先在 Horizon 启动器中登录 Microsoft 账户再加入。"
+            file["horizon.multiplayer.not_signed_in"]
         );
         // Shutdowns, a full server and a slow login are retried, kicks and
         // bans are not — whatever the resolved text says.

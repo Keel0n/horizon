@@ -70,6 +70,40 @@ impl Game<'_> {
         ))
     }
 
+    /// The scoreboard sidebar as the HUD draws it ([`sidebar`]); None when no objective is in
+    /// the sidebar or outside a logged-in client world.
+    pub(super) fn native_client_sidebar(&self) -> Option<mod_api::ClientSidebar> {
+        self.native_session()?;
+        Some(sidebar(&self.score.board, self.sidebar_objective()?))
+    }
+
+    /// Ask `tab_list_players` who the overlay lists. The answer is written back as list orders,
+    /// so the rows, faces and narration sort to it.
+    pub(in crate::game) fn modded_tab_players(
+        &self,
+        players: &mut Vec<horizon_client::tab_list::TabPlayer>,
+    ) {
+        if !mod_api::__private::listened(mod_api::HookId::TabListPlayers) {
+            return;
+        }
+        let board = &self.score.board;
+        let mut entries: Vec<_> = horizon_client::tab_list::ordered_players(players, board)
+            .into_iter()
+            .map(|p| {
+                let team = board.players_team(&p.name).map(|t| t.name.clone());
+                mod_api::TabListPlayer::new(tab_list_entry(p, board), team)
+            })
+            .collect();
+        self.native_tab_list_players(&mut entries);
+        let mut listed: std::collections::HashMap<_, _> =
+            players.drain(..).map(|p| (p.uuid, p)).collect();
+        players.extend(entries.iter().filter_map(|e| listed.remove(&e.player.uuid)));
+        let count = players.len() as i32;
+        for (at, p) in players.iter_mut().enumerate() {
+            p.list_order = count - at as i32;
+        }
+    }
+
     /// The locator bar's tracked waypoints ([`waypoints`]); None outside a logged-in
     /// client world.
     pub(super) fn native_client_waypoints(&self) -> Option<mod_api::ClientWaypoints> {
@@ -865,6 +899,28 @@ fn dialog_view(dialog: &horizon_client::dialog::Dialog) -> mod_api::ClientDialog
     mod_api::ClientDialogView::new(text(&dialog.title), body, inputs, buttons)
 }
 
+/// A text too deep for the API reads as its plain words rather than dropping the entry.
+fn api_text(text: &horizon_client::text::Text) -> mod_api::Text {
+    use super::api_values::TryIntoApi;
+    text.try_into_api()
+        .unwrap_or_else(|_| mod_api::Text::literal(text.plain()))
+}
+
+/// One listed player as mods are told of them.
+fn tab_list_entry(
+    p: &horizon_client::tab_list::TabPlayer,
+    board: &horizon_client::scoreboard::Scoreboard,
+) -> mod_api::ClientTabListEntry {
+    mod_api::ClientTabListEntry::new(
+        p.name.clone(),
+        p.uuid,
+        // `GameType.byId`: an id it lacks is survival.
+        mod_api::GameMode::from_id(p.game_mode).unwrap_or(mod_api::GameMode::Survival),
+        p.latency,
+        api_text(&horizon_client::tab_list::name_for_display(p, board)),
+    )
+}
+
 /// `PlayerTabOverlay`'s list: the overlay's own order and cap (`tab_list::sorted_players`) and
 /// names (`tab_list::name_for_display`), so the read cannot drift from what is drawn.
 fn tab_list(
@@ -873,28 +929,31 @@ fn tab_list(
     header: Option<&horizon_client::text::Text>,
     footer: Option<&horizon_client::text::Text>,
 ) -> mod_api::ClientTabList {
-    use super::api_values::TryIntoApi;
-    use horizon_client::tab_list::{name_for_display, sorted_players};
-    // A text too deep for the API reads as its plain words rather than dropping the entry.
-    let text = |text: &horizon_client::text::Text| {
-        text.try_into_api()
-            .unwrap_or_else(|_| mod_api::Text::literal(text.plain()))
-    };
+    use horizon_client::tab_list::sorted_players;
+    let text = api_text;
     let entries = sorted_players(players, board)
         .into_iter()
-        .map(|p| {
-            mod_api::ClientTabListEntry::new(
-                p.name.clone(),
-                p.uuid,
-                // `GameType.byId`: an id it lacks is survival.
-                mod_api::GameMode::from_id(p.game_mode).unwrap_or(mod_api::GameMode::Survival),
-                p.latency,
-                text(&name_for_display(p, board)),
-            )
-        })
+        .map(|p| tab_list_entry(p, board))
         .collect();
     mod_api::ClientTabList::new(entries, header.map(text), footer.map(text))
 }
+
+/// `Hud.displayScoreboardSidebar`'s title and lines (`hud_overlays::sidebar_contents`, which the
+/// HUD draws from), so the read cannot drift from what is drawn.
+fn sidebar(
+    board: &horizon_client::scoreboard::Scoreboard,
+    objective: &horizon_client::scoreboard::Objective,
+) -> mod_api::ClientSidebar {
+    let (title, lines) = horizon_client::hud_overlays::sidebar_contents(board, objective);
+    let lines = lines
+        .iter()
+        .map(|line| {
+            mod_api::ClientSidebarLine::new(api_text(&line.name), api_text(&line.score), line.value)
+        })
+        .collect();
+    mod_api::ClientSidebar::new(api_text(&title), lines)
+}
+
 /// `ClientWaypointManager`'s table: the tracked waypoints in the order the server sent them,
 /// so the read cannot drift from what the bar holds.
 fn waypoints(waypoints: &horizon_client::locator_bar::ClientWaypoints) -> mod_api::ClientWaypoints {
@@ -1259,6 +1318,72 @@ pub(super) mod tests {
             assert_eq!(bars.len(), 1);
             assert_eq!(plain(&bars[0].name), "Dragon");
         });
+    }
+
+    /// The sidebar's title, order, cap, names and scores, as `client_sidebar` reads them.
+    #[test]
+    fn the_sidebar_reads_as_the_hud_draws_it() {
+        use horizon_client::scoreboard::{NumberFormat, RenderType, Scoreboard};
+        fn plain(text: &mod_api::Text) -> String {
+            let own = match &text.content {
+                mod_api::text::TextContent::Literal(words) => words.as_str(),
+                _ => "",
+            };
+            text.children
+                .iter()
+                .map(plain)
+                .fold(own.to_owned(), |all, c| all + &c)
+        }
+        let mut board = Scoreboard::default();
+        board.add_objective(
+            "kills",
+            "dummy",
+            serde_json::json!("Kills"),
+            RenderType::Integer,
+            false,
+            None,
+        );
+        let kills = |board: &Scoreboard| board.objective("kills").unwrap().clone();
+        board.add_team("red").prefix = serde_json::json!("[R] ");
+        board.add_to_team("alex", "red");
+        board.set("alex", "kills", 7);
+        board.set("Bob", "kills", 7);
+        board.set("Steve", "kills", 9);
+        board.set("#hidden", "kills", 99);
+        let zed = board.score_mut("Zed", "kills");
+        zed.value = 1;
+        zed.display = Some(serde_json::json!("Captain"));
+        zed.number_format = Some(NumberFormat::Fixed(serde_json::json!("first")));
+        let read = sidebar(&board, &kills(&board));
+        assert_eq!(plain(&read.title), "Kills");
+        let lines: Vec<_> = read
+            .lines
+            .iter()
+            .map(|l| (plain(&l.name), plain(&l.score), l.value))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (String::from("Steve"), String::from("9"), 9),
+                (String::from("[R] alex"), String::from("7"), 7),
+                (String::from("Bob"), String::from("7"), 7),
+                (String::from("Captain"), String::from("first"), 1),
+            ],
+            "highest first, ties by name ignoring case, hidden holders left out"
+        );
+        board.objective_mut("kills").unwrap().number_format = Some(NumberFormat::Blank);
+        for i in 0..20 {
+            board.set(&format!("p{i:02}"), "kills", 100 - i);
+        }
+        let read = sidebar(&board, &kills(&board));
+        assert_eq!(read.lines.len(), 15, "the HUD draws 15");
+        assert_eq!(plain(&read.lines[0].name), "p00");
+        assert_eq!(
+            plain(&read.lines[0].score),
+            "",
+            "a blank format draws no score"
+        );
+        assert_eq!(read.lines[0].value, 100);
     }
 
     /// The fishing hook a client reads is the local player's own, and its bite follows

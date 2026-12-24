@@ -1415,7 +1415,7 @@ struct Perch {
 impl Perch {
     fn reset_look(&mut self, m: &mut Mob) {
         let angle = std::f64::consts::TAU * m.random.next_double();
-        self.rel = [angle.cos(), angle.sin()];
+        self.rel = [jmath::cos(angle), jmath::sin(angle)];
         self.look_time = reduced(80 + m.random.next_int_bound(20).unwrap_or(0));
     }
 }

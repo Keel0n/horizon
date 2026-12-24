@@ -217,6 +217,18 @@ pub fn content_mods() -> Option<Vec<ModRecord>> {
     CONTENT.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// The mods this process left out though they are switched on.
+static LEFT_OUT: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Adds mods the game's start left out though they are switched on: they or a mod they need didn't load.
+/// A world whose saved mods aren't known may hold their blocks ([`missing`]).
+pub fn leave_out(ids: impl IntoIterator<Item = String>) {
+    let mut left_out = LEFT_OUT.write().unwrap_or_else(|e| e.into_inner());
+    left_out.extend(ids);
+    left_out.sort();
+    left_out.dedup();
+}
+
 /// The block namespaces registered now, from the block names of the live registry; `minecraft`
 /// is left out. Returns the list it replaced, for a test to put back.
 pub fn set_block_namespaces(namespaces: Option<Vec<String>>) -> Option<Vec<String>> {
@@ -569,6 +581,8 @@ pub struct Loaded {
     pub content: Vec<ModRecord>,
     pub namespaces: Vec<String>,
     pub registry_namespaces: Vec<String>,
+    /// The mods the start left out ([`leave_out`]).
+    pub left_out: Vec<String>,
 }
 
 impl Loaded {
@@ -579,6 +593,7 @@ impl Loaded {
             content: content_mods().unwrap_or_default(),
             namespaces: block_namespaces().unwrap_or_default(),
             registry_namespaces: registry_namespaces().unwrap_or_default(),
+            left_out: LEFT_OUT.read().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
 
@@ -619,6 +634,14 @@ impl MissingMod {
     pub fn loses_content(&self) -> bool {
         self.current_version.is_none() || self.blocks || self.registry
     }
+
+    /// Whether the world doesn't say if it was saved with this mod: it keeps no records, and the start
+    /// left the mod out.
+    pub fn unknown(&self) -> bool {
+        self.current_version.is_none()
+            && self.saved_version.is_empty()
+            && !(self.code || self.content || self.blocks || self.registry)
+    }
 }
 
 /// Every saved mod that is no longer loaded and whose content opening the world would lose,
@@ -627,10 +650,13 @@ impl MissingMod {
 /// `RegistryNamespaces` counts a gone mod as a loss when `RegistryMods` is absent, lacks its id
 /// (an older build kept a stale namespace list), or its id names a saved block or
 /// persistent-registry namespace; a world saved before `RegistryNamespaces` existed keeps the
-/// check on every saved mod.
+/// check on every saved mod. A world without any of these records (from vanilla, or saved before they
+/// existed) may have been saved with every mod this start left out, so each of those counts
+/// ([`MissingMod::unknown`]). Since the records exist, a save without mods still has its `LastSavedCommit`.
 pub fn missing(root: &Tag, loaded: &Loaded) -> Vec<MissingMod> {
     let saved_code = saved_code(root).unwrap_or_default();
     let saved = horizon_records(root);
+    let unrecorded = saved == HorizonRecords::default();
     let saved_content = saved.content_mods.unwrap_or_default();
     let saved_blocks = saved.block_namespaces.unwrap_or_default();
     let saved_registry = saved.registry_namespaces;
@@ -700,6 +726,11 @@ pub fn missing(root: &Tag, loaded: &Loaded) -> Vec<MissingMod> {
             .find(|m| &m.id == namespace)
             .map_or("", |m| m.version.as_str());
         entry(&mut missing, namespace, version).registry = true;
+    }
+    if unrecorded {
+        for id in &loaded.left_out {
+            entry(&mut missing, id, "");
+        }
     }
     missing.sort_by(|a, b| a.id.cmp(&b.id));
     missing
@@ -895,6 +926,9 @@ pub fn describe(m: &MissingMod) -> String {
             &[&label, &affected_kinds(m)],
         );
     }
+    if m.unknown() {
+        return crate::lang::tr("horizon.missing_mods.left_out", &[&m.id]);
+    }
     let kinds = affected_kinds(m);
     crate::lang::tr("horizon.missing_mods.mod", &[&m.id, &version, &kinds])
 }
@@ -920,10 +954,12 @@ pub const ALLOW_FLAG: &str = "allowMissingMods";
 /// A dedicated server's lines for `missing`: one per mod, then the one naming the switch.
 pub fn refusal_lines(missing: &[MissingMod]) -> Vec<String> {
     let mut lines: Vec<String> = missing.iter().map(describe).collect();
-    lines.push(crate::lang::tr(
-        "horizon.missing_mods.server.refused",
-        &[&ALLOW_FLAG],
-    ));
+    let refused = if missing.iter().all(MissingMod::unknown) {
+        "horizon.missing_mods.server.refused_unknown"
+    } else {
+        "horizon.missing_mods.server.refused"
+    };
+    lines.push(crate::lang::tr(refused, &[&ALLOW_FLAG]));
     lines
 }
 

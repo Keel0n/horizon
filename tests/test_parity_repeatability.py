@@ -102,6 +102,35 @@ class ArtifactFileTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("tick 2", out.getvalue())
 
+    def test_check_compares_json_scalars_as_values(self):
+        cases = [
+            ('"a"', r'"\u0061"', 0, None),
+            ('1', '1e0', 0, None),
+            ('9007199254740992', '9007199254740993.0', 1, '<root>'),
+            ('9007199254740993', '9007199254740993.0', 0, None),
+            ('1e400', '2e400', 1, '<root>'),
+            ('null', ' null ', 0, None),
+            ('true', '1', 1, '<root>'),
+            (r'"line\n"', '"line"', 1, '<root>'),
+            ('"line"', 'line', 1, '<format>'),
+            ('NaN', 'NaN', 0, None),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right = Path(tmp) / "run1", Path(tmp) / "run2"
+            for a, b, expected, field in cases:
+                with self.subTest(a=a, b=b):
+                    left.write_text(a + "\n", encoding="utf-8")
+                    right.write_text(b + "\n", encoding="utf-8")
+                    with redirect_stdout(io.StringIO()) as out:
+                        code = repeatability.main(["check", str(left), str(right), "--json"])
+                    report = json.loads(out.getvalue())
+                    self.assertEqual(code, expected, report)
+                    self.assertEqual(report["identical"], expected == 0)
+                    if field is None:
+                        self.assertIsNone(report["first_difference"])
+                    else:
+                        self.assertIn(f"at <document>, {field}:", report["first_difference"])
+
     def test_plain_text_starting_with_a_bracket_compares_as_text(self):
         with tempfile.TemporaryDirectory() as tmp:
             left = Path(tmp) / "a.log"

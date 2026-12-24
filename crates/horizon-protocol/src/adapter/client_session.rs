@@ -109,6 +109,12 @@ pub struct ClientSession {
     /// orb's add waits here for the entity data that carries the value (the one state a packet leaves for the
     /// next).
     orb: Mutex<Option<play::AddEntity>>,
+    /// The player's own push, held for the `explode` that follows it: clients through 26.3 have no
+    /// `add_entity_motion` and take that push from the explosion itself. Any other packet sends it on
+    /// first ([`Self::clientbound_with_push`]).
+    push: Mutex<Option<[f64; 3]>>,
+    /// The player's entity id, from `login`.
+    player: AtomicI32,
     /// Other entities' data packets passed while the orb waits ([`ORB_LOOKAHEAD`]).
     orb_passed: AtomicU8,
     /// A packet to pass on after the one just translated ([`Self::next_serverbound`]).
@@ -236,6 +242,8 @@ impl ClientSession {
             biome_bits: AtomicU8::new(1),
             accepted: Mutex::new(None),
             orb: Mutex::new(None),
+            push: Mutex::new(None),
+            player: AtomicI32::new(-1),
             orb_passed: AtomicU8::new(0),
             pending: Mutex::new(None),
             empty_item_tags: Mutex::new(HashSet::new()),
@@ -425,7 +433,11 @@ impl ClientSession {
             return self.serverbound_26_4(state, id, payload);
         }
         // 26.3's punch took over the older swing of the main hand; an off-hand swing has no packet there.
-        if state == State::Play && id == swing_id(self.version) {
+        // 26.3 itself has its spectator_action at 26.2's swing id.
+        if state == State::Play
+            && self.version.at_most(ServerVersion::V26_2)
+            && id == swing_id(self.version)
+        {
             let hand = Reader::new(&payload).varint()?;
             return Ok((hand == 0).then_some((packet_ids::play::serverbound::PUNCH, Vec::new())));
         }
@@ -528,7 +540,10 @@ impl ClientSession {
                 self.tick_ended();
                 payload
             }
-            (State::Play, sb::SIGN_UPDATE) => sign_update_up(&payload)?,
+            // A 26.3 client already sends the side after the lines.
+            (State::Play, sb::SIGN_UPDATE) if self.version.at_most(ServerVersion::V26_2) => {
+                sign_update_up(&payload)?
+            }
             _ => payload,
         };
         let Some(ids) = self.version.ids() else {
@@ -618,13 +633,79 @@ impl ClientSession {
 
     fn translate(&self, body: &[u8]) -> Result<(Option<Vec<u8>>, Vec<Vec<u8>>)> {
         let state = self.writing();
-        self.clientbound_with_extras(state, body).map_err(|e| {
+        self.clientbound_with_push(state, body).map_err(|e| {
             let id = Reader::new(body).varint().unwrap_or(-1);
             crate::Error::new(format!(
                 "{e} (packet {id} in {state:?} for a {} client)",
                 self.version.name()
             ))
         })
+    }
+
+    /// [`Self::clientbound_with_extras`] after the push of an explosion. A client through 26.3 takes the
+    /// player's own push from the `explode` right behind it, so it waits for that packet. If another
+    /// one comes, or the explosion is not sent to this client, the push goes ahead of it as the motion
+    /// packet those releases have, `set_entity_motion`.
+    fn clientbound_with_push(
+        &self,
+        state: State,
+        body: &[u8],
+    ) -> Result<(Option<Vec<u8>>, Vec<Vec<u8>>)> {
+        use packet_ids::play::clientbound as cb;
+        if state != State::Play || !self.version.at_most(ServerVersion::V26_3) {
+            return self.clientbound_with_extras(state, body);
+        }
+        let mut r = Reader::new(body);
+        let id = r.varint()?;
+        let take = || self.push.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let motion = |push: [f64; 3]| {
+            let packet = play::Clientbound::SetEntityMotion(play::SetEntityMotion {
+                id: self.player.load(Ordering::Acquire),
+                velocity: push,
+            });
+            self.clientbound_with_extras(state, &packet.encode())
+        };
+        let mut sent = Vec::new();
+        let mut add = |(first, rest): (Option<Vec<u8>>, Vec<Vec<u8>>)| {
+            sent.extend(first);
+            sent.extend(rest);
+        };
+        if id == cb::ADD_ENTITY_MOTION {
+            let p = play::AddEntityMotion::read(&mut Reader::new(r.rest()))?;
+            if let Some(old) = take() {
+                add(motion(old)?);
+            }
+            if p.id == self.player.load(Ordering::Acquire) {
+                *self.push.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.impulse);
+            } else {
+                let other = play::Clientbound::SetEntityMotion(play::SetEntityMotion {
+                    id: p.id,
+                    velocity: p.impulse,
+                });
+                add(self.clientbound_with_extras(state, &other.encode())?);
+            }
+        } else {
+            // A new player entity: the push was for the old one.
+            if matches!(id, cb::LOGIN | cb::RESPAWN | cb::START_CONFIGURATION) {
+                take();
+            }
+            if id == cb::LOGIN {
+                self.player.store(r.i32()?, Ordering::Release);
+            }
+            if id != cb::EXPLODE
+                && let Some(push) = take()
+            {
+                add(motion(push)?);
+            }
+            let next = self.clientbound_with_extras(state, body)?;
+            // Still held: the explosion did not take it.
+            if let Some(push) = take() {
+                add(motion(push)?);
+            }
+            add(next);
+        }
+        let mut sent = sent.into_iter();
+        Ok((sent.next(), sent.collect()))
     }
 
     /// [`Self::clientbound_in`], for the packets that become several or wait for another: a wooden boat (1.21.1
@@ -1093,6 +1174,17 @@ impl ClientSession {
         {
             payload = next;
         }
+        // Here the explosion is in 26.3's or 26.2's layout, with no knockback: the centre, the radius and the
+        // block count (32 bytes), then the flag. The older steps below keep what is put there.
+        if (state, id) == (State::Play, packet_ids::play::clientbound::EXPLODE)
+            && payload.get(32) == Some(&0)
+            && let Some(push) = self.push.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let mut w = Writer::new();
+            w.bool(true);
+            push.iter().for_each(|v| w.f64(*v));
+            payload.splice(32..33, w.data);
+        }
         // 1.21.2 reworked the recipe book (recipe displays, no ids a 1.21.1 client knows): a 1.21.1 client gets no
         // recipe book, so its update_recipes and place_ghost_recipe are not sent. Its recipe_book_add, _remove and
         // _settings have no 1.21.1 id at all (the id tables drop them).
@@ -1345,7 +1437,7 @@ impl ClientSession {
     }
 }
 
-/// An older client's serverbound `sign_update` (position, the side as a boolean, the four lines) in
+/// The serverbound `sign_update` of a client through 26.2 (position, the side as a boolean, the four lines) in
 /// 26.3's order (position, the four lines, the side as a VarInt): the mirror of translate's `sign_update`.
 fn sign_update_up(payload: &[u8]) -> Result<Vec<u8>> {
     let mut r = Reader::new(payload);
@@ -2394,6 +2486,194 @@ mod tests {
         // 26.3 refuses bytes after the lines, so the session refuses them too.
         w.data.push(0);
         assert!(s.serverbound(old_id, w.data).is_err());
+    }
+
+    /// `ClientboundExplodePacket` through 26.3: centre, radius, block count, then the optional knockback, which
+    /// 26.4 sends ahead as `add_entity_motion`.
+    #[test]
+    fn an_older_client_is_pushed_by_the_explosion() {
+        use packet_ids::play::clientbound as cb;
+        for version in [ServerVersion::V26_3, ServerVersion::V26_2] {
+            let s = ClientSession::in_play(version);
+            let push = [0.25, 1.5, -2.0];
+            let motion = play::Clientbound::AddEntityMotion(play::AddEntityMotion {
+                id: 1,
+                impulse: push,
+            });
+            s.player.store(1, Ordering::Release);
+            assert_eq!(s.clientbound(&motion.encode()).unwrap(), None);
+            let blast = play::Clientbound::Explode(play::Explode {
+                center: [1.0, 2.0, 3.0],
+                radius: 4.0,
+                block_count: 5,
+                particle: Some(crate::entity_data::Particle {
+                    id: crate::adapter::pinned_ids::particle_type::EXPLOSION,
+                    data: None,
+                }),
+                sound: None,
+                block_particles: Vec::new(),
+            });
+            let knockback = |body: Vec<u8>| {
+                let mut r = Reader::new(&body);
+                assert_eq!(
+                    r.varint().unwrap(),
+                    version
+                        .clientbound_id_down(State::Play, cb::EXPLODE)
+                        .unwrap()
+                );
+                r.bytes(32).unwrap();
+                r.bool()
+                    .unwrap()
+                    .then(|| [(); 3].map(|()| r.f64().unwrap()))
+            };
+            let sent = s.clientbound(&blast.encode()).unwrap().unwrap();
+            // `add_entity_motion` carries its vector as an LpVec3, which rounds it.
+            let got = knockback(sent).expect("no knockback");
+            assert!(
+                got.iter().zip(push).all(|(a, b)| (a - b).abs() < 1e-3),
+                "{version:?}: {got:?}"
+            );
+            // The next blast doesn't push again.
+            let sent = s.clientbound(&blast.encode()).unwrap().unwrap();
+            assert_eq!(knockback(sent), None, "{version:?}");
+        }
+    }
+
+    /// A push that no explosion follows goes on as `set_entity_motion`, ahead of what came instead,
+    /// and no later explosion takes it.
+    #[test]
+    fn a_push_without_its_explosion_goes_out_as_motion() {
+        use packet_ids::play::clientbound as cb;
+        let s = ClientSession::in_play(ServerVersion::V26_3);
+        s.player.store(1, Ordering::Release);
+        assert_eq!(
+            s.clientbound_all(&push(1, 0.5)).unwrap(),
+            Vec::<Vec<u8>>::new()
+        );
+        let other = play::Clientbound::SetHeldSlot(play::SetHeldSlot { slot: 3 }).encode();
+        let sent = s.clientbound_all(&other).unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(motion_of(&sent[0]), (1, 0.5));
+        assert_eq!(packet_of(&sent[1]), id_26_3(cb::SET_HELD_SLOT));
+        let sent = s.clientbound_all(&blast()).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(blast_push(&sent[0]), None);
+    }
+
+    /// Neither of two pushes is lost: the first goes on as motion, the explosion takes the second.
+    /// Another entity's is never held.
+    #[test]
+    fn a_second_push_does_not_overwrite_the_first() {
+        let s = ClientSession::in_play(ServerVersion::V26_3);
+        s.player.store(1, Ordering::Release);
+        assert_eq!(
+            s.clientbound_all(&push(1, 0.5)).unwrap(),
+            Vec::<Vec<u8>>::new()
+        );
+        let sent = s.clientbound_all(&push(1, 1.5)).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(motion_of(&sent[0]), (1, 0.5));
+        let sent = s.clientbound_all(&blast()).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(blast_push(&sent[0]), Some(1.5));
+        let sent = s.clientbound_all(&push(9, 2.0)).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(motion_of(&sent[0]), (9, 2.0));
+    }
+
+    fn push(id: i32, y: f64) -> Vec<u8> {
+        play::Clientbound::AddEntityMotion(play::AddEntityMotion {
+            id,
+            impulse: [0.0, y, 0.0],
+        })
+        .encode()
+    }
+
+    fn blast() -> Vec<u8> {
+        play::Clientbound::Explode(play::Explode {
+            center: [1.0, 2.0, 3.0],
+            radius: 4.0,
+            block_count: 5,
+            particle: Some(crate::entity_data::Particle {
+                id: crate::adapter::pinned_ids::particle_type::EXPLOSION,
+                data: None,
+            }),
+            sound: None,
+            block_particles: Vec::new(),
+        })
+        .encode()
+    }
+
+    fn packet_of(body: &[u8]) -> i32 {
+        Reader::new(body).varint().unwrap()
+    }
+
+    fn id_26_3(id: i32) -> i32 {
+        ServerVersion::V26_3
+            .clientbound_id_down(State::Play, id)
+            .unwrap()
+    }
+
+    /// A 26.3 client's `set_entity_motion`: the entity and its upward speed, to the LpVec3's rounding.
+    fn motion_of(body: &[u8]) -> (i32, f64) {
+        let mut r = Reader::new(body);
+        let id = r.varint().unwrap();
+        assert_eq!(
+            id,
+            id_26_3(packet_ids::play::clientbound::SET_ENTITY_MOTION)
+        );
+        let m = play::SetEntityMotion::read(&mut r).unwrap();
+        (m.id, (m.velocity[1] * 100.0).round() / 100.0)
+    }
+
+    fn blast_push(body: &[u8]) -> Option<f64> {
+        let mut r = Reader::new(body);
+        let id = r.varint().unwrap();
+        assert_eq!(id, id_26_3(packet_ids::play::clientbound::EXPLODE));
+        r.bytes(32).unwrap();
+        r.bool().unwrap().then(|| {
+            let v = [(); 3].map(|()| r.f64().unwrap());
+            (v[1] * 100.0).round() / 100.0
+        })
+    }
+
+    /// ServerboundSignUpdatePacket is the position, the four lines and the side in 26.3 and 26.4 alike, at id 62
+    /// of both packets reports (#27941).
+    #[test]
+    fn a_26_3_clients_sign_update_reaches_the_server_as_sent() {
+        let s = ClientSession::in_play(ServerVersion::V26_3);
+        for (side, front) in [(0, false), (1, true)] {
+            let mut w = Writer::new();
+            w.i64(0x1234);
+            for line in ["a", "bb", "", "dddd"] {
+                w.string(line);
+            }
+            w.varint(side);
+            let (id, payload) = s.serverbound(62, w.data).unwrap().unwrap();
+            let play::Serverbound::SignUpdate(sign) =
+                play::Serverbound::decode(id, &payload).unwrap()
+            else {
+                panic!("not a sign_update");
+            };
+            assert_eq!(sign.lines, ["a", "bb", "", "dddd"].map(String::from));
+            assert_eq!(sign.front, front);
+        }
+    }
+
+    /// 26.3's `spectator_action` is its id 63, which 26.2 has as `swing`: neither a click on an entity (its
+    /// network id plus one) nor one on nothing (0) is read as an arm swing.
+    #[test]
+    fn a_26_3_client_spectating_an_entity_is_not_read_as_a_swing() {
+        let s = ClientSession::in_play(ServerVersion::V26_3);
+        for (payload, target) in [(vec![8], Some(7)), (vec![0], None)] {
+            let (id, payload) = s.serverbound(63, payload).unwrap().unwrap();
+            let play::Serverbound::SpectatorAction(action) =
+                play::Serverbound::decode(id, &payload).unwrap()
+            else {
+                panic!("not a spectator_action");
+            };
+            assert_eq!(action.target, target);
+        }
     }
 
     /// Every server-only/data-pack resource command argument rewrites to a server-completed string
@@ -5641,7 +5921,7 @@ mod tests {
             radius: 3.0,
             block_count: 0,
             // 26.4's falling_dust (37) and entity.generic.explode (501).
-            particle: Some(Particle {
+            particle: Some(crate::entity_data::Particle {
                 id: 37,
                 data: Some(D::State(1000)),
             }),

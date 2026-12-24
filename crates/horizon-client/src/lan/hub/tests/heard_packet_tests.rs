@@ -10,6 +10,19 @@ fn listening(inbox: Vec<S>) -> Hub {
     hub
 }
 
+fn sign_update() -> S {
+    S::SignUpdate(play::SignUpdate {
+        pos: [0, 64, 0],
+        lines: [
+            "hello".to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ],
+        front: true,
+    })
+}
+
 fn heard(events: &[HostEvent]) -> Vec<u32> {
     events
         .iter()
@@ -60,6 +73,32 @@ fn a_cancelled_packet_is_dropped_and_the_ones_behind_it_go_on() {
     drain(&mut hub);
     assert_eq!(hub.guests[0].yaw, 30.0);
     assert_eq!(hub.guests[0].position, [0.0, 64.0, 0.0]);
+}
+
+#[test]
+fn a_filtered_body_listener_holds_only_the_packets_it_selected() {
+    let mut hub = standing(
+        false,
+        vec![walking(1.0), sign_update(), turned(30.0), tick_end()],
+    );
+    hub.body_packet_ids
+        .push(horizon_protocol::ids::play::serverbound::SIGN_UPDATE);
+    let conn = hub.guests[0].conn;
+    let events = drain(&mut hub);
+    assert_eq!(heard(&events), [conn], "the selected sign update is held");
+    assert_eq!(
+        hub.guests[0].position,
+        [1.0, 64.0, 0.0],
+        "the unselected move before it was handled in place"
+    );
+    assert_eq!(hub.guests[0].inbox.len(), 2);
+    let (_, packet) = hub.heard_packet(conn).unwrap();
+    assert!(matches!(packet, S::SignUpdate(_)));
+    hub.rule_packet(conn, true);
+    let events = drain(&mut hub);
+    assert!(heard(&events).is_empty());
+    assert_eq!(hub.guests[0].yaw, 30.0, "the unselected turn behind it ran");
+    assert_eq!(hub.guests[0].inbox.len(), 0);
 }
 
 #[test]

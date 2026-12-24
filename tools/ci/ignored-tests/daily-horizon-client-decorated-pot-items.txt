@@ -1,0 +1,14 @@
+# Decorated-pot ITEMS capability: resource-backed daily tests. Rows sorted LC_ALL=C.
+horizon-client game::machines::pot_capability_tests::a_committed_capability_write_delivers_the_comparator_beside_the_pot lib daily resources
+horizon-client game::machines::pot_capability_tests::a_full_or_mismatched_pot_refuses_capability_inserts lib daily resources
+horizon-client game::machines::pot_capability_tests::a_hopper_and_a_capability_insert_in_one_tick_keep_every_item lib daily resources
+horizon-client game::machines::pot_capability_tests::a_partly_filled_pot_refuses_a_mismatched_capability_insert lib daily resources
+horizon-client game::machines::pot_capability_tests::a_pending_loot_pot_answers_no_item_capability_until_unpacked lib daily resources
+horizon-client game::machines::pot_capability_tests::abort_does_not_restore_a_replaced_pots_saved_tag lib daily resources
+horizon-client game::machines::pot_capability_tests::an_aborted_capability_write_restores_the_pot_stack lib daily resources
+horizon-client game::machines::pot_capability_tests::capability_insert_extract_follow_the_pot_and_its_comparator lib daily resources
+horizon-client game::machines::pot_capability_tests::items_answers_a_decorated_pot_on_every_side lib daily resources
+horizon-client game::machines::pot_capability_tests::pot_fits_and_listing_reflect_the_saved_stack lib daily resources
+horizon-client game::machines::pot_capability_tests::provenance_and_quarantine_roll_back_with_the_pot_tag lib daily resources
+horizon-client game::machines::pot_capability_tests::storage_presence_and_coverage_agree_for_decorated_pots lib daily resources
+horizon-client game::machines::pot_capability_tests::two_takers_in_one_tick_never_take_more_than_the_pot_holds lib daily resources

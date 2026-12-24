@@ -1257,7 +1257,6 @@
   "{id}: an api listener at {library} on the other target crosses through the game, and {reason}: add #[derive(mod_api::Wire)] to it": "{id}: an api listener at {library} on the other target crosses through the game, and {reason}: add #[derive(mod_api::Wire)] to it",
   "{id}: internals access to {library} needs the same target: the same binary on native, the same dependency group on wasm": "{id}: internals access to {library} needs the same target: the same binary on native, the same dependency group on wasm",
   "{instance} is building: one build at a time.": "{instance} sa buduje: jedna zostava po druhej.",
-  "{library} is a wasm mod; native mod {mod} depends on it: mixed native and wasm dependencies aren't supported yet": "{library} is a wasm mod; native mod {mod} depends on it: mixed native and wasm dependencies aren't supported yet",
   "{loader} mods": "{loader} modov",
   "{mode} · stopped": "{mode} · zastavené",
   "{mod} depends on the crate {crate}, so the game builds from source": "{mod} depends on the crate {crate}, so the game builds from source",

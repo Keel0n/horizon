@@ -161,14 +161,11 @@ fn terrain_source_ownership_gpu() {
     });
     let slots = storage(bytemuck::cast_slice(&[0u32]));
     let origins = storage(bytemuck::cast_slice(&[[128.0f32, -32.0, -256.0, -1.0]]));
-    let zero = crate::mesher::TerrainSource::default();
     let s0 = crate::mesher::TerrainSource::new(0, [2, 3, 4], 0, false);
     let s1 = crate::mesher::TerrainSource::new(1, [6, 3, 4], 13, false);
     let s2 = crate::mesher::TerrainSource::new(1, [6, 3, 4], 13, false);
     let s3 = crate::mesher::TerrainSource::new(1, [6, 3, 4], 13, true);
-    let ids = storage(bytemuck::cast_slice(&[
-        s0, zero, zero, zero, s1, zero, zero, zero, s2, zero, zero, zero, s3, zero, zero, zero,
-    ]));
+    let ids = storage(bytemuck::cast_slice(&[s0, s1, s2, s3]));
     let vertex_storage = storage(bytemuck::cast_slice(&vertices));
     let rects = storage(bytemuck::cast_slice(
         &super::super::pack_post::terrain_tables(&[31, -1, 47, 59], &[0, 1]),
@@ -420,6 +417,8 @@ fn terrain_source_ownership_gpu() {
     }
 }
 
+/// The narrow records carry their quads' sources: a face's in its material, a fallback
+/// quad's in its own record.
 #[test]
 fn packed_and_fallback_sources_reach_shader_gpu() {
     let _gpu = crate::gfx::test_gpu::lock();
@@ -474,7 +473,7 @@ fn packed_and_fallback_sources_reach_shader_gpu() {
         [5.0, 4.0, 4.0],
     ]
     .map(|pos| crate::mesher::TerrainVertex::new(pos, [0.0; 2], 0, u32::MAX, 0));
-    let packed = crate::mesher::packed::place(
+    let mut packed = crate::mesher::packed::place(
         &[
             crate::mesher::packed::pack_quad(&q0, crate::mesher::packed::WHITE),
             None,
@@ -490,7 +489,7 @@ fn packed_and_fallback_sources_reach_shader_gpu() {
     let s0 = crate::mesher::TerrainSource::new(0, [2, 3, 4], 0, false);
     let s1 = crate::mesher::TerrainSource::new(1, [6, 3, 4], 13, true);
     let s2 = crate::mesher::TerrainSource::new(0, [4, 3, 4], 0, false);
-    let expanded = crate::gfx::arena::expand_packed_sources(&packed, &[s0, s1, s2]);
+    assert!(crate::mesher::narrow::narrow(&mut packed, 3, &[s0, s1, s2]));
 
     let declarations = inputs
         .declarations
@@ -505,7 +504,7 @@ fn packed_and_fallback_sources_reach_shader_gpu() {
          layout(set=0,binding=0) buffer Results {{ vec4 result[]; }};\n\
          void main() {{\n\
          uint out_idx=gl_GlobalInvocationID.x;\n\
-         uint hz_index=0x10000000u + out_idx;\n\
+         uint hz_index=0x40000000u + out_idx;\n\
          vec3 hz_v_pos=vec3(0.0); uvec2 hz_v_uv=uvec2(0); uint hz_v_layer=0u; vec4 hz_v_color=vec4(1); uvec2 hz_v_light=uvec2(0);\n\
          vec4 hz_Vertex, hz_MultiTexCoord0, hz_MultiTexCoord1, hz_MultiTexCoord2, hz_Color; vec3 hz_Normal;\n\
          {}\nresult[2u*out_idx]={}; result[2u*out_idx+1u]={};\n}}",
@@ -578,7 +577,7 @@ fn packed_and_fallback_sources_reach_shader_gpu() {
     });
     let slots = storage(bytemuck::cast_slice(&[0u32]));
     let origins = storage(bytemuck::cast_slice(&[[0.0f32, 0.0, 0.0, 1.0]]));
-    let ids = storage(bytemuck::cast_slice(&expanded));
+    let ids = storage(&[0; 8]);
     let vertex_storage = storage(bytemuck::cast_slice(&packed));
     let rects = storage(bytemuck::cast_slice(
         &super::super::pack_post::terrain_tables(&[31, -1, 47, 59], &[0, 1]),
@@ -672,10 +671,9 @@ fn far_packed_sources_reach_shader_gpu() {
     assert_ne!(packed[1][5] & crate::mesher::packed::FULL, 0);
     assert_eq!(packed[2][5] & crate::mesher::packed::FULL, 0);
 
-    let s0 = crate::mesher::TerrainSource::new(0, [0, 4, 0], 0, false);
+    // The fallback quad's vertices start at slot 4: its source is that one's quad's.
     let s1 = crate::mesher::TerrainSource::new(1, [6, 2, 4], 13, true);
-    let s2 = crate::mesher::TerrainSource::new(0, [8, 4, 0], 0, false);
-    let expanded = crate::gfx::arena::expand_packed_sources(&packed, &[s0, s1, s2]);
+    let expanded = [Default::default(), s1];
 
     let declarations = inputs
         .declarations
@@ -789,7 +787,7 @@ fn far_packed_sources_reach_shader_gpu() {
     for i in 0..4 {
         assert_eq!(
             actual[i * 2],
-            [31.0, 0.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
             "far compact corner {i}"
         );
         assert_eq!(actual[i * 2 + 1][..3], fq0[i].pos, "far compact pos {i}");
@@ -811,7 +809,7 @@ fn far_packed_sources_reach_shader_gpu() {
     for i in 8..12 {
         assert_eq!(
             actual[i * 2],
-            [31.0, 0.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
             "far compact2 corner {i}"
         );
         assert_eq!(

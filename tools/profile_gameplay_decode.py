@@ -8,7 +8,6 @@ both currently required for exact JSON error classification/precedence.
 import argparse
 import hashlib
 import json
-import os
 import statistics
 import sys
 from pathlib import Path
@@ -18,7 +17,7 @@ try:
 except ImportError:  # run as a script: its folder holds lab.py
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import lab
-from profile_shared_json import percentile, run
+from profile_shared_json import load_average, percentile, run
 
 
 def main():
@@ -36,11 +35,11 @@ def main():
         parser.error("release example or resources missing")
     modes = ("validate", "typed")
     samples = {mode: [] for mode in modes}
-    loads = [os.getloadavg()]
+    loads = [load_average()]
     for i in range(args.repeats):
         for mode in (modes if i % 2 == 0 else reversed(modes)):
             samples[mode].append(run(binary, resources, mode))
-    loads.append(os.getloadavg())
+    loads.append(load_average())
     result = {
         "scope": "Isolated gameplay-facts.json validation/typed decoding; includes JSON file read",
         "resources": str(resources),

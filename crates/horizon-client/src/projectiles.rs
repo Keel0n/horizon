@@ -344,6 +344,15 @@ fn potion_sprite(item: &str) -> &'static str {
         "item/splash_potion"
     }
 }
+/// Fall distance across the flight step and the later native contact walk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProjectileContactFall {
+    pub before: f64,
+    pub after_reset: f64,
+    /// First cell that immediately reset the fall during the movement.
+    pub reset_at: Option<BlockPos>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Projectile {
     /// Entity-owned registration metadata; content clones are detached.
@@ -398,6 +407,9 @@ pub struct Projectile {
     /// discards a bullet for any damage, the on-fire tick included): the caller
     /// plays its hurt sound and particles. Reset at every tick's start.
     fire_destroyed: bool,
+    /// What put the fire out this tick: the extinguish sound's pitch and the
+    /// powder snow and cauldrons that did it, for the caller to act on.
+    put_out: (Option<f32>, Vec<BlockPos>),
     /// The destroying hurt was lava's (`Entity.lavaHurt` after `LAVA_IGNITE`),
     /// so the caller also plays its generic burn sound. Reset with
     /// [`Self::fire_destroyed`]'s tick.
@@ -449,6 +461,8 @@ pub struct Projectile {
     /// `Entity.fallDistance` (`fall_distance` in its save), updated when the
     /// authoritative projectile applies block effects after moving.
     pub fall_distance: f64,
+    /// The game runs native block contacts after the flight step.
+    block_contact_fall_distances: Option<ProjectileContactFall>,
     /// `Entity.DATA_SHARED_FLAGS_ID`'s fire bit, set by the server's base tick.
     pub synced_fire: bool,
     /// `Fireball.DATA_ITEM_STACK`: the item a fireball is drawn as, a fire
@@ -591,6 +605,16 @@ pub trait ProjectileWorld {
     /// or powder snow's speed multiplier, None for any other block.
     fn stuck_speed(&self, _p: [i32; 3]) -> Option<Vec3> {
         None
+    }
+    /// [`put_out_by`](crate::block_contact::put_out_by) in this world.
+    fn put_out_by(
+        &self,
+        _from: Vec3,
+        _to: Vec3,
+        _bounds: Aabb,
+        _fall_distance: f64,
+    ) -> Vec<BlockPos> {
+        Vec::new()
     }
     /// The block at `p` is a honey block (`HoneyBlock.entityInside`).
     fn honey(&self, _p: [i32; 3]) -> bool {
@@ -927,6 +951,7 @@ impl Projectile {
             can_break: None,
             shoot_event: None,
             fire_destroyed: false,
+            put_out: (None, Vec::new()),
             lava_destroyed: false,
             bonus: Default::default(),
             acceleration,
@@ -946,6 +971,7 @@ impl Projectile {
             air_supply: 300,
             has_visual_fire: false,
             fall_distance: 0.0,
+            block_contact_fall_distances: None,
             synced_fire: false,
             item,
             arrow: kind_is_arrow.then(|| Box::new(crate::arrows::ArrowState::new())),
@@ -1117,7 +1143,7 @@ impl Projectile {
     /// `ShulkerBullet` run the base tick first instead ([`Self::fire_base_tick`]),
     /// and llama spit never applies block effects. The two item fireballs then
     /// renew their own flame in `AbstractHurtingProjectile.tick`.
-    fn fire_tick(&mut self, w: &impl ProjectileWorld, client_side: bool) {
+    fn fire_tick(&mut self, w: &impl ProjectileWorld, from: Vec3, client_side: bool) {
         if !((self.is_thrown() && self.kind != ProjectileKind::LlamaSpit)
             || self.kind == ProjectileKind::ExperienceBottle
             || self.is_fireball()
@@ -1146,8 +1172,20 @@ impl Projectile {
             // only marks them hurt, a hurting projectile's refuses it outright).
             self.ignite_for_ticks(300);
         }
-        if w.in_water(self.bounds()) {
+        // `isOnFire`, false for a skull.
+        let can_burn = !client_side && !matches!(self.kind, ProjectileKind::WitherSkull { .. });
+        let was_burning = can_burn && previous_fire_ticks > 0;
+        if can_burn && self.fire_ticks > 0 {
+            let fall = (self.block_contact_fall_distances).map_or(self.fall_distance, |f| f.before);
+            self.put_out.1 = w.put_out_by(from, self.position, self.bounds(), fall);
+        }
+        if !self.put_out.1.is_empty() || w.in_water(self.bounds()) {
             self.clear_fire();
+        }
+        if was_burning && self.fire_ticks <= 0 {
+            // Entity.playEntityOnFireExtinguishedSound.
+            let random = self.entity_random();
+            self.put_out.0 = Some(1.6 + (random.next_float() - random.next_float()) * 0.4);
         }
         let sync_fire = !client_side;
         let burning =
@@ -1244,6 +1282,11 @@ impl Projectile {
     /// hurt sound and particles (`ShulkerBullet.hurtServer`).
     pub fn take_fire_destroyed(&mut self) -> bool {
         std::mem::take(&mut self.fire_destroyed)
+    }
+    /// Drain what put the fire out this tick: the extinguish sound's pitch, and the powder
+    /// snow and cauldrons that did it.
+    pub fn take_put_out(&mut self) -> (Option<f32>, Vec<BlockPos>) {
+        std::mem::take(&mut self.put_out)
     }
     /// Drain whether this tick's destroying hurt was lava's: the caller then
     /// also plays `Entity.lavaHurt`'s generic burn sound.
@@ -2053,15 +2096,27 @@ impl Projectile {
         honey: impl Fn([i32; 3]) -> bool,
         columns: bool,
     ) {
+        let _ = self.sweep_bubbles_and_honey(from, column, honey, columns);
+    }
+
+    fn sweep_bubbles_and_honey(
+        &mut self,
+        from: Vec3,
+        column: impl Fn([i32; 3]) -> Option<(bool, bool)>,
+        honey: impl Fn([i32; 3]) -> bool,
+        columns: bool,
+    ) -> Option<BlockPos> {
         let to = self.position;
         let eps = f64::from(1.0e-5_f32);
         let deflated = self.bounds().deflate(Vec3::new(eps, eps, eps));
         let far = from.distance_squared(to) > 0.999_990_000_000_252_6f64 * 0.999_990_000_000_252_6;
+        let mut reset_at = None;
         // Each block once, in the sweep's order.
         for p in swept_cells(from, to, deflated) {
             if honey([p.x, p.y, p.z]) {
                 // HoneyBlock.doSlideMovement ends with resetFallDistance.
                 if self.honey_slide([p.x, p.y, p.z]) {
+                    reset_at.get_or_insert(p);
                     self.fall_distance = 0.0;
                     if let Some(arrow) = self.arrow.as_mut() {
                         arrow.fall_distance = 0.0;
@@ -2080,9 +2135,13 @@ impl Projectile {
                 Vec3::new(f64::from(p.x + 1), f64::from(p.y + 1), f64::from(p.z + 1)),
             );
             if far || deflated.intersects(cell) {
+                if !surface {
+                    reset_at.get_or_insert(p);
+                }
                 self.bubble_column_push(drag, surface, [p.x, p.y, p.z]);
             }
         }
+        reset_at
     }
     /// One tick that meets nothing: what `tick` would have done had its hit been
     /// canceled (`ProjectileImpactEvent`). The projectile goes the whole way of its
@@ -2097,7 +2156,9 @@ impl Projectile {
         client_side: bool,
     ) -> (bool, Hit) {
         self.fire_destroyed = false;
+        self.put_out = Default::default();
         self.lava_destroyed = false;
+        self.block_contact_fall_distances = None;
         // LlamaSpit and ShulkerBullet call Projectile.tick before moving;
         // ThrowableProjectile and AbstractHurtingProjectile call it afterwards.
         let base_first = matches!(
@@ -2125,9 +2186,16 @@ impl Projectile {
         let was_in_water = self.touching_water;
         let mut result = self.tick_inner(w, impact, client_side);
         if self.applies_block_effects() {
-            self.bubble_columns_along(w, from);
+            let before = self.fall_distance;
+            let reset_at =
+                self.sweep_bubbles_and_honey(from, |p| w.bubble_column(p), |p| w.honey(p), true);
             if !client_side {
-                self.update_fall_distance(w, from, was_in_water, base_first);
+                let after_reset = self.update_fall_distance(w, from, was_in_water, base_first);
+                self.block_contact_fall_distances = Some(ProjectileContactFall {
+                    before,
+                    after_reset,
+                    reset_at,
+                });
             }
         }
         // The block sweep runs at the batch that ticks the projectile
@@ -2141,7 +2209,7 @@ impl Projectile {
                 result = (false, Hit::None);
             }
         } else if !base_first {
-            self.fire_tick(w, client_side);
+            self.fire_tick(w, from, client_side);
         }
         // LlamaSpit applies no block effects: its base tick already ran.
         self.stuck_tick(w, from);
@@ -2153,38 +2221,47 @@ impl Projectile {
         result
     }
     /// `Entity.updateFallDistanceAndCheckFallDamage`, after the sweep's block effects.
+    /// Returns the distance the same movement would add after a contact reset.
     fn update_fall_distance(
         &mut self,
         w: &impl ProjectileWorld,
         from: Vec3,
         was_in_water: bool,
         base_first: bool,
-    ) {
+    ) -> f64 {
         if self.on_ground {
             self.fall_distance = 0.0;
-            return;
+            return 0.0;
         }
-        let movement = self.position.subtract(from);
-        if movement.y < 0.0 {
-            self.fall_distance -= movement.y;
+        let descent = (from.y - self.position.y).max(0.0);
+        if descent > 0.0 {
+            self.fall_distance += descent;
         }
-        if self.fall_distance == 0.0 {
-            return;
+        let mut after_reset = descent;
+        if self.fall_distance != 0.0 || descent > 0.0 {
+            let bounds_at_end = self.bounds();
+            // Most projectiles' base tick follows the move. A shulker bullet's base tick
+            // has already refreshed its fluid heights at the start of this movement.
+            let (in_water, in_lava) = if base_first {
+                let bounds_at_start = bounds_at_end.move_by(from.subtract(self.position));
+                (w.in_water(bounds_at_start), w.in_lava(bounds_at_start))
+            } else {
+                (was_in_water, self.touching_lava)
+            };
+            if in_water || w.crossed_water(from, self.position, bounds_at_end) {
+                self.fall_distance *= 0.0;
+                after_reset *= 0.0;
+            } else if in_lava {
+                self.fall_distance *= 0.5;
+                after_reset *= 0.5;
+            }
         }
-        let bounds_at_end = self.bounds();
-        // Most projectiles' base tick follows the move. A shulker bullet's base tick
-        // has already refreshed its fluid heights at the start of this movement.
-        let (in_water, in_lava) = if base_first {
-            let bounds_at_start = bounds_at_end.move_by(from.subtract(self.position));
-            (w.in_water(bounds_at_start), w.in_lava(bounds_at_start))
-        } else {
-            (was_in_water, self.touching_lava)
-        };
-        if in_water || w.crossed_water(from, self.position, bounds_at_end) {
-            self.fall_distance *= 0.0;
-        } else if in_lava {
-            self.fall_distance *= 0.5;
-        }
+        after_reset
+    }
+
+    /// The fall state, available once for the game's `checkInsideBlocks` walk.
+    pub fn take_block_contact_fall_distances(&mut self) -> Option<ProjectileContactFall> {
+        self.block_contact_fall_distances.take()
     }
     /// `Projectile.deflect`, which `WindCharge` refuses while its
     /// `noDeflectTicks` last.

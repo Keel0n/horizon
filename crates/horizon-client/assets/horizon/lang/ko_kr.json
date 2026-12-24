@@ -955,5 +955,6 @@
   "Crashed (skipped)": "충돌(건너뛰기)",
   "Timed out (skipped)": "시간 초과(건너뛰기)",
   "Interrupted (skipped)": "중단됨(건너뛰기)",
-  "Unavailable or incomplete": "사용할 수 없거나 불완전함"
+  "Unavailable or incomplete": "사용할 수 없거나 불완전함",
+  "horizon.no_resources.title": "12d82852-72b7-461a-a5fe-88c939f812b8.json"
 }

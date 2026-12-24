@@ -36,7 +36,7 @@ impl LootQuery {
     /// Root-only completion point, after all nested tables. Nested rolls never call this.
     pub fn finish(&self, id: Option<&str>) {
         self.set_id(id.unwrap_or(UNKNOWN_LOOT_TABLE));
-        // arismoko/horizon#1270: the global loot modifier pass belongs here.
+        // Global loot modifiers run after this, on the root roll only.
     }
 }
 thread_local! { static QUERY: RefCell<Option<Rc<LootQuery>>> = const { RefCell::new(None) }; }

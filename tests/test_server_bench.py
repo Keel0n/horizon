@@ -10,6 +10,7 @@ import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
+from tests.symlinks import symlink_or_skip
 from tools.server_bench import drain, engine_memory, parse_args, spread, spread_points, worker_utilization
 from tools.server_bench import (DONE, PERF, PUMPKIN_READY, RUN_RECORD, TICK_AVERAGE, TICK_PERCENTILES, finish_profile,
                                 pumpkin_config, report_line, start_profile, stopped_lines, work)
@@ -530,6 +531,19 @@ class ServerBenchWorldTests(unittest.TestCase):
             self.assertEqual((source / 'level.dat').read_bytes(), b'level')
             with self.assertRaises(RuntimeError):
                 copy_world(Path(tmp) / 'region', Path(tmp) / 'elsewhere')
+
+    def test_a_linked_world_is_copied_and_the_original_left_alone(self):
+        from tools.server_bench import copy_world
+        with tempfile.TemporaryDirectory() as tmp:
+            world, link, target = (Path(tmp) / name for name in ('world', 'link', 'target'))
+            world.mkdir()
+            for name in ('level.dat', 'session.lock'):
+                (world / name).write_bytes(b'original')
+            symlink_or_skip(link, world, target_is_directory=True)
+            copy_world(link, target)
+            (target / 'level.dat').write_bytes(b'changed by the run')
+            self.assertEqual({f.name: f.read_bytes() for f in world.iterdir()},
+                             {'level.dat': b'original', 'session.lock': b'original'})
 
     def test_regions_alternate_in_the_opposite_order_every_second_round(self):
         from tools.server_bench import sides

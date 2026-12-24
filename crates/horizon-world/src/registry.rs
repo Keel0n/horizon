@@ -148,7 +148,7 @@ impl BlockRegistry {
                 Ok((name, i64::from(*id)))
             })
             .collect::<io::Result<_>>()?;
-        Self::from_states(states, defaults)
+        Self::from_states(states, defaults, BTreeMap::new())
     }
 
     /// The registry of a resources `facts.json` (`{"states": [[..., ..., ...,
@@ -185,10 +185,17 @@ impl BlockRegistry {
     fn from_facts(facts: facts::Facts) -> io::Result<(Self, Vec<(bool, bool)>)> {
         let flags = facts.states.iter().map(|r| (r.air, r.fluid)).collect();
         let states = facts.states.into_iter().map(|r| r.state).collect();
-        Ok((Self::from_states(states, facts.defaults)?, flags))
+        Ok((
+            Self::from_states(states, facts.defaults, facts.templates)?,
+            flags,
+        ))
     }
 
-    fn from_states(states: Vec<BlockState>, defaults: BTreeMap<String, i64>) -> io::Result<Self> {
+    fn from_states(
+        states: Vec<BlockState>,
+        defaults: BTreeMap<String, i64>,
+        templates: BTreeMap<String, String>,
+    ) -> io::Result<Self> {
         if states.is_empty() || states.len() > i32::MAX as usize {
             return Err(invalid("invalid registry size"));
         }
@@ -197,6 +204,7 @@ impl BlockRegistry {
             ids: HashMap::with_capacity(states.len()),
             collided: BTreeMap::new(),
             defaults: BTreeMap::new(),
+            templates,
         };
         // The states' property names and values: a few hundred strings, shared.
         let mut strings = crate::block_state_properties::SharedStrings::default();
@@ -260,6 +268,10 @@ impl BlockRegistry {
         std::sync::Arc::downgrade(&self.data) as std::sync::Weak<dyn Send + Sync>
     }
 
+    /// The vanilla block whose class `name` has: a mod block's template, else `name` itself.
+    pub fn template<'a>(&'a self, name: &'a str) -> &'a str {
+        self.data.templates.get(name).map_or(name, String::as_str)
+    }
     pub fn len(&self) -> usize {
         self.data.states.len()
     }

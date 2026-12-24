@@ -31,6 +31,7 @@ pub mod window;
 use horizon_core::geometry::Vec3;
 use record::{Change, ClientTick, KEPT, Record, Restart, Worn};
 
+use super::geysers::{self, Run};
 use super::guest::Guest;
 use crate::motion::PlayerMotion;
 use crate::sprint::Keys;
@@ -458,6 +459,11 @@ pub struct Replay {
     /// the lids it met last.
     lids: Option<(u64, u64)>,
     lid_met: u64,
+    /// The last server tick the client had answered for at the end of the last tick played.
+    heard: Option<u64>,
+    /// The body's upward speed before the tick being played, had its client ticked the geysers
+    /// in another order than [`Replay::blow`].
+    blown: Vec<f64>,
     /// The last ticks played, oldest first, at most [`KEPT`].
     pub ticks: VecDeque<Played>,
 }
@@ -528,6 +534,8 @@ impl Replay {
             seen_use: None,
             lids: None,
             lid_met: 0,
+            heard: None,
+            blown: Vec::new(),
             ticks: VecDeque::new(),
         }
     }
@@ -706,6 +714,9 @@ impl Replay {
         let mut changes = record.changes_since(self.applied)?.peekable();
         let new = usize::try_from(ended.saturating_sub(self.played)).ok()?;
         for tick in record.since(self.played)?.take(new) {
+            // Upward, without the geysers' push.
+            let mut plain = self.body.velocity.y;
+            self.blow(&record.geysers);
             while let Some(&&(sent, change)) = changes.peek()
                 && tick.seen.is_some_and(|seen| sent <= seen)
             {
@@ -717,9 +728,15 @@ impl Replay {
                     self.shoved = SHOVED;
                 }
                 self.apply(change, record.worn(self.applied, change), server);
+                match change {
+                    Change::Velocity(v) => plain = v[1],
+                    Change::Knockback(k) => plain += k[1],
+                    _ => {}
+                }
                 self.applied += 1;
                 changes.next();
             }
+            self.blow_otherwise(&record.geysers, plain, tick.seen);
             let agreed_before = self.agreed;
             let boundary_before = self.boundaries.agreed;
             let before_use = record.before_use(self.played);
@@ -922,6 +939,52 @@ impl Replay {
             };
         }
         Some(over)
+    }
+
+    /// The geysers `runs` push the body after its last tick, as its client's did it: block entities
+    /// tick after the player (`Level.tickBlockEntities`), before the next packets are handled. A
+    /// teleport took the speed since.
+    fn blow(&mut self, runs: &[Run]) {
+        if runs.is_empty() || self.fresh {
+            return;
+        }
+        let up = self.body.velocity.y;
+        let heard = self.heard.unwrap_or(u64::MAX);
+        let (met, blown) = geysers::push(runs, heard, &self.body, up, false);
+        self.body.velocity.y = blown;
+        // Entity.checkFallDistanceAccumulation.
+        if met && up > -0.5 {
+            self.body.fall_distance = self.body.fall_distance.min(1.0);
+        }
+    }
+
+    /// The upward speeds the client may have had before the tick that heard server tick `seen`:
+    /// its block entities and packets needn't fall in the server's order. `plain` is the speed
+    /// without a push since the last tick.
+    fn blow_otherwise(&mut self, runs: &[Run], plain: f64, seen: Option<u64>) {
+        self.blown.clear();
+        let last = std::mem::replace(&mut self.heard, seen);
+        if runs.is_empty() {
+            return;
+        }
+        let own = self.body.velocity.y;
+        // What the server sent added to the speed, or replaced it (and any push before).
+        let heard = [last, seen].map(|tick| tick.unwrap_or(u64::MAX));
+        let (from, to) = (heard[0].min(heard[1]), heard[0].max(heard[1]));
+        let nearby = [
+            heard[0],
+            heard[1],
+            from.saturating_sub(1),
+            to.saturating_add(1),
+        ];
+        for tick in nearby {
+            for turned in [false, true] {
+                let (_, up) = geysers::push(runs, tick, &self.body, plain, turned);
+                if up != own && !self.blown.contains(&up) {
+                    self.blown.push(up);
+                }
+            }
+        }
     }
 
     /// The share of the replay's move across that `played` went, where the client only fell
@@ -1209,6 +1272,7 @@ impl Replay {
             .then(|| self.body.clone());
         let landing = offset;
         let before_lids = self.lids.map(|span| (span, self.body.clone()));
+        let before_blown = (!self.blown.is_empty()).then(|| self.body.clone());
         let jump_unsure = self.jump_unsure > 0 && keys.jump;
         self.jump_unsure = self.jump_unsure.saturating_sub(1);
         let unknown = |candidate: u8| {
@@ -1300,6 +1364,21 @@ impl Replay {
                 if run(&mut body, keys, sprinting).is_ok() && landing(&body) <= AGREED {
                     met = Some(landing(&body));
                     self.lid_met = at;
+                    self.body = body;
+                    break;
+                }
+            }
+        }
+        // The geysers' push as the client's own had it.
+        if offset > AGREED
+            && met.is_none()
+            && let Some(before) = before_blown
+        {
+            for &up in &self.blown {
+                let mut body = before.clone();
+                body.velocity.y = up;
+                if run(&mut body, keys, sprinting).is_ok() && landing(&body) <= AGREED {
+                    met = Some(landing(&body));
                     self.body = body;
                     break;
                 }

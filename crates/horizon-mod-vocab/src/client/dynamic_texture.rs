@@ -1,8 +1,9 @@
 //! A client mod's dynamic textures (`ClientRenderClientHost::create_dynamic_texture`,
-//! `update_dynamic_texture`, `update_dynamic_texture_region`, `free_dynamic_texture` and
-//! `dynamic_texture_budget`, vanilla's `DynamicTexture` registered in the `TextureManager`):
-//! each dynamic texture owns a standalone GPU texture keyed by id, supports full and sub-region
-//! updates with no atlas slot budget, and survives resource reloads until released.
+//! `create_dynamic_texture_with`, `update_dynamic_texture`, `update_dynamic_texture_region`,
+//! `free_dynamic_texture` and `dynamic_texture_budget`, vanilla's `DynamicTexture` registered in
+//! the `TextureManager`): each dynamic texture owns a standalone GPU texture keyed by id,
+//! supports full and sub-region updates with no atlas slot budget, and survives resource reloads
+//! until released.
 
 /// Former atlas-page side limit. Standalone textures use the live device's maximum side.
 pub const DYNAMIC_TEXTURE_MAX_SIDE: u32 = 1024;
@@ -21,6 +22,49 @@ pub struct DynamicTextureBudget {
     pub images: u32,
     /// Bytes of pixels its images may still add, four a pixel.
     pub bytes: u64,
+}
+
+/// Filtering between texels of a standalone dynamic texture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+// exhaustive: mods pick every sampler mode
+pub enum DynamicTextureFilter {
+    /// Nearest-neighbour sampling: crisp pixels, the default.
+    #[default]
+    Nearest,
+    /// Linear filtering between neighbouring texels, for smooth scaling.
+    Linear,
+}
+
+/// How texture coordinates outside `0.0..=1.0` address a standalone dynamic texture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+// exhaustive: mods pick every sampler mode
+pub enum DynamicTextureAddress {
+    /// Repeat the texture on every unit square, the default.
+    #[default]
+    Repeat,
+    /// Clamp to the nearest edge texel, avoiding opposite-edge bleeding.
+    ClampToEdge,
+}
+
+/// Sampling settings for a standalone dynamic texture created with
+/// [`ClientRenderClientHost::create_dynamic_texture_with`](crate::prelude::ClientRenderClientHost::create_dynamic_texture_with).
+///
+/// Defaults to nearest filtering with repeat addressing, matching
+/// [`create_dynamic_texture`](crate::prelude::ClientRenderClientHost::create_dynamic_texture).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub struct DynamicTextureSampler {
+    /// Filtering between texels.
+    pub filter: DynamicTextureFilter,
+    /// Addressing outside the texture's `0.0..=1.0` coordinates.
+    pub address: DynamicTextureAddress,
+}
+
+impl DynamicTextureSampler {
+    /// Sampler settings with `filter` and `address`.
+    pub fn new(filter: DynamicTextureFilter, address: DynamicTextureAddress) -> Self {
+        Self { filter, address }
+    }
 }
 
 /// Why a dynamic texture call changed nothing. The mod's images, every other mod's and the

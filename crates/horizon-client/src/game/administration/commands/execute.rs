@@ -502,10 +502,15 @@ impl Game<'_> {
         let input = (ctx.command == Some("native_mod_command")).then_some(parse.input);
         let saved = std::mem::replace(&mut self.exec.native_command_input, input);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.with_source(source, |g| g.run_chain(&parse.context, &ctx))
+            self.with_source(source, |g| g.run_parsed_chain(&parse.context, &ctx))
         }));
         self.exec.native_command_input = saved;
         result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+    /// Validate arguments that need the loaded world before any redirects or result consumers run.
+    pub(super) fn run_parsed_chain(&mut self, root: &Context, ctx: &Context) -> R<i32> {
+        self.validate_loot_argument(ctx)?;
+        self.run_chain(root, ctx)
     }
     /// Run a parsed command (`root` is the first context; `ctx` the one with
     /// the executable node): `execute` and `return` walk their own chains.
@@ -682,6 +687,7 @@ impl Game<'_> {
                     let _ = tx.send(o);
                 }
             }),
+            self.regions.abandoned.as_deref(),
         );
     }
     /// Whether the command `root` sent to other regions adds up their results for its `store` callbacks: one

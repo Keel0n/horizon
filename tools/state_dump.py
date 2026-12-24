@@ -216,15 +216,17 @@ def run_diff(path_a, path_b, dimensions, strict, base_a=0, base_b=0, window=None
     capture (exit 2), not a difference. The standalone `diff` passes no window and compares
     every supplied row."""
     a_lines, b_lines = load_dump(path_a, base_a), load_dump(path_b, base_b)
+    a_dimensions = {dim for dim, _ in a_lines}
+    b_dimensions = {dim for dim, _ in b_lines}
+    captured = a_dimensions | b_dimensions
     if not dimensions:
         # the documented overworld default, independently of either side's contents: an
         # overworld captured only in B must still be compared (and reported missing in A)
-        dimensions = ['minecraft:overworld'] if \
-            any(d == 'minecraft:overworld' for d, _ in a_lines) or \
-            any(d == 'minecraft:overworld' for d, _ in b_lines) else \
-            sorted({d for d, _ in a_lines} & {d for d, _ in b_lines})
-    if not any(d in dimensions for d, _ in a_lines) and not any(d in dimensions for d, _ in b_lines):
-        print(f'no captured ticks for dimensions {", ".join(dimensions) or "(none)"} in either dump '
+        dimensions = (['minecraft:overworld'] if 'minecraft:overworld' in captured
+                      else sorted(a_dimensions & b_dimensions))
+    missing_dimensions = [dim for dim in dimensions if dim not in captured]
+    if not dimensions or missing_dimensions:
+        print(f'no captured ticks for dimensions {", ".join(missing_dimensions) or "(none)"} in either dump '
               f'({path_a}: {len(a_lines)} lines, {path_b}: {len(b_lines)} lines)', file=sys.stderr)
         return 2
     if window is not None:

@@ -10,6 +10,12 @@ use horizon_client::{
 use horizon_core::position::ChunkPos;
 use horizon_core::random::RandomSource;
 
+fn inline_loot_json(table: &str) -> R<serde_json::Value> {
+    let (tag, _) =
+        horizon_core::nbt::parse_snbt(table).map_err(|e| err("argument.nbt.invalid", &[&e]))?;
+    Ok(horizon_client::scoreboard::tag_to_json(&tag))
+}
+
 /// `LocationCheck.test` / `BlockPredicate`: the measured loaded block-state subset.
 /// None leaves the answer to the roll. That includes the origin of a roll with a
 /// captured `LootPlace`: it names the broken block, which may be gone by now.
@@ -289,6 +295,30 @@ impl Game<'_> {
 
     // ---- /loot ---------------------------------------------------------------------------------
 
+    /// The immediate validation of `LootTableArgument` runs before command execution.
+    pub(super) fn validate_loot_argument(&self, ctx: &Context) -> R<()> {
+        let fishing = match ctx.command {
+            Some("loot.loot") => false,
+            Some("loot.fish") => true,
+            _ => return Ok(()),
+        };
+        let (Some(Arg::Resource(table)), Some(loot)) =
+            (ctx.get("loot_table"), self.server_loot.get())
+        else {
+            return Ok(());
+        };
+        let valid = if table.starts_with('{') {
+            loot.valid_command_loot_context(&inline_loot_json(table)?, fishing)
+        } else {
+            loot.tables()
+                .get(table)
+                .is_none_or(|data| loot.valid_command_loot_context(data, fishing))
+        };
+        valid
+            .then_some(())
+            .ok_or_else(|| err("argument.resource.validation_failed", &[]))
+    }
+
     /// `LootCommand`'s tool for `mine` and `fish`: the item the command gives, the source's hand for `mainhand`
     /// or `offhand` (`getSourceHandItem`), and none (`ItemStack.EMPTY`) when it names neither.
     fn tool_stack(&mut self, ctx: &Context) -> R<Option<ItemStack>> {
@@ -345,13 +375,12 @@ impl Game<'_> {
                 let Some(Arg::Resource(table)) = ctx.get("loot_table") else {
                     return Ok(0);
                 };
+                let fishing = id == "loot.fish";
                 // An inline table (ResourceOrIdArgument) keeps its random sequence.
                 if table.starts_with('{') {
-                    let (tag, _) = horizon_core::nbt::parse_snbt(table)
-                        .map_err(|e| err("argument.nbt.invalid", &[&e]))?;
-                    let json = horizon_client::scoreboard::tag_to_json(&tag);
+                    let json = inline_loot_json(table)?;
                     // LootCommand's omitted fishing tool is EMPTY, not mainhand.
-                    let held = if id == "loot.fish"
+                    let held = if fishing
                         && (ctx.get("tool").is_some() || ctx.has("mainhand") || ctx.has("offhand"))
                     {
                         self.tool_stack(ctx)?
@@ -380,11 +409,7 @@ impl Game<'_> {
                     if !world_items!(self).has_loot_table(table) {
                         return Err(err("argument.resource_or_id.failed_to_parse", &[table]));
                     }
-                    let held = if id == "loot.fish" {
-                        self.tool_stack(ctx)?
-                    } else {
-                        None
-                    };
+                    let held = if fishing { self.tool_stack(ctx)? } else { None };
                     let items = world_items!(self);
                     let drops = match items.loot_sequence(table) {
                         Some(seq) => {
@@ -481,6 +506,7 @@ impl Game<'_> {
                         &name,
                         self.world.block_name(key).cloned(),
                         self.world.block_lock(key),
+                        self.world.pending_loot(key),
                     );
                     true
                 } else if let Some(saved) = self.block_entity_nbt(p) {

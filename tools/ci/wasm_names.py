@@ -9,6 +9,9 @@ symbols the same (#18261). Prints the names only one of them has and exits 1 whe
 import sys
 
 
+WASM_V1_HEADER = b"\0asm\x01\0\0\0"
+
+
 def leb(data, pos):
     value = shift = 0
     while True:
@@ -36,10 +39,10 @@ def limits(data, pos):
 def names(path):
     """{("import", module, field), ("export", name)} of the module at `path`."""
     data = open(path, "rb").read()
-    if data[:4] != b"\0asm":
-        sys.exit(f"{path}: not a wasm module")
+    if not data.startswith(WASM_V1_HEADER):
+        sys.exit(f"{path}: expected a complete WebAssembly version 1 module header")
     found = set()
-    pos = 8
+    pos = len(WASM_V1_HEADER)
     while pos < len(data):
         section = data[pos]
         size, pos = leb(data, pos + 1)

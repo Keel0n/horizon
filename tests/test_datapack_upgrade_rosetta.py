@@ -6,12 +6,16 @@ absolute path or Windows-style backslashes must be rejected rather than
 clobbering files beside the scratch directory, while ordinary jar members are
 still extracted unchanged.
 """
+import contextlib
 import importlib.util
+import io
+import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 _spec = importlib.util.spec_from_file_location(
@@ -101,6 +105,69 @@ class ExtractSafetyTest(unittest.TestCase):
             ]:
                 self.assertIsNone(rosetta._safe_target(out, name), name)
             self.assertIsNotNone(rosetta._safe_target(out, LEGIT))
+
+
+class RegistryCoverageTest(unittest.TestCase):
+    def test_reports_only_shared_records_omitted_from_the_upgrade(self):
+        prefix = "data/minecraft/worldgen/"
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            game = base / "game"
+            jars = game / "jars"
+            jars.mkdir(parents=True)
+            source = _jar(base, [(prefix + name, "{}") for name in (
+                "configured_carver/cave.json", "configured_carver/canyon.json",
+                "configured_carver/removed_kept.json", "configured_carver/removed_dropped.json",
+                "configured_feature/overworld/missing.json", "noise/missing.json",
+            )])
+            _jar(jars, [(prefix + name, "{}") for name in (
+                "carver/cave.json", "carver/canyon.json", "carver/target_only.json",
+                "feature/overworld/missing.json", "noise/missing.json",
+            )]).rename(jars / "server-game.jar")
+            converter = base / "convert.py"
+            converter.write_text(
+                "from pathlib import Path\n"
+                "import sys\n"
+                "source, out = map(Path, sys.argv[1:])\n"
+                "root = Path('data/minecraft/worldgen')\n"
+                "for name in ('cave.json', 'removed_kept.json'):\n"
+                "    target = out / root / 'carver' / name\n"
+                "    target.parent.mkdir(parents=True, exist_ok=True)\n"
+                "    target.write_bytes((source / root / 'configured_carver' / name).read_bytes())\n",
+                encoding="utf-8",
+            )
+            run = subprocess.run
+
+            def fixture(command, **kwargs):
+                if command[0] == "cargo":
+                    return subprocess.CompletedProcess(command, 0)
+                self.assertEqual(command[1], "upgrade-datapack")
+                return run([sys.executable, converter, *command[2:]], **kwargs)
+
+            def compare(*selection):
+                argv = ["datapack_upgrade_rosetta.py", "--jar-26-2", str(source), *selection]
+                with mock.patch.object(rosetta.lab, "GAME", game), \
+                        mock.patch.object(rosetta.lab, "cargo_target", return_value=base / "target"), \
+                        mock.patch.object(rosetta.subprocess, "run", side_effect=fixture), \
+                        mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertIsNone(rosetta.main())
+                return out.getvalue()
+
+            report = compare()
+            rows = {line.split()[0]: line.split()[1:] for line in report.splitlines()
+                    if line.startswith("worldgen/")}
+            self.assertEqual(rows["worldgen/carver"], ["1", "0", "1", "1"])
+            self.assertEqual(rows["worldgen/feature"], ["0", "0", "0", "1"])
+            self.assertEqual(rows["worldgen/noise"], ["0", "0", "0", "1"])
+            for name in ("carver/canyon.json", "feature/overworld/missing.json", "noise/missing.json"):
+                self.assertIn("missing from upgrade: " + prefix + name, report)
+            for name in ("target_only.json", "removed_dropped.json"):
+                self.assertNotIn(name, report)
+
+            filtered = compare("--registry", "worldgen/carver")
+            self.assertIn("carver/canyon.json", filtered)
+            self.assertNotIn("worldgen/feature", filtered)
+            self.assertNotIn("worldgen/noise", filtered)
 
 
 if __name__ == "__main__":

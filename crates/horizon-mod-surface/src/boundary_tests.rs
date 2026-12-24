@@ -332,6 +332,7 @@ fn a_change_that_refuses_built_wasm_mods_needs_a_note_that_says_so() {
         why: "It says more.".into(),
         migrate: None,
         refuses_wasm: None,
+        breaks_published: None,
     };
     assert!(d.attach(&note, &ids).is_empty());
     assert_eq!(undeclared(&d), ["method:Hooks::tick"]);

@@ -2704,11 +2704,21 @@ impl Audio {
         Self::with_device(root, "", false)
     }
     pub fn with_device(root: &ResourceSource, device_name: &str, directional: bool) -> Self {
-        Self::with_output(root, true, device_name, directional)
+        Self::with_registry(root, SoundRegistry::load(root), device_name, directional)
+    }
+    /// [`Self::with_device`] with the root's sound events already read
+    /// (`SoundRegistry::load`, which the loader runs off the main thread).
+    pub fn with_registry(
+        root: &ResourceSource,
+        registry: SoundRegistry,
+        device_name: &str,
+        directional: bool,
+    ) -> Self {
+        Self::with_output(root, registry, true, device_name, directional)
     }
     /// No output device: the dedicated server.
     pub fn silent(root: &ResourceSource) -> Self {
-        Self::with_output(root, false, "", false)
+        Self::with_output(root, SoundRegistry::load(root), false, "", false)
     }
     /// `Options.directionalAudio`: the primary player owns the shared stereo output.
     pub fn set_directional_audio(&mut self, enabled: bool) {
@@ -2738,14 +2748,14 @@ impl Audio {
         self.engine.set_loop_context(context);
         self.engine.notify_loaded();
     }
-    /// `SoundEngine.loadLibrary`: load the registry and configure the chosen output.
+    /// `SoundEngine.loadLibrary`: take the registry and configure the chosen output.
     fn with_output(
         root: &ResourceSource,
+        registry: SoundRegistry,
         output: bool,
         target_device: &str,
         directional: bool,
     ) -> Self {
-        let registry = SoundRegistry::load(root);
         if output && registry.is_empty() {
             // The game then plays nothing on a working output (#1035, #1076).
             log::warn!(

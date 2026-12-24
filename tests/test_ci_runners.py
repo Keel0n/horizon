@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,9 +20,9 @@ import unittest
 from pathlib import Path
 
 if __package__:
-    from .environment import patched_environment, workflow_bash
+    from .environment import bash_at_least, bash_runs, patched_environment, workflow_bash
 else:
-    from environment import patched_environment, workflow_bash
+    from environment import bash_at_least, bash_runs, patched_environment, workflow_bash
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -39,30 +40,11 @@ VERIFY_NEEDS = (*VERIFY_PARTS, WINDOWS_WASM_JOB, LINUX_ARM64_JOB, "native-clippy
 BASH = workflow_bash()
 
 
-def bash_at_least(major: int, minor: int) -> bool:
-    """Whether the selected bash is this version or later. `set -u` treats an empty array as unbound before 4.4, and
-    macOS ships 3.2; the plan step expands one."""
-    if not BASH:
-        return False
-    result = subprocess.run([BASH, "-c", 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"'],
-                            capture_output=True, text=True)
-    try:
-        return tuple(int(part) for part in result.stdout.strip().split(".")) >= (major, minor)
-    except ValueError:
-        return False
-
-
 def gnu_date() -> bool:
     """Whether the spacing step's `date -u -d` reads its stamps: BSD's (macOS's) date takes no -d, and BusyBox's
     takes `@0` but not the `YYYY-MM-DDTHH:MM:SSZ` stamps the step reads. Probed in the bash the test runs it under,
     whose PATH is where the step's `date` comes from."""
-    if not BASH:
-        return False
-    try:
-        return subprocess.run([BASH, "-c", "date -u -d 2000-01-01T00:00:00Z +%s"],
-                              capture_output=True).returncode == 0
-    except OSError:
-        return False
+    return bash_runs(BASH, "date -u -d 2000-01-01T00:00:00Z +%s")
 
 
 # verify's parts: our checks runners only with SELF_HOSTED_CI=all, Blacksmith's otherwise.
@@ -665,7 +647,7 @@ class HostedParityTests(unittest.TestCase):
             self.assertNotIn("concurrency", job, name)
 
     @unittest.skipUnless(BASH, "needs bash")
-    @unittest.skipUnless(bash_at_least(4, 4), "the plan step expands an empty array under set -u: needs bash 4.4")
+    @unittest.skipUnless(bash_at_least(BASH, 4, 4), "the plan step expands an empty array under set -u: needs bash 4.4")
     def test_a_push_plans_every_harness_and_tests_its_own_commit(self):
         # The plan step's selection, with tools/parity_plan.py replaced by a stub that prints its arguments.
         run = self.step("The harnesses, in shards by probe", self.plan)["run"].split("\npython3 - <<'EOF'", 1)[0]
@@ -1240,6 +1222,8 @@ class InstallRustTests(unittest.TestCase):
     def install(self, *packages, **env):
         if not BASH:
             self.skipTest("no bash")
+        if env.get("HOSTED") != "false" and not shutil.which("timeout"):
+            self.skipTest("install_rust.sh bounds apt with timeout, which macOS lacks")
         with tempfile.TemporaryDirectory() as scratch:
             for name, body in self.STAND_INS.items():
                 path = Path(scratch) / name

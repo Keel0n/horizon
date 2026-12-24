@@ -17,6 +17,8 @@ horizon-mod-host = { path = "../horizon-mod-host" }
 workspace = true
 
 [dev-dependencies]
+horizon-core = { path = "../horizon-core" }
 horizon-mod-wasm = { path = "../horizon-mod-wasm", features = ["runtime-fixture"] }
+serde_json = "1"
 tempfile = "3"
 wat = "1.261"

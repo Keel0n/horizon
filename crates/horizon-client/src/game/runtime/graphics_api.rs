@@ -85,6 +85,12 @@ impl Game<'_> {
         let Some(dir) = options.parent() else {
             return;
         };
+        if !keep {
+            log::warn!(
+                "Horizon renderer: the player turned down the picture {} shows",
+                self.settings.horizon.api.label()
+            );
+        }
         if let Some(api) = api_trial::answer(dir, keep, self.settings.horizon.api) {
             self.settings.horizon.api = api;
             self.settings.save(&options);

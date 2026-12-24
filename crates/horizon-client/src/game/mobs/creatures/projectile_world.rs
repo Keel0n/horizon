@@ -153,6 +153,11 @@ impl ProjectileWorld for ProjWorld<'_, '_> {
             &self.w.facts.get(self.w.world.block(p[0], p[1], p[2])).name,
         )
     }
+    fn put_out_by(&self, from: Vec3, to: Vec3, bounds: Aabb, fall_distance: f64) -> Vec<BlockPos> {
+        horizon_client::block_contact::put_out_by(from, to, bounds, fall_distance, |p| {
+            self.w.registry.state(self.w.world.block(p.x, p.y, p.z))
+        })
+    }
     fn honey(&self, p: [i32; 3]) -> bool {
         &*self.w.facts.get(self.w.world.block(p[0], p[1], p[2])).name == "minecraft:honey_block"
     }

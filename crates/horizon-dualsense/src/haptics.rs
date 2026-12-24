@@ -2,10 +2,12 @@
 //! and 4 drive the left and right voice-coil actuators (1 and 2 are its speaker and headset).
 //! Vibrations are synthesized as waveforms on those two channels; the first two stay silent.
 //! Over Bluetooth there is no audio device, and the motors' emulation is used instead.
+use crate::workers::Workers;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 const RATE: u32 = 48_000;
@@ -15,63 +17,79 @@ pub const LIGHT_HZ: f32 = 200.0;
 /// Fades between steps, so a level change doesn't click.
 const RAMP: f32 = 0.004;
 
-/// The pad's audio output, playing the queued samples (left, right actuator).
-pub struct Haptics {
-    queue: Arc<Mutex<VecDeque<[f32; 2]>>>,
-    _stream: Stream,
-}
+/// The queued samples (left, right actuator).
+type Queue = Arc<Mutex<VecDeque<[f32; 2]>>>;
 
+/// Two of them would find the same pad's audio device.
+pub(crate) static WORKERS: Workers<()> = Workers::new(|(), ()| true);
+
+/// The pad's audio output, playing the queued samples.
+///
 /// A thread of its own holds cpal's stream: CoreAudio's is not `Send`, and a `Game`, which holds its
-/// pads, has to be, since regions move server games between threads. Dropping this stops that thread
-/// and waits for it, so the device is let go.
-struct Stream {
-    stop: Option<std::sync::mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+/// pads, has to be, since regions move server games between threads. The audio driver can hold up
+/// opening and closing the device, so the game waits for neither: dropping this only tells the
+/// thread to let the device go, and the next one opens it after that.
+pub struct Haptics {
+    queue: Queue,
+    open: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    /// The thread waits on its other end until this drops.
+    _held: mpsc::Sender<()>,
 }
 
-impl Drop for Stream {
+impl Drop for Haptics {
     fn drop(&mut self) {
-        drop(self.stop.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // The sender drops after this, which wakes the thread.
+        WORKERS.stop(&self.stop);
     }
 }
 
 impl Haptics {
-    /// The DualSense's audio device, if one is there with its four channels (USB).
-    pub fn open() -> Option<Haptics> {
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let source = queue.clone();
-        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
-        let (stop, stopped) = std::sync::mpsc::channel::<()>();
-        let thread = std::thread::Builder::new()
-            .name("DualSense haptics".into())
-            .spawn(move || {
-                let Some(stream) = Self::open_stream(source) else {
-                    let _ = opened_tx.send(false);
-                    return;
-                };
-                let _ = opened_tx.send(true);
-                // Until the `Haptics` lets go of it: its sender drops.
-                let _ = stopped.recv();
-                drop(stream);
-            })
-            .ok()?;
-        if opened_rx.recv() != Ok(true) {
-            let _ = thread.join();
-            return None;
-        }
-        Some(Haptics {
-            queue,
-            _stream: Stream {
-                stop: Some(stop),
-                thread: Some(thread),
-            },
-        })
+    /// Look for the DualSense's audio device, one with its four channels (USB).
+    pub fn start() -> Haptics {
+        Self::spawn(Self::open_stream)
     }
 
-    fn open_stream(source: Arc<Mutex<VecDeque<[f32; 2]>>>) -> Option<cpal::Stream> {
+    /// Hold what `open_stream` opens on a thread of its own, once no thread told to stop still
+    /// has the device.
+    fn spawn<S>(open_stream: impl FnOnce(Queue) -> Option<S> + Send + 'static) -> Haptics {
+        let queue = Queue::default();
+        let source = queue.clone();
+        let open = Arc::new(AtomicBool::new(false));
+        let opened = open.clone();
+        let (held, let_go) = mpsc::channel::<()>();
+        let worker = WORKERS.add(());
+        let stop = worker.stop.clone();
+        let started = std::thread::Builder::new()
+            .name("DualSense haptics".into())
+            .spawn(move || {
+                worker.wait_turn();
+                if worker.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(stream) = open_stream(source) {
+                    opened.store(true, Ordering::Relaxed);
+                    let _ = let_go.recv();
+                    drop(stream);
+                }
+            });
+        if let Err(e) = started {
+            log::warn!("Horizon: DualSense haptics: {e}");
+        }
+        Haptics {
+            queue,
+            open,
+            stop,
+            _held: held,
+        }
+    }
+
+    /// Whether the device is open: until then vibrations go to the motors.
+    pub fn is_open(&self) -> bool {
+        self.open.load(Ordering::Relaxed)
+    }
+
+    fn open_stream(source: Queue) -> Option<cpal::Stream> {
         let host = cpal::default_host();
         let device = host.output_devices().ok()?.find(is_dualsense)?;
         let config = cpal::StreamConfig {
@@ -163,6 +181,45 @@ pub fn waveform(steps: &[(f32, f32, Duration)]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    /// An audio driver that hangs while the device opens holds up neither the start, nor the
+    /// close, nor quitting, and the next output leaves the device alone until it is let go.
+    #[test]
+    fn a_stuck_audio_driver_does_not_hold_up_the_game() {
+        let soon = Duration::from_secs(5);
+        let (entered, entries) = mpsc::channel();
+        let output = |name: &'static str| {
+            let entered = entered.clone();
+            let (release, wait) = mpsc::channel::<()>();
+            let haptics = Haptics::spawn(move |_| {
+                let _ = entered.send(name);
+                let _ = wait.recv_timeout(Duration::from_secs(20));
+                Some(())
+            });
+            (haptics, release)
+        };
+        let started = Instant::now();
+        let (stuck, release) = output("stuck");
+        assert_eq!(entries.recv_timeout(soon), Ok("stuck"));
+        assert!(!stuck.is_open());
+        drop(stuck);
+        crate::finish(Duration::from_millis(20));
+        assert!(started.elapsed() < soon, "the game waited for the driver");
+
+        let (next, go) = output("next");
+        drop(go);
+        assert!(
+            entries.recv_timeout(Duration::from_millis(100)).is_err(),
+            "opened a device another thread still has"
+        );
+        drop(release);
+        assert_eq!(entries.recv_timeout(soon), Ok("next"));
+        while !next.is_open() {
+            assert!(started.elapsed() < soon * 4, "never opened");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn device_names() {

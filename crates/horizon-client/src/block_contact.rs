@@ -314,6 +314,51 @@ fn cauldron_filled_shape(
     ]
 }
 
+/// The powder snow and layered cauldrons that put out a burning entity whose box, `bounds` at `to`,
+/// came from `from`: each runs its `runBefore(EXTINGUISH)` first. Only those of the first step
+/// (`InsideBlockEffectApplier.StepBasedCollector`) that holds one: the fire is out after it.
+pub fn put_out_by<'a>(
+    from: horizon_core::geometry::Vec3,
+    to: horizon_core::geometry::Vec3,
+    bounds: horizon_core::geometry::Aabb,
+    fall_distance: f64,
+    block: impl Fn(BlockPos) -> Option<&'a horizon_world::chunk::BlockState>,
+) -> Vec<BlockPos> {
+    let eps = f64::from(1.0e-5_f32);
+    let end = bounds.deflate(horizon_core::geometry::Vec3::new(eps, eps, eps));
+    let start = bounds.move_by(from.subtract(to));
+    let mut found: Vec<BlockPos> = Vec::new();
+    let mut found_at = None;
+    let _ =
+        horizon_core::geometry::sweep_intersected_blocks(from, to, end, 1_000_000, |p, step| {
+            if step >= 16 || found_at.is_some_and(|at| at != step) {
+                return false;
+            }
+            let Some(state) = block(p).filter(|state| {
+                matches!(
+                    state.name.as_str(),
+                    "minecraft:powder_snow"
+                        | "minecraft:water_cauldron"
+                        | "minecraft:powder_snow_cauldron"
+                )
+            }) else {
+                return true;
+            };
+            let inside = match entity_inside_shape(&state.name, &state.properties, fall_distance, p)
+            {
+                InsideShape::Full => true,
+                InsideShape::Empty => false,
+                InsideShape::Boxes(boxes) => start.collided_along_vector(to.subtract(from), &boxes),
+            };
+            if inside && !found.contains(&p) {
+                found_at = Some(step);
+                found.push(p);
+            }
+            true
+        });
+    found
+}
+
 /// One entity kind's view of `Entity.checkInsideBlocks`: what the walk needs from the
 /// kind, and the kind's own `entityInside` moments, engine blocks and fluid, which run
 /// mid-walk where vanilla runs them and queue into the shared collector.
@@ -789,6 +834,74 @@ pub fn sweep_movement_segments<E>(
         sweep(movement.to, movement.to, 1)?;
     }
     Ok(())
+}
+
+/// What a block does to a fall that passes through it, for [`FallBreak::along`].
+#[derive(Clone, Copy, Default)]
+pub struct FallCell {
+    /// In `#minecraft:fall_damage_resetting` (`Entity.onInsideBlock`).
+    pub resets: bool,
+    /// The water's box (`FluidState.getAABB`), if it holds water.
+    pub water: Option<horizon_core::geometry::Aabb>,
+}
+impl FallCell {
+    /// The box of a fluid `height` deep at `at`, as `Fluid.getAABB` adds it up (in `float`).
+    pub fn fluid_box(at: BlockPos, height: f32) -> horizon_core::geometry::Aabb {
+        use horizon_core::geometry::{Aabb, Vec3};
+        let (x, y, z) = (f64::from(at.x), f64::from(at.y), f64::from(at.z));
+        let top = f64::from(at.y as f32 + height);
+        Aabb::new(Vec3::new(x, y, z), Vec3::new(x + 1.0, top, z + 1.0))
+    }
+}
+
+/// What along an entity's move breaks its fall. Since 26.4 `Entity.applyEffectsFromBlocks` walks
+/// the blocks of the move (`checkInsideBlocks`) before it updates and checks the fall, so water or
+/// a cobweb first reached in the landing tick still counts, however thin the water is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FallBreak {
+    /// `Entity.onInsideBlock`: the entity's centre passed through a resetting block, which forgets
+    /// the fall before this move's drop is added.
+    pub reset: bool,
+    /// `EntityFluidInteraction.visitedFluidDuringMovement(water)`: the box touched water, which
+    /// zeroes the fall after this move's drop is added.
+    pub water: bool,
+}
+impl FallBreak {
+    /// `Entity.checkInsideBlocks` over `movement`, for the fall alone.
+    pub fn along(
+        movement: horizon_world::entity_move::MovementRecord,
+        bounds_at: impl Fn(horizon_core::geometry::Vec3) -> horizon_core::geometry::Aabb,
+        mut cell: impl FnMut(BlockPos) -> FallCell,
+    ) -> Self {
+        use horizon_core::geometry::{Vec3, VoxelShape, sweep_intersected_blocks};
+        let inset = f64::from(1.0e-5_f32);
+        let mut out = Self::default();
+        let mut visited = Vec::new();
+        let _ =
+            sweep_movement_segments::<std::convert::Infallible>(movement, |from, to, budget| {
+                let start = bounds_at(from);
+                let deflated = bounds_at(to).deflate(Vec3::new(inset, inset, inset));
+                let mut iterations = 0;
+                let _ = sweep_intersected_blocks(from, to, deflated, 1_000_000, |at, iteration| {
+                    if iteration >= budget {
+                        return false;
+                    }
+                    iterations = iteration;
+                    let found = cell(at);
+                    if (found.resets || found.water.is_some()) && !visited.contains(&at) {
+                        visited.push(at);
+                        out.reset |=
+                            found.resets && VoxelShape::block().clip(from, to, at).is_some();
+                        out.water |= found.water.is_some_and(|water| {
+                            start.collided_along_vector(to.subtract(from), &[water])
+                        });
+                    }
+                    true
+                });
+                Ok(iterations + 1)
+            });
+        out
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

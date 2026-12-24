@@ -40,6 +40,7 @@ pub(super) fn air() -> Info {
         ice: false,
         opaque_ice: false,
         small_plant: false,
+        roots: false,
         sturdy: 0,
         face: [0; 6],
         cover: [0.0; 6],

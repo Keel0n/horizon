@@ -45,7 +45,7 @@ impl LocalFit {
         let about = native_mods::about(&version);
         let not_built = about.iter().flat_map(|about| &about.left_out);
         let not_built = not_built
-            .filter(|left| left.why == native_mods::Why::DidNotBuild)
+            .filter(|left| matches!(left.why, native_mods::Why::DidNotBuild(_)))
             .map(|left| (left.id.clone(), left.version.clone()))
             .collect();
         let version = about

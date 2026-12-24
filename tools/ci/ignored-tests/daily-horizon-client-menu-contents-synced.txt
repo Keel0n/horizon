@@ -1,0 +1,1 @@
+horizon-client game::remote::tests::client_menu_contents_synced_fires_once_per_sync_of_the_open_menu lib daily resources

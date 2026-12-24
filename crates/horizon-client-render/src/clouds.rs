@@ -1,4 +1,9 @@
 //! Cloud visibility and flat/fancy cell geometry (`CloudRenderer`).
+use std::sync::Arc;
+
+use crate::gfx::{frame_targets, submit};
+use crate::mesher::Vertex;
+
 /// `EnvironmentAttributes.CLOUD_HEIGHT`'s default, and the overworld's `visual/cloud_height`.
 pub const CLOUD_HEIGHT: f32 = 192.33;
 
@@ -79,11 +84,19 @@ pub fn radius_cells(cloud_range_chunks: i32) -> i32 {
 /// camera's cell, so it used to be rebuilt, and the whole array re-uploaded, on every cell
 /// crossed: 6.5 MB, about 11 ms at the default 128-chunk range, the worst frame of a flight.
 /// Anchoring the origin to a coarser grid rebuilds it once every `SNAP_CELLS` cells instead,
-/// and `Uniform::offset` carries the remaining shift. The ring of cells the shift can leave
-/// uncovered at the far side lies past the cloud fog end, where the cloud fade has already
-/// taken the alpha to 0 (`entity.wgsl`'s `fs_entity`), so the extra cells cost only the
-/// vertices they add.
+/// and `Uniform::offset` carries the remaining shift. The mesh has [`MARGIN_CELLS`] more cells
+/// than the range so that the shift leaves no cell short of the cloud fog end uncovered.
 const SNAP_CELLS: i64 = 4;
+
+/// Blocks past the next snap cell's edge the camera may be while the mesh before it stands in
+/// for the next one ([`Rebuild`]): more than it flies in the frames a build takes.
+const STAND_IN_SLACK: f32 = 2.0;
+
+/// Cells the mesh's radius has past the range's. While a mesh is drawn the camera is up to
+/// `SNAP_CELLS * 12 + STAND_IN_SLACK` blocks from its origin on X and on Z at once, 70.7 along
+/// the diagonal, so it takes six cells (72 blocks) for every cell within the fog distance to be
+/// in the mesh; the cells past it have alpha 0 (`entity.wgsl`'s `fs_entity`).
+const MARGIN_CELLS: i32 = SNAP_CELLS as i32 + 2;
 
 /// From this many cells a rebuild shares them with the frame's helper threads
 /// (`crate::par::extend_frame`): a few hundred microseconds of cells on one core, where waking
@@ -152,6 +165,9 @@ pub fn cells(radius: i32) -> CellIter {
     CellIter::new(radius)
 }
 
+/// The cloud texture: its width, height and which cells are filled.
+type Texture = (u32, u32, Vec<bool>);
+
 /// Per-frame cloud inputs. Resources are immutable for the renderer's lifetime:
 /// resource-pack reloads replace the renderer and its cache together.
 pub struct Input<'a> {
@@ -167,7 +183,7 @@ pub struct Input<'a> {
     pub color: [f32; 4],
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MeshKey {
     cell_x: i64,
     cell_z: i64,
@@ -250,8 +266,8 @@ impl Input<'_> {
         let key = MeshKey {
             cell_x,
             cell_z,
-            // One more ring than the range, for the cells the snapped origin can uncover.
-            radius: radius_cells(self.range) + SNAP_CELLS as i32,
+            // More than the range, for the cells the snapped origin can uncover.
+            radius: radius_cells(self.range) + MARGIN_CELLS,
             fast: self.fast,
             top,
             bottom: bottom_face,
@@ -387,107 +403,85 @@ pub(crate) struct Mesh {
     mask: Option<CloudMask>,
     wrap_x: Vec<usize>,
     wrap_z: Vec<usize>,
-    pub vertices: Vec<crate::mesher::Vertex>,
+    quads: Vec<Quad>,
+    uv: [f32; 2],
     pub tile_indices: Vec<u32>,
     tiles: Vec<CloudTile>,
     quad_tile: Vec<u8>,
 }
 
-#[inline(always)]
-fn push_quad(
-    vertices: &mut Vec<crate::mesher::Vertex>,
-    p: [[f32; 3]; 4],
-    shade: u32,
-    normal: [i8; 4],
-    uv: [f32; 2],
-) {
-    let make = |pos| crate::mesher::Vertex {
-        normal,
-        pos,
-        uv,
-        layer: 4,
-        color: u32::MAX,
-        light: shade,
-        glint_uv: [0.0, 0.0],
-    };
-    vertices.extend_from_slice(&[make(p[0]), make(p[1]), make(p[2]), make(p[3])]);
+/// One quad of the mesh: the cell it is in, from the snapped origin, and which of
+/// [`FACES`] it is. [`Quad::vertices`] writes out the four vertices at upload, so the
+/// mesh keeps 6 bytes a quad on the CPU instead of the 176 the GPU holds.
+#[derive(Clone, Copy)]
+pub(crate) struct Quad {
+    x: i16,
+    z: i16,
+    face: u8,
 }
 
-#[cold]
-fn emit_inward_faces(vertices: &mut Vec<crate::mesher::Vertex>, x0: f32, z0: f32, uv: [f32; 2]) {
-    let x1 = x0 + 12.0;
-    let z1 = z0 + 12.0;
-    const Y0: f32 = 0.0;
-    const Y1: f32 = 4.0;
-    // Vanilla inward emission order is directions 0..6 with reversed winding and inverted normals.
-    let faces = [
-        (
-            [[x0, Y0, z0], [x0, Y0, z1], [x1, Y0, z1], [x1, Y0, z0]],
-            1,
-            [0, 127, 0, 0],
-        ),
-        (
-            [[x1, Y1, z0], [x1, Y1, z1], [x0, Y1, z1], [x0, Y1, z0]],
-            0,
-            [0, -127, 0, 0],
-        ),
-        (
-            [[x1, Y0, z0], [x1, Y1, z0], [x0, Y1, z0], [x0, Y0, z0]],
-            2,
-            [0, 0, 127, 0],
-        ),
-        (
-            [[x0, Y0, z1], [x0, Y1, z1], [x1, Y1, z1], [x1, Y0, z1]],
-            2,
-            [0, 0, -127, 0],
-        ),
-        (
-            [[x0, Y0, z0], [x0, Y1, z0], [x0, Y1, z1], [x0, Y0, z1]],
-            3,
-            [127, 0, 0, 0],
-        ),
-        (
-            [[x1, Y0, z1], [x1, Y1, z1], [x1, Y1, z0], [x1, Y0, z0]],
-            3,
-            [-127, 0, 0, 0],
-        ),
-    ];
-    for (p, shade, normal) in faces {
-        push_quad(vertices, p, shade, normal, uv);
+/// Each face's corners, from the cell's low corner, its shade and normal.
+type Face = ([[f32; 3]; 4], u32, [i8; 4]);
+/// 0 and 1: top and bottom. 2..6: the sides, north, south, west, east. 6..12: the inward
+/// faces, in vanilla's emission order (directions 0..6, reversed winding, inverted
+/// normals). 12 and 13: the flat cell, seen from below and above.
+#[rustfmt::skip]
+const FACES: [Face; 14] = {
+    const X: f32 = 12.0;
+    const Y: f32 = 4.0;
+    const O: f32 = 0.0;
+    [
+        ([[O, Y, O], [O, Y, X], [X, Y, X], [X, Y, O]], 0, [0, 127, 0, 0]),
+        ([[X, O, O], [X, O, X], [O, O, X], [O, O, O]], 1, [0, -127, 0, 0]),
+        ([[O, O, O], [O, Y, O], [X, Y, O], [X, O, O]], 2, [0, 0, -127, 0]),
+        ([[X, O, X], [X, Y, X], [O, Y, X], [O, O, X]], 2, [0, 0, 127, 0]),
+        ([[O, O, X], [O, Y, X], [O, Y, O], [O, O, O]], 3, [-127, 0, 0, 0]),
+        ([[X, O, O], [X, Y, O], [X, Y, X], [X, O, X]], 3, [127, 0, 0, 0]),
+        ([[O, O, O], [O, O, X], [X, O, X], [X, O, O]], 1, [0, 127, 0, 0]),
+        ([[X, Y, O], [X, Y, X], [O, Y, X], [O, Y, O]], 0, [0, -127, 0, 0]),
+        ([[X, O, O], [X, Y, O], [O, Y, O], [O, O, O]], 2, [0, 0, 127, 0]),
+        ([[O, O, X], [O, Y, X], [X, Y, X], [X, O, X]], 2, [0, 0, -127, 0]),
+        ([[O, O, O], [O, Y, O], [O, Y, X], [O, O, X]], 3, [127, 0, 0, 0]),
+        ([[X, O, X], [X, Y, X], [X, Y, O], [X, O, O]], 3, [-127, 0, 0, 0]),
+        ([[X, O, O], [X, O, X], [O, O, X], [O, O, O]], 0, [0; 4]),
+        ([[O, O, O], [O, O, X], [X, O, X], [X, O, O]], 0, [0; 4]),
+    ]
+};
+const INWARD: u8 = 6;
+const FLAT: u8 = 12;
+
+impl Quad {
+    #[inline(always)]
+    fn vertices(self, uv: [f32; 2]) -> [crate::mesher::Vertex; 4] {
+        let (corners, light, normal) = FACES[usize::from(self.face)];
+        let (x0, z0) = (f32::from(self.x) * 12.0, f32::from(self.z) * 12.0);
+        corners.map(|[x, y, z]| crate::mesher::Vertex {
+            normal,
+            pos: [x0 + x, y, z0 + z],
+            uv,
+            layer: 4,
+            color: u32::MAX,
+            light,
+            glint_uv: [0.0, 0.0],
+        })
     }
 }
 
 #[inline(always)]
 fn emit_fancy_cell(
-    vertices: &mut Vec<crate::mesher::Vertex>,
+    quads: &mut Vec<Quad>,
     vert_mask: u8,
     side_bits: u8,
     rel: [i32; 2],
-    pos: [f32; 2],
-    uv: [f32; 2],
+    cell: (i16, i16),
 ) {
-    let [x0, z0] = pos;
-    let x1 = x0 + 12.0;
-    let z1 = z0 + 12.0;
-    const Y0: f32 = 0.0;
-    const Y1: f32 = 4.0;
+    let (x, z) = cell;
+    let mut push = |face| quads.push(Quad { x, z, face });
     if vert_mask & (1 << 1) != 0 {
-        push_quad(
-            vertices,
-            [[x0, Y1, z0], [x0, Y1, z1], [x1, Y1, z1], [x1, Y1, z0]],
-            0,
-            [0, 127, 0, 0],
-            uv,
-        );
+        push(0);
     }
     if vert_mask & 1 != 0 {
-        push_quad(
-            vertices,
-            [[x1, Y0, z0], [x1, Y0, z1], [x0, Y0, z1], [x0, Y0, z0]],
-            1,
-            [0, -127, 0, 0],
-            uv,
-        );
+        push(1);
     }
     let [rel_x, rel_z] = rel;
     let vis = (u8::from(rel_z > 0) << 2)
@@ -496,75 +490,55 @@ fn emit_fancy_cell(
         | (u8::from(rel_x < 0) << 5);
     let sides = side_bits & vis;
     if sides != 0 {
-        if sides & (1 << 2) != 0 {
-            push_quad(
-                vertices,
-                [[x0, Y0, z0], [x0, Y1, z0], [x1, Y1, z0], [x1, Y0, z0]],
-                2,
-                [0, 0, -127, 0],
-                uv,
-            );
-        }
-        if sides & (1 << 3) != 0 {
-            push_quad(
-                vertices,
-                [[x1, Y0, z1], [x1, Y1, z1], [x0, Y1, z1], [x0, Y0, z1]],
-                2,
-                [0, 0, 127, 0],
-                uv,
-            );
-        }
-        if sides & (1 << 4) != 0 {
-            push_quad(
-                vertices,
-                [[x0, Y0, z1], [x0, Y1, z1], [x0, Y1, z0], [x0, Y0, z0]],
-                3,
-                [-127, 0, 0, 0],
-                uv,
-            );
-        }
-        if sides & (1 << 5) != 0 {
-            push_quad(
-                vertices,
-                [[x1, Y0, z0], [x1, Y1, z0], [x1, Y1, z1], [x1, Y0, z1]],
-                3,
-                [127, 0, 0, 0],
-                uv,
-            );
+        for face in 2..6 {
+            if sides & (1 << face) != 0 {
+                push(face);
+            }
         }
     }
     if rel_x.abs() <= 1 && rel_z.abs() <= 1 {
-        emit_inward_faces(vertices, x0, z0, uv);
+        for face in INWARD..FLAT {
+            push(face);
+        }
     }
 }
 
 #[inline(always)]
-fn emit_flat_cell(vertices: &mut Vec<crate::mesher::Vertex>, x0: f32, z0: f32, uv: [f32; 2]) {
-    let x1 = x0 + 12.0;
-    let z1 = z0 + 12.0;
-    let make = |pos| crate::mesher::Vertex {
-        normal: [0; 4],
-        pos,
-        uv,
-        layer: 4,
-        color: u32::MAX,
-        light: 0,
-        glint_uv: [0.0, 0.0],
-    };
-    let v0 = make([x1, 0.0, z0]);
-    let v1 = make([x1, 0.0, z1]);
-    let v2 = make([x0, 0.0, z1]);
-    let v3 = make([x0, 0.0, z0]);
-    vertices.extend_from_slice(&[v0, v1, v2, v3, v3, v2, v1, v0]);
+fn emit_flat_cell(quads: &mut Vec<Quad>, (x, z): (i16, i16)) {
+    quads.extend_from_slice(&[
+        Quad { x, z, face: FLAT },
+        Quad {
+            x,
+            z,
+            face: FLAT + 1,
+        },
+    ]);
 }
 
 impl Mesh {
-    /// Returns true only when vertices must be uploaded. Sub-cell motion and
-    /// color changes update only the uniform, as in CloudRenderer.prepare.
     /// Builds the mesh again on the next `prepare`, as for new clouds: its vertices did not
     /// reach the GPU.
     pub fn forget(&mut self) {
         self.key = None;
+    }
+
+    /// How many vertices [`Self::write_vertices`] writes.
+    pub fn vertex_count(&self) -> usize {
+        self.quads.len() * 4
+    }
+
+    /// Each quad's four vertices, in the order [`Self::tile_indices`] counts them.
+    pub fn write_vertices(&self, mut out: impl FnMut(&[crate::mesher::Vertex; 4])) {
+        for quad in &self.quads {
+            out(&quad.vertices(self.uv));
+        }
+    }
+
+    #[cfg(test)]
+    fn vertices(&self) -> Vec<crate::mesher::Vertex> {
+        let mut out = Vec::with_capacity(self.vertex_count());
+        self.write_vertices(|quad| out.extend_from_slice(quad));
+        out
     }
 
     /// Spatial tiles partitioning [`Self::tile_indices`], ordered nearest-first from the slab center.
@@ -584,7 +558,7 @@ impl Mesh {
     fn rebuild_tiles(&mut self, _radius: i32) {
         self.tiles.clear();
         self.tile_indices.clear();
-        let quads = self.vertices.len() / 4;
+        let quads = self.quads.len();
         if quads == 0 {
             self.tile_indices.shrink_to_fit();
             self.quad_tile.clear();
@@ -599,24 +573,12 @@ impl Mesh {
         let mut max_z = [f32::NEG_INFINITY; SECTOR_COUNT];
         self.quad_tile.clear();
         self.quad_tile.reserve(quads);
-        for q in 0..quads {
-            let v = &self.vertices[q * 4..q * 4 + 4];
-            let qmin_x = v[0].pos[0]
-                .min(v[1].pos[0])
-                .min(v[2].pos[0])
-                .min(v[3].pos[0]);
-            let qmax_x = v[0].pos[0]
-                .max(v[1].pos[0])
-                .max(v[2].pos[0])
-                .max(v[3].pos[0]);
-            let qmin_z = v[0].pos[2]
-                .min(v[1].pos[2])
-                .min(v[2].pos[2])
-                .min(v[3].pos[2]);
-            let qmax_z = v[0].pos[2]
-                .max(v[1].pos[2])
-                .max(v[2].pos[2])
-                .max(v[3].pos[2]);
+        for quad in &self.quads {
+            let v = quad.vertices([0.0; 2]);
+            let [qmin_x, qmin_z] =
+                [0, 2].map(|a| v.iter().map(|v| v.pos[a]).fold(f32::INFINITY, f32::min));
+            let [qmax_x, qmax_z] =
+                [0, 2].map(|a| v.iter().map(|v| v.pos[a]).fold(f32::NEG_INFINITY, f32::max));
             let cx = 0.5 * (qmin_x + qmax_x);
             let cz = 0.5 * (qmin_z + qmax_z);
             // Map angle in [-PI, PI] into clockwise sector 0..SECTOR_COUNT so
@@ -663,7 +625,15 @@ impl Mesh {
         }
     }
 
-    pub fn prepare(&mut self, input: &Input<'_>) -> (bool, Uniform) {
+    #[cfg(test)]
+    fn prepare(&mut self, input: &Input<'_>) -> (bool, Uniform) {
+        self.prepare_on(input, true)
+    }
+
+    /// Returns true only when vertices must be uploaded. Sub-cell motion and color changes
+    /// update only the uniform, as in CloudRenderer.prepare. `helpers`: whether the calling
+    /// thread is the frame's, which alone may share the cells with the frame's helper threads.
+    fn prepare_on(&mut self, input: &Input<'_>, helpers: bool) -> (bool, Uniform) {
         let (key, uniform) = input.state();
         if self.key.as_ref() == Some(&key) {
             return (false, uniform);
@@ -672,9 +642,10 @@ impl Mesh {
             self.mask = Some(CloudMask::build(input.texture));
         }
         let mask = self.mask.as_ref().expect("cloud mask built");
-        self.vertices.clear();
+        self.quads.clear();
+        self.uv = input.uv;
         if mask.filled_count == 0 {
-            self.vertices.shrink_to_fit();
+            self.quads.shrink_to_fit();
             self.rebuild_tiles(key.radius);
             self.key = Some(key);
             return (true, uniform);
@@ -695,29 +666,28 @@ impl Mesh {
         }
 
         // Pre-size on cold builds using the texture's actual cloud fill ratio so
-        // `vertices` avoids repeated doubling reallocations and 2x capacity overshoot.
-        if self.vertices.capacity() == 0 {
+        // `quads` avoids repeated doubling reallocations and 2x capacity overshoot.
+        if self.quads.capacity() == 0 {
             let total = (mask.w as usize).saturating_mul(mask.h as usize).max(1);
             let est_filled =
                 (self.cells.len() as u64 * u64::from(mask.filled_count) / total as u64) as usize;
-            let verts_per_cell = if !input.fast && key.top && key.bottom {
-                12
+            let per_cell = if !input.fast && key.top && key.bottom {
+                3
             } else {
-                8
+                2
             };
-            self.vertices
-                .reserve((est_filled * verts_per_cell + est_filled * 2).max(256));
+            self.quads
+                .reserve((est_filled * per_cell + est_filled / 2).max(64));
         }
 
         let (w, h) = (mask.w, mask.h);
         let mask_bits = &mask.bits;
         let (cell_x, cell_z) = (key.cell_x, key.cell_z);
-        let uv = input.uv;
         let vert_mask = u8::from(key.bottom) | (u8::from(key.top) << 1);
         let (sub_x, sub_z) = (key.sub_x, key.sub_z);
         // Each cell's quads come from its own texel alone: a large range's cells are shared with
         // the frame's helper threads, their quads appended in the cells' order either way.
-        let share = self.cells.len() >= SHARED_CELLS;
+        let share = helpers && self.cells.len() >= SHARED_CELLS;
 
         if w.is_power_of_two() && h.is_power_of_two() {
             let w_mask = (w - 1) as usize;
@@ -726,7 +696,7 @@ impl Mesh {
             let base_x = cell_x.rem_euclid(i64::from(w)) as usize;
             let base_z = cell_z.rem_euclid(i64::from(h)) as usize;
             if input.fast {
-                crate::par::extend_frame(&self.cells, share, &mut self.vertices, |cells, out| {
+                crate::par::extend_frame(&self.cells, share, &mut self.quads, |cells, out| {
                     for &(dx, dz) in cells {
                         let (dx, dz) = (i32::from(dx), i32::from(dz));
                         let tx = base_x.wrapping_add(dx as isize as usize) & w_mask;
@@ -734,11 +704,11 @@ impl Mesh {
                         if mask_bits[(tz << w_shift) | tx] == 0 {
                             continue;
                         }
-                        emit_flat_cell(out, dx as f32 * 12.0, dz as f32 * 12.0, uv);
+                        emit_flat_cell(out, (dx as i16, dz as i16));
                     }
                 });
             } else {
-                crate::par::extend_frame(&self.cells, share, &mut self.vertices, |cells, out| {
+                crate::par::extend_frame(&self.cells, share, &mut self.quads, |cells, out| {
                     for &(dx, dz) in cells {
                         let (dx, dz) = (i32::from(dx), i32::from(dz));
                         let tx = base_x.wrapping_add(dx as isize as usize) & w_mask;
@@ -747,14 +717,8 @@ impl Mesh {
                         if bits == 0 {
                             continue;
                         }
-                        emit_fancy_cell(
-                            out,
-                            vert_mask,
-                            bits,
-                            [dx - sub_x, dz - sub_z],
-                            [dx as f32 * 12.0, dz as f32 * 12.0],
-                            uv,
-                        );
+                        let rel = [dx - sub_x, dz - sub_z];
+                        emit_fancy_cell(out, vert_mask, bits, rel, (dx as i16, dz as i16));
                     }
                 });
             }
@@ -784,18 +748,18 @@ impl Mesh {
             }
             let (wrap_x, wrap_z) = (&self.wrap_x, &self.wrap_z);
             if input.fast {
-                crate::par::extend_frame(&self.cells, share, &mut self.vertices, |cells, out| {
+                crate::par::extend_frame(&self.cells, share, &mut self.quads, |cells, out| {
                     for &(dx, dz) in cells {
                         let (dx, dz) = (i32::from(dx), i32::from(dz));
                         let idx = wrap_z[(dz + r) as usize] + wrap_x[(dx + r) as usize];
                         if mask_bits[idx] == 0 {
                             continue;
                         }
-                        emit_flat_cell(out, dx as f32 * 12.0, dz as f32 * 12.0, uv);
+                        emit_flat_cell(out, (dx as i16, dz as i16));
                     }
                 });
             } else {
-                crate::par::extend_frame(&self.cells, share, &mut self.vertices, |cells, out| {
+                crate::par::extend_frame(&self.cells, share, &mut self.quads, |cells, out| {
                     for &(dx, dz) in cells {
                         let (dx, dz) = (i32::from(dx), i32::from(dz));
                         let idx = wrap_z[(dz + r) as usize] + wrap_x[(dx + r) as usize];
@@ -803,27 +767,21 @@ impl Mesh {
                         if bits == 0 {
                             continue;
                         }
-                        emit_fancy_cell(
-                            out,
-                            vert_mask,
-                            bits,
-                            [dx - sub_x, dz - sub_z],
-                            [dx as f32 * 12.0, dz as f32 * 12.0],
-                            uv,
-                        );
+                        let rel = [dx - sub_x, dz - sub_z];
+                        emit_fancy_cell(out, vert_mask, bits, rel, (dx as i16, dz as i16));
                     }
                 });
             }
         }
 
-        if self.vertices.is_empty() {
-            self.vertices.shrink_to_fit();
+        if self.quads.is_empty() {
+            self.quads.shrink_to_fit();
         } else {
-            let len = self.vertices.len();
+            let len = self.quads.len();
             // Release excess capacity if cloud distance shrank or growth overshot,
             // leaving 25% headroom so normal snap-to-snap density shifts don't reallocate.
-            if self.vertices.capacity() > (len + len / 2).max(4096) {
-                self.vertices.shrink_to(len + len / 4);
+            if self.quads.capacity() > (len + len / 2).max(1024) {
+                self.quads.shrink_to(len + len / 4);
             }
         }
 
@@ -833,9 +791,363 @@ impl Mesh {
     }
 }
 
+/// What the GPU holds of a [`Mesh`], and what drawing it needs.
+struct Drawn {
+    key: MeshKey,
+    quads: u32,
+    tiles: Vec<CloudTile>,
+    top: f32,
+}
+
+impl Drawn {
+    /// How many cells `key`'s mesh stands from this one, if this one may still be drawn in its
+    /// place: the same shape moved by at most one snap step, and not one with inward faces,
+    /// which surround the camera's own cell. `size`: the texture's, which the cells wrap
+    /// around.
+    fn stands_for(&self, key: &MeshKey, size: (u32, u32)) -> Option<[i64; 2]> {
+        let same = MeshKey {
+            cell_x: self.key.cell_x,
+            cell_z: self.key.cell_z,
+            ..*key
+        };
+        let moved = [
+            (key.cell_x - self.key.cell_x, i64::from(size.0)),
+            (key.cell_z - self.key.cell_z, i64::from(size.1)),
+        ]
+        .map(|(d, len)| (d + len / 2).rem_euclid(len.max(1)) - len / 2);
+        let inside = key.top && key.bottom && moved != [0, 0];
+        (same == self.key && !inside && moved.iter().all(|d| d.abs() <= SNAP_CELLS))
+            .then_some(moved)
+    }
+}
+
+/// A mesh built and handed to the GPU.
+struct Built {
+    mesh: Mesh,
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    drawn: Drawn,
+}
+
+/// The parts of an [`Input`] a build keeps.
+struct Job {
+    texture: Arc<Texture>,
+    uv: [f32; 2],
+    camera: glam::DVec3,
+    height: f32,
+    time: i64,
+    partial_tick: f64,
+    range: i32,
+    fast: bool,
+    color: [f32; 4],
+}
+
+impl Job {
+    fn input(&self) -> Input<'_> {
+        Input {
+            texture: &self.texture,
+            uv: self.uv,
+            camera: self.camera,
+            height: self.height,
+            time: self.time,
+            partial_tick: self.partial_tick,
+            range: self.range,
+            fast: self.fast,
+            color: self.color,
+        }
+    }
+
+    /// Builds `mesh` for these inputs and writes it into buffers of its size; `None` where
+    /// there was no video memory for them. `helpers`: as [`Mesh::prepare_on`].
+    fn build(
+        &self,
+        mut mesh: Mesh,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        helpers: bool,
+    ) -> Option<Built> {
+        mesh.forget();
+        mesh.prepare_on(&self.input(), helpers);
+        // A buffer of `len` bytes, filled by `fill`. Creation and write share one set of error
+        // scopes, which wgpu keeps per thread: on the mesh's own thread the frame's scopes don't
+        // see a write that found no staging memory, and uncaptured it would end the game.
+        let buffer = |label,
+                      len: usize,
+                      usage: wgpu::BufferUsages,
+                      fill: &dyn Fn(&mut wgpu::QueueWriteBufferView)| {
+            // Room for one quad where there is none, as a buffer has to hold something to bind.
+            let size = len.max(4 * std::mem::size_of::<Vertex>()) as u64;
+            frame_targets::made(device, frame_targets::Kind::Buffers, || {
+                let made = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage: usage | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                if let Some(len) = std::num::NonZeroU64::new(len as u64) {
+                    fill(&mut queue.write_buffer_with(&made, 0, len)?);
+                }
+                Some(made)
+            })?
+        };
+        let vertices = buffer(
+            "Cloud vertices",
+            mesh.vertex_count() * std::mem::size_of::<Vertex>(),
+            wgpu::BufferUsages::VERTEX,
+            &|view| {
+                let mut at = 0;
+                mesh.write_vertices(|quad| {
+                    let quad: &[u8] = bytemuck::cast_slice(quad);
+                    view.slice(at..at + quad.len()).copy_from_slice(quad);
+                    at += quad.len();
+                });
+            },
+        )?;
+        let indices: &[u8] = bytemuck::cast_slice(&mesh.tile_indices);
+        let indices = buffer(
+            "Cloud tile indices",
+            indices.len(),
+            wgpu::BufferUsages::INDEX,
+            &|view| view.slice(..).copy_from_slice(indices),
+        )?;
+        let drawn = Drawn {
+            key: mesh.key?,
+            quads: (mesh.vertex_count() / 4) as u32,
+            tiles: mesh.tiles().to_vec(),
+            top: mesh.tile_top(),
+        };
+        Some(Built {
+            mesh,
+            vertices,
+            indices,
+            drawn,
+        })
+    }
+}
+
+/// Where the renderer keeps the mesh it draws: its builder and the GPU buffers, with their
+/// sizes in vertices and indices.
+pub(crate) struct Target<'a> {
+    pub mesh: &'a mut Mesh,
+    pub vertices: &'a mut wgpu::Buffer,
+    pub capacity: &'a mut u64,
+    pub indices: &'a mut wgpu::Buffer,
+    pub index_capacity: &'a mut u64,
+}
+
+impl Target<'_> {
+    fn take(&mut self, built: Built) -> Drawn {
+        *self.mesh = built.mesh;
+        *self.vertices = built.vertices;
+        *self.capacity = built.drawn.quads.max(1) as u64 * 4;
+        *self.indices = built.indices;
+        *self.index_capacity = built.drawn.quads.max(1) as u64 * 6;
+        built.drawn
+    }
+}
+
+/// When the clouds get a new mesh. A flight needs one every [`SNAP_CELLS`] cells, milliseconds
+/// of building and copying: that one is built on a thread of its own while the mesh before it,
+/// which covers the same clouds, stays drawn. Every other change (the first mesh, the camera
+/// entering or leaving the layer, a jump) is built by the frame that needs it.
+#[derive(Default)]
+pub(crate) struct Rebuild {
+    drawn: Option<Drawn>,
+    pending: Option<std::thread::JoinHandle<Option<Built>>>,
+    /// The texture's copy a build on another thread reads, and which texture it copied.
+    texture: Option<(usize, Arc<Texture>)>,
+}
+
+impl Rebuild {
+    /// Builds the mesh again on the next `prepare`.
+    pub fn forget(&mut self) {
+        self.drawn = None;
+        self.pending = None;
+    }
+
+    /// [`Self::forget`], and drops the texture's copy, for a world that left.
+    pub fn release(&mut self) {
+        self.forget();
+        self.texture = None;
+    }
+
+    /// Of the mesh drawn.
+    pub fn tiles(&self) -> &[CloudTile] {
+        self.drawn.as_ref().map_or(&[], |d| &d.tiles)
+    }
+
+    /// Of the mesh drawn.
+    pub fn tile_top(&self) -> f32 {
+        self.drawn.as_ref().map_or(0.0, |d| d.top)
+    }
+
+    /// This frame's quads and uniform; `None` where there was no video memory for the mesh.
+    pub fn prepare(
+        &mut self,
+        mut target: Target<'_>,
+        device: &wgpu::Device,
+        queue: &submit::Queue,
+        input: &Input<'_>,
+    ) -> Option<(u32, Uniform)> {
+        if self.pending.as_ref().is_some_and(|p| p.is_finished()) {
+            let built = self.pending.take().expect("checked above").join();
+            match built.unwrap_or_else(|e| std::panic::resume_unwind(e)) {
+                Some(built) => self.drawn = Some(target.take(built)),
+                // No room: build it here, which says so.
+                None => self.drawn = None,
+            }
+        }
+        let (key, uniform) = input.state();
+        let size = (input.texture.0, input.texture.1);
+        if let Some(drawn) = &self.drawn {
+            if drawn.key == key {
+                return Some((drawn.quads, uniform));
+            }
+            if let Some([x, z]) = drawn.stands_for(&key, size) {
+                let mut stood = uniform;
+                stood.offset[0] -= (x * 12) as f32;
+                stood.offset[2] -= (z * 12) as f32;
+                let quads = drawn.quads;
+                // The cells it lacks are past the fog only this far from its origin
+                // (`MARGIN_CELLS`). The offset is the camera's position from it, negated.
+                let reach = -(SNAP_CELLS as f32 * 12.0 + STAND_IN_SLACK)..=STAND_IN_SLACK;
+                let near = [0, 2].iter().all(|&a| reach.contains(&stood.offset[a]));
+                if near && (self.pending.is_some() || self.start(target.mesh, device, queue, input))
+                {
+                    return Some((quads, stood));
+                }
+            }
+        }
+        self.pending = None;
+        let job = self.job(input);
+        let mesh = std::mem::take(target.mesh);
+        let built = job.build(mesh, device, &queue.unordered(), true)?;
+        let drawn = target.take(built);
+        let quads = drawn.quads;
+        self.drawn = Some(drawn);
+        Some((quads, uniform))
+    }
+
+    /// Starts the next mesh on a thread of its own; `false` where there was none to be had.
+    fn start(
+        &mut self,
+        mesh: &mut Mesh,
+        device: &wgpu::Device,
+        queue: &submit::Queue,
+        input: &Input<'_>,
+    ) -> bool {
+        let job = self.job(input);
+        let mesh = std::mem::take(mesh);
+        let (device, queue) = (device.clone(), queue.unordered());
+        let spawned = std::thread::Builder::new()
+            .name("cloud mesh".to_owned())
+            .spawn(move || job.build(mesh, &device, &queue, false));
+        self.pending = spawned.ok();
+        self.pending.is_some()
+    }
+
+    fn job(&mut self, input: &Input<'_>) -> Job {
+        let of = input.texture.2.as_ptr() as usize;
+        let texture = match &self.texture {
+            Some((at, texture)) if *at == of => Arc::clone(texture),
+            _ => {
+                let texture = Arc::new(input.texture.clone());
+                self.texture = Some((of, Arc::clone(&texture)));
+                texture
+            }
+        };
+        Job {
+            texture,
+            uv: input.uv,
+            camera: input.camera,
+            height: input.height,
+            time: input.time,
+            partial_tick: input.partial_tick,
+            range: input.range,
+            fast: input.fast,
+            color: input.color,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snap_step_keeps_the_mesh_before_it_drawn_where_it_stood() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
+            return;
+        };
+        let queue = submit::Queue::new(queue, false);
+        let quad = || {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 4 * std::mem::size_of::<Vertex>() as u64,
+                usage: wgpu::BufferUsages::VERTEX,
+                mapped_at_creation: false,
+            })
+        };
+        let (mut mesh, mut vertices, mut indices) = (Mesh::default(), quad(), quad());
+        let (mut capacity, mut index_capacity) = (4, 4);
+        let mut rebuild = Rebuild::default();
+        // Every cell filled, on a texture 256 cells wide: the camera starts in cell 0.
+        let texture = (256, 256, vec![true; 256 * 256]);
+        let mut input = Input {
+            texture: &texture,
+            uv: [0.5; 2],
+            camera: glam::DVec3::new(1.0, 100.0, 1.0),
+            height: CLOUD_HEIGHT,
+            time: 0,
+            partial_tick: 0.0,
+            range: 2,
+            fast: true,
+            color: [1.0; 4],
+        };
+        let mut prepare = |rebuild: &mut Rebuild, input: &Input<'_>| {
+            let target = Target {
+                mesh: &mut mesh,
+                vertices: &mut vertices,
+                capacity: &mut capacity,
+                indices: &mut indices,
+                index_capacity: &mut index_capacity,
+            };
+            rebuild
+                .prepare(target, &device, &queue, input)
+                .expect("room")
+        };
+        let (quads, first) = prepare(&mut rebuild, &input);
+        assert!(quads > 0);
+        assert_eq!(first.offset()[0], -1.0);
+        // One snap step (4 cells of 12 blocks): the mesh of cell 0 stays, 49 blocks behind.
+        input.camera.x += 48.0;
+        let (_, stood) = prepare(&mut rebuild, &input);
+        assert_eq!(stood.offset()[0], -49.0);
+        // The next mesh, of cell 4, takes over: 1 block behind.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let (_, uniform) = prepare(&mut rebuild, &input);
+            if uniform.offset()[0] == -1.0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the next mesh never came"
+            );
+            std::thread::yield_now();
+        }
+        // Across the texture's edge the mesh before it still stands one step back.
+        input.camera.x = 1.0 - 48.0;
+        prepare(&mut rebuild, &input);
+        input.camera.x = 1.0;
+        let (_, wrapped) = prepare(&mut rebuild, &input);
+        assert_eq!(wrapped.offset()[0], -49.0);
+        // The last build is done with the device before the test lets go of it.
+        if let Some(pending) = rebuild.pending.take() {
+            pending.join().expect("the build");
+        }
+    }
     #[test]
     fn cached_mesh_tracks_geometry_but_not_subcell_motion_or_color() {
         let texture = (8, 8, (0..64).map(|i| i % 3 != 0).collect());
@@ -852,8 +1164,8 @@ mod tests {
         };
         let mut mesh = Mesh::default();
         assert!(mesh.prepare(&input).0);
-        let vertices = bytemuck::cast_slice::<_, u8>(&mesh.vertices).to_vec();
-        let pointer = mesh.vertices.as_ptr();
+        let vertices = bytemuck::cast_slice::<_, u8>(&mesh.vertices()).to_vec();
+        let pointer = mesh.quads.as_ptr();
         for tick in 0..100 {
             input.time = tick;
             input.partial_tick = 0.5;
@@ -862,8 +1174,8 @@ mod tests {
             input.color = [0.8, 0.7, 0.6, 0.5];
             let (rebuilt, uniform) = mesh.prepare(&input);
             assert!(!rebuilt);
-            assert_eq!(mesh.vertices.as_ptr(), pointer);
-            assert_eq!(bytemuck::cast_slice::<_, u8>(&mesh.vertices), vertices);
+            assert_eq!(mesh.quads.as_ptr(), pointer);
+            assert_eq!(bytemuck::cast_slice::<_, u8>(&mesh.vertices()), vertices);
             assert_eq!(
                 uniform.offset[1],
                 (f64::from(192.33_f32) - input.camera.y) as f32
@@ -894,8 +1206,8 @@ mod tests {
             let mut fresh = Mesh::default();
             fresh.prepare(&input);
             assert_eq!(
-                bytemuck::cast_slice::<_, u8>(&mesh.vertices),
-                bytemuck::cast_slice::<_, u8>(&fresh.vertices)
+                bytemuck::cast_slice::<_, u8>(&mesh.vertices()),
+                bytemuck::cast_slice::<_, u8>(&fresh.vertices())
             );
             assert!(!mesh.prepare(&input).0);
         }
@@ -913,7 +1225,7 @@ mod tests {
         let empty = (1, 1, vec![false]);
         input.texture = &empty;
         assert!(reloaded.prepare(&input).0);
-        assert!(reloaded.vertices.is_empty());
+        assert!(reloaded.quads.is_empty());
         assert!(!reloaded.prepare(&input).0);
     }
 
@@ -947,8 +1259,8 @@ mod tests {
                     });
                     assert!(rebuilt);
                     assert_eq!(
-                        bytemuck::cast_slice::<_, u8>(&shared.vertices),
-                        bytemuck::cast_slice::<_, u8>(&serial.vertices),
+                        bytemuck::cast_slice::<_, u8>(&shared.vertices()),
+                        bytemuck::cast_slice::<_, u8>(&serial.vertices()),
                         "{}x{} texture, fast {fast}, camera at y {y}",
                         texture.0,
                         texture.1
@@ -987,7 +1299,7 @@ mod tests {
             assert_eq!(input.camera.x as f32 + uniform.offset[0], 0.0);
             // The trailing origin still covers the whole range past the camera.
             let far = mesh
-                .vertices
+                .vertices()
                 .iter()
                 .map(|v| v.pos[0] + uniform.offset[0])
                 .fold(f32::MIN, f32::max);
@@ -1066,6 +1378,58 @@ mod tests {
     }
 
     #[test]
+    fn no_cell_short_of_the_fog_is_missing_wherever_a_drawn_mesh_leaves_the_camera() {
+        let texture = (8, 8, vec![true; 64]);
+        // The camera's farthest places from the origin of a mesh that is still drawn, on X
+        // and on Z alike.
+        let (least, most) = (
+            -f64::from(STAND_IN_SLACK),
+            SNAP_CELLS as f64 * 12.0 + f64::from(STAND_IN_SLACK),
+        );
+        // Range 69 is the one that comes closest to a gap with fewer cells.
+        for range in [2, 3, 12, 69] {
+            let mut mesh = Mesh::default();
+            mesh.prepare(&Input {
+                texture: &texture,
+                uv: [0.5; 2],
+                camera: glam::DVec3::new(1.0, 100.0, 1.0),
+                height: CLOUD_HEIGHT,
+                time: 0,
+                partial_tick: 0.0,
+                range,
+                // Every filled cell gives flat quads over its own square.
+                fast: true,
+                color: [1.0; 4],
+            });
+            let built: std::collections::HashSet<(i32, i32)> = mesh
+                .vertices()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|quad| {
+                    let low = |a: usize| quad.iter().map(|v| v.pos[a]).fold(f32::MAX, f32::min);
+                    ((low(0) / 12.0) as i32, (low(2) / 12.0) as i32)
+                })
+                .collect();
+            // How far a cell is, on one axis, from the nearest of those places.
+            let gap = |cell: i32| {
+                let low = f64::from(cell) * 12.0;
+                (low - most).max(least - low - 12.0).max(0.0)
+            };
+            let fog = f64::from(range * 16);
+            let reach = (fog / 12.0) as i32 + 8;
+            for i in -reach..=reach {
+                for j in -reach..=reach {
+                    assert!(
+                        gap(i).hypot(gap(j)) >= fog || built.contains(&(i, j)),
+                        "range {range}: cell {i},{j} is inside the fog and missing"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cells_are_nearest_first_and_unique() {
         let cells: Vec<_> = cells(2).collect();
         assert_eq!(cells[0], (0, 0));
@@ -1103,6 +1467,24 @@ mod tests {
 
     #[test]
     fn optimized_prepare_matches_reference_for_pow2_and_non_pow2_textures() {
+        fn push_quad(
+            vertices: &mut Vec<crate::mesher::Vertex>,
+            p: [[f32; 3]; 4],
+            shade: u32,
+            normal: [i8; 4],
+            uv: [f32; 2],
+        ) {
+            vertices.extend(p.map(|pos| crate::mesher::Vertex {
+                normal,
+                pos,
+                uv,
+                layer: 4,
+                color: u32::MAX,
+                light: shade,
+                glint_uv: [0.0, 0.0],
+            }));
+        }
+
         fn reference_vertices(input: &Input<'_>) -> Vec<crate::mesher::Vertex> {
             let (key, uniform) = input.state();
             let (w, h, tex_cells) = input.texture;
@@ -1119,7 +1501,12 @@ mod tests {
                 }
                 let (x0, z0) = (dx as f32 * 12.0, dz as f32 * 12.0);
                 if input.fast {
-                    emit_flat_cell(&mut out, x0, z0, input.uv);
+                    let x1 = x0 + 12.0;
+                    let z1 = z0 + 12.0;
+                    let down = [[x1, 0.0, z0], [x1, 0.0, z1], [x0, 0.0, z1], [x0, 0.0, z0]];
+                    let up = [down[3], down[2], down[1], down[0]];
+                    push_quad(&mut out, down, 0, [0; 4], input.uv);
+                    push_quad(&mut out, up, 0, [0; 4], input.uv);
                     continue;
                 }
                 let mask = face_mask(
@@ -1213,7 +1600,7 @@ mod tests {
                         mesh.prepare(&input);
                         let expected = reference_vertices(&input);
                         assert_eq!(
-                            bytemuck::cast_slice::<_, u8>(&mesh.vertices),
+                            bytemuck::cast_slice::<_, u8>(&mesh.vertices()),
                             bytemuck::cast_slice::<_, u8>(&expected),
                             "mismatch for {}x{} fast={fast} pos=({x},{y},{z})",
                             texture.0,
@@ -1241,8 +1628,8 @@ mod tests {
         };
         let mut mesh = Mesh::default();
         assert!(mesh.prepare(&input).0);
-        let big_cap = mesh.vertices.capacity();
-        assert!(big_cap > 4096);
+        let big_cap = mesh.quads.capacity();
+        assert!(big_cap > 1024);
         // The flat plane also moves with the sampled layer without changing its quads.
         input.height = -12.25;
         for y in [-13.0, -12.25, -10.0, -8.25, 250.0] {
@@ -1254,7 +1641,7 @@ mod tests {
         // Shrinking cloud range releases excess vertex buffer capacity.
         input.range = 2;
         assert!(mesh.prepare(&input).0);
-        assert!(mesh.vertices.capacity() < big_cap / 2);
+        assert!(mesh.quads.capacity() < big_cap / 2);
     }
 
     #[test]
@@ -1277,7 +1664,8 @@ mod tests {
         };
         let mut mesh = Mesh::default();
         assert!(mesh.prepare(&input).0);
-        let quads = mesh.vertices.len() / 4;
+        let vertices = mesh.vertices();
+        let quads = vertices.len() / 4;
         assert!(quads > 0);
         assert_eq!(mesh.tile_indices.len(), quads * 6);
         let mut seen = vec![false; quads];
@@ -1295,7 +1683,7 @@ mod tests {
                 let q = (b / 4) as usize;
                 assert!(!seen[q], "quad {q} emitted twice");
                 seen[q] = true;
-                for v in &mesh.vertices[q * 4..q * 4 + 4] {
+                for v in &vertices[q * 4..q * 4 + 4] {
                     assert!(v.pos[0] >= tile.min_x && v.pos[0] <= tile.max_x);
                     assert!(v.pos[2] >= tile.min_z && v.pos[2] <= tile.max_z);
                 }

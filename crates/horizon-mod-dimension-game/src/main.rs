@@ -6,6 +6,8 @@
 //! where no player's state is swapped in. The run needs a `horizon-native-mods/dimprobe` package
 //! beside the executable, which the harness writes.
 //!
+//! `tests/left_out_world.rs` builds other mods into it with [`LIBRARY_MODS`].
+//!
 //! A crate and not an example of horizon-client: an example builds with the dev-dependencies, whose
 //! `testing` feature keeps the mods per thread, and the server thread would see none.
 use mod_api::__private::native::BuiltMod;
@@ -23,6 +25,38 @@ const BUILT: &[BuiltMod] = &[BuiltMod {
     version: "1.0.0",
     side: Side::Both,
 }];
+
+/// Builds these in instead of `dimprobe`: `left_out_addon` alone, or with `left_out_lib`, the library
+/// its manifest needs, for any other value than `without`; and `left_out_off`, which the test switches off.
+/// Their packages hold everything they add.
+const LIBRARY_MODS: &str = "HORIZON_TEST_LIBRARY_MODS";
+const WITH_LIBRARY: &[BuiltMod] = &[
+    BuiltMod {
+        id: "left_out_lib",
+        version: "1.0.0",
+        side: Side::Both,
+    },
+    WITHOUT_LIBRARY[0],
+    WITHOUT_LIBRARY[1],
+];
+const WITHOUT_LIBRARY: &[BuiltMod] = &[
+    BuiltMod {
+        id: "left_out_addon",
+        version: "1.0.0",
+        side: Side::Both,
+    },
+    BuiltMod {
+        id: "left_out_off",
+        version: "1.0.0",
+        side: Side::Both,
+    },
+];
+
+/// A mod whose code does nothing.
+struct Quiet;
+
+#[mod_api::__subscriptions]
+impl Hooks for Quiet {}
 
 /// A stone floor up to y=0 under a gold block at each chunk's corner, its y the world's seed
 /// modulo 16 above the floor: terrain only this generator makes.
@@ -183,10 +217,17 @@ impl Hooks for DimProbe {
 fn main() {
     horizon_mod_host::exit_if_compile_child();
     let startup = horizon_client::entry::prepare();
-    horizon_mod_host::main_with(
-        vec![ModEntry::new("dimprobe", Box::<DimProbe>::default())],
-        &[],
-        BUILT,
-        startup,
-    );
+    let built = match std::env::var(LIBRARY_MODS) {
+        Err(_) => BUILT,
+        Ok(with) if with == "without" => WITHOUT_LIBRARY,
+        Ok(_) => WITH_LIBRARY,
+    };
+    let mods = built
+        .iter()
+        .map(|built| match built.id {
+            "dimprobe" => ModEntry::new(built.id, Box::<DimProbe>::default()),
+            id => ModEntry::new(id, Box::new(Quiet)),
+        })
+        .collect();
+    horizon_mod_host::main_with(mods, &[], built, startup);
 }

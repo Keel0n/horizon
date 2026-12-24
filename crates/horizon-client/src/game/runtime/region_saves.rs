@@ -181,6 +181,14 @@ impl Game<'_> {
         }
     }
 
+    /// Whether every region has written its part of save round `round`. One that stopped has written its last. One that
+    /// was split off and has no slot yet has not: its parent's part is without it.
+    pub(super) fn regions_have_saved(&self, round: u64) -> bool {
+        let mut slots = (self.regions.resident.values()).flat_map(|set| &set.games);
+        // The round first: the region reports what it split off before the save that is without it.
+        slots.all(|slot| (slot.stopped || slot.saved_round() >= round) && !slot.has_born())
+    }
+
     /// Boundedly waits for every non-stopped resident region across all levels to complete save
     /// round `target_round` (bounded by the region watchdog limit). Logs a warning naming any
     /// region that failed, went away, or did not finish in time, without spinning on failed slots.
@@ -354,6 +362,9 @@ impl Game<'_> {
                 if !self.region_write_allowed() {
                     return RegionSaveStep::Abandoned;
                 }
+                if round > self.regions.saves.saved {
+                    self.regions.tasks.arrivals.written(self.queue_id());
+                }
                 self.regions.saves.saved = round;
                 self.regions.saves.saved_flush = flush;
                 self.regions.saves.due = None;
@@ -478,6 +489,11 @@ impl Game<'_> {
             );
             save_err = Some(e);
         }
+        if (save_err.as_deref()).is_none_or(super::persist::is_partial_save) {
+            self.regions.tasks.arrivals.written(self.queue_id());
+        } else {
+            self.regions.tasks.arrivals.keep_landed();
+        }
         if self.region_write_allowed() {
             self.save_region_level_data();
         }
@@ -562,6 +578,40 @@ mod tests {
     use horizon_client::save::{LevelShape, SaveDir, WriteFenced};
     use horizon_core::nbt::Tag;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_refused_player_does_not_hold_the_region_save_open() {
+        use horizon_client::lan::playerdata;
+        crate::game::region_teleport_tests::on_server_stack(|| {
+            crate::game::native_guest_turn_tests::with_guests(|game| {
+                let dir = tempfile::tempdir().unwrap();
+                game.world_root = dir.path().to_owned();
+                game.options.execution_role =
+                    crate::game::execution_role::ExecutionRole::DedicatedServer;
+                game.lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .update_guest(12, |g| g.placed = false)
+                    .unwrap();
+                let file = playerdata::path(dir.path(), 12);
+                std::fs::create_dir_all(&file).unwrap();
+                game.lan_guest_joined(12, &[], [3.0, 64.0, 5.0]);
+                let refused = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                assert!(refused.disconnect_pending && !refused.placed);
+                game.take_save_ask((1, 1));
+                game.save_region_if_due();
+                assert_eq!(game.regions.saves.saved, 1);
+                assert!(game.regions.saves.due.is_none());
+                assert!(
+                    horizon_client::save::read_player_dat(&playerdata::path(dir.path(), 13))
+                        .is_some()
+                );
+                assert!(file.is_dir());
+            });
+        });
+    }
 
     #[test]
     fn save_rounds_absorb_merges_saved_due_and_resave_and_resets_absorbed() {

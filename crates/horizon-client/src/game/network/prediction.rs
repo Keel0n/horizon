@@ -180,6 +180,11 @@ impl Game<'_> {
             .guest(conn)
             .map(|g| host.hub.lids.near(&g.dimension, g.position))
             .unwrap_or_default();
+        let geysers = host
+            .hub
+            .guest(conn)
+            .map(|g| host.hub.geysers.near(&g.dimension, g.position, tick))
+            .unwrap_or_default();
         let over = host
             .hub
             .update_guest(conn, |g| {
@@ -251,6 +256,7 @@ impl Game<'_> {
                 };
                 if let Some(record) = g.record.as_deref_mut() {
                     record.lids = lids.span();
+                    record.geysers = geysers;
                 }
                 let turn = Turn {
                     held,

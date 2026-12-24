@@ -19,6 +19,10 @@ def sample(comm, cpu_ns):
     return probe.Snapshot(comm, dict.fromkeys(probe.THREAD_METRICS) | {"cpu_ns": cpu_ns})
 
 
+def thread(name, cpu_ns, unnamed=False):
+    return {"comm": name, "cpu_ns": cpu_ns, "matches_process_name": unnamed}
+
+
 class ThreadProbeTests(unittest.TestCase):
     def test_proc_snapshot_reads_identity_and_units(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -82,6 +86,61 @@ class ThreadProbeTests(unittest.TestCase):
             summary = json.loads(result.stdout)
             self.assertEqual(summary["cpu_s"]["median"], 1.25)
             self.assertEqual(summary["unnamed_helpers"], [1])
+
+    def compare_cpu(self, after, *, comm="tick"):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / "before.json"
+            baseline.write_text(json.dumps({"threads": [thread("tick", 2_000_000_000)]}), encoding="utf-8")
+            paths = [root / f"after-{index}.json" for index in range(len(after))]
+            for path, threads in zip(paths, after):
+                path.write_text(json.dumps({"threads": threads}), encoding="utf-8")
+            select = ["--comm", comm] if comm is not None else []
+            result = subprocess.run(
+                [sys.executable, str(probe.__file__), "compare", *select, "--before", str(baseline),
+                 "--after", *(str(path) for path in paths)],
+                capture_output=True, encoding="utf-8", timeout=10,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_comparison_distinguishes_unmeasured_cpu_from_measured_zero(self):
+        for label, threads, expected in (
+            ("empty", [], None),
+            ("all null", [thread("tick", None)], None),
+            ("selected null", [thread("tick", None), thread("render", 5)], None),
+            ("partial name", [thread("tick", None), thread("tick", 2_000_000_000)], None),
+            ("zero", [thread("tick", 0)], 0),
+            ("absent", [thread("render", 5)], 0),
+        ):
+            with self.subTest(label=label):
+                report = self.compare_cpu([threads])
+                total = report["after"]["cpu_s"]
+                tick = report["after"]["cpu_s_by_comm"]["tick"]
+                self.assertEqual(total and total["median"], expected)
+                self.assertEqual(tick and tick["median"], expected)
+                change = None if expected is None else -1.0
+                self.assertEqual(report["cpu_s"]["relative_delta"], change)
+                self.assertEqual(report["cpu_s_by_comm"]["tick"]["relative_delta"], change)
+
+    def test_comparison_excludes_missing_samples_but_counts_observed_absences(self):
+        report = self.compare_cpu([
+            [thread("tick", None, unnamed=True), thread("render", 5)],
+            [thread("tick", 6_000_000_000)],
+            [thread("render", 5)],
+        ])
+        self.assertEqual(report["after"]["runs"], 3)
+        self.assertEqual(report["after"]["unnamed_helpers"], [1, 0, 0])
+        self.assertEqual(report["after"]["cpu_s"]["median"], 3)
+        self.assertEqual(report["after"]["cpu_s_by_comm"]["tick"]["median"], 3)
+        self.assertEqual(report["cpu_s"]["relative_delta"], 0.5)
+        self.assertEqual(report["cpu_s_by_comm"]["tick"]["relative_delta"], 0.5)
+
+    def test_missing_thread_does_not_hide_another_names_measurement(self):
+        report = self.compare_cpu([[thread("tick", None), thread("render", 3_000_000_000)]], comm=None)
+        self.assertIsNone(report["after"]["cpu_s"])
+        self.assertIsNone(report["after"]["cpu_s_by_comm"]["tick"])
+        self.assertEqual(report["after"]["cpu_s_by_comm"]["render"]["median"], 3.0)
 
     @unittest.skipUnless(sys.platform == "linux", "reads Linux /proc")
     def test_spawned_cpu_bound_child_matches_wait4(self):

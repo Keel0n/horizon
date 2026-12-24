@@ -18,7 +18,7 @@ use super::{
     biome_chunk::{BiomeChunk, BiomeRegionError, BlockBiomeChunk, bake_block_biomes},
     biome_chunks::BiomeChunks,
     biome_source::{BiomeSourceCatalog, ResolvedBiomeSource, regions::RegionLayout},
-    biome_temperature::{BiomeTemperature, BiomeTemperatureSettings},
+    biome_temperature::{BiomeTemperature, BiomeTemperatureSettings, Precipitation},
     carver::{CarverCatalog, WorldCarver, generate_carving_mask_seeded},
     carving::{CarvingBlocks, apply_carving_mask_shared},
     climate::{ClimateSampler, decode_parameter, quantize},
@@ -556,6 +556,8 @@ struct PipelineCore<R: RandomSource> {
     /// The terrain density's cell lattice each biome chunk's climate volume
     /// sampled, for the noise fill of this chunk and its -X/-Z neighbours.
     lattice_cache: LatticeCache,
+    /// Preliminary surface levels the aquifers of neighbouring chunks share.
+    surface_levels: Arc<super::aquifer::SurfaceLevels>,
     biome_work: ChunkWork,
     carver_cache: CarverCache,
     pub(super) decoration: Option<Arc<super::generator_decoration::Decoration>>,
@@ -1000,6 +1002,7 @@ where
             picker,
             biome_cache: BiomeCache::new(),
             lattice_cache: LatticeCache::new(),
+            surface_levels: Default::default(),
             biome_work: ChunkWork::new(),
             carver_cache: CarverCache::new(),
             decoration: None,
@@ -1331,6 +1334,8 @@ where
         pos: ChunkPos,
         context: &mut SamplerContext,
     ) -> Result<ProtoChunk, GeneratorError> {
+        // Taken before anything can panic: the worker outlives a failed job.
+        let unfilled = std::mem::take(&mut worker.unfilled);
         let data = &self.data;
         let (min, height) = (self.settings.noise_min_y, self.settings.noise_height);
         let mut clock = std::time::Instant::now();
@@ -1437,32 +1442,37 @@ where
             _ => (Vec::new(), Starts::default(), Vec::new()),
         };
         // `FlatLevelSource.buildTerrain`: the layers, and nothing else (no noise, surface or carvers).
-        if let Some(flat) = &self.flat {
-            for (i, &state) in flat.states.iter().enumerate() {
-                let y = flat.min_y + i as i32;
-                if y >= self.settings.level_min_y + self.settings.level_height {
-                    break;
-                }
-                if flat.null[i] || data.states.get(state).is_air() {
-                    continue;
-                }
-                for z in 0..16 {
-                    for x in 0..16 {
-                        chunk
-                            .set_block_raw(
-                                pos.x.wrapping_shl(4) + x,
-                                y,
-                                pos.z.wrapping_shl(4) + z,
-                                state,
-                            )
-                            .map_err(stage("flat"))?;
+        // A saved chunk replaces every block: nothing is filled, carved or surfaced under it.
+        // A mod's terrain stages run as they always did.
+        let unfilled = unfilled && self.mod_terrain.is_none();
+        if self.flat.is_some() || unfilled {
+            if let Some(flat) = self.flat.as_ref().filter(|_| !unfilled) {
+                for (i, &state) in flat.states.iter().enumerate() {
+                    let y = flat.min_y + i as i32;
+                    if y >= self.settings.level_min_y + self.settings.level_height {
+                        break;
+                    }
+                    if flat.null[i] || data.states.get(state).is_air() {
+                        continue;
+                    }
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            chunk
+                                .set_block_raw(
+                                    pos.x.wrapping_shl(4) + x,
+                                    y,
+                                    pos.z.wrapping_shl(4) + z,
+                                    state,
+                                )
+                                .map_err(stage("flat"))?;
+                        }
                     }
                 }
+                // As for the noise fill below: vanilla's terrain post-step
+                // (ChunkStatusTasks.buildTerrain) primes the final maps and copies
+                // WORLD_SURFACE/OCEAN_FLOOR onto the `*_WG` ones, freezing them over the
+                // finished layers for decoration.
             }
-            // As for the noise fill below: vanilla's terrain post-step
-            // (ChunkStatusTasks.buildTerrain) primes the final maps and copies
-            // WORLD_SURFACE/OCEAN_FLOOR onto the `*_WG` ones, freezing them over the
-            // finished layers for decoration.
             chunk
                 .prime_heightmaps(&[
                     HeightmapType::MotionBlocking,
@@ -1501,6 +1511,10 @@ where
             .structures
             .as_ref()
             .and_then(|s| s.beardifier(&references, &across, pos));
+        // World fields belong to this chunk, and a mod's density function may answer anything.
+        let shares_surfaces = beard.is_none()
+            && blender.is_empty()
+            && super::mod_density_functions::mod_density_function_types().is_empty();
         if beard.is_some() || !blender.is_empty() {
             let mut fields = horizon_core::density::WorldFields::default();
             if let Some(beard) = beard {
@@ -1542,7 +1556,8 @@ where
                     context,
                 )
                 .map_err(stage("aquifer"))?
-                .for_terrain(),
+                .for_terrain()
+                .share_surfaces(shares_surfaces.then(|| self.surface_levels.clone())),
             ),
             None => Box::new(DisabledAquifer::new(
                 self.picker,
@@ -1779,6 +1794,15 @@ impl<R: RandomSource> Pipeline<R>
 where
     R::Positional: Clone + Send + Sync,
 {
+    /// Whether generation lays snow on top of a far sample, but for what the block there is:
+    /// `Biome.shouldSnow`, in a biome that has the feature asking it.
+    fn snows_on(&self, worker: &mut WorkerState, sample: &SurfaceSample, x: i32, z: i32) -> bool {
+        sample.water.is_none()
+            && self.data.freezes_top(sample.biome)
+            && worker.temperatures[sample.biome.0 as usize]
+                .precipitation_at(BlockPos::new(x, sample.height, z), self.settings.sea_level)
+                == Precipitation::Snow
+    }
     /// WorldGenRegion's level random, positioned at the center chunk.
     fn region_random_at(&self, center: ChunkPos) -> R {
         self.root
@@ -2472,6 +2496,8 @@ pub struct StageTimings {
 /// Worker-owned mutable caches. Biome temperature caches mirror vanilla's
 /// thread-local caches and never change results.
 pub(super) struct WorkerState {
+    /// Set for [`GeneratorWorker::resume_proto`].
+    unfilled: bool,
     pub(super) temperatures: Vec<BiomeTemperature>,
     terrain_context: SamplerContext,
     biome_context: SamplerContext,
@@ -2730,6 +2756,7 @@ where
     fn release_caches(&self) {
         self.biome_cache.clear();
         self.lattice_cache.clear();
+        self.surface_levels.clear();
         self.carver_cache.clear();
     }
     fn cache_census(&self) -> CacheCensus {
@@ -3137,6 +3164,7 @@ where
                 state,
                 water,
                 biome,
+                snows: false,
             });
         }
         let y = height - 1;
@@ -3186,12 +3214,16 @@ where
                 spans.insert(index, (y, max, state));
             }
         }
-        Some(SurfaceSample {
+        drop(material);
+        let mut sample = SurfaceSample {
             height,
             state,
             water,
             biome,
-        })
+            snows: false,
+        };
+        sample.snows = self.snows_on(worker, &sample, x, z);
+        Some(sample)
     }
     fn lod_grid(
         &self,
@@ -3552,9 +3584,18 @@ where
                     state,
                     water,
                     biome,
+                    snows: false,
                 }),
                 spans,
             ));
+        }
+        drop(material);
+        for (index, (sample, _)) in result.iter_mut().enumerate() {
+            if let Some(sample) = sample {
+                let wx = x + (index % side) as i32 * width;
+                let wz = z + (index / side) as i32 * width;
+                sample.snows = self.snows_on(worker, sample, wx, wz);
+            }
         }
         Ok(result)
     }
@@ -3710,6 +3751,7 @@ impl OverworldGenerator {
                     state,
                     water,
                     biome: sample.biome,
+                    snows: sample.snows,
                 });
             }
         }
@@ -4061,6 +4103,7 @@ impl OverworldGenerator {
         GeneratorWorker {
             pipeline: self.pipeline.clone(),
             state: WorkerState {
+                unfilled: false,
                 temperatures: data
                     .temperatures
                     .iter()
@@ -4095,6 +4138,8 @@ pub struct SurfaceSample {
     pub state: BlockStateId,
     pub water: Option<(i32, BlockStateId)>,
     pub biome: BiomeId,
+    /// Snow falls on it: it stands in the open, where its biome is cold enough.
+    pub snows: bool,
 }
 
 pub type LodColumn = (Option<SurfaceSample>, Vec<(i32, i32, BlockStateId)>);
@@ -4111,6 +4156,12 @@ impl GeneratorWorker {
         let result = self.pipeline.generate(&mut self.state, pos);
         self.state.timings.chunks += 1;
         result
+    }
+    /// [`Self::generate_proto`] for a chunk a saved record is about to overwrite: biomes and
+    /// structure starts and references, with the terrain left air.
+    pub fn resume_proto(&mut self, pos: ChunkPos) -> Result<ProtoChunk, GeneratorError> {
+        self.state.unfilled = true;
+        self.generate_proto(pos)
     }
     /// Noise/aquifer surface and its material rule, without chunks, structures or features.
     pub fn surface_sample(&mut self, x: i32, z: i32) -> Option<SurfaceSample> {
@@ -7767,6 +7818,53 @@ mod tests {
             saw_terracotta,
             "expected terracotta from eroded_badlands bandlands"
         );
+    }
+
+    /// Far columns of a cold biome have snow only if its features lay it in the real chunks.
+    #[test]
+    fn far_samples_snow_only_in_biomes_that_freeze_their_top_layer() {
+        // How many of the snowy taiga's dry far columns have snow, and how many there are.
+        let snow = |steps: serde_json::Value| {
+            let mut fixture = build_synthetic_reuse_data();
+            let taiga = fixture.data.biome_id("minecraft:snowy_taiga").unwrap();
+            let data = Arc::get_mut(&mut fixture.data).unwrap();
+            let json = &mut data.biome_json[taiga.0 as usize];
+            let mut biome: serde_json::Value = serde_json::from_str(json).unwrap();
+            biome["features"] = steps;
+            *json = biome.to_string();
+            let resources = data.feature_resources.as_mut().unwrap();
+            resources.placed.insert(
+                "pack:frost".into(),
+                r#"{"feature": {"type": "freeze_top_layer"}, "placement": []}"#.into(),
+            );
+            resources
+                .feature_tags
+                .insert("pack:cold".into(), r#"{"values": ["pack:frost"]}"#.into());
+            let generator = OverworldGenerator::for_world(
+                Arc::clone(&fixture.data),
+                12345,
+                "minecraft:normal",
+                "minecraft:overworld",
+                false,
+            )
+            .unwrap();
+            let mut worker = generator.worker();
+            let mut samples: Vec<_> = worker
+                .lod_grid(0, 0, 16, 32, true)
+                .unwrap()
+                .into_iter()
+                .filter_map(|(sample, _)| sample)
+                .collect();
+            samples.extend((0..32).filter_map(|i| worker.surface_sample(i * 16, i * 16)));
+            samples.retain(|sample| sample.biome == taiga && sample.water.is_none());
+            assert!(!samples.is_empty(), "no dry snowy taiga in the sample");
+            let snowy = samples.iter().filter(|sample| sample.snows).count();
+            (snowy, samples.len())
+        };
+        let (snowy, dry) = snow(serde_json::json!([["minecraft:freeze_top_layer"]]));
+        assert_eq!(snowy, dry);
+        assert_eq!(snow(serde_json::json!(["#pack:cold"])), (dry, dry));
+        assert_eq!(snow(serde_json::json!([["minecraft:ore_coal"]])), (0, dry));
     }
 
     #[test]

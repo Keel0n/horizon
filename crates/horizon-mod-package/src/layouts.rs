@@ -97,33 +97,30 @@ mod tests {
     }
 }
 
-/// Refuse a dependency crossing the two execution targets before graph resolution.
+/// Whether `dependent` declares `library` and the two run on different targets (native and
+/// wasm). Such a dependency is never linked: the dependent reaches the library only through the
+/// game, so it loads after it and needs it installed, but calls none of its code.
+pub fn crosses_targets(dependent: &crate::Manifest, library: &crate::Manifest) -> bool {
+    dependent.dependencies.contains_key(&library.id)
+        && ((dependent.native.is_some() && library.wasm.is_some())
+            || (dependent.wasm.is_some() && library.native.is_some()))
+}
+
+/// Refuse a cross-target dependency built against another layout of the library's types, before
+/// graph resolution. A cross-target dependency whose recorded layouts match (or that recorded
+/// none) is allowed.
 pub fn mixed_refusal(dependent: &crate::Package, library: &crate::Package) -> Option<String> {
     let dep = &dependent.manifest;
     let lib = &library.manifest;
-    if !dep.dependencies.contains_key(&lib.id)
-        || !((dep.native.is_some() && lib.wasm.is_some())
-            || (dep.wasm.is_some() && lib.native.is_some()))
-    {
+    if !crosses_targets(dep, lib) {
         return None;
     }
-    if let Some(name) = dependent
+    let name = dependent
         .layouts
-        .first_difference(&lib.id, &library.layouts)
-    {
-        return Some(format!(
-            "{}: layout mismatch in library {} for type {name}",
-            dep.id, lib.id
-        ));
-    }
-    let (library_target, dependent_target) = if lib.native.is_some() {
-        ("native", "wasm")
-    } else {
-        ("wasm", "native")
-    };
+        .first_difference(&lib.id, &library.layouts)?;
     Some(format!(
-        "{} is a {library_target} mod; {dependent_target} mod {} depends on it: mixed native and wasm dependencies aren't supported yet",
-        lib.id, dep.id
+        "{}: layout mismatch in library {} for type {name}",
+        dep.id, lib.id
     ))
 }
 
@@ -170,21 +167,15 @@ mod edge_tests {
                 "0123456789abcdef"
             },
         );
-        let reason = mixed_refusal(&dependent, &library).unwrap();
+        assert!(crosses_targets(&dependent.manifest, &library.manifest));
+        let reason = mixed_refusal(&dependent, &library);
         if mismatch {
-            assert_eq!(reason, "addon: layout mismatch in library lib for type A");
-        } else {
-            let (lib_target, dep_target) = if native {
-                ("wasm", "native")
-            } else {
-                ("native", "wasm")
-            };
             assert_eq!(
-                reason,
-                format!(
-                    "lib is a {lib_target} mod; {dep_target} mod addon depends on it: mixed native and wasm dependencies aren't supported yet"
-                )
+                reason.as_deref(),
+                Some("addon: layout mismatch in library lib for type A")
             );
+        } else {
+            assert_eq!(reason, None, "a matching cross-target dependency loads");
         }
     }
     #[test]
@@ -192,6 +183,7 @@ mod edge_tests {
         let mut dependent = package("addon", true, true, "0123456789abcdef");
         let library = package("lib", true, false, "1123456789abcdef");
         assert!(mixed_refusal(&dependent, &library).is_none());
+        assert!(!crosses_targets(&dependent.manifest, &library.manifest));
         dependent.manifest.dependencies.clear();
         let library = package("lib", false, false, "1123456789abcdef");
         assert!(mixed_refusal(&dependent, &library).is_none());
@@ -207,11 +199,7 @@ mod edge_tests {
                 .contains("type A")
         );
         dependent.layouts = Layouts::default();
-        assert!(
-            mixed_refusal(&dependent, &library)
-                .unwrap()
-                .contains("aren't supported yet")
-        );
+        assert_eq!(mixed_refusal(&dependent, &library), None);
     }
     #[test]
     fn wasm_native_mismatch() {

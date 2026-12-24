@@ -35,8 +35,8 @@ fn water_spreads_on_a_floor() {
         for _ in 0..10 {
             w.tick();
         }
-        assert_eq!(w.name(BlockPos::new(0, 1, -1)), "minecraft:water");
-        assert_eq!(w.name(BlockPos::new(1, 1, 0)), "minecraft:water");
+        assert_eq!(w.name(BlockPos::new(0, 1, -1)), "water[level=1]");
+        assert_eq!(w.name(BlockPos::new(1, 1, 0)), "water[level=1]");
         assert_eq!(w.get(BlockPos::new(0, 1, 1)), air);
         assert_eq!(w.get(BlockPos::new(-1, 1, 0)), air);
     }
@@ -56,8 +56,8 @@ fn water_spreads_on_a_floor() {
         for _ in 0..6 {
             w.tick();
         }
-        assert_eq!(w.name(BlockPos::new(1, 1, 0)), "minecraft:water");
-        assert_eq!(w.name(BlockPos::new(0, 1, -1)), "minecraft:water");
+        assert_eq!(w.name(BlockPos::new(1, 1, 0)), "water[level=1]");
+        assert_eq!(w.name(BlockPos::new(0, 1, -1)), "water[level=1]");
         assert_eq!(w.get(BlockPos::new(0, 1, 1)), air);
     }
 
@@ -75,7 +75,7 @@ fn water_spreads_on_a_floor() {
         for _ in 0..6 {
             w.tick();
         }
-        assert_eq!(w.name(BlockPos::new(0, 1, -1)), "minecraft:water");
+        assert_eq!(w.name(BlockPos::new(0, 1, -1)), "water[level=1]");
         assert_eq!(w.get(BlockPos::new(0, 1, 1)), air);
         assert_eq!(w.get(BlockPos::new(-1, 1, 0)), air);
     }

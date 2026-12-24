@@ -129,6 +129,7 @@ mod sweep_tests {
         wither: std::sync::Arc<std::sync::Mutex<Option<mod_api::EffectKey>>>,
         speed: std::sync::Arc<std::sync::Mutex<Option<mod_api::EffectKey>>>,
         stuck: bool,
+        reset_fall_distance: bool,
         kill_after: Option<usize>,
         panic_after: Option<usize>,
     }
@@ -173,6 +174,12 @@ mod sweep_tests {
                 mod_api::InsideEffect::Freeze,
                 mod_api::EntityWrite::Push([0.5, 0.0, 0.0]),
             );
+            if self.reset_fall_distance {
+                event.run_after(
+                    mod_api::InsideEffect::Freeze,
+                    mod_api::EntityWrite::ResetFallDistance,
+                );
+            }
             if self.stuck {
                 event.run_after(
                     mod_api::InsideEffect::Freeze,
@@ -954,6 +961,106 @@ mod sweep_tests {
                     "a removed projectile is not walked"
                 );
                 assert!((arrow.velocity.x - before).abs() < 1e-9);
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_projectile_contact_reset_keeps_the_current_descent() {
+        use crate::game::creatures::ProjWorld;
+        use crate::game::entity::Entity;
+        use horizon_client::projectiles::{Projectile, ProjectileKind};
+        use horizon_core::geometry::Vec3;
+
+        let part = InsidePart {
+            reset_fall_distance: true,
+            ..InsidePart::default()
+        };
+        let mods = install_inside_mod("inside-shot-fall", &part);
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                let _ = horizon_client::block_contact::HOOKS.set(super::BLOCK_CONTACT_HOOKS);
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                game.world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+                );
+                game.world.set(1, 100, 0, stone).unwrap();
+                for (x, post_reset, expected) in
+                    [(1.5, false, 1.0), (3.5, false, 5.0), (1.5, true, 0.0)]
+                {
+                    let mut shot =
+                        Projectile::new(ProjectileKind::Snowball, Vec3::new(x, 101.5, 0.5), None);
+                    shot.id = 9;
+                    shot.no_gravity = true;
+                    shot.velocity.y = -1.0 / f64::from(0.99_f32);
+                    shot.fall_distance = 4.0;
+                    shot.tick_through(&ProjWorld {
+                        w: &game.mob_world_base(&[]),
+                        targets: &[],
+                        border: None,
+                    });
+                    if post_reset {
+                        // The explicit reset used by an entity-tick Post hook.
+                        Entity::reset_fall_distance(&mut shot);
+                    }
+                    horizon_client::block_contact::in_level(Some("minecraft:overworld"), || {
+                        game.sweep_projectile_inside(&mut shot);
+                    });
+                    assert_eq!(shot.fall_distance, expected);
+                }
+
+                // The snowball's box grazes these blocks while its ray stays
+                // outside them. Honey resets the fall between the two parts.
+                let honey = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:honey_block")
+                    .unwrap();
+                for (y, block) in [(102, stone), (101, honey), (100, stone)] {
+                    game.world.set(5, y, 10, block).unwrap();
+                }
+                let mut shot =
+                    Projectile::new(ProjectileKind::Snowball, Vec3::new(6.1, 102.5, 10.5), None);
+                shot.id = 9;
+                shot.no_gravity = true;
+                shot.velocity.y = -2.0 / f64::from(0.99_f32);
+                shot.fall_distance = 4.0;
+                assert!(
+                    shot.tick(&ProjWorld {
+                        w: &game.mob_world_base(&[]),
+                        targets: &[],
+                        border: None,
+                    })
+                    .0
+                );
+                assert_eq!(
+                    shot.fall_distance, 2.0,
+                    "the honey slide reset the old fall"
+                );
+                horizon_client::block_contact::in_level(Some("minecraft:overworld"), || {
+                    game.sweep_projectile_inside(&mut shot);
+                });
+                assert_eq!(shot.fall_distance, 2.0);
+                assert_eq!(
+                    *part.contacts.lock().unwrap(),
+                    [[1, 100, 0], [1, 100, 0], [5, 102, 10], [5, 100, 10]]
+                );
+                let falls: Vec<_> = part
+                    .swept
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|contact| contact.fall_distance)
+                    .collect();
+                assert_eq!(falls, [4.0, 0.0, 4.0, 0.0]);
             });
         });
     }

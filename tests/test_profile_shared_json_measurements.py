@@ -38,6 +38,25 @@ class HostFallbackTests(unittest.TestCase):
         with mock.patch.object(os, "getloadavg", lambda: (1.0, 2.0, 3.0), create=True):
             self.assertEqual(profile.load_average(), (1.0, 2.0, 3.0))
 
+    @unittest.skipUnless(os.name == "nt", "exercises the native Windows profiler subprocess")
+    def test_gameplay_decode_reports_both_phases_without_load_average(self):
+        with tempfile.TemporaryDirectory() as name:
+            scratch = Path(name)
+            resources = scratch / "resources"
+            resources.mkdir()
+            binary = scratch / "probe.cmd"
+            binary.write_bytes(b'@echo off\r\nif "%~2"=="validate" (echo phase_ms=5) else (echo phase_ms=2)\r\n'
+                               b'echo total_ms=8\r\n')
+            tool = ROOT / "tools" / "profile_gameplay_decode.py"
+            result = subprocess.run([sys.executable, tool, "--binary", binary, "--resources", resources,
+                                     "--repeats", "1"], cwd=scratch, capture_output=True, encoding="utf-8", timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["load_averages_before_after"], [None, None])
+            for mode, phase in (("validate", 5.0), ("typed", 2.0)):
+                self.assertEqual(report["metrics"][mode]["phase_ms"]["samples"], [phase])
+                self.assertEqual(report["metrics"][mode]["total_ms"]["samples"], [8.0])
+
     def test_run_without_wait4_omits_rusage_measurements(self):
         class FakePopen:
             def __init__(self, argv, stdout=None, stderr=None):

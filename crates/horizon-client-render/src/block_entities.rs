@@ -1668,6 +1668,15 @@ impl BlockEntities {
         }
         self.retire_taken(gone);
     }
+    /// Gives back the room the tables kept from a larger view.
+    pub fn shrink_to_fit(&mut self) {
+        self.map.shrink_to_fit();
+        self.generations.shrink_to_fit();
+        self.by_chunk.shrink_to_fit();
+        self.live.shrink_to_fit();
+        self.asleep.shrink_to_fit();
+        self.ticker_orders.shrink_to_fit();
+    }
     pub fn clear(&mut self) {
         self.unload_attachments();
         self.generations.clear();

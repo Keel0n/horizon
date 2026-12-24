@@ -1052,8 +1052,7 @@ fn smooth_lighting_off_disables_ao_on_all_faces() {
     let mesh = mesh_columns_with_ao(
         key,
         &refs,
-        &FxHashSet::default(),
-        None,
+        (&FxHashSet::default(), None),
         &no_edges,
         &[],
         AoMode::from_settings(key.level, false, false),
@@ -1125,8 +1124,7 @@ fn separate_ao_keeps_rgb_clean_and_carries_ao_in_alpha() {
     let mesh = mesh_columns_with_ao(
         key,
         &refs,
-        &FxHashSet::default(),
-        None,
+        (&FxHashSet::default(), None),
         &no_edges,
         &[],
         AoMode::from_settings(key.level, true, true),

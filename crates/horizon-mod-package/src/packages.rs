@@ -1,5 +1,5 @@
 //! Canonical native package files shared by data preparation and engine validation.
-use crate::{Manifest, Package, manifest::Rules, mod_list::NATIVE_DIR};
+use crate::{Manifest, Package, icon::Icon, manifest::Rules, mod_list::NATIVE_DIR};
 use std::{
     fmt,
     path::{Path, PathBuf},
@@ -10,8 +10,15 @@ use std::{
 pub struct AdjacentManifest {
     pub path: PathBuf,
     pub manifest: Manifest,
+    /// Validated `icon.png` bytes carried by the package, if present.
+    pub icon: Option<Icon>,
+}
+
+impl AdjacentManifest {
     /// Whether the package carries an `icon.png`.
-    pub has_icon: bool,
+    pub fn has_icon(&self) -> bool {
+        self.icon.is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -63,7 +70,7 @@ fn read_as(path: &Path, rules: Rules) -> Result<AdjacentManifest, ReadError> {
     Ok(AdjacentManifest {
         path: path.to_owned(),
         manifest: package.manifest,
-        has_icon: package.icon.is_some(),
+        icon: package.icon,
     })
 }
 
@@ -146,5 +153,48 @@ mod tests {
         assert!(
             matches!(read_native(&dir), Err(ReadError::NotNative { path, id }) if path == dir && id == "broken")
         );
+    }
+
+    #[test]
+    fn adjacent_and_read_native_preserve_valid_icon_bytes() {
+        let home = Scratch::new();
+        let with_icon = home.package("with_icon");
+        let without_icon = home.package("without_icon");
+
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 16, 16);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&vec![0xff; 16 * 16 * 4]).unwrap();
+        }
+        fs::write(with_icon.join("icon.png"), &png_bytes).unwrap();
+
+        let direct = read_native(&with_icon).unwrap();
+        assert!(direct.has_icon());
+        assert_eq!(
+            direct.icon.as_ref().map(Icon::bytes),
+            Some(png_bytes.as_slice())
+        );
+
+        let bare = read_native(&without_icon).unwrap();
+        assert!(!bare.has_icon());
+        assert!(bare.icon.is_none());
+
+        let candidates = adjacent_manifests(&home.0.join("horizon-engine")).unwrap();
+        let found_with = candidates
+            .iter()
+            .find(|p| p.manifest.id == "with_icon")
+            .unwrap();
+        let found_without = candidates
+            .iter()
+            .find(|p| p.manifest.id == "without_icon")
+            .unwrap();
+        assert_eq!(
+            found_with.icon.as_ref().map(Icon::bytes),
+            Some(png_bytes.as_slice())
+        );
+        assert!(found_without.icon.is_none());
     }
 }

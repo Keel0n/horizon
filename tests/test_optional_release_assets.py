@@ -33,8 +33,13 @@ def run_step(containing):
     raise AssertionError(f"no workflow step containing {containing}")
 
 
-@unittest.skipUnless(POSIX_BASH and shutil.which("openssl") and shutil.which("sha256sum"),
-                     "release shell checks require a bash that is not WSL's, OpenSSL and sha256sum")
+# macOS's openssl is LibreSSL, whose genpkey has no Ed25519.
+ED25519 = shutil.which("openssl") is not None and subprocess.run(
+    ["openssl", "genpkey", "-algorithm", "ed25519"], capture_output=True).returncode == 0
+
+
+@unittest.skipUnless(POSIX_BASH and ED25519 and shutil.which("sha256sum"),
+                     "release shell checks require a bash that is not WSL's, OpenSSL with Ed25519 and sha256sum")
 class OptionalReleaseAssetsTests(unittest.TestCase):
     def test_sign_and_publish_with_each_optional_archive_combination(self):
         for mask in range(1 << len(OPTIONAL)):

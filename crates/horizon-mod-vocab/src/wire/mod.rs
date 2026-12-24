@@ -115,13 +115,13 @@ protocol! {
 /// takes the number after the last published SDK's:
 ///
 /// 1. `11cd4438` (2026-12-06), 2. `7ec3f5b4` (2026-12-13), 3. `c666da0c` (2026-12-19),
-/// 4. the next one
+/// 4. `fe2aeab5` (2026-12-23), 5. the next one
 ///
 /// No mod says which one it was built with: the game finds the revision whose call hashes are the
 /// mod's own (`horizon-mod-wasm`'s `calls`), so a wrong mark refuses a mod instead of misreading it.
 // hidden: transport plumbing used by the Wire derive.
 #[doc(hidden)]
-pub const REVISION: u32 = 4;
+pub const REVISION: u32 = 5;
 
 /// [`INIT`]'s input.
 // hidden: transport plumbing used by generated boundary code.

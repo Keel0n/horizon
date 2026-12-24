@@ -1369,7 +1369,7 @@ class PrebuiltGameCacheTests(unittest.TestCase):
         self.assertEqual(intel["strategy"]["matrix"]["include"], [
             {"name": "macos-x64", "os": "macos-15-intel", "target": "x86_64-apple-darwin"}])
         self.assertEqual(intel["steps"], build["steps"])
-        self.assertEqual((build["timeout-minutes"], intel["timeout-minutes"]), (120, 180))
+        self.assertEqual((build["timeout-minutes"], intel["timeout-minutes"]), (120, 240))
         self.assertEqual(intel["if"], build["if"] + " && needs.fresh.outputs.intel == 'true'")
         fresh = workflow["jobs"]["fresh"]
         self.assertEqual(fresh["outputs"]["intel"], "${{ steps.inventory.outputs.intel }}")

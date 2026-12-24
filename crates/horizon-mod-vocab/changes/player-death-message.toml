@@ -1,0 +1,3 @@
+ids = ["hook:player_death_message", "type:PlayerDeathMessageEvent"]
+why = "A mod's own damage types need their own death messages, with an attacker or a weapon name the vanilla translation keys cannot carry. living_death_message only covers what a tamed mob tells its owner; a player's message could not be read, changed or left out."
+migrate = "Additive. Implement player_death_message and replace *event.message, or set it to None to say nothing."

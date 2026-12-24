@@ -16,8 +16,19 @@ impl Game<'_> {
             .set_listened(mod_api::__private::enabled_listened(
                 mod_api::HookId::PlayerHandshake,
             ));
-        hub.packets_listened = mod_api::__private::listened(mod_api::HookId::ServerboundPacket)
-            || mod_api::__private::listened(mod_api::HookId::ServerboundPacketBody);
+        let (body_all, body_filters) = mod_api::__private::serverbound_packet_body_filters();
+        hub.packets_listened =
+            mod_api::__private::listened(mod_api::HookId::ServerboundPacket) || body_all;
+        hub.body_packet_ids.clear();
+        if !body_all {
+            hub.body_packet_ids.extend(
+                body_filters
+                    .iter()
+                    .filter_map(|filter| super::native_serverbound_packets::play_packet_id(filter)),
+            );
+            hub.body_packet_ids.sort_unstable();
+            hub.body_packet_ids.dedup();
+        }
     }
 
     /// The hub holds guest `conn`'s movement report: the mods hear it with the player's state

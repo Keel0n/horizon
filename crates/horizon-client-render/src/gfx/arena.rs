@@ -12,6 +12,8 @@ mod source_tests;
 /// Ranges are rounded up to this many vertices to limit fragmentation, and
 /// start at multiples of it (`flat` names sections by these blocks).
 pub const GRAIN: u64 = 64;
+/// Bytes of a quad's `TerrainSource` in a page's source buffer, at its first slot over 4.
+const QUAD_SOURCE_BYTES: u64 = std::mem::size_of::<crate::mesher::TerrainSource>() as u64;
 /// The largest page of the section arena, and of arenas shaders bind whole
 /// as storage, in bytes.
 pub const PAGE_BYTES: u64 = 256 << 20;
@@ -200,6 +202,10 @@ pub struct Arena {
     attributes: bool,
     looks_enabled: bool,
     compact_min_free: u64,
+    /// Ranges handed out since `take_fresh`, (page, first vertex, vertices): what quad
+    /// culling remembers about their old contents is forgotten (`quad_cull`). `None`
+    /// once more than `FRESH` have gone by without being taken.
+    fresh: Option<Vec<(u32, u64, u64)>>,
     /// Tests: GPU-local pages fail as if video memory were full.
     #[cfg(test)]
     video_memory_full: bool,
@@ -230,7 +236,7 @@ impl Arena {
         };
         Self::with_usage(device, 4, capacity, usage, PAGE_BYTES)
     }
-    /// Translucent quads' vertices, which no shader reads as storage: pages
+    /// Translucent quads' vertices: pages
     /// up to `LARGE_PAGE_BYTES`. A page this large has no others to empty into
     /// (`sparsest`): once the view has settled, one far larger than its ranges
     /// in use moves into a new page of their size (`oversized`, `open_page`;
@@ -246,7 +252,7 @@ impl Arena {
         Self::with_usage(device, 4, capacity, usage, LARGE_PAGE_BYTES)
     }
     /// The sorted-index arena and, when `split`, the translucent arena
-    /// (vertices of `stride`) with large pages, which no shader binds;
+    /// (vertices of `stride`) with large pages, which only flat page groups (`flat`) bind;
     /// otherwise translucent quads stay in the section arena. The indices go in
     /// large pages too, unless flat draws (`flat`) bind their pages as storage.
     /// The translucent arena's pages carry looks where the section arena's do (`looks`).
@@ -265,7 +271,13 @@ impl Arena {
         (
             indices,
             split.then(|| {
-                let mut arena = Self::translucent(device, stride, 1 << 18);
+                let mut arena = if flat {
+                    // Its draws read the pages (`vs_section`).
+                    let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE;
+                    Self::with_usage(device, stride, 1 << 18, usage, LARGE_PAGE_BYTES)
+                } else {
+                    Self::translucent(device, stride, 1 << 18)
+                };
                 arena.set_looks(device, looks);
                 arena
             }),
@@ -296,6 +308,7 @@ impl Arena {
             initial_capacity: capacity,
             usage,
             closing: None,
+            fresh: Some(Vec::new()),
             spilled: false,
             sources_enabled: false,
             attributes: false,
@@ -413,7 +426,7 @@ impl Arena {
         if self.attributes {
             super::pack_atlas::Face::STRIDE
         } else {
-            8
+            QUAD_SOURCE_BYTES / 4
         }
     }
 
@@ -439,7 +452,7 @@ impl Arena {
     }
 
     fn source_buffer(device: &wgpu::Device, capacity: u64) -> Option<wgpu::Buffer> {
-        let bytes = capacity * 8;
+        let bytes = capacity * (QUAD_SOURCE_BYTES / 4);
         if bytes > device.limits().max_storage_buffer_binding_size {
             return None;
         }
@@ -557,6 +570,7 @@ impl Arena {
         }
     }
 
+    /// Writes the `sources` of a range's quads, one for the four vertices a quad starts on.
     /// Native meshes allocate no sidecar. Once needed, existing pages also get a zeroed
     /// sidecar so moves can retain sources. Failure leaves geometry intact and attributes
     /// unknown; a later source upload may retry its page.
@@ -581,20 +595,17 @@ impl Arena {
             p.sources = Self::source_buffer(device, p.capacity);
         }
         if let Some(buffer) = &p.sources {
-            let bytes = vertices * 8;
+            // Every quad the range touches: a far tile's records need not end on a fourth
+            // slot, though a part with sources (vertex quads) starts on one.
+            let at = start / 4 * QUAD_SOURCE_BYTES;
+            let bytes = (start + vertices).div_ceil(4) * QUAD_SOURCE_BYTES - at;
             if bytes > 0 {
                 // Recycled ranges must never keep another mesh's identity, even for a
                 // missing or incomplete sidecar. Zero records have no valid bit.
-                encoder.clear_buffer(buffer, start * 8, Some(bytes));
-                if sources.len() as u64 == vertices {
-                    uploads.buffer(encoder, buffer, start * 8, bytemuck::cast_slice(sources));
-                } else if sources.len() as u64 == vertices / 4 {
-                    let mut scattered =
-                        vec![crate::mesher::TerrainSource::default(); vertices as usize];
-                    for (q, &src) in sources.iter().enumerate() {
-                        scattered[q * 4] = src;
-                    }
-                    uploads.buffer(encoder, buffer, start * 8, bytemuck::cast_slice(&scattered));
+                encoder.clear_buffer(buffer, at, Some(bytes));
+                if sources.len() as u64 == vertices / 4 {
+                    debug_assert_eq!((start % 4, vertices % 4), (0, 0));
+                    uploads.buffer(encoder, buffer, at, bytemuck::cast_slice(sources));
                 }
             }
         }
@@ -633,6 +644,7 @@ impl Arena {
                 && self.grow(device, encoder, index, grown)
                 && let Some(start) = self.pages[index].as_mut().unwrap().free.take(len)
             {
+                self.note_fresh(index as u32, start, len);
                 return Some((index as u32, start));
             }
         }
@@ -659,6 +671,7 @@ impl Arena {
                 self.pages.len() - 1
             });
         self.pages[index] = Some(page);
+        self.note_fresh(index as u32, start, len);
         Some((index as u32, start))
     }
     /// A range of `vertices` in a page that exists already and is not being
@@ -666,11 +679,30 @@ impl Arena {
     pub fn alloc_existing(&mut self, vertices: u64) -> Option<(u32, u64)> {
         let len = Self::span(vertices).min(self.page_limit);
         let closing = self.closing;
-        self.pages
+        let found = self
+            .pages
             .iter_mut()
             .enumerate()
             .filter(|(i, _)| closing != Some(*i as u32))
-            .find_map(|(i, page)| Some((i as u32, page.as_mut()?.free.take(len)?)))
+            .find_map(|(i, page)| Some((i as u32, page.as_mut()?.free.take(len)?)));
+        if let Some((page, start)) = found {
+            self.note_fresh(page, start, len);
+        }
+        found
+    }
+    fn note_fresh(&mut self, page: u32, start: u64, len: u64) {
+        const FRESH: usize = 4096;
+        if let Some(fresh) = &mut self.fresh {
+            if fresh.len() < FRESH {
+                fresh.push((page, start, len));
+            } else {
+                self.fresh = None;
+            }
+        }
+    }
+    /// The ranges handed out since the last call, or `None` when too many were.
+    pub fn take_fresh(&mut self) -> Option<Vec<(u32, u64, u64)>> {
+        self.fresh.replace(Vec::new())
     }
     /// `alloc_existing` for a mesh moved off the closing page: video-memory
     /// pages first, so compaction never pushes terrain into system memory.
@@ -690,7 +722,8 @@ impl Arena {
             .enumerate()
             .filter(|(i, p)| closing != Some(*i as u32) && p.as_ref().is_some_and(|p| !p.host))
             .find_map(|(i, page)| Some((i as u32, page.as_mut()?.free.take(len)?)));
-        if local.is_some() {
+        if let Some((page, start)) = local {
+            self.note_fresh(page, start, len);
             return local;
         }
         let closing_host =
@@ -698,11 +731,16 @@ impl Arena {
         if !closing_host {
             return None;
         }
-        self.pages
+        let found = self
+            .pages
             .iter_mut()
             .enumerate()
             .filter(|(i, p)| closing != Some(*i as u32) && p.as_ref().is_some_and(|p| p.host))
-            .find_map(|(i, page)| Some((i as u32, page.as_mut()?.free.take(len)?)))
+            .find_map(|(i, page)| Some((i as u32, page.as_mut()?.free.take(len)?)));
+        if let Some((page, start)) = found {
+            self.note_fresh(page, start, len);
+        }
+        found
     }
     pub fn set_compact_min_free(&mut self, bytes: u64) {
         self.compact_min_free = bytes;
@@ -1044,28 +1082,6 @@ impl Arena {
         }
         released
     }
-}
-
-/// Expands per-quad `sources` to match `packed` arena slots: compact records (`FULL == 0`)
-/// and box quads store their source at their record slot `q`, while fallback quads (`FULL != 0`) store their
-/// source at their first vertex slot `q + rec[0]`, matching `pack_atlas::PULL_FLAT`.
-pub(crate) fn expand_packed_sources(
-    packed: &[[u32; 6]],
-    sources: &[crate::mesher::TerrainSource],
-) -> Vec<crate::mesher::TerrainSource> {
-    if sources.is_empty() {
-        return Vec::new();
-    }
-    let mut out = vec![crate::mesher::TerrainSource::default(); packed.len()];
-    for (q, (&rec, &src)) in packed.iter().zip(sources).enumerate() {
-        // A box quad's source is its record's too: nothing reads vertices of its own.
-        if rec[5] & crate::mesher::packed::FULL == 0 || rec[5] & crate::mesher::packed::BOX != 0 {
-            out[q] = src;
-        } else if let Some(slot) = out.get_mut(q + rec[0] as usize) {
-            *slot = src;
-        }
-    }
-    out
 }
 
 /// Frames a released page waits before it is freed: by then the GPU is done with the frames that
@@ -1805,7 +1821,13 @@ mod tests {
                     assert!(!storage || bytes <= limits.max_storage_buffer_binding_size);
                     assert_eq!(bytes > PAGE_BYTES, split && !flat && large, "{case}");
                     if let Some(t) = translucent {
-                        assert_eq!(t.page_vertices() * 24 > PAGE_BYTES, large, "{case}");
+                        // Flat draws bind them as storage.
+                        let binds = !flat || limits.max_storage_buffer_binding_size > PAGE_BYTES;
+                        assert_eq!(
+                            t.page_vertices() * 24 > PAGE_BYTES,
+                            large && binds,
+                            "{case}"
+                        );
                     }
                 }
             }
@@ -1886,6 +1908,11 @@ mod tests {
                 })
                 .collect();
             meshes.push((99, mesh((0, 0), 64, 0)));
+            // A range no mesh holds (the renderer's shared quad indices), which the
+            // caller moves itself: it must not keep the page from shrinking.
+            let loose = indices.then(|| arena.alloc(&device, &mut encoder, len).unwrap());
+            let held_loose = loose.map(|(page, _)| (page, len));
+            let extra = if indices { span } else { 0 };
             // Grown past `SHRINK_MIN_BYTES` in the same encoder (the writes before
             // reach the grown buffer), then mostly freed, as after a teleport.
             let big = (64u64 << 20).div_ceil(stride);
@@ -1899,7 +1926,14 @@ mod tests {
             arena.video_memory_full = true;
             let held = meshes.iter_mut().map(|(_, s)| s);
             assert_eq!(
-                begin_shrink(&mut arena, &device, held, part, Arena::oversized),
+                begin_shrink(
+                    &mut arena,
+                    &device,
+                    held,
+                    part,
+                    held_loose,
+                    Arena::oversized
+                ),
                 Some(false)
             );
             assert_eq!((arena.closing(), arena.pages.len()), (None, 1));
@@ -1907,12 +1941,23 @@ mod tests {
             arena.video_memory_full = false;
             let held = meshes.iter_mut().map(|(_, s)| s);
             assert_eq!(
-                begin_shrink(&mut arena, &device, held, part, Arena::oversized),
+                begin_shrink(
+                    &mut arena,
+                    &device,
+                    held,
+                    part,
+                    held_loose,
+                    Arena::oversized
+                ),
                 Some(true)
             );
             assert_eq!(arena.closing(), Some(0));
-            // Half as much again as the five meshes' ranges, rounded up to `GRAIN`.
-            let target = (5 * span + (5 * span) / 2).next_multiple_of(GRAIN);
+            // Half as much again as the ranges in use, rounded up to `GRAIN`.
+            let used = 5 * span + extra;
+            let target = (used + used / 2).next_multiple_of(GRAIN);
+            if let Some((page, start)) = loose {
+                arena.release(page, start, len);
+            }
             assert_eq!(arena.pages[1].as_ref().unwrap().capacity, target);
             // New ranges go to the new page meanwhile.
             let upload = arena.alloc(&device, &mut encoder, GRAIN).unwrap();
@@ -2111,13 +2156,14 @@ mod tests {
             eprintln!("no GPU adapter: skipped");
             return;
         };
-        let mut arena = Arena::new(&device, 4, GRAIN, false);
+        // A stride small enough that the page's own buffer can be made past them.
+        let mut arena = Arena::new(&device, 2, GRAIN, false);
         arena.sources_enabled = true;
         assert!(arena.open_page(&device, GRAIN));
         assert!(arena.sources(0).is_some());
         // Sources past the device's largest storage binding cannot be made.
         let past =
-            (device.limits().max_storage_buffer_binding_size / 8 + 1).next_multiple_of(GRAIN);
+            (device.limits().max_storage_buffer_binding_size / 2 + 1).next_multiple_of(GRAIN);
         assert!(!arena.open_page(&device, past));
         assert_eq!(arena.pages.len(), 1);
     }
@@ -2514,7 +2560,7 @@ mod tests {
     }
 
     #[test]
-    fn write_sources_stores_packed_and_unpacked_quad_sources_by_slot() {
+    fn write_sources_stores_one_source_a_quad() {
         let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, queue)) = device() else {
             eprintln!("no GPU adapter: skipped");
@@ -2523,63 +2569,41 @@ mod tests {
         let mut arena = Arena::new(&device, 24, 4 * GRAIN, false);
         let mut encoder = device.create_command_encoder(&Default::default());
         let mut uploads = super::super::upload::Uploads::new(&device);
-
-        let (p0, s0) = arena.alloc(&device, &mut encoder, GRAIN).unwrap();
-        let packed_sources: Vec<_> = (0..GRAIN as u32)
-            .map(|i| crate::mesher::TerrainSource::new(100 + i, [1, 2, 3], 4, false))
-            .collect();
-        arena.write_sources(
-            &device,
-            &mut encoder,
-            &mut uploads,
-            p0,
-            s0,
-            GRAIN,
-            &packed_sources,
-        );
-
-        let (p1, s1) = arena.alloc(&device, &mut encoder, GRAIN).unwrap();
-        let unpacked_sources: Vec<_> = (0..(GRAIN / 4) as u32)
+        let (page, start) = arena.alloc(&device, &mut encoder, GRAIN).unwrap();
+        let sources: Vec<_> = (0..(GRAIN / 4) as u32)
             .map(|i| crate::mesher::TerrainSource::new(200 + i, [4, 5, 6], 7, true))
             .collect();
         arena.write_sources(
             &device,
             &mut encoder,
             &mut uploads,
-            p1,
-            s1,
+            page,
+            start,
             GRAIN,
-            &unpacked_sources,
+            &sources,
         );
-
         uploads.finish(&encoder);
         queue.submit([encoder.finish()]);
-
-        let read_range = |page: u32, start: u64, count: u64| -> Vec<crate::mesher::TerrainSource> {
-            let buffer = arena.sources(page).unwrap();
-            let (tx, rx) = std::sync::mpsc::channel();
-            wgpu::util::DownloadBuffer::read_buffer(
-                &device,
-                &queue,
-                &buffer.slice(start * 8..(start + count) * 8),
-                move |r| tx.send(r.unwrap().to_vec()).unwrap(),
-            );
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            bytemuck::pod_collect_to_vec(&rx.recv().unwrap())
-        };
-
-        assert_eq!(read_range(p0, s0, GRAIN), packed_sources);
-        let read_unpacked = read_range(p1, s1, GRAIN);
-        for (q, expected) in unpacked_sources.iter().enumerate() {
-            assert_eq!(read_unpacked[q * 4], *expected);
-            assert_eq!(read_unpacked[q * 4 + 1], Default::default());
-        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        wgpu::util::DownloadBuffer::read_buffer(
+            &device,
+            &queue,
+            &arena
+                .sources(page)
+                .unwrap()
+                .slice(start * 2..(start + GRAIN) * 2),
+            move |r| tx.send(r.unwrap().to_vec()).unwrap(),
+        );
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let read: Vec<crate::mesher::TerrainSource> =
+            bytemuck::pod_collect_to_vec(&rx.recv().unwrap());
+        assert_eq!(read, sources);
     }
 
-    /// A page that grows keeps every range's sources, one record a slot (#19605): a quarter of
+    /// A page that grows keeps every range's sources, one record a quad (#19605): a quarter of
     /// them came along, and the rest of the page's faces lost their block (`mc_Entity` -1).
     #[test]
-    fn a_grown_page_keeps_every_slots_sources() {
+    fn a_grown_page_keeps_every_quads_sources() {
         let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, queue)) = device() else {
             eprintln!("no GPU adapter: skipped");
@@ -2592,7 +2616,7 @@ mod tests {
         let mut written = Vec::new();
         for n in 0..5u32 {
             let (page, start) = arena.alloc(&device, &mut encoder, GRAIN).unwrap();
-            let sources: Vec<_> = (0..GRAIN as u32)
+            let sources: Vec<_> = (0..(GRAIN / 4) as u32)
                 .map(|i| crate::mesher::TerrainSource::new(1000 * (n + 1) + i, [1, 2, 3], 4, false))
                 .collect();
             arena.write_sources(
@@ -2618,7 +2642,7 @@ mod tests {
             wgpu::util::DownloadBuffer::read_buffer(
                 &device,
                 &queue,
-                &buffer.slice(start * 8..(start + GRAIN) * 8),
+                &buffer.slice(start * 2..(start + GRAIN) * 2),
                 move |r| tx.send(r.unwrap().to_vec()).unwrap(),
             );
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
@@ -2629,60 +2653,17 @@ mod tests {
     }
 
     #[test]
-    fn expand_packed_sources_handles_padding_and_fallback_quads() {
-        use crate::mesher::{TerrainSource, packed::FULL};
-        let s0 = TerrainSource::new(10, [1, 2, 3], 0, false);
-        let s1 = TerrainSource::new(20, [4, 5, 6], 5, true);
-        // 2 compact quads padded to 4 slots.
-        let padded = [[0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], [0; 6], [0; 6]];
-        let expanded_padded = expand_packed_sources(&padded, &[s0, s1]);
-        assert_eq!(
-            expanded_padded,
-            vec![s0, s1, TerrainSource::default(), TerrainSource::default()]
-        );
-
-        // 2 quads: q0 compact, q1 fallback pointing +3 slots to slot 4 (plus 2 padding slots at 2..4, 4 vertex slots at 4..8).
-        let mixed = [
-            [0, 0, 0, 0, 0, 0],
-            [3, 0, 0, 0, 0, FULL],
-            [0; 6],
-            [0; 6],
-            [0; 6],
-            [0; 6],
-            [0; 6],
-            [0; 6],
-        ];
-        let expanded_mixed = expand_packed_sources(&mixed, &[s0, s1]);
-        assert_eq!(expanded_mixed.len(), 8);
-        assert_eq!(expanded_mixed[0], s0);
-        assert_eq!(expanded_mixed[1], TerrainSource::default());
-        assert_eq!(expanded_mixed[4], s1);
-    }
-
-    #[test]
     fn no_pack_packed_sections_keep_sources_disabled() {
         let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, _queue)) = device() else {
             eprintln!("no GPU adapter: skipped");
             return;
         };
-        let packed = [[0; 6]; 4];
-        let expanded = expand_packed_sources(&packed, &[]);
-        assert!(expanded.is_empty());
-
         let mut arena = Arena::new(&device, 24, 4 * GRAIN, false);
         let mut encoder = device.create_command_encoder(&Default::default());
         let mut uploads = super::super::upload::Uploads::new(&device);
         let (page, start) = arena.alloc(&device, &mut encoder, GRAIN).unwrap();
-        arena.write_sources(
-            &device,
-            &mut encoder,
-            &mut uploads,
-            page,
-            start,
-            4,
-            &expanded,
-        );
+        arena.write_sources(&device, &mut encoder, &mut uploads, page, start, 4, &[]);
         assert!(arena.sources(page).is_none());
     }
 }
