@@ -2744,7 +2744,10 @@ impl Plan {
     }
     /// Builds a tile plan using a best-first 3D screen-space error heap
     /// bounded by `max_plan_tiles` leaves for `layout`'s vertical bounds.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "planner takes camera, detail, distance, previous plan, quality flag, view, leaf cap, and dimension layout"
+    )]
     fn with_view_in(
         camera3: [i32; 3],
         detail: i32,
