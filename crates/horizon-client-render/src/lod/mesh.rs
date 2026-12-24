@@ -599,11 +599,13 @@ fn apply_ao<L: Look>(mut material: Material<L>, ao: f32, separate_ao: bool) -> M
     material
 }
 
-/// Whether `segments` contains an opaque non-fluid span extending strictly above `plane`.
+/// Whether `segments` contains an opaque non-fluid span reaching down to or
+/// below `plane` and rising strictly above it, so a detached span (floating
+/// structure or bridge with an air gap) does not darken the face beside it.
 fn has_opaque_above<L>(segments: &[Segment<'_, L>], plane: f32) -> bool {
-    segments
-        .iter()
-        .any(|s| s.material.opaque && s.material.fluid == 0 && s.max > plane + 0.01)
+    segments.iter().any(|s| {
+        s.material.opaque && s.material.fluid == 0 && s.min <= plane + 0.01 && s.max > plane + 0.01
+    })
 }
 
 /// Whether `segments` contains an opaque non-fluid span extending both below
@@ -1319,20 +1321,7 @@ fn add_side<L: Look>(
             }
         };
         let ao = if ao_mode.enabled() && side.fluid == 0 {
-            let mut level = 0usize;
-            if neighbor
-                .iter()
-                .any(|s| s.material.opaque && s.material.fluid == 0 && s.max > v1 + 0.01)
-            {
-                level += 1;
-                if neighbor
-                    .iter()
-                    .any(|s| s.material.opaque && s.material.fluid == 0 && s.min > v1 + 0.01)
-                {
-                    level += 1;
-                }
-            }
-            ao_mode.step(level)
+            ao_mode.step(usize::from(has_opaque_above(neighbor, v1)))
         } else {
             1.0
         };

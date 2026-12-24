@@ -1228,3 +1228,112 @@ fn look_with_ao_updates_real_quad_look_and_preserves_synthetic_tags() {
     let synthetic = [1, 2];
     assert_eq!(synthetic.with_ao(0.64), synthetic);
 }
+#[test]
+fn detached_bridge_above_grass_does_not_darken_while_touching_wall_does() {
+    let top_color_at = |mesh: &SectionMesh, x: f32, z: f32, y: f32| {
+        mesh.solid
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .find(|q| {
+                if normal(q).y <= 0.0 {
+                    return false;
+                }
+                let lo_x = q.iter().map(|v| v.pos[0]).fold(f32::INFINITY, f32::min);
+                let hi_x = q.iter().map(|v| v.pos[0]).fold(f32::NEG_INFINITY, f32::max);
+                let lo_z = q.iter().map(|v| v.pos[2]).fold(f32::INFINITY, f32::min);
+                let hi_z = q.iter().map(|v| v.pos[2]).fold(f32::NEG_INFINITY, f32::max);
+                (q[0].pos[1] - y).abs() < 0.01 && x >= lo_x && x < hi_x && z >= lo_z && z < hi_z
+            })
+            .expect("top face at cell")[0]
+            .color
+    };
+
+    let mesh_with_neighbor = |neighbor: Vec<Span>| {
+        let mut cols = columns();
+        for column in &mut cols {
+            column.spans = vec![span(0, 4, 1)].into();
+        }
+        cols[3 * CELLS + 8].spans = neighbor.into();
+        mesh(&cols)
+    };
+
+    // High floating bridge with an 8-block air gap above flat grass.
+    let high_bridge = mesh_with_neighbor(vec![span(0, 4, 1), span(12, 13, 1)]);
+    assert_eq!(
+        top_color_at(&high_bridge, 8.5, 4.5, 4.0),
+        u32::MAX,
+        "ground beside high bridge must stay at AO 1.00"
+    );
+    assert_eq!(
+        top_color_at(&high_bridge, 8.5, 3.5, 4.0),
+        u32::MAX,
+        "ground directly beneath high bridge must stay at AO 1.00"
+    );
+
+    // Floating span with just a 1-block air gap above flat grass.
+    let one_block_gap = mesh_with_neighbor(vec![span(0, 4, 1), span(5, 6, 1)]);
+    assert_eq!(
+        top_color_at(&one_block_gap, 8.5, 4.5, 4.0),
+        u32::MAX,
+        "detached span with 1-block air gap must stay at AO 1.00"
+    );
+    assert_eq!(
+        top_color_at(&one_block_gap, 8.5, 3.5, 4.0),
+        u32::MAX,
+        "ground beneath detached span must stay at AO 1.00"
+    );
+
+    // Touching 1-block wall step at the same X/Z still darkens the adjacent ground.
+    let touching_wall = mesh_with_neighbor(vec![span(0, 5, 1)]);
+    assert_eq!(
+        top_color_at(&touching_wall, 8.5, 4.5, 4.0) & 255,
+        224,
+        "touching 1-block wall step must darken adjacent ground"
+    );
+
+    // Span resting directly on the face plane also counts as contacting it.
+    let resting_block = mesh_with_neighbor(vec![span(0, 4, 1), span(4, 5, 1)]);
+    assert_eq!(
+        top_color_at(&resting_block, 8.5, 4.5, 4.0) & 255,
+        224,
+        "adjacent block resting on plane must darken adjacent ground"
+    );
+
+    // Side faces follow the same contact rule (no false darkening from a detached bridge).
+    let mesh_side_case = |neighbor: Vec<Span>| {
+        let mut cols = columns();
+        for column in &mut cols {
+            column.spans = vec![span(0, 4, 1)].into();
+        }
+        cols[4 * CELLS + 8].spans = vec![span(0, 6, 1)].into();
+        cols[3 * CELLS + 8].spans = neighbor.into();
+        mesh(&cols)
+    };
+    let side_color_facing_north = |mesh: &SectionMesh| {
+        mesh.solid
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .find(|q| {
+                normal(q).z < 0.0
+                    && q.iter().all(|v| (v.pos[2] - 4.0).abs() < 0.01)
+                    && q.iter().any(|v| (v.pos[0] - 8.0).abs() < 0.01)
+                    && q.iter().any(|v| (v.pos[1] - 6.0).abs() < 0.01)
+            })
+            .expect("north-facing side face at (8, 4)")[0]
+            .color
+    };
+    let side_with_bridge = mesh_side_case(vec![span(0, 4, 1), span(12, 13, 1)]);
+    assert_eq!(
+        side_color_facing_north(&side_with_bridge),
+        u32::MAX,
+        "side face below a detached bridge must stay at AO 1.00"
+    );
+    let side_with_overhang = mesh_side_case(vec![span(0, 4, 1), span(6, 7, 1)]);
+    assert_eq!(
+        side_color_facing_north(&side_with_overhang) & 255,
+        224,
+        "side face touching an overhanging block at its top edge must darken"
+    );
+}
