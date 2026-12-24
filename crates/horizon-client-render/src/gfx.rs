@@ -11717,13 +11717,17 @@ impl Renderer {
                     Some(b) => (b, 1u32),
                     None => ([0.0; 4], 0u32),
                 };
+                let (hiz_view, hiz_mips) = match self.cull.as_ref().and_then(cull::Cull::hiz_view) {
+                    Some((view, mips)) => (Some(view), mips as f32),
+                    None => (None, 0.0),
+                };
                 let cull_params = voxel_lod::CullParams {
                     view_proj: view_proj.to_cols_array_2d(),
                     cam_pos: [camera.x as f32, camera.y as f32, camera.z as f32, 0.0],
                     viewport: [w, h, 1.0 / w, 1.0 / h],
                     counts: [0, 0, cutout_flag, 0],
                     live_bounds,
-                    lod_params: [2.2, 0.0, 0.0, 0.0],
+                    lod_params: [1.35, hiz_mips, 0.0, 0.0],
                 };
                 let tex_size = self
                     .sprite_textures
@@ -11731,7 +11735,7 @@ impl Renderer {
                     .map_or(16, wgpu::Texture::width)
                     .max(1) as f32;
                 let draw_uniforms = voxel_lod::VoxelLodDrawUniforms {
-                    cam_pos: [camera.x as f32, camera.y as f32, camera.z as f32, -1e-5],
+                    cam_pos: [camera.x as f32, camera.y as f32, camera.z as f32, 2e-6],
                     sprite_params: [
                         self.sprite_split as f32,
                         self.sprite_arrays as f32,
@@ -11746,7 +11750,7 @@ impl Renderer {
                     &self.queue,
                     cull_params,
                     draw_uniforms,
-                    None,
+                    hiz_view,
                 );
             }
             let world_pixels = pixel_count(world_depth);
@@ -15322,6 +15326,26 @@ impl Renderer {
         }
         if let Some(vlod) = self.voxel_lod.as_mut() {
             vlod.set_materials(&self.device, &self.queue, materials);
+        }
+    }
+
+    /// Uploads the 256-entry per-`biome_id` GPU tint LUT used by the 3D voxel LOD shader.
+    pub fn set_voxel_lod_biome_lut(&mut self, entries: &[voxel_lod::BiomeTintEntry]) {
+        if self.voxel_lod.is_none() {
+            let multi_draw_indirect_count = self
+                .device
+                .features()
+                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+            let format = self.output.frame.format;
+            self.voxel_lod = Some(voxel_lod::VoxelLodRenderer::new(
+                &self.device,
+                &self.terrain_layout,
+                format,
+                multi_draw_indirect_count,
+            ));
+        }
+        if let Some(vlod) = self.voxel_lod.as_mut() {
+            vlod.set_biome_lut(&self.queue, entries);
         }
     }
 

@@ -131,16 +131,16 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
         f32(brick.origin_level.z),
     );
 
-    // Optional live-chunk cutout: skip any brick overlapping the already-drawn live chunk region
-    // so neither L0 nor coarser L1..L4 bricks z-fight with live chunks or draw inside the camera.
+    // Optional live-chunk cutout: skip only bricks wholly contained inside the live chunk box
+    // so neither RD = 2 nor RD = 32 ever leaves holes at brick-boundary edges.
     let cutout_enabled = (params.counts.z & 1u) != 0u;
     if cutout_enabled {
         let bx0 = origin_f.x;
         let bz0 = origin_f.z;
         let bx1 = bx0 + brick_size;
         let bz1 = bz0 + brick_size;
-        if bx1 > params.live_bounds.x && bx0 < params.live_bounds.z
-            && bz1 > params.live_bounds.y && bz0 < params.live_bounds.w {
+        if bx0 >= params.live_bounds.x && bx1 <= params.live_bounds.z
+            && bz0 >= params.live_bounds.y && bz1 <= params.live_bounds.w {
             return;
         }
     }

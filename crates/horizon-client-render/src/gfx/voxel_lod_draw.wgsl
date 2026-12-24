@@ -61,6 +61,8 @@ struct VoxelLodDrawUniforms {
 @group(1) @binding(2) var<storage, read> draw_meta: array<vec4<u32>>;
 @group(1) @binding(3) var<storage, read> materials: array<MaterialEntry>;
 @group(1) @binding(4) var<uniform> lod_uniforms: VoxelLodDrawUniforms;
+// Per-biome_id (0..=255) packed RGB tints: .x = grass, .y = foliage, .z = water, .w = unused.
+@group(1) @binding(5) var<storage, read> biome_lut: array<vec4<u32>>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -71,6 +73,14 @@ struct VsOut {
     @location(4) @interpolate(flat) flags: u32,
     @location(5) tint: vec4<f32>,
     @location(6) view_dist: f32,
+    @location(7) @interpolate(flat) ao: f32,
+}
+
+fn unpack_rgb(packed: u32) -> vec3<f32> {
+    let r = f32((packed >> 16u) & 0xFFu) / 255.0;
+    let g = f32((packed >> 8u) & 0xFFu) / 255.0;
+    let b = f32(packed & 0xFFu) / 255.0;
+    return vec3<f32>(r, g, b);
 }
 
 fn sprite_layer_for_face(mat: MaterialEntry, face: u32) -> u32 {
@@ -195,8 +205,10 @@ fn sprite_level(uv: vec2<f32>, layer: u32, lod: f32) -> vec4<f32> {
     }
 }
 
-// Software anisotropic wrapped sampling using explicit mip level so tiled greedy
-// quads stay sharp at grazing angles without clamped-sampler edge streaks.
+// Software anisotropic wrapped sampling using explicit minor-axis mip level
+// so tiled greedy quads stay sharp at grazing angles without clamped-sampler streaks.
+const MAX_ANISO: f32 = 8.0;
+
 fn sample_wrapped_aniso(tiled_uv: vec2<f32>, layer: u32) -> vec4<f32> {
     let dx = dpdx(tiled_uv);
     let dy = dpdy(tiled_uv);
@@ -205,17 +217,17 @@ fn sample_wrapped_aniso(tiled_uv: vec2<f32>, layer: u32) -> vec4<f32> {
     let major = select(dy, dx, len_x >= len_y);
     let minor_sq = max(min(len_x, len_y), 1e-18);
     let major_sq = max(max(len_x, len_y), 1e-18);
-    let ratio = sqrt(major_sq / minor_sq);
+    let ratio = min(sqrt(major_sq / minor_sq), MAX_ANISO);
     let lod = max(0.0, 0.5 * log2(minor_sq) + lod_uniforms.sprite_params.w);
 
-    if ratio <= 1.5 {
+    if ratio <= 1.25 {
         return sprite_level(fract(tiled_uv), layer, lod);
     }
 
-    let taps = clamp(i32(ceil(ratio)), 2, 4);
+    let taps = clamp(i32(ceil(ratio)), 2, 8);
     let inv_taps = 1.0 / f32(taps);
     var acc = vec4<f32>(0.0);
-    for (var i = 0; i < 4; i = i + 1) {
+    for (var i = 0; i < 8; i = i + 1) {
         if i >= taps {
             break;
         }
@@ -255,8 +267,10 @@ fn vs_main(
     let du = f32(((w0 >> 15u) & 0x0Fu) + 1u);
     let dv = f32(((w0 >> 19u) & 0x0Fu) + 1u);
     let face = (w0 >> 23u) & 0x07u;
+    let ao_level = (w0 >> 27u) & 0x03u;
 
     let block_id = w1 & 0xFFFFu;
+    let biome_id = (w1 >> 16u) & 0xFFu;
     let sky_light = f32((w1 >> 24u) & 0x0Fu);
     let block_light = f32((w1 >> 28u) & 0x0Fu);
 
@@ -273,6 +287,16 @@ fn vs_main(
     let mat_count = u32(lod_uniforms.render_params.x);
     let mat_idx = min(block_id, select(0u, mat_count - 1u, mat_count > 0u));
     let mat = materials[mat_idx];
+    let flags = mat.faces_flags.w;
+    let bt = biome_lut[biome_id];
+    var tint = mat.tint;
+    if (flags & 4u) != 0u {
+        tint = vec4<f32>(tint.rgb * unpack_rgb(bt.x), tint.a);
+    } else if (flags & 8u) != 0u {
+        tint = vec4<f32>(tint.rgb * unpack_rgb(bt.y), tint.a);
+    } else if (flags & 16u) != 0u {
+        tint = vec4<f32>(tint.rgb * unpack_rgb(bt.z), tint.a);
+    }
 
     var out: VsOut;
     var clip = globals.view_proj * vec4<f32>(rel_pos, 1.0);
@@ -283,9 +307,11 @@ fn vs_main(
     // Lightmap UV maps 0..15 -> texel centers in 16x16 lightmap.
     out.light_uv = (vec2<f32>(block_light, sky_light) + 0.5) / 16.0;
     out.face_shade = cardinal_shade(face);
-    out.flags = mat.faces_flags.w;
-    out.tint = mat.tint;
+    out.flags = flags;
+    out.tint = tint;
     out.view_dist = length(rel_pos);
+    // 2-bit quantized AO: 0 -> 1.00, 1 -> 0.88, 2 -> 0.76, 3 -> 0.64.
+    out.ao = 1.0 - f32(ao_level) * 0.12;
     return out;
 }
 
@@ -307,7 +333,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         is_emissive,
     );
 
-    var rgb = texel.rgb * in.tint.rgb * light * in.face_shade;
+    var rgb = texel.rgb * in.tint.rgb * light * in.face_shade * in.ao;
     var alpha = select(1.0, texel.a * in.tint.a, is_translucent);
 
     // Apply horizon fog matching the world pass.

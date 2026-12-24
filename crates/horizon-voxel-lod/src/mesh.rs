@@ -24,7 +24,8 @@ pub const BUCKET_COUNT: usize = 8;
 /// - `[19..23]` (4b): `dv_m1` (`0..=15` -> height `1..=16`)
 /// - `[23..26]` (3b): `face` (`0..6` cardinal, `6` = CrossA, `7` = CrossB)
 /// - `[26]`     (1b): `translucent`
-/// - `[27..32]` (5b): reserved (must be `0`)
+/// - `[27..29]` (2b): `ao` (`0..=3` -> `[1.00, 0.88, 0.76, 0.64]`)
+/// - `[29..32]` (3b): reserved (must be `0`)
 const X_SHIFT: u32 = 0;
 const Y_SHIFT: u32 = 5;
 const Z_SHIFT: u32 = 10;
@@ -39,6 +40,9 @@ const FACE_MASK: u32 = 0x07;
 
 const TRANSLUCENT_SHIFT: u32 = 26;
 const TRANSLUCENT_MASK: u32 = 0x01;
+
+const AO_SHIFT: u32 = 27;
+const AO_MASK: u32 = 0x03;
 
 /// Bitfield layout for [`PackedQuad`] word 1 (`w1`):
 /// - `[0..16]`  (16b): `block_id` (compact material/LUT ID, `0..=65535`)
@@ -132,7 +136,7 @@ pub enum MeshBucket {
 pub struct PackedQuad(pub [u32; 2]);
 
 impl PackedQuad {
-    /// Packs a quad into two 32-bit words.
+    /// Packs a quad into two 32-bit words with `ao = 0`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub const fn new(
@@ -148,9 +152,43 @@ impl PackedQuad {
         sky_light: u8,
         block_light: u8,
     ) -> Self {
+        Self::new_with_ao(
+            x,
+            y,
+            z,
+            du,
+            dv,
+            face,
+            translucent,
+            0,
+            block_id,
+            biome_id,
+            sky_light,
+            block_light,
+        )
+    }
+
+    /// Packs a quad into two 32-bit words including 2-bit quantized ambient occlusion (`0..=3`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub const fn new_with_ao(
+        x: u8,
+        y: u8,
+        z: u8,
+        du: u8,
+        dv: u8,
+        face: FaceDir,
+        translucent: bool,
+        ao: u8,
+        block_id: u16,
+        biome_id: u8,
+        sky_light: u8,
+        block_light: u8,
+    ) -> Self {
         debug_assert!(x < BRICK_SIZE as u8 && y < BRICK_SIZE as u8 && z < BRICK_SIZE as u8);
         debug_assert!(du >= 1 && du <= MAX_QUAD_SPAN as u8);
         debug_assert!(dv >= 1 && dv <= MAX_QUAD_SPAN as u8);
+        debug_assert!(ao <= 3);
 
         let du_m1 = (du - 1) as u32 & SPAN_MASK;
         let dv_m1 = (dv - 1) as u32 & SPAN_MASK;
@@ -160,7 +198,8 @@ impl PackedQuad {
             | du_m1 << DU_SHIFT
             | dv_m1 << DV_SHIFT
             | ((face as u32) & FACE_MASK) << FACE_SHIFT
-            | (translucent as u32) << TRANSLUCENT_SHIFT;
+            | (translucent as u32) << TRANSLUCENT_SHIFT
+            | ((ao as u32) & AO_MASK) << AO_SHIFT;
 
         let w1 = ((block_id as u32) & BLOCK_ID_MASK) << BLOCK_ID_SHIFT
             | ((biome_id as u32) & BIOME_ID_MASK) << BIOME_ID_SHIFT
@@ -206,6 +245,8 @@ pub struct DecodedQuad {
     pub face: FaceDir,
     /// `true` if the quad belongs to the translucent pass.
     pub translucent: bool,
+    /// Quantized per-quad ambient occlusion level (`0..=3` -> `[1.00, 0.88, 0.76, 0.64]`).
+    pub ao: u8,
     /// Compact 16-bit block/material ID (`0..=65535`).
     pub block_id: u16,
     /// Compact 8-bit biome ID (`0..=255`).
@@ -297,6 +338,7 @@ pub const fn decode_quad(quad: PackedQuad) -> DecodedQuad {
         dv: (((w0 >> DV_SHIFT) & SPAN_MASK) as u8) + 1,
         face: FaceDir::from_bits(((w0 >> FACE_SHIFT) & FACE_MASK) as u8),
         translucent: ((w0 >> TRANSLUCENT_SHIFT) & TRANSLUCENT_MASK) != 0,
+        ao: ((w0 >> AO_SHIFT) & AO_MASK) as u8,
         block_id: ((w1 >> BLOCK_ID_SHIFT) & BLOCK_ID_MASK) as u16,
         biome_id: ((w1 >> BIOME_ID_SHIFT) & BIOME_ID_MASK) as u8,
         sky_light: ((w1 >> SKY_LIGHT_SHIFT) & LIGHT_MASK) as u8,
@@ -386,6 +428,7 @@ struct FaceCell {
     sky_light: u8,
     block_light: u8,
     translucent: bool,
+    ao: u8,
 }
 
 #[inline]
@@ -471,9 +514,116 @@ const fn slice_uv_to_xyz(face: FaceDir, slice: usize, u: usize, v: usize) -> (us
     }
 }
 
+/// Looks up a voxel at signed brick-local coordinates using the 6 face-adjacent
+/// neighbor bricks (returns `None` for out-of-range diagonal corners or unloaded neighbors).
+#[inline]
+fn sample_signed(
+    brick: &Brick32,
+    neighbors: BrickNeighbors<'_>,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<PackedVoxel> {
+    let n = BRICK_SIZE as i32;
+    let in_x = x >= 0 && x < n;
+    let in_y = y >= 0 && y < n;
+    let in_z = z >= 0 && z < n;
+    if in_x && in_y && in_z {
+        return Some(brick.get(x as usize, y as usize, z as usize));
+    }
+    if x >= n && in_y && in_z {
+        let lx = x - n;
+        if lx < n {
+            return neighbors
+                .pos_x
+                .map(|b| b.get(lx as usize, y as usize, z as usize));
+        }
+    } else if x < 0 && in_y && in_z {
+        let lx = x + n;
+        if lx >= 0 {
+            return neighbors
+                .neg_x
+                .map(|b| b.get(lx as usize, y as usize, z as usize));
+        }
+    } else if y >= n && in_x && in_z {
+        let ly = y - n;
+        if ly < n {
+            return neighbors
+                .pos_y
+                .map(|b| b.get(x as usize, ly as usize, z as usize));
+        }
+    } else if y < 0 && in_x && in_z {
+        let ly = y + n;
+        if ly >= 0 {
+            return neighbors
+                .neg_y
+                .map(|b| b.get(x as usize, ly as usize, z as usize));
+        }
+    } else if z >= n && in_x && in_y {
+        let lz = z - n;
+        if lz < n {
+            return neighbors
+                .pos_z
+                .map(|b| b.get(x as usize, y as usize, lz as usize));
+        }
+    } else if z < 0 && in_x && in_y {
+        let lz = z + n;
+        if lz >= 0 {
+            return neighbors
+                .neg_z
+                .map(|b| b.get(x as usize, y as usize, lz as usize));
+        }
+    }
+    None
+}
+
+/// Returns `true` when `v` is an opaque full-cube occluder for neighbor/crevice AO.
+#[inline]
+fn is_ao_occluder(v: Option<PackedVoxel>) -> bool {
+    v.is_some_and(|vox| vox.is_opaque() && vox.shape_hint() == ShapeHint::FullCube)
+}
+
+/// Computes quantized 2-bit neighbor/crevice AO (`0..=3` -> `[1.00, 0.88, 0.76, 0.64]`).
+///
+/// Flat open plains have zero occluders in the plane adjacent to the face (`ao = 0`),
+/// preserving maximal greedy quad merging.
+#[inline]
+fn compute_face_ao(
+    brick: &Brick32,
+    neighbors: BrickNeighbors<'_>,
+    face: FaceDir,
+    x: usize,
+    y: usize,
+    z: usize,
+) -> u8 {
+    let (ix, iy, iz) = (x as i32, y as i32, z as i32);
+    let (px, py, pz, u_axis, v_axis) = match face {
+        FaceDir::PosX => (ix + 1, iy, iz, (0, 0, 1), (0, 1, 0)),
+        FaceDir::NegX => (ix - 1, iy, iz, (0, 0, 1), (0, 1, 0)),
+        FaceDir::PosY => (ix, iy + 1, iz, (1, 0, 0), (0, 0, 1)),
+        FaceDir::NegY => (ix, iy - 1, iz, (1, 0, 0), (0, 0, 1)),
+        FaceDir::PosZ => (ix, iy, iz + 1, (1, 0, 0), (0, 1, 0)),
+        FaceDir::NegZ => (ix, iy, iz - 1, (1, 0, 0), (0, 1, 0)),
+        FaceDir::CrossA | FaceDir::CrossB => return 0,
+    };
+
+    let mut occ = 0u8;
+    for (dx, dy, dz) in [
+        u_axis,
+        (-u_axis.0, -u_axis.1, -u_axis.2),
+        v_axis,
+        (-v_axis.0, -v_axis.1, -v_axis.2),
+    ] {
+        if is_ao_occluder(sample_signed(brick, neighbors, px + dx, py + dy, pz + dz)) {
+            occ += 1;
+        }
+    }
+    occ.min(3)
+}
+
 /// Evaluates whether a cardinal face of `v` facing `neighbor` should be emitted.
 #[inline]
-fn build_face_cell(v: PackedVoxel, neighbor: Option<PackedVoxel>) -> Option<FaceCell> {
+fn build_face_cell(v: PackedVoxel, neighbor: Option<PackedVoxel>, ao: u8) -> Option<FaceCell> {
     if v.is_air() || v.shape_hint() == ShapeHint::Cross {
         return None;
     }
@@ -510,6 +660,7 @@ fn build_face_cell(v: PackedVoxel, neighbor: Option<PackedVoxel>) -> Option<Face
         sky_light,
         block_light,
         translucent: v_translucent,
+        ao: if v_translucent { 0 } else { ao },
     })
 }
 
@@ -536,7 +687,12 @@ pub fn mesh_brick(brick: &Brick32, neighbors: BrickNeighbors<'_>) -> BrickMesh {
                         continue;
                     }
                     let neighbor = sample_neighbor(brick, neighbors, face, x, y, z);
-                    mask[row_off + u] = build_face_cell(voxel, neighbor);
+                    let ao = if voxel.is_translucent() {
+                        0
+                    } else {
+                        compute_face_ao(brick, neighbors, face, x, y, z)
+                    };
+                    mask[row_off + u] = build_face_cell(voxel, neighbor, ao);
                 }
             }
 
@@ -576,7 +732,7 @@ pub fn mesh_brick(brick: &Brick32, neighbors: BrickNeighbors<'_>) -> BrickMesh {
                     }
 
                     let (ox, oy, oz) = slice_uv_to_xyz(face, slice, u, v);
-                    let quad = PackedQuad::new(
+                    let quad = PackedQuad::new_with_ao(
                         ox as u8,
                         oy as u8,
                         oz as u8,
@@ -584,6 +740,7 @@ pub fn mesh_brick(brick: &Brick32, neighbors: BrickNeighbors<'_>) -> BrickMesh {
                         dv as u8,
                         face,
                         cell.translucent,
+                        cell.ao,
                         cell.block_id,
                         cell.biome_id,
                         cell.sky_light,
@@ -709,8 +866,19 @@ mod tests {
         assert_eq!(max.sky_light, 15);
         assert_eq!(max.block_light, 15);
 
-        // Verify reserved bits [27..32] stay zero.
-        assert_eq!(cases[1].to_words()[0] >> 27, 0);
+        // Verify reserved bits [29..32] stay zero and AO bits round-trip cleanly.
+        assert_eq!(cases[1].to_words()[0] >> 29, 0);
+        assert_eq!(max.ao, 0);
+        for ao in 0..=3u8 {
+            let qa =
+                PackedQuad::new_with_ao(3, 7, 11, 5, 9, FaceDir::PosY, false, ao, 123, 45, 14, 2);
+            assert_eq!(qa.to_words()[0] >> 29, 0);
+            let da = qa.decode();
+            assert_eq!(da.ao, ao);
+            assert_eq!((da.x, da.y, da.z, da.du, da.dv), (3, 7, 11, 5, 9));
+            assert_eq!(da.face, FaceDir::PosY);
+            assert!(!da.translucent);
+        }
 
         let mid = cases[2].decode();
         assert_eq!(mid.x, 7);
@@ -909,5 +1077,49 @@ mod tests {
         assert_eq!(top_faces[0].du, 4);
         assert_eq!(top_faces[0].dv, 4);
         assert_eq!(top_faces[0].sky_light, 15);
+    }
+
+    #[test]
+    fn ao_flat_plains_zero_and_crevices_darken_progressively() {
+        let mut brick = Brick32::empty();
+        let stone = PackedVoxel::new(10, 0, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        // Flat 32x32 floor at y=0 -> all PosY faces have ao=0 and merge into 4 quads.
+        for z in 0..BRICK_SIZE {
+            for x in 0..BRICK_SIZE {
+                brick.set(x, 0, z, stone);
+            }
+        }
+        let flat = mesh_brick(&brick, BrickNeighbors::none());
+        let flat_top = flat.bucket(MeshBucket::PosY);
+        assert_eq!(flat_top.len(), 4);
+        assert!(flat_top.iter().all(|q| q.decode().ao == 0));
+
+        // Add walls at y=1 to form:
+        // - open cell at (10, 0, 10) -> ao = 0
+        // - 1-wall step at (5, 0, 5) with wall at (4, 1, 5) -> ao = 1
+        // - 2-wall inner corner at (5, 0, 15) with walls at (4, 1, 15) and (5, 1, 14) -> ao = 2
+        // - 3-wall crevice at (15, 0, 15) with walls on -X, -Z, +X -> ao = 3
+        brick.set(4, 1, 5, stone);
+
+        brick.set(4, 1, 15, stone);
+        brick.set(5, 1, 14, stone);
+
+        brick.set(14, 1, 15, stone);
+        brick.set(16, 1, 15, stone);
+        brick.set(15, 1, 14, stone);
+
+        let mesh = mesh_brick(&brick, BrickNeighbors::none());
+        let ao_at = |tx: u8, ty: u8, tz: u8| -> u8 {
+            mesh.bucket(MeshBucket::PosY)
+                .iter()
+                .map(|q| q.decode())
+                .find(|d| d.y == ty && tx >= d.x && tx < d.x + d.du && tz >= d.z && tz < d.z + d.dv)
+                .expect("expected PosY quad covering target cell")
+                .ao
+        };
+        assert_eq!(ao_at(10, 0, 10), 0);
+        assert_eq!(ao_at(5, 0, 5), 1);
+        assert_eq!(ao_at(5, 0, 15), 2);
+        assert_eq!(ao_at(15, 0, 15), 3);
     }
 }

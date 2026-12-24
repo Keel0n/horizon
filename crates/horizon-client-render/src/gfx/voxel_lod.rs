@@ -35,6 +35,14 @@ const INITIAL_MAX_INDIRECT_PER_BUCKET: u32 = 4096;
 /// Initial material LUT capacity.
 const INITIAL_MATERIAL_CAPACITY: u32 = 1024;
 
+/// Fixed entry count of the per-`biome_id` GPU tint LUT (`0..=255`).
+pub const BIOME_LUT_LEN: usize = 256;
+
+/// Plains fallback RGB colors (`0x00RRGGBB`) for unknown biome IDs.
+pub const DEFAULT_GRASS_RGB: u32 = 0x91_BD_59;
+pub const DEFAULT_FOLIAGE_RGB: u32 = 0x77_AB_2F;
+pub const DEFAULT_WATER_RGB: u32 = 0x3F_76_E4;
+
 /// Size in bytes of a single `DrawIndirectArgs` record (4 x `u32`).
 const INDIRECT_ARGS_BYTES: u64 = 16;
 
@@ -162,6 +170,31 @@ impl MaterialEntry {
                 flags,
             ],
             tint,
+        }
+    }
+}
+
+/// Per-`biome_id` GPU tint lookup entry matching `vec4<u32>` in `voxel_lod_draw.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct BiomeTintEntry {
+    /// Packed `0x00RRGGBB` grass tint.
+    pub grass: u32,
+    /// Packed `0x00RRGGBB` foliage tint.
+    pub foliage: u32,
+    /// Packed `0x00RRGGBB` water tint.
+    pub water: u32,
+    /// Reserved padding for 16-byte `vec4<u32>` alignment.
+    pub _pad: u32,
+}
+
+impl Default for BiomeTintEntry {
+    fn default() -> Self {
+        Self {
+            grass: DEFAULT_GRASS_RGB,
+            foliage: DEFAULT_FOLIAGE_RGB,
+            water: DEFAULT_WATER_RGB,
+            _pad: 0,
         }
     }
 }
@@ -349,6 +382,7 @@ pub struct VoxelLodRenderer {
 
     material_buffer: wgpu::Buffer,
     material_count: u32,
+    biome_lut_buffer: wgpu::Buffer,
 
     cull_params_buffer: wgpu::Buffer,
     draw_uniform_buffer: wgpu::Buffer,
@@ -492,6 +526,16 @@ impl VoxelLodRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -618,6 +662,21 @@ impl VoxelLodRenderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let biome_lut_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_biome_lut"),
+            size: (BIOME_LUT_LEN * std::mem::size_of::<BiomeTintEntry>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        {
+            let defaults = [BiomeTintEntry::default(); BIOME_LUT_LEN];
+            biome_lut_buffer
+                .slice(..)
+                .get_mapped_range_mut()
+                .expect("mapped voxel_lod_biome_lut buffer")
+                .copy_from_slice(bytemuck::cast_slice(&defaults));
+        }
+        biome_lut_buffer.unmap();
         let cull_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("voxel_lod_cull_params"),
             size: std::mem::size_of::<CullParams>() as u64,
@@ -666,6 +725,7 @@ impl VoxelLodRenderer {
             &draw_meta_buffer,
             &material_buffer,
             &draw_uniform_buffer,
+            &biome_lut_buffer,
         );
 
         Self {
@@ -689,6 +749,7 @@ impl VoxelLodRenderer {
             max_indirect_per_bucket: INITIAL_MAX_INDIRECT_PER_BUCKET,
             material_buffer,
             material_count: 0,
+            biome_lut_buffer,
             cull_params_buffer,
             draw_uniform_buffer,
             _dummy_hiz_texture: dummy_hiz_texture,
@@ -743,6 +804,7 @@ impl VoxelLodRenderer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_draw_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -751,6 +813,7 @@ impl VoxelLodRenderer {
         draw_meta: &wgpu::Buffer,
         materials: &wgpu::Buffer,
         uniforms: &wgpu::Buffer,
+        biome_lut: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("voxel_lod_draw_group"),
@@ -775,6 +838,10 @@ impl VoxelLodRenderer {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: biome_lut.as_entire_binding(),
                 },
             ],
         })
@@ -821,6 +888,14 @@ impl VoxelLodRenderer {
         }
         queue.write_buffer(&self.material_buffer, 0, bytemuck::cast_slice(materials));
         self.material_count = materials.len() as u32;
+    }
+
+    /// Uploads the 256-entry per-`biome_id` GPU tint LUT (`grass`, `foliage`, `water`).
+    pub fn set_biome_lut(&mut self, queue: &wgpu::Queue, entries: &[BiomeTintEntry]) {
+        let mut table = [BiomeTintEntry::default(); BIOME_LUT_LEN];
+        let count = entries.len().min(BIOME_LUT_LEN);
+        table[..count].copy_from_slice(&entries[..count]);
+        queue.write_buffer(&self.biome_lut_buffer, 0, bytemuck::cast_slice(&table));
     }
 
     /// Uploads or replaces a brick's compacted 8-byte quads and metadata.
@@ -1179,6 +1254,7 @@ impl VoxelLodRenderer {
             &self.draw_meta_buffer,
             &self.material_buffer,
             &self.draw_uniform_buffer,
+            &self.biome_lut_buffer,
         );
     }
 }
@@ -1236,6 +1312,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<BrickGpuMeta>(), 96);
         assert_eq!(std::mem::align_of::<BrickGpuMeta>(), 4);
         assert_eq!(std::mem::size_of::<MaterialEntry>(), 32);
+        assert_eq!(std::mem::size_of::<BiomeTintEntry>(), 16);
         assert_eq!(std::mem::size_of::<CullParams>(), 144);
         assert_eq!(std::mem::size_of::<VoxelLodDrawUniforms>(), 48);
     }

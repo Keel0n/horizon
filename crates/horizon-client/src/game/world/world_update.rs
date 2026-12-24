@@ -1081,11 +1081,16 @@ impl Game<'_> {
                 if self.remote.is_none() && !self.save.root.as_os_str().is_empty() {
                     self.voxel_lod_bridge.ensure_store(&self.save.root);
                 }
+                let biomes = self
+                    .world_biomes
+                    .as_deref()
+                    .unwrap_or_else(|| self.res.biomes());
                 self.voxel_lod_bridge.update(
                     &self.world,
                     self.streaming.center,
                     radius,
                     &self.pack,
+                    biomes,
                     renderer,
                 );
             }

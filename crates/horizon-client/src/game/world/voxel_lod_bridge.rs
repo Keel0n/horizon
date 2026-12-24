@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use horizon_client::gfx::voxel_lod::{
-    MAT_FLAG_CUTOUT, MAT_FLAG_EMISSIVE, MAT_FLAG_TINT_FOLIAGE, MAT_FLAG_TINT_GRASS,
-    MAT_FLAG_TINT_WATER, MAT_FLAG_TRANSLUCENT, MaterialEntry,
+    BIOME_LUT_LEN, BiomeTintEntry, MAT_FLAG_CUTOUT, MAT_FLAG_EMISSIVE, MAT_FLAG_TINT_FOLIAGE,
+    MAT_FLAG_TINT_GRASS, MAT_FLAG_TINT_WATER, MAT_FLAG_TRANSLUCENT, MaterialEntry,
 };
 use horizon_core::nbt::Tag;
 use horizon_core::position::ChunkPos;
@@ -692,6 +692,7 @@ pub(super) struct VoxelLodBridge {
     ingested_chunks: horizon_client::fast_hash::FxHashSet<(i32, i32)>,
     classes: Vec<BlockLodClass>,
     materials_uploaded: bool,
+    biome_lut_uploaded: bool,
     store_dir: Option<PathBuf>,
     last_center: Option<(i32, i32)>,
     telemetry: WorkerTelemetry,
@@ -760,6 +761,7 @@ impl VoxelLodBridge {
             ingested_chunks: Default::default(),
             classes: Vec::new(),
             materials_uploaded: false,
+            biome_lut_uploaded: false,
             store_dir: None,
             last_center: None,
             telemetry: WorkerTelemetry::default(),
@@ -822,6 +824,7 @@ impl VoxelLodBridge {
         self.clear_pending.store(true, Ordering::Release);
         let _ = self.try_send_cmd(WorkerCmd::Clear);
         self.ingested_chunks.clear();
+        self.biome_lut_uploaded = false;
         self.store_dir = None;
         self.last_center = None;
         self.telemetry = WorkerTelemetry::default();
@@ -934,19 +937,21 @@ impl VoxelLodBridge {
                 flags |= MAT_FLAG_EMISSIVE;
             }
 
+            let is_untinted_leaves =
+                name.contains("cherry_leaves") || name.contains("azalea_leaves");
             let tint = if name == "minecraft:grass_block"
                 || name.contains("tall_grass")
                 || name.contains("short_grass")
                 || name.contains("fern")
             {
                 flags |= MAT_FLAG_TINT_GRASS;
-                [0.48, 0.74, 0.34, 1.0]
-            } else if is_leaves {
+                [1.0, 1.0, 1.0, 1.0]
+            } else if is_leaves && !is_untinted_leaves {
                 flags |= MAT_FLAG_TINT_FOLIAGE;
-                [0.36, 0.62, 0.22, 1.0]
+                [1.0, 1.0, 1.0, 1.0]
             } else if is_water {
                 flags |= MAT_FLAG_TINT_WATER;
-                [0.24, 0.48, 0.89, 0.72]
+                [1.0, 1.0, 1.0, 0.72]
             } else if is_glass {
                 [1.0, 1.0, 1.0, 0.55]
             } else {
@@ -1003,6 +1008,37 @@ impl VoxelLodBridge {
         );
     }
 
+    /// Lazily populates and uploads the 256-entry per-`biome_id` GPU tint LUT
+    /// from Horizon's actual biome colormap table, falling back to plains for unknown IDs.
+    pub(super) fn ensure_biome_lut(
+        &mut self,
+        biomes: &horizon_client::biome::Biomes,
+        renderer: &mut horizon_client::gfx::Renderer,
+    ) {
+        if self.biome_lut_uploaded {
+            return;
+        }
+        let plains = biomes.get(biomes.id("minecraft:plains"));
+        let fallback = BiomeTintEntry {
+            grass: plains.grass & 0x00FF_FFFF,
+            foliage: plains.foliage & 0x00FF_FFFF,
+            water: plains.water & 0x00FF_FFFF,
+            _pad: 0,
+        };
+        let mut table = [fallback; BIOME_LUT_LEN];
+        for (id, slot) in table.iter_mut().enumerate() {
+            let info = biomes.get(id as u16);
+            *slot = BiomeTintEntry {
+                grass: info.grass & 0x00FF_FFFF,
+                foliage: info.foliage & 0x00FF_FFFF,
+                water: info.water & 0x00FF_FFFF,
+                _pad: 0,
+            };
+        }
+        renderer.set_voxel_lod_biome_lut(&table);
+        self.biome_lut_uploaded = true;
+    }
+
     /// Enqueues at most 2 newly loaded chunks via non-blocking `try_send` and
     /// drains ready worker outputs within a strict `500 µs` (`0.5 ms`) frame budget.
     pub(super) fn update(
@@ -1011,9 +1047,11 @@ impl VoxelLodBridge {
         center: (i32, i32),
         radius: i32,
         pack: &PackResources,
+        biomes: &horizon_client::biome::Biomes,
         renderer: &mut horizon_client::gfx::Renderer,
     ) {
         self.ensure_materials(pack, renderer);
+        self.ensure_biome_lut(biomes, renderer);
 
         let frame_start = Instant::now();
 
