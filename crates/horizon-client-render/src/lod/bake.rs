@@ -965,14 +965,14 @@ mod tests {
     ];
     fn put_foreign(folder: &Path) {
         for name in FOREIGN {
-            fs::write(folder.join(name), [7; 4096]).unwrap();
+            fs::write(folder.join(name), [7u8; 4096]).unwrap();
         }
         fs::create_dir(folder.join("mine")).unwrap();
         fs::write(folder.join("mine/g4x16.0.0.bin"), "kept").unwrap();
     }
     fn assert_foreign_kept(folder: &Path) {
         for name in FOREIGN {
-            assert_eq!(fs::read(folder.join(name)).unwrap(), [7; 4096], "{name}");
+            assert_eq!(fs::read(folder.join(name)).unwrap(), [7u8; 4096], "{name}");
         }
         assert_eq!(
             fs::read_to_string(folder.join("mine/g4x16.0.0.bin")).unwrap(),
