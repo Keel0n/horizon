@@ -206,30 +206,32 @@ const DETAIL_MAX_DISTANCE: i32 = 2048;
 /// Minimum cooldown between angle-only replans when the camera chunk and zoom
 /// state did not change.
 const ANGLE_REPLAN_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(100);
-/// Minimum vertical quantization step (blocks) outside `[MIN_Y, MAX_Y]`.
+/// Minimum vertical quantization step (blocks) inside `[MIN_Y, MAX_Y]` and
+/// within 512 blocks outside world height.
 const CAM_Y_STEP_MIN: i32 = 32;
 
-/// Quantized vertical camera bucket: `0` everywhere inside `[MIN_Y, MAX_Y]`
-/// (`[-64, 320]`) so ordinary ground-level flight never triggers vertical
-/// replans, step `32` blocks for `dy <= 512`, and logarithmic relative step
+/// Quantized vertical camera bucket: step `32` blocks inside `[MIN_Y, MAX_Y]`
+/// and for `dy <= 512` outside world height, then logarithmic relative step
 /// `~dy / 16` (`Δ ln(dy) = 1/16`) beyond `512` so high-altitude flight never
 /// saturates into a single bucket.
 fn cam_y_bucket(cam_y: i32) -> i32 {
-    let bucket = |dy: i64| -> i32 {
+    let min_y = i64::from(MIN_Y);
+    let max_y = i64::from(MIN_Y + crate::chunk::HEIGHT);
+    let step = i64::from(CAM_Y_STEP_MIN);
+    let outside = |dy: i64| -> i64 {
         if dy <= 512 {
-            (dy / i64::from(CAM_Y_STEP_MIN)) as i32 + 1
+            (dy / step) + 1
         } else {
-            ((dy as f64 / 512.0).ln() * 16.0).floor() as i32 + 17
+            ((dy as f64 / 512.0).ln() * 16.0).floor() as i64 + 17
         }
     };
-    let max_y = i64::from(MIN_Y + crate::chunk::HEIGHT);
     let y = i64::from(cam_y);
-    if y < i64::from(MIN_Y) {
-        -bucket(i64::from(MIN_Y) - y)
+    if y < min_y {
+        (min_y.div_euclid(step) - outside(min_y - y)) as i32
     } else if y > max_y {
-        bucket(y - max_y)
+        (max_y.div_euclid(step) + outside(y - max_y)) as i32
     } else {
-        0
+        y.div_euclid(step) as i32
     }
 }
 
@@ -242,6 +244,7 @@ fn focal_bin(focal_px: f32) -> i16 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LodViewKey {
     focal_bin: i16,
+    aspect_tenths: u16,
     zoomed: bool,
     cam_y_bucket: i32,
 }
@@ -257,11 +260,13 @@ pub struct LodViewKey {
 #[derive(Clone, Copy, Debug)]
 pub struct LodView {
     forward: [f32; 3],
+    right: [f32; 3],
     /// Inward unit normals for `(left, right, top, bottom)` frustum planes.
     /// A zero normal disables culling on that plane (isotropic or >= 180°).
     planes: [[f32; 3]; 4],
     focal_px: f32,
     base_focal_px: f32,
+    aspect_tenths: u16,
     angle_step_deg: f32,
     zoomed: bool,
     isotropic: bool,
@@ -350,9 +355,11 @@ impl LodView {
 
         Self {
             forward,
+            right,
             planes: [left, right_plane, top, bottom],
             focal_px,
             base_focal_px,
+            aspect_tenths: (aspect * 10.0).round() as u16,
             angle_step_deg,
             zoomed,
             isotropic: false,
@@ -362,13 +369,16 @@ impl LodView {
     /// Isotropic 1080p / 70° view with no frustum culling, used when
     /// `Lod::update` receives `None`.
     pub fn default_isotropic() -> Self {
+        let width = DEFAULT_VIEW_SIZE[0] as f32;
         let height = DEFAULT_VIEW_SIZE[1] as f32;
         let focal_px = height / (2.0 * (DEFAULT_VIEW_FOV_DEG.to_radians() * 0.5).tan());
         Self {
             forward: [0.0, 0.0, 1.0],
+            right: [-1.0, 0.0, 0.0],
             planes: [[0.0; 3]; 4],
             focal_px,
             base_focal_px: focal_px,
+            aspect_tenths: ((width / height) * 10.0).round() as u16,
             angle_step_deg: (DEFAULT_VIEW_FOV_DEG * 0.25).clamp(2.0, 15.0),
             zoomed: false,
             isotropic: true,
@@ -394,12 +404,15 @@ impl LodView {
     pub fn key(&self, cam_y: i32) -> LodViewKey {
         LodViewKey {
             focal_bin: focal_bin(self.focal_px),
+            aspect_tenths: self.aspect_tenths,
             zoomed: self.zoomed,
             cam_y_bucket: cam_y_bucket(cam_y),
         }
     }
 
     /// Whether `next` has turned past the angular deadband (`0.75 * angle_step`).
+    /// Compares both `forward` and `right` so turning in place while looking
+    /// straight up or down still passes the deadband.
     fn angle_exceeds_deadband(&self, next: &Self) -> bool {
         if self.isotropic && next.isotropic {
             return false;
@@ -407,12 +420,16 @@ impl LodView {
         if self.isotropic != next.isotropic {
             return true;
         }
-        let dot = (self.forward[0] * next.forward[0]
+        let forward_dot = (self.forward[0] * next.forward[0]
             + self.forward[1] * next.forward[1]
             + self.forward[2] * next.forward[2])
             .clamp(-1.0, 1.0);
-        let deadband_rad = (0.75 * self.angle_step_deg).to_radians();
-        dot < deadband_rad.cos()
+        let right_dot = (self.right[0] * next.right[0]
+            + self.right[1] * next.right[1]
+            + self.right[2] * next.right[2])
+            .clamp(-1.0, 1.0);
+        let threshold = (0.75 * self.angle_step_deg).to_radians().cos();
+        forward_dot < threshold || right_dot < threshold
     }
 
     /// P-vertex 4-plane frustum test against the tile's world-height AABB
@@ -4105,7 +4122,8 @@ impl Lod {
     /// An active tile whose columns take generated chunks' detail.
     fn wants_detail(&self, key: &TileKey) -> bool {
         key.level <= DETAIL_LEVEL
-            && key.distance(self.plan.camera) <= DETAIL_MAX_DISTANCE
+            && (!self.last_view.is_zoomed()
+                || key.distance(self.plan.camera) <= DETAIL_MAX_DISTANCE)
             && !self.plan.split.contains(key)
             && !(key.level == 0 && self.covered.contains(&(key.x, key.z)))
     }
@@ -6492,15 +6510,22 @@ mod tests {
         );
     }
 
-    /// Angular deadband and `cam_y_bucket` keep small camera jitters and
-    /// ground-level vertical movement from triggering replans.
+    /// Angular deadband, `cam_y_bucket`, and `LodViewKey` aspect ratio gate
+    /// replans cleanly across small jitters, vertical flight inside world
+    /// height, window resizing, and pole turns.
     #[test]
     fn view_deadband_and_cam_y_bucket_hysteresis() {
-        for y in [MIN_Y, -32, 0, 64, 200, MIN_Y + crate::chunk::HEIGHT] {
-            assert_eq!(cam_y_bucket(y), 0, "y={y} must stay in bucket 0");
-        }
-        assert_ne!(cam_y_bucket(MIN_Y - 1), 0);
-        assert_ne!(cam_y_bucket(MIN_Y + crate::chunk::HEIGHT + 1), 0);
+        assert_eq!(cam_y_bucket(64), cam_y_bucket(80));
+        assert_ne!(
+            cam_y_bucket(64),
+            cam_y_bucket(300),
+            "climbing inside world bounds must update the view key"
+        );
+        assert!(cam_y_bucket(MIN_Y - 1) < cam_y_bucket(MIN_Y));
+        assert!(
+            cam_y_bucket(MIN_Y + crate::chunk::HEIGHT + 1)
+                > cam_y_bucket(MIN_Y + crate::chunk::HEIGHT)
+        );
         assert_eq!(cam_y_bucket(500), cam_y_bucket(510));
         // High altitude never saturates into a single bucket.
         assert!(cam_y_bucket(10_121) > cam_y_bucket(5_000));
@@ -6508,10 +6533,28 @@ mod tests {
         assert!(cam_y_bucket(-10_000) < cam_y_bucket(-1_000));
 
         let base = LodView::new(0.0, 0.0, 70.0, 70.0, [1920, 1080]);
+        let wide = LodView::new(0.0, 0.0, 70.0, 70.0, [3440, 1080]);
+        assert_ne!(
+            base.key(64),
+            wide.key(64),
+            "widening the window must invalidate the view key"
+        );
+        assert_ne!(base.key(64), base.key(300));
+
         let nudge = LodView::new(5.0, 2.0, 70.0, 70.0, [1920, 1080]);
         let turn = LodView::new(30.0, 0.0, 70.0, 70.0, [1920, 1080]);
         assert!(!base.angle_exceeds_deadband(&nudge));
         assert!(base.angle_exceeds_deadband(&turn));
+
+        // Turning on the spot while looking straight up or down must still
+        // pass the deadband via the `right` vector.
+        for pitch in [-90.0_f32, 90.0_f32] {
+            let pole = LodView::new(0.0, pitch, 70.0, 70.0, [1920, 1080]);
+            let pole_nudge = LodView::new(5.0, pitch, 70.0, 70.0, [1920, 1080]);
+            let pole_turn = LodView::new(30.0, pitch, 70.0, 70.0, [1920, 1080]);
+            assert!(!pole.angle_exceeds_deadband(&pole_nudge));
+            assert!(pole.angle_exceeds_deadband(&pole_turn));
+        }
     }
 
     /// Ground-level seam preservation: `reach_3d` matches `reach` whenever
@@ -6530,7 +6573,7 @@ mod tests {
     }
 
     /// `DETAIL_MAX_DISTANCE` prevents distant zoomed `L2` tiles from stalling
-    /// full chunk decoration.
+    /// full chunk decoration while keeping unzoomed detail requests intact.
     #[test]
     fn wants_detail_respects_max_distance_guard() {
         let mut lod = Lod::scheduler_for_test();
@@ -6545,6 +6588,12 @@ mod tests {
             z: 0,
             level: DETAIL_LEVEL,
         };
+        lod.last_view = LodView::new(0.0, 0.0, 70.0, 70.0, [1920, 1080]);
+        assert!(lod.wants_detail(&near));
+        assert!(lod.wants_detail(&far));
+
+        lod.last_view = LodView::new(0.0, 0.0, 7.0, 70.0, [1920, 1080]);
+        assert!(lod.last_view.is_zoomed());
         assert!(lod.wants_detail(&near));
         assert!(!lod.wants_detail(&far));
     }

@@ -303,9 +303,13 @@ impl Game<'_> {
         } else {
             base_fov
         };
+        let (yaw, pitch) = match self.control_camera {
+            Some(cam) => (cam.yaw, cam.pitch),
+            None => super::camera_angles(self.camera_type, self.yaw, self.pitch),
+        };
         build_lod_view(
-            self.yaw,
-            self.pitch,
+            yaw,
+            pitch,
             base_fov,
             live_fov,
             self.settings.extras.lod_zoom_detail,
@@ -657,5 +661,22 @@ mod tests {
         let zoomed = super::build_lod_view(0.0, 0.0, 70.0, 7.0, true, size);
         assert!(zoomed.is_zoomed());
         assert!(zoomed.focal_px() > zoomed.base_focal_px() * 9.0);
+    }
+
+    #[test]
+    fn third_person_front_camera_angles_flip_for_lod_view() {
+        use horizon_client::camera::CameraType;
+        assert_eq!(
+            super::super::camera_angles(CameraType::FirstPerson, 30.0, 15.0),
+            (30.0, 15.0)
+        );
+        assert_eq!(
+            super::super::camera_angles(CameraType::ThirdPersonBack, 30.0, 15.0),
+            (30.0, 15.0)
+        );
+        assert_eq!(
+            super::super::camera_angles(CameraType::ThirdPersonFront, 30.0, 15.0),
+            (210.0, -15.0)
+        );
     }
 }

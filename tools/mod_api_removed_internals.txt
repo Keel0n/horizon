@@ -933,3 +933,7 @@ horizon_client::game::raids::Game<'_>::load_raid_omen_position  #28288
 horizon_client::game::raids::Game<'_>::save_raid_omen_position  #28288
 horizon_client::game::raids::Raiding::omen_loaded  #28288
 horizon_client::game::raids::Raiding::omen_position  #28288
+# Replaced by LodView / Lod::update 3D screen-space error planner (#27632).
+horizon_client::game::fov::Game<'_>::lod_aim  #27632
+horizon_client::game::fov::Game<'_>::zoom_magnification  #27632
+horizon_client_render::lod::ZoomAim  #27632

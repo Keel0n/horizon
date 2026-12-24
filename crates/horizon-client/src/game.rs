@@ -2666,6 +2666,19 @@ fn view_vector(yaw: f32, pitch: f32) -> [f64; 3] {
 fn level_can_have_weather(sky_light: bool, has_ceiling: bool, is_end: bool) -> bool {
     sky_light && !has_ceiling && !is_end
 }
+/// Render camera yaw and pitch for the player's view, flipped in
+/// third-person front view (`Camera.update`).
+fn camera_angles(
+    camera_type: horizon_client::camera::CameraType,
+    yaw: f32,
+    pitch: f32,
+) -> (f32, f32) {
+    if camera_type == horizon_client::camera::CameraType::ThirdPersonFront {
+        (yaw + 180.0, -pitch)
+    } else {
+        (yaw, pitch)
+    }
+}
 /// `Camera.setRotation` (`rotationYXZ(π - yaw, -pitch, 0)`) for the player's
 /// view, turned round in third-person front view (`Camera.update`).
 fn camera_rotation(
@@ -2673,12 +2686,7 @@ fn camera_rotation(
     yaw: f32,
     pitch: f32,
 ) -> glam::Quat {
-    let (view_yaw, view_pitch) =
-        if camera_type == horizon_client::camera::CameraType::ThirdPersonFront {
-            (yaw + 180.0, -pitch)
-        } else {
-            (yaw, pitch)
-        };
+    let (view_yaw, view_pitch) = camera_angles(camera_type, yaw, pitch);
     glam::Quat::from_euler(
         glam::EulerRot::YXZ,
         std::f32::consts::PI - view_yaw.to_radians(),
