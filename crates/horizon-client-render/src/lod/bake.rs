@@ -192,23 +192,17 @@ impl Bucket {
 static OPEN: Mutex<Vec<(PathBuf, Weak<LodBake>)>> = Mutex::new(Vec::new());
 /// What a folder keeps by default, in bytes, per dimension.
 pub const DEFAULT_LIMIT: u64 = 512 << 20;
-/// Sentinel for [`CLIENT_LIMIT`] meaning no client override was configured (e.g. dedicated server).
-const CLIENT_LIMIT_UNSET: u64 = u64::MAX - 1;
-static CLIENT_LIMIT: AtomicU64 = AtomicU64::new(CLIENT_LIMIT_UNSET);
-/// Record the singleplayer disk cache limit in bytes (`0` disables baking, `u64::MAX` means
-/// unlimited). Leaves dedicated-server `lod_net::caches().disk` untouched.
+/// The player's own limit (`lodDiskCacheMiB`), in bytes; a dedicated server has its own
+/// (`horizon-lod-disk-mb`), which goes before it.
+static CLIENT_LIMIT: AtomicU64 = AtomicU64::new(DEFAULT_LIMIT);
+/// Sets the player's limit for the folders opened from now on: 0 bakes nothing, `u64::MAX`
+/// never drops a file.
 pub fn set_client_limit(limit: u64) {
-    debug_assert_ne!(limit, CLIENT_LIMIT_UNSET);
     CLIENT_LIMIT.store(limit, Ordering::Relaxed);
 }
-/// Returns the configured singleplayer disk cache limit in bytes, or `None` if unset.
-pub fn client_limit() -> Option<u64> {
-    let limit = CLIENT_LIMIT.load(Ordering::Relaxed);
-    (limit != CLIENT_LIMIT_UNSET).then_some(limit)
-}
-/// Resolve the effective disk cache limit: the client setting when configured, else the server's.
-pub fn effective_limit(client: Option<u64>, server: u64) -> u64 {
-    client.unwrap_or(server)
+/// The player's limit, in bytes.
+pub fn client_limit() -> u64 {
+    CLIENT_LIMIT.load(Ordering::Relaxed)
 }
 /// Past its limit a folder is brought down to this share of it, so that it isn't swept at every record.
 const SWEEP_TO: u64 = 90;
@@ -911,14 +905,6 @@ mod tests {
         assert!(LodBake::open(&dimension, LevelShape::OVERWORLD, 1, 1, String::new, 0).is_none());
         assert!(!dimension.join(FOLDER).exists());
         fs::remove_dir_all(&world).unwrap();
-    }
-
-    #[test]
-    fn effective_limit_handles_off_default_and_unlimited() {
-        assert_eq!(effective_limit(None, DEFAULT_LIMIT), DEFAULT_LIMIT);
-        assert_eq!(effective_limit(Some(0), DEFAULT_LIMIT), 0);
-        assert_eq!(effective_limit(Some(512 << 20), 2048 << 20), 512 << 20);
-        assert_eq!(effective_limit(Some(u64::MAX), DEFAULT_LIMIT), u64::MAX);
     }
 
     #[test]

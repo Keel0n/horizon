@@ -539,7 +539,7 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                         h(
                             H::LodDiskCache,
                             None,
-                            "Disk cache limit per dimension for baked distant terrain in local worlds.",
+                            "Disk space per dimension for distant terrain, from the next world load.",
                         ),
                     ],
                 ),
@@ -3862,6 +3862,17 @@ mod tests {
                 .any(|s| s.item == Item::Horizon(H::LodDiskCache))
         );
         assert_eq!(graphics_key_item("lodDiskCacheMiB"), Some(H::LodDiskCache));
+        // `options-set` takes every choice, the default too.
+        let mut s = Settings::default();
+        for (value, mib) in [
+            ("2048", 2048),
+            ("512", 512),
+            ("0", 0),
+            ("unlimited", u32::MAX),
+        ] {
+            set_key(&mut s, "lodDiskCacheMiB", value).expect(value);
+            assert_eq!(s.horizon.lod_disk_cache_mib, mib);
+        }
     }
 }
 

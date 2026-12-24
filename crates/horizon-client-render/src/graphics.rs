@@ -1520,12 +1520,10 @@ impl Graphics {
         if let Some(driver) = &self.watchdog_driver {
             text += &format!("watchdogDriver:{driver}\n");
         }
-        if self.lod_disk_cache_mib != LOD_DISK_CACHE_DEFAULT_MIB {
-            if self.lod_disk_cache_mib == LOD_DISK_CACHE_UNLIMITED_MIB {
-                text += "lodDiskCacheMiB:unlimited\n";
-            } else {
-                text += &format!("lodDiskCacheMiB:{}\n", self.lod_disk_cache_mib);
-            }
+        if self.lod_disk_cache_mib == LOD_DISK_CACHE_UNLIMITED_MIB {
+            text += "lodDiskCacheMiB:unlimited\n";
+        } else {
+            text += &format!("lodDiskCacheMiB:{}\n", self.lod_disk_cache_mib);
         }
         text += &format!("msaa4x:{}\n", bool_text(self.msaa4x));
         text += &format!("terrainPipeline:{}\n", self.terrain_pipeline.name());
@@ -2237,10 +2235,9 @@ mod tests {
     }
 
     #[test]
-    fn lod_disk_cache_mib_defaults_snaps_and_omits_default() {
+    fn lod_disk_cache_mib_defaults_snaps_and_round_trips() {
         let default = Graphics::default();
         assert_eq!(default.lod_disk_cache_mib, LOD_DISK_CACHE_DEFAULT_MIB);
-        assert!(!default.serialize().contains("lodDiskCacheMiB:"));
         for (raw, expected) in [
             ("0", 0),
             ("512", 512),

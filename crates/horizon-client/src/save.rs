@@ -8401,22 +8401,14 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
             self.save.root.join("data/horizon_far_terrain"),
             crate::lod::cache::build_key(self.registry.registry.len(), self.biomes.list.len()),
         ));
-        let bake_limit = crate::lod::bake::effective_limit(
-            crate::lod::bake::client_limit(),
+        let bake = crate::lod::bake::LodBake::open(
+            &self.save.root,
+            self.save.shape,
+            self.registry.registry.len(),
+            self.biomes.list.len(),
+            || self.save.world_generation(),
             crate::lod_net::caches().disk,
         );
-        let bake = (bake_limit != 0)
-            .then(|| {
-                crate::lod::bake::LodBake::open(
-                    &self.save.root,
-                    self.save.shape,
-                    self.registry.registry.len(),
-                    self.biomes.list.len(),
-                    || self.save.world_generation(),
-                    bake_limit,
-                )
-            })
-            .flatten();
         self.save.keep_far_summaries(&self.registry, &self.biomes);
         Box::new(SavedLodSampler {
             seen: self.save.far_changes().end(),
