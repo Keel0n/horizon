@@ -36,7 +36,8 @@ struct Globals {
     // the views reach it, else 0 (`rotated_grid`), w: log2(y) for `rotated_grid` and `sample_nearest`.
     filtering: vec4<f32>,
     // HDR output: z 1 with it on, which nothing here reads; w: apply the no-pack HDR gain;
-    // HDR_WRITE_LIGHT independently keeps float alpha as coverage. x and y are unused.
+    // HDR_WRITE_LIGHT independently keeps float alpha as coverage. y is unused.
+    // x: not HDR's: the sprite sampler's anisotropy (1 unless Texture Filtering is Anisotropic).
     hdr_light: vec4<f32>,
     // What `hdr_written` reads (hdr_light.wgsl): the display's headroom, the look and debug.
     hdr_settings: vec4<f32>,
@@ -143,21 +144,20 @@ fn sample_nearest(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>, dv
         let max_sq = max(du_sq, dv_sq);
         let min_sq = min(du_sq, dv_sq);
         let iso_lod = max(0.0, 0.5 * log2(max(max_sq, 1e-36)) + globals.filtering.w);
-        // Only filter anisotropically when Options.textureFiltering is Anisotropic (2);
-        // keep a single tap on None/RGSS, near-isotropic faces (1.25^2 = 1.5625), and mip 0.
-        if u32(globals.filtering.x) != 2u || iso_lod <= 0.0 || max_sq <= min_sq * 1.5625 {
+        // The player's Max Anisotropy, at most 8 taps.
+        let max_aniso = min(globals.hdr_light.x, 8.0);
+        // Keep a single tap on None/RGSS, near-isotropic faces (1.25^2 = 1.5625), and mip 0.
+        if max_aniso <= 1.0 || iso_lod <= 0.0 || max_sq <= min_sq * 1.5625 {
             return sprite_level(at, layer, iso_lod);
         }
-        // Capped at 8x so `Globals` layout stays unchanged.
-        const MAX_ANISO: f32 = 8.0;
         let ratio = sqrt(max_sq / max(min_sq, 1e-36));
-        let eff_min_sq = max(min_sq, max_sq / (MAX_ANISO * MAX_ANISO));
+        let eff_min_sq = max(min_sq, max_sq / (max_aniso * max_aniso));
         let lod = max(0.0, 0.5 * log2(max(eff_min_sq, 1e-36)) + globals.filtering.w);
         let single = globals.filtering.z;
         if single > 0.0 && floor(lod) >= single {
             return sprite_level(at, layer, floor(lod));
         }
-        let taps = u32(clamp(round(min(ratio, MAX_ANISO)), 2.0, MAX_ANISO));
+        let taps = u32(clamp(round(ratio), 2.0, max_aniso));
         let major = select(dv, du, du_sq >= dv_sq);
         let inv_taps = 1.0 / f32(taps);
         var sum = vec4(0.0);

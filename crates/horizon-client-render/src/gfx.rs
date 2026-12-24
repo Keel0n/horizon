@@ -8649,7 +8649,8 @@ impl Renderer {
                 self.mipmaps,
             ),
             hdr_light: [
-                0.0,
+                // Not HDR's: the anisotropy terrain.wgsl filters distant tiles with.
+                f32::from(self.max_anisotropy),
                 0.0,
                 // HDR output is on.
                 if self.hdr.is_some() { 1.0 } else { 0.0 },
