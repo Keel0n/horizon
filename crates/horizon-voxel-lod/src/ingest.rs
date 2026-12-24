@@ -1,0 +1,564 @@
+//! Real-chunk `16^3` section ingestion, bottom-up pyramid dirty propagation,
+//! bounded brick caching, and GPU mesh queue coordination.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+
+use crate::brick::Brick32;
+use crate::coords::{BRICK_SIZE, BrickKey, LEVEL_COUNT, MAX_LEVEL};
+use crate::mesh::{BrickMesh, BrickNeighbors, mesh_brick};
+use crate::pyramid::downsample_2x2x2;
+use crate::store::VoxelLodStore;
+use crate::voxel::PackedVoxel;
+
+/// Edge length of a standard Minecraft section in blocks.
+pub const SECTION_SIZE: usize = 16;
+
+/// Total voxel count in a single `16^3` section.
+pub const SECTION_VOLUME: usize = SECTION_SIZE * SECTION_SIZE * SECTION_SIZE;
+
+/// Decoupled read interface for a `16 x 16 x 16` section being ingested into `L0`.
+pub trait SectionInput {
+    /// Returns the packed voxel at section-local coordinates `(x, y, z)` in `0..16`.
+    fn get_voxel(&self, x: usize, y: usize, z: usize) -> PackedVoxel;
+}
+
+/// Owned dense `16^3` section buffer implementing [`SectionInput`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DenseSection {
+    voxels: Box<[PackedVoxel; SECTION_VOLUME]>,
+}
+
+impl Default for DenseSection {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl DenseSection {
+    /// Creates an all-air section.
+    pub fn empty() -> Self {
+        Self {
+            voxels: Box::new([PackedVoxel::AIR; SECTION_VOLUME]),
+        }
+    }
+
+    /// Creates a section filled uniformly with `voxel`.
+    pub fn filled(voxel: PackedVoxel) -> Self {
+        Self {
+            voxels: Box::new([voxel; SECTION_VOLUME]),
+        }
+    }
+
+    /// Sets the voxel at section-local `(x, y, z)`.
+    #[inline]
+    pub fn set(&mut self, x: usize, y: usize, z: usize, voxel: PackedVoxel) {
+        debug_assert!(x < SECTION_SIZE && y < SECTION_SIZE && z < SECTION_SIZE);
+        self.voxels[(y << 8) | (z << 4) | x] = voxel;
+    }
+
+    /// Reads the voxel at section-local `(x, y, z)`.
+    #[inline]
+    pub fn get(&self, x: usize, y: usize, z: usize) -> PackedVoxel {
+        debug_assert!(x < SECTION_SIZE && y < SECTION_SIZE && z < SECTION_SIZE);
+        self.voxels[(y << 8) | (z << 4) | x]
+    }
+}
+
+impl SectionInput for DenseSection {
+    #[inline]
+    fn get_voxel(&self, x: usize, y: usize, z: usize) -> PackedVoxel {
+        self.get(x, y, z)
+    }
+}
+
+/// Coordinator managing the `L0..=L4` brick cache, optional persistence,
+/// bottom-up dirty pyramid rebuilds, and deduplicated mesh upload queue.
+pub struct VoxelLodWorld {
+    bricks: HashMap<BrickKey, Brick32>,
+    access_order: VecDeque<BrickKey>,
+    max_cached_bricks: usize,
+    store: Option<VoxelLodStore>,
+    dirty_store: HashSet<BrickKey>,
+    dirty_pyramid: [HashSet<BrickKey>; LEVEL_COUNT],
+    dirty_mesh_queue: VecDeque<BrickKey>,
+    dirty_mesh_set: HashSet<BrickKey>,
+}
+
+impl VoxelLodWorld {
+    /// Creates an in-memory coordinator bounded to `max_cached_bricks`.
+    pub fn new(max_cached_bricks: usize) -> Self {
+        Self {
+            bricks: HashMap::new(),
+            access_order: VecDeque::new(),
+            max_cached_bricks: max_cached_bricks.max(1),
+            store: None,
+            dirty_store: HashSet::new(),
+            dirty_pyramid: Default::default(),
+            dirty_mesh_queue: VecDeque::new(),
+            dirty_mesh_set: HashSet::new(),
+        }
+    }
+
+    /// Creates a coordinator backed by a persistent [`VoxelLodStore`].
+    pub fn with_store(max_cached_bricks: usize, store: VoxelLodStore) -> Self {
+        let mut world = Self::new(max_cached_bricks);
+        world.store = Some(store);
+        world
+    }
+
+    /// Returns the number of bricks currently resident in memory.
+    #[inline]
+    pub fn cached_brick_count(&self) -> usize {
+        self.bricks.len()
+    }
+
+    /// Returns the number of bricks queued for greedy meshing / GPU upload.
+    #[inline]
+    pub fn dirty_mesh_len(&self) -> usize {
+        self.dirty_mesh_queue.len()
+    }
+
+    /// Returns the total number of dirty ancestor bricks awaiting pyramid rebuild.
+    pub fn dirty_pyramid_len(&self) -> usize {
+        self.dirty_pyramid.iter().map(HashSet::len).sum()
+    }
+
+    /// Returns a reference to a brick if it is resident in memory.
+    #[inline]
+    pub fn get_brick(&self, key: BrickKey) -> Option<&Brick32> {
+        self.bricks.get(&key)
+    }
+
+    /// Returns a brick from memory or loads it from the attached [`VoxelLodStore`].
+    pub fn get_or_load_brick(&mut self, key: BrickKey) -> io::Result<Option<&Brick32>> {
+        if self.bricks.contains_key(&key) {
+            return Ok(self.bricks.get(&key));
+        }
+        let Some(store) = self.store.as_mut() else {
+            return Ok(None);
+        };
+        let Some(brick) = store.get_brick(key)? else {
+            return Ok(None);
+        };
+        self.insert_cached(key, brick, false)?;
+        Ok(self.bricks.get(&key))
+    }
+
+    /// Ingests a `16^3` section at `(chunk_x, section_y, chunk_z)` into its `L0` brick.
+    ///
+    /// Negative coordinates are mapped cleanly via Euclidean division so each `32^3`
+    /// `L0` brick owns exactly `2x2x2` sections.
+    pub fn ingest_section<S: SectionInput + ?Sized>(
+        &mut self,
+        chunk_x: i32,
+        section_y: i32,
+        chunk_z: i32,
+        section: &S,
+    ) {
+        let key = BrickKey::new(
+            0,
+            chunk_x.div_euclid(2),
+            section_y.div_euclid(2),
+            chunk_z.div_euclid(2),
+        );
+        let ox = chunk_x.rem_euclid(2) as usize * SECTION_SIZE;
+        let oy = section_y.rem_euclid(2) as usize * SECTION_SIZE;
+        let oz = chunk_z.rem_euclid(2) as usize * SECTION_SIZE;
+
+        // If brick isn't in memory yet, try hydrating from store before patching its octant.
+        if !self.bricks.contains_key(&key)
+            && let Some(store) = self.store.as_mut()
+            && let Ok(Some(loaded)) = store.get_brick(key)
+        {
+            let _ = self.insert_cached(key, loaded, false);
+        }
+
+        let brick = self.bricks.entry(key).or_insert_with(Brick32::empty);
+        let mut changed = false;
+        let mut touched_neg_x = false;
+        let mut touched_pos_x = false;
+        let mut touched_neg_y = false;
+        let mut touched_pos_y = false;
+        let mut touched_neg_z = false;
+        let mut touched_pos_z = false;
+
+        let last = BRICK_SIZE - 1;
+        for ly in 0..SECTION_SIZE {
+            let y = oy + ly;
+            for lz in 0..SECTION_SIZE {
+                let z = oz + lz;
+                for lx in 0..SECTION_SIZE {
+                    let x = ox + lx;
+                    let v = section.get_voxel(lx, ly, lz);
+                    if brick.get(x, y, z) != v {
+                        brick.set(x, y, z, v);
+                        changed = true;
+                        if x == 0 {
+                            touched_neg_x = true;
+                        } else if x == last {
+                            touched_pos_x = true;
+                        }
+                        if y == 0 {
+                            touched_neg_y = true;
+                        } else if y == last {
+                            touched_pos_y = true;
+                        }
+                        if z == 0 {
+                            touched_neg_z = true;
+                        } else if z == last {
+                            touched_pos_z = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if changed {
+            brick.compact();
+            self.dirty_store.insert(key);
+            self.enqueue_mesh_dirty(key);
+            if touched_neg_x {
+                self.enqueue_mesh_dirty(BrickKey::new(0, key.x - 1, key.y, key.z));
+            }
+            if touched_pos_x {
+                self.enqueue_mesh_dirty(BrickKey::new(0, key.x + 1, key.y, key.z));
+            }
+            if touched_neg_y {
+                self.enqueue_mesh_dirty(BrickKey::new(0, key.x, key.y - 1, key.z));
+            }
+            if touched_pos_y {
+                self.enqueue_mesh_dirty(BrickKey::new(0, key.x, key.y + 1, key.z));
+            }
+            if touched_neg_z {
+                self.enqueue_mesh_dirty(BrickKey::new(0, key.x, key.y, key.z - 1));
+            }
+            if touched_pos_z {
+                self.enqueue_mesh_dirty(BrickKey::new(0, key.x, key.y, key.z + 1));
+            }
+            self.mark_ancestors_dirty(key);
+        }
+
+        self.touch_access(key);
+        let _ = self.evict_if_needed();
+    }
+
+    /// Updates a single world block in `L0`, marking neighbors dirty if on a brick border.
+    pub fn set_world_block(&mut self, wx: i32, wy: i32, wz: i32, voxel: PackedVoxel) {
+        let key = BrickKey::from_world_block(0, wx, wy, wz);
+        let (lx, ly, lz) = key.local_voxel_for_block(wx, wy, wz);
+
+        if !self.bricks.contains_key(&key)
+            && let Some(store) = self.store.as_mut()
+            && let Ok(Some(loaded)) = store.get_brick(key)
+        {
+            let _ = self.insert_cached(key, loaded, false);
+        }
+
+        let brick = self.bricks.entry(key).or_insert_with(Brick32::empty);
+
+        if brick.get(lx, ly, lz) == voxel {
+            self.touch_access(key);
+            let _ = self.evict_if_needed();
+            return;
+        }
+        brick.set(lx, ly, lz, voxel);
+        self.touch_access(key);
+        self.dirty_store.insert(key);
+        self.enqueue_mesh_dirty(key);
+
+        let last = BRICK_SIZE - 1;
+        if lx == 0 {
+            self.enqueue_mesh_dirty(BrickKey::new(0, key.x - 1, key.y, key.z));
+        } else if lx == last {
+            self.enqueue_mesh_dirty(BrickKey::new(0, key.x + 1, key.y, key.z));
+        }
+        if ly == 0 {
+            self.enqueue_mesh_dirty(BrickKey::new(0, key.x, key.y - 1, key.z));
+        } else if ly == last {
+            self.enqueue_mesh_dirty(BrickKey::new(0, key.x, key.y + 1, key.z));
+        }
+        if lz == 0 {
+            self.enqueue_mesh_dirty(BrickKey::new(0, key.x, key.y, key.z - 1));
+        } else if lz == last {
+            self.enqueue_mesh_dirty(BrickKey::new(0, key.x, key.y, key.z + 1));
+        }
+
+        self.mark_ancestors_dirty(key);
+        let _ = self.evict_if_needed();
+    }
+
+    /// Rebuilds up to `max_bricks` dirty pyramid nodes strictly bottom-up (`L1 -> L4`).
+    ///
+    /// Returns the list of rebuilt brick keys.
+    pub fn rebuild_dirty(&mut self, max_bricks: usize) -> Vec<BrickKey> {
+        let mut rebuilt = Vec::new();
+        if max_bricks == 0 {
+            return rebuilt;
+        }
+
+        for level in 1..=MAX_LEVEL as usize {
+            while rebuilt.len() < max_bricks {
+                let Some(&key) = self.dirty_pyramid[level].iter().next() else {
+                    break;
+                };
+                self.dirty_pyramid[level].remove(&key);
+
+                let Some(child_keys) = key.children() else {
+                    continue;
+                };
+                // Hydrate evicted children transiently from disk without perturbing the cache.
+                let mut store_loaded: [Option<Brick32>; 8] = Default::default();
+                if let Some(store) = self.store.as_mut() {
+                    for (i, &ck) in child_keys.iter().enumerate() {
+                        if !self.bricks.contains_key(&ck)
+                            && let Ok(Some(loaded)) = store.get_brick(ck)
+                        {
+                            store_loaded[i] = Some(loaded);
+                        }
+                    }
+                }
+                let children: [Option<&Brick32>; 8] = std::array::from_fn(|i| {
+                    let ck = child_keys[i];
+                    self.bricks.get(&ck).or(store_loaded[i].as_ref())
+                });
+                let merged = downsample_2x2x2(children);
+
+                if merged.is_empty() {
+                    if self.bricks.remove(&key).is_some() {
+                        self.remove_access(key);
+                    }
+                    self.dirty_store.insert(key);
+                    self.enqueue_mesh_dirty(key);
+                } else {
+                    let _ = self.insert_cached(key, merged, true);
+                    self.enqueue_mesh_dirty(key);
+                }
+
+                if let Some(parent) = key.parent() {
+                    self.dirty_pyramid[parent.level as usize].insert(parent);
+                }
+
+                rebuilt.push(key);
+            }
+            if rebuilt.len() >= max_bricks {
+                break;
+            }
+        }
+
+        rebuilt
+    }
+
+    /// Looks up `key` and its 6 face-adjacent neighbors and runs the greedy mesher.
+    pub fn mesh_brick(&self, key: BrickKey) -> Option<BrickMesh> {
+        let brick = self.bricks.get(&key)?;
+        let neighbors = BrickNeighbors {
+            pos_x: self
+                .bricks
+                .get(&BrickKey::new(key.level, key.x + 1, key.y, key.z)),
+            neg_x: self
+                .bricks
+                .get(&BrickKey::new(key.level, key.x - 1, key.y, key.z)),
+            pos_y: self
+                .bricks
+                .get(&BrickKey::new(key.level, key.x, key.y + 1, key.z)),
+            neg_y: self
+                .bricks
+                .get(&BrickKey::new(key.level, key.x, key.y - 1, key.z)),
+            pos_z: self
+                .bricks
+                .get(&BrickKey::new(key.level, key.x, key.y, key.z + 1)),
+            neg_z: self
+                .bricks
+                .get(&BrickKey::new(key.level, key.x, key.y, key.z - 1)),
+        };
+        Some(mesh_brick(brick, neighbors))
+    }
+
+    /// Drains up to `max_count` dirty brick keys queued for meshing / GPU upload.
+    pub fn take_dirty_mesh(&mut self, max_count: usize) -> Vec<BrickKey> {
+        let take = max_count.min(self.dirty_mesh_queue.len());
+        let mut out = Vec::with_capacity(take);
+        for _ in 0..take {
+            if let Some(key) = self.dirty_mesh_queue.pop_front() {
+                self.dirty_mesh_set.remove(&key);
+                out.push(key);
+            }
+        }
+        out
+    }
+
+    /// Persists all dirty bricks to the attached [`VoxelLodStore`] and flushes to disk.
+    pub fn flush_store(&mut self) -> io::Result<()> {
+        let Some(store) = self.store.as_mut() else {
+            self.dirty_store.clear();
+            return Ok(());
+        };
+        let keys: Vec<BrickKey> = self.dirty_store.drain().collect();
+        for key in keys {
+            match self.bricks.get(&key) {
+                Some(brick) => store.put_brick(key, brick)?,
+                None => {
+                    let _ = store.remove_brick(key)?;
+                }
+            }
+        }
+        store.flush()
+    }
+
+    fn mark_ancestors_dirty(&mut self, key: BrickKey) {
+        if let Some(parent) = key.parent() {
+            self.dirty_pyramid[parent.level as usize].insert(parent);
+        }
+    }
+
+    fn enqueue_mesh_dirty(&mut self, key: BrickKey) {
+        if self.dirty_mesh_set.insert(key) {
+            self.dirty_mesh_queue.push_back(key);
+        }
+    }
+
+    fn touch_access(&mut self, key: BrickKey) {
+        if let Some(pos) = self.access_order.iter().position(|&k| k == key) {
+            self.access_order.remove(pos);
+        }
+        self.access_order.push_back(key);
+    }
+
+    fn remove_access(&mut self, key: BrickKey) {
+        if let Some(pos) = self.access_order.iter().position(|&k| k == key) {
+            self.access_order.remove(pos);
+        }
+    }
+
+    fn insert_cached(&mut self, key: BrickKey, brick: Brick32, mark_dirty: bool) -> io::Result<()> {
+        self.bricks.insert(key, brick);
+        self.touch_access(key);
+        if mark_dirty {
+            self.dirty_store.insert(key);
+        }
+        self.evict_if_needed()
+    }
+
+    fn evict_if_needed(&mut self) -> io::Result<()> {
+        while self.bricks.len() > self.max_cached_bricks {
+            let Some(victim) = self.access_order.pop_front() else {
+                break;
+            };
+            let Some(brick) = self.bricks.remove(&victim) else {
+                continue;
+            };
+            if self.dirty_store.remove(&victim)
+                && let Some(store) = self.store.as_mut()
+            {
+                store.put_brick(victim, &brick)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::MeshBucket;
+    use crate::voxel::{OpacityClass, ShapeHint};
+
+    #[test]
+    fn ingest_section_positive_and_negative_coords() {
+        let mut world = VoxelLodWorld::new(256);
+
+        let pos_stone = PackedVoxel::new(11, 1, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let neg_stone = PackedVoxel::new(22, 2, 14, 3, OpacityClass::Opaque, ShapeHint::FullCube);
+
+        let s_pos = DenseSection::filled(pos_stone);
+        let s_neg = DenseSection::filled(neg_stone);
+
+        world.ingest_section(1, 0, 1, &s_pos);
+        world.ingest_section(-1, -1, -2, &s_neg);
+
+        let k_pos = BrickKey::new(0, 0, 0, 0);
+        let b_pos = world.get_brick(k_pos).expect("pos brick exists");
+        assert_eq!(b_pos.get(16, 0, 16), pos_stone);
+        assert!(b_pos.get(0, 0, 0).is_air());
+
+        let k_neg = BrickKey::new(0, -1, -1, -1);
+        let b_neg = world.get_brick(k_neg).expect("neg brick exists");
+        assert_eq!(b_neg.get(16, 16, 0), neg_stone);
+        assert!(b_neg.get(0, 0, 16).is_air());
+    }
+
+    #[test]
+    fn bottom_up_dirty_propagation_rebuilds_l1_through_l4() {
+        let mut world = VoxelLodWorld::new(512);
+        let stone = PackedVoxel::new(7, 3, 12, 4, OpacityClass::Opaque, ShapeHint::FullCube);
+        let sec = DenseSection::filled(stone);
+
+        world.ingest_section(0, 0, 0, &sec);
+        assert!(world.dirty_pyramid_len() > 0);
+
+        let rebuilt = world.rebuild_dirty(16);
+        let levels: Vec<u8> = rebuilt.iter().map(|k| k.level).collect();
+        assert_eq!(levels, vec![1, 2, 3, 4]);
+        assert_eq!(world.dirty_pyramid_len(), 0);
+
+        for level in 1..=MAX_LEVEL {
+            let k = BrickKey::new(level, 0, 0, 0);
+            let b = world.get_brick(k).expect("ancestor brick built");
+            assert_eq!(b.get(0, 0, 0).block_id(), 7);
+        }
+    }
+
+    #[test]
+    fn border_edit_marks_adjacent_neighbor_mesh_dirty() {
+        let mut world = VoxelLodWorld::new(64);
+        let stone = PackedVoxel::new(3, 0, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        world.set_world_block(31, 5, 5, stone);
+
+        let dirty = world.take_dirty_mesh(16);
+        assert!(dirty.contains(&BrickKey::new(0, 0, 0, 0)));
+        assert!(dirty.contains(&BrickKey::new(0, 1, 0, 0)));
+
+        // Verify cross-brick meshing via VoxelLodWorld::mesh_brick.
+        let mut right = DenseSection::filled(stone);
+        right.set(0, 0, 0, stone);
+        world.ingest_section(2, 0, 0, &right);
+        let left_mesh = world
+            .mesh_brick(BrickKey::new(0, 0, 0, 0))
+            .expect("left mesh exists");
+        assert!(
+            left_mesh
+                .bucket(MeshBucket::PosX)
+                .iter()
+                .all(|q| q.decode().y != 5 || q.decode().z != 5),
+            "internal border face should be culled against populated neighbor"
+        );
+    }
+
+    #[test]
+    fn store_persistence_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("hvxl-ingest-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let stone = PackedVoxel::new(99, 5, 11, 2, OpacityClass::Opaque, ShapeHint::FullCube);
+        let k0 = BrickKey::new(0, -1, 0, 0);
+        {
+            let store = VoxelLodStore::open(&dir).expect("open store");
+            let mut world = VoxelLodWorld::with_store(128, store);
+            world.set_world_block(-1, 3, 4, stone);
+            world.flush_store().expect("flush store");
+        }
+
+        {
+            let store = VoxelLodStore::open(&dir).expect("reopen store");
+            let mut world = VoxelLodWorld::with_store(128, store);
+            let loaded = world
+                .get_or_load_brick(k0)
+                .expect("load brick")
+                .expect("brick present");
+            assert_eq!(loaded.get(31, 3, 4), stone);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
