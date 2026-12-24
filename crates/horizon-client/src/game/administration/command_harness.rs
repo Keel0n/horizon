@@ -269,6 +269,7 @@ impl Game<'_> {
                     let command = op["cmd"].as_str().unwrap_or("");
                     self.chat_capture = Some(Vec::new());
                     self.cmds.results = Some(Vec::new());
+                    self.cmds.record_own_chat = true;
                     let earlier = self.adv.announced.len();
                     self.cmds.broadcast_announced = earlier;
                     self.harness_owner(|g| {
@@ -309,6 +310,7 @@ impl Game<'_> {
                     let mut messages: Vec<_> = earned.into_iter().map(|(_, text)| text).collect();
                     messages.extend(self.chat_capture.take().unwrap_or_default());
                     let results = self.cmds.results.take().unwrap_or_default();
+                    self.cmds.record_own_chat = false;
                     if op["record"].as_bool() != Some(false) || op["trace"].as_bool() == Some(true)
                     {
                         let record = json!({

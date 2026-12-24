@@ -481,6 +481,7 @@ impl Game<'_> {
                         &name,
                         self.world.block_name(key).cloned(),
                         self.world.block_lock(key),
+                        self.world.pending_loot(key),
                     );
                     true
                 } else if let Some(saved) = self.block_entity_nbt(p) {

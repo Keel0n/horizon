@@ -560,7 +560,10 @@ fn painting_center(p: &horizon_client::entities::Painting) -> Vec3 {
         (lo[2] + hi[2]) / 2.0,
     )
 }
-fn collect_tag_uuids(tag: &Tag, out: &mut horizon_client::fast_hash::FxHashSet<[i32; 4]>) {
+pub(super) fn collect_tag_uuids(
+    tag: &Tag,
+    out: &mut horizon_client::fast_hash::FxHashSet<[i32; 4]>,
+) {
     if let Some(u) = entity_nbt::uuid(tag) {
         out.insert(u);
     }

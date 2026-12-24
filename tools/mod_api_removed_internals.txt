@@ -818,6 +818,9 @@ horizon_client::game::native_hooks::client_chat_receive_overlay::Game<'_>::nativ
 horizon_client::game::native_hooks::client_chat_send  #27289
 horizon_client::game::native_hooks::client_chat_send::Game<'_>::native_client_chat_send  #27289
 horizon_client::game::native_panel_recipes::RECIPE_PANEL  #27239
+# Every portal arrival is in the server's one list (`region_arrivals::ArrivalList`), which knows when it changed.
+horizon_client::game::nether_portal::Portals::dirty  #25473
+horizon_client::game::nether_portal::arrival_tags  #25473
 horizon_client::game::fangs::fangs_allied  #27366
 # Relocated 1:1 from horizon-client-lib to horizon-client-perf; original paths stay re-exported via `pub use` (#27349).
 horizon_client_lib::client_perf::ClientPerf  #27349

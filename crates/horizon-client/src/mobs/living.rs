@@ -3,6 +3,7 @@
 //! fluid slowdown and falling adjustment), fluid immersion heights, fall
 //! damage, fire and the walk animation.
 use super::{Mob, MobEvent, MobWorld};
+use crate::block_contact::{FallBreak, FallCell};
 use crate::health::DamageLevel;
 use crate::{blocks::Fluid, collisions::SceneCollisions};
 use horizon_core::jmath::Floor;
@@ -15,7 +16,7 @@ use horizon_world::native_load_context::{LoopContext, LoopSide};
 use horizon_world::{
     block_landing::LandingEntityKind,
     entity_fluid::{CurrentAccumulator, CurrentTarget},
-    entity_move::MoverType,
+    entity_move::{MovementRecord, MoverType},
     fluid::{FluidKind, FluidState},
     fluid_flow::FluidFlowWorld,
     move_gate::MoveGate,
@@ -111,6 +112,9 @@ pub struct Fluids {
     pub in_lava: bool,
     pub eye_in_water: bool,
     pub eye_in_lava: bool,
+    /// `EntityFluidInteraction.Tracker.touchedWhileMoving` for water: a move since the last
+    /// `update_fluids` passed through some, however shallow.
+    pub touched_water: bool,
 }
 impl Fluids {
     /// No water or lava in the box, and no boat interaction: the dry state
@@ -966,6 +970,16 @@ impl Mob {
         // this move's recorded position difference (`fall_dy` above), as
         // `applyEffectsFromBlocks` sums the tick's `Movement` records.
         let fall_moved = Vec3::new(moved.x, fall_dy, moved.z);
+        if self.fall_distance > 0.0 || fall_dy < 0.0 {
+            self.break_fall(
+                w,
+                MovementRecord {
+                    from,
+                    to: self.position,
+                    original: Some(wanted),
+                },
+            );
+        }
         self.check_fall_damage(w, level, fall_moved, events);
         self.restitute_movement(w, level, wanted, moved);
         self.movement_emission(w, moved, events);
@@ -1200,6 +1214,37 @@ impl Mob {
             self.impulse_grace_time = prev_grace;
         }
     }
+    /// The part of `Entity.checkInsideBlocks` the fall check waits for: a resetting block the
+    /// move's centre passes through (`Entity.onInsideBlock`) and water its box touches
+    /// (`visitedFluidDuringMovement`). The rest of the walk is `effects_from_blocks`.
+    fn break_fall(&mut self, w: &MobWorld, movement: MovementRecord) {
+        let resetting = w.block_tags.get("minecraft:fall_damage_resetting");
+        let resets = |state| resetting.is_some_and(|tag| tag.contains(&*w.facts.get(state).name));
+        let (lo, hi) = crate::block_contact::swept_cells(
+            self.bounds_at(movement.from),
+            self.bounds_at(movement.to),
+        );
+        if !crate::block_contact::may_hold_near(w.world, lo, hi, |state| {
+            w.facts.get(state).fluid == Fluid::Water || resets(state)
+        }) {
+            return;
+        }
+        let broken = FallBreak::along(
+            movement,
+            |at| self.bounds_at(at),
+            |at| {
+                let (fluid, height) = w.fluid_height(at.x, at.y, at.z);
+                FallCell {
+                    resets: resets(w.world.block(at.x, at.y, at.z)),
+                    water: (fluid == Fluid::Water).then(|| FallCell::fluid_box(at, height as f32)),
+                }
+            },
+        );
+        if broken.reset {
+            self.fall_distance = 0.0;
+        }
+        self.fluids.touched_water |= broken.water;
+    }
     /// `Entity.updateFallDistanceAndCheckFallDamage(moved.y, onGround, …)`
     /// dispatching to the species' `checkFallDamage`: the drop accumulates
     /// in double and scales by the fluids multiplier (water 0, lava 0.5)
@@ -1212,13 +1257,14 @@ impl Mob {
         events: &mut Vec<MobEvent>,
     ) {
         // 26.4 `Entity.updateFallDistanceAndCheckFallDamage` reads the
-        // tick-start fluid interaction state; fluids are not recomputed
-        // after the move (that recomputation, and its splash, moved to
-        // the tick's `updateFluidInteraction`).
+        // tick-start fluid interaction state and the water the move itself
+        // touched (`break_fall`); fluids are not recomputed after the move
+        // (that recomputation, and its splash, moved to the tick's
+        // `updateFluidInteraction`).
         if moved.y < 0.0 {
             self.fall_distance -= moved.y;
         }
-        self.fall_distance *= if self.fluids.in_water {
+        self.fall_distance *= if self.fluids.in_water || self.fluids.touched_water {
             0.0
         } else if self.fluids.in_lava {
             0.5
@@ -4261,6 +4307,8 @@ pub mod section_writes;
 mod size_answer_tests;
 pub mod teleports;
 
+#[cfg(test)]
+mod fall_break_tests;
 #[cfg(test)]
 mod farmland_event_tests;
 #[cfg(test)]

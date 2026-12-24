@@ -212,7 +212,8 @@ impl Game<'_> {
         let local = self.lan_acting.is_none()
             && self.player.is_some()
             && (entity == Target::Player || same_team(self.acting_player_name()));
-        let capture = self.chat_capture.is_some()
+        let capture = self.cmds.record_own_chat
+            && self.chat_capture.is_some()
             && match entity {
                 Target::Player => self.lan_acting.is_some(),
                 Target::Guest(conn) => self.lan_acting == Some(conn),
@@ -280,7 +281,7 @@ impl Game<'_> {
                     continue;
                 }
                 receivers += 1;
-                // The acting guest's own line travels with its captured command output.
+                // The harness records the acting guest's own line instead.
                 if sent && Some(guest.conn) == capture_conn {
                     continue;
                 }
