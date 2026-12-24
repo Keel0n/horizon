@@ -3625,6 +3625,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-voxel-lod"
+version = "0.1.0"
+dependencies = [
+ "lz4_flex",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "horizon-world"
 version = "0.1.0"
 dependencies = [

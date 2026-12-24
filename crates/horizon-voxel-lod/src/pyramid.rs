@@ -1,0 +1,271 @@
+//! 3D opacity-weighted `2x2x2` mip downsampler for the brick pyramid.
+
+use crate::brick::Brick32;
+use crate::coords::BRICK_SIZE;
+use crate::voxel::{OpacityClass, PackedVoxel, ShapeHint};
+
+/// Downsamples up to 8 child bricks at level `L` into one parent brick at level `L + 1`.
+///
+/// Child bricks are ordered by `(oy << 2) | (oz << 1) | ox` matching
+/// [`crate::BrickKey::children`]. Missing (`None`) children are treated as absent
+/// air so they never darken light averages in adjacent populated bricks.
+///
+/// Rules for each `2x2x2` cell:
+/// - **Solid preservation:** picks the highest-opacity non-air voxel (breaking ties
+///   by frequency, then lowest `block_id` for complete determinism).
+/// - **Cave/air preservation:** becomes air only when all 8 children are air.
+/// - **Lighting:** averages `sky_light` and `block_light` across non-opaque
+///   (air/transparent) present children when available; otherwise takes the max
+///   across all present children so tunnels, overhangs, and foliage never go black.
+/// - **Biome:** picks the mode among non-air children, breaking ties by the winning
+///   voxel's biome and then lowest `biome_id`.
+pub fn downsample_2x2x2(children: [Option<&Brick32>; 8]) -> Brick32 {
+    if children.iter().all(|c| c.is_none()) {
+        return Brick32::empty();
+    }
+
+    let mut out = Brick32::empty();
+
+    for py in 0..BRICK_SIZE {
+        let oy = py >> 4;
+        let cy0 = (py & 15) * 2;
+        for pz in 0..BRICK_SIZE {
+            let oz = pz >> 4;
+            let cz0 = (pz & 15) * 2;
+            for px in 0..BRICK_SIZE {
+                let ox = px >> 4;
+                let cx0 = (px & 15) * 2;
+                let octant = (oy << 2) | (oz << 1) | ox;
+                let Some(child) = children[octant] else {
+                    continue;
+                };
+
+                let samples = [
+                    child.get(cx0, cy0, cz0),
+                    child.get(cx0 + 1, cy0, cz0),
+                    child.get(cx0, cy0, cz0 + 1),
+                    child.get(cx0 + 1, cy0, cz0 + 1),
+                    child.get(cx0, cy0 + 1, cz0),
+                    child.get(cx0 + 1, cy0 + 1, cz0),
+                    child.get(cx0, cy0 + 1, cz0 + 1),
+                    child.get(cx0 + 1, cy0 + 1, cz0 + 1),
+                ];
+
+                let merged = merge_2x2x2(&samples);
+                if merged.raw() != 0 {
+                    out.set(px, py, pz, merged);
+                }
+            }
+        }
+    }
+
+    out.compact();
+    out
+}
+
+#[inline]
+fn merge_2x2x2(samples: &[PackedVoxel; 8]) -> PackedVoxel {
+    // Track lighting separately over non-opaque cells vs max over all cells.
+    let mut light_sky_sum = 0u32;
+    let mut light_block_sum = 0u32;
+    let mut light_count = 0u32;
+    let mut max_sky = 0u8;
+    let mut max_block = 0u8;
+
+    let mut non_air_count = 0usize;
+    let mut best_weight = 0u32;
+    let mut best_freq = 0u32;
+    let mut best_voxel = PackedVoxel::AIR;
+
+    for (i, &v) in samples.iter().enumerate() {
+        let sky = v.sky_light();
+        let blk = v.block_light();
+        if sky > max_sky {
+            max_sky = sky;
+        }
+        if blk > max_block {
+            max_block = blk;
+        }
+
+        let opacity = v.opacity_class();
+        if v.is_air() || matches!(opacity, OpacityClass::Air | OpacityClass::Transparent) {
+            light_sky_sum += sky as u32;
+            light_block_sum += blk as u32;
+            light_count += 1;
+        }
+
+        if v.is_air() {
+            continue;
+        }
+        non_air_count += 1;
+
+        let weight = opacity.mip_weight().max(1);
+        let mut freq = 1u32;
+        for &other in &samples[i + 1..] {
+            if other.block_id() == v.block_id() && other.opacity_class() == opacity {
+                freq += 1;
+            }
+        }
+
+        let better = weight > best_weight
+            || (weight == best_weight && freq > best_freq)
+            || (weight == best_weight && freq == best_freq && v.block_id() < best_voxel.block_id());
+        if better {
+            best_weight = weight;
+            best_freq = freq;
+            best_voxel = v;
+        }
+    }
+
+    let (sky_out, block_out) = match (
+        (light_sky_sum + light_count / 2).checked_div(light_count),
+        (light_block_sum + light_count / 2).checked_div(light_count),
+    ) {
+        (Some(sky), Some(blk)) => (sky as u8, blk as u8),
+        _ => (max_sky, max_block),
+    };
+
+    if non_air_count == 0 {
+        return PackedVoxel::air_with_light(sky_out, block_out);
+    }
+
+    // Choose biome by mode among non-air voxels; tie-break by winning voxel's biome then lowest ID.
+    let mut best_biome = best_voxel.biome_id();
+    let mut best_biome_count = 0u32;
+    for &v in samples {
+        if v.is_air() {
+            continue;
+        }
+        let b = v.biome_id();
+        let count = samples
+            .iter()
+            .filter(|s| s.is_non_empty() && s.biome_id() == b)
+            .count() as u32;
+        let better_biome = count > best_biome_count
+            || (count == best_biome_count && b == best_voxel.biome_id() && best_biome != b)
+            || (count == best_biome_count
+                && b != best_voxel.biome_id()
+                && best_biome != best_voxel.biome_id()
+                && b < best_biome);
+        if better_biome {
+            best_biome_count = count;
+            best_biome = b;
+        }
+    }
+
+    let shape = match best_voxel.opacity_class() {
+        OpacityClass::Air => ShapeHint::Empty,
+        _ => best_voxel.shape_hint(),
+    };
+
+    PackedVoxel::new(
+        best_voxel.block_id(),
+        best_biome,
+        sky_out,
+        block_out,
+        best_voxel.opacity_class(),
+        shape,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solid_overhang_beats_air_and_preserves_light() {
+        let mut child = Brick32::empty();
+        // Fill air cells with bright sky light (14) and warm block light (8).
+        for z in 0..2 {
+            for y in 0..2 {
+                for x in 0..2 {
+                    child.set(x, y, z, PackedVoxel::air_with_light(14, 8));
+                }
+            }
+        }
+        // Single stone block forms an overhang edge.
+        let stone = PackedVoxel::new(10, 3, 0, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        child.set(0, 1, 0, stone);
+
+        let parent = downsample_2x2x2([Some(&child), None, None, None, None, None, None, None]);
+        let v = parent.get(0, 0, 0);
+        assert_eq!(v.block_id(), 10);
+        assert_eq!(v.biome_id(), 3);
+        assert_eq!(v.opacity_class(), OpacityClass::Opaque);
+        assert_eq!(v.sky_light(), 14);
+        assert_eq!(v.block_light(), 8);
+    }
+
+    #[test]
+    fn opaque_beats_translucent_and_transparent_with_deterministic_tiebreak() {
+        let mut child = Brick32::empty();
+        let leaves = PackedVoxel::new(20, 1, 10, 0, OpacityClass::Transparent, ShapeHint::FullCube);
+        let water = PackedVoxel::new(30, 2, 12, 0, OpacityClass::Translucent, ShapeHint::FullCube);
+        let stone = PackedVoxel::new(40, 4, 0, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+
+        child.set(0, 0, 0, leaves);
+        child.set(1, 0, 0, water);
+        let parent_wt = downsample_2x2x2([Some(&child), None, None, None, None, None, None, None]);
+        assert_eq!(parent_wt.get(0, 0, 0).block_id(), 30);
+
+        child.set(0, 1, 0, stone);
+        let parent_s = downsample_2x2x2([Some(&child), None, None, None, None, None, None, None]);
+        assert_eq!(parent_s.get(0, 0, 0).block_id(), 40);
+
+        // Two equal-weight opaque blocks: lower block_id wins deterministically.
+        let mut tie = Brick32::empty();
+        tie.set(
+            0,
+            0,
+            0,
+            PackedVoxel::new(99, 5, 0, 0, OpacityClass::Opaque, ShapeHint::FullCube),
+        );
+        tie.set(
+            1,
+            0,
+            0,
+            PackedVoxel::new(12, 5, 0, 0, OpacityClass::Opaque, ShapeHint::FullCube),
+        );
+        let parent_tie = downsample_2x2x2([Some(&tie), None, None, None, None, None, None, None]);
+        assert_eq!(parent_tie.get(0, 0, 0).block_id(), 12);
+    }
+
+    #[test]
+    fn cave_air_stays_air_and_averages_light() {
+        let mut child = Brick32::empty();
+        for x in 0..2 {
+            for z in 0..2 {
+                child.set(x, 0, z, PackedVoxel::air_with_light(4, 12));
+                child.set(x, 1, z, PackedVoxel::air_with_light(8, 4));
+            }
+        }
+        let parent = downsample_2x2x2([Some(&child), None, None, None, None, None, None, None]);
+        let v = parent.get(0, 0, 0);
+        assert!(v.is_air());
+        assert_eq!(v.sky_light(), 6);
+        assert_eq!(v.block_light(), 8);
+    }
+
+    #[test]
+    fn all_opaque_uses_max_light() {
+        let mut child = Brick32::empty();
+        for y in 0..2 {
+            for z in 0..2 {
+                for x in 0..2 {
+                    let sky = if x == 1 && y == 1 && z == 1 { 15 } else { 2 };
+                    let blk = if x == 0 && y == 0 && z == 0 { 11 } else { 1 };
+                    child.set(
+                        x,
+                        y,
+                        z,
+                        PackedVoxel::new(1, 0, sky, blk, OpacityClass::Opaque, ShapeHint::FullCube),
+                    );
+                }
+            }
+        }
+        let parent = downsample_2x2x2([Some(&child), None, None, None, None, None, None, None]);
+        let v = parent.get(0, 0, 0);
+        assert_eq!(v.sky_light(), 15);
+        assert_eq!(v.block_light(), 11);
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "horizon-voxel-lod"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Clean-room 3D voxel LOD pyramid, adaptive 32^3 brick storage, and disk cache"
+
+[dependencies]
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+xxhash-rust = { version = "0.8.19", features = ["xxh32"] }
+
+[lints]
+workspace = true
