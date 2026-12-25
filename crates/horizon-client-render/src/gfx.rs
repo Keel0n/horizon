@@ -6169,7 +6169,7 @@ impl Renderer {
             voxel_lod: None,
             voxel_lod_enabled: true,
             voxel_lod_live_bounds: None,
-            voxel_lod_distance_blocks: 4096.0,
+            voxel_lod_distance_blocks: 16384.0,
             detail_columns: Default::default(),
             detail_revision: 0,
             upload_retries: UploadRetries::default(),

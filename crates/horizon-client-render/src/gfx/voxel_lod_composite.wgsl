@@ -10,7 +10,8 @@
 // Zero 64-bit integer usage.
 
 struct CompositeUniforms {
-    inv_proj: mat4x4<f32>,
+    // Inverse of camera-relative Reverse-Z view_proj (no absolute world translation).
+    inv_view_proj: mat4x4<f32>,
     fog_color: vec4<f32>,
     // x: env_start, y: env_end, z: fade_start (90% rd), w: fade_end (100% rd).
     fog_params: vec4<f32>,
@@ -65,11 +66,14 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
     if d > 0.0 {
         let uv = (vec2<f32>(px) + 0.5) / max(u.misc.yz, vec2<f32>(1.0));
         let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, d, 1.0);
-        let view = u.inv_proj * ndc;
-        let dist = length(view.xyz / max(view.w, 1e-6));
-        fade = 1.0 - smoothstep(fade_start, fade_end, dist);
+        let world_h = u.inv_view_proj * ndc;
+        let world_rel = world_h.xyz / max(world_h.w, 1e-6);
+        // Horizontal XZ distance matches voxel_lod_traverse.wgsl so high-altitude
+        // views (e.g. Y = 10000) never fade out or haze-wash terrain directly underfoot.
+        let dist_xz = length(world_rel.xz);
+        fade = 1.0 - smoothstep(fade_start, fade_end, dist_xz);
         if u.misc.x > 0.5 {
-            env_f = clamp((dist - env_start) / (env_end - env_start), 0.0, 1.0);
+            env_f = clamp((dist_xz - env_start) / (env_end - env_start), 0.0, 1.0);
         }
     }
 

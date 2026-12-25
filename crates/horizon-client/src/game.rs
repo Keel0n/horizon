@@ -9421,8 +9421,13 @@ impl Game<'_> {
         };
         let terrain_distance = self.terrain_distance();
         let distance = (terrain_distance * 16) as f32;
-        let depth_far =
+        let mut depth_far =
             horizon_client::camera::depth_far(terrain_distance, self.settings.cloud_range);
+        if self.settings.horizon.voxel_lod {
+            // Keep finite Reverse-Z far plane well beyond the 16384-block 3D voxel LOD
+            // horizon so high-altitude views (e.g. Y=10000) never clip underfoot terrain.
+            depth_far = depth_far.max(65536.0);
+        }
         let world_camera_active = !title && self.player.is_some();
         self.screen_blur_requested.set(false);
         self.extract_native_camera_frame(

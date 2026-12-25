@@ -282,7 +282,10 @@ fn vs_main(
     let world_rel = pos_uv[0] * scale_f + vec3<f32>(base_sec * 32);
 
     var clip = u.view_proj * vec4<f32>(world_rel, 1.0);
-    clip.z = clip.z + u.render_params.w * clip.w;
+    let biased_z = clip.z + u.render_params.w * clip.w;
+    // Guard Reverse-Z far/high-altitude fragments (e.g. Y = 10000 / 16384 blocks)
+    // so negative depth_bias can never push clip.z <= 0.0 and clip the terrain.
+    clip.z = select(biased_z, max(biased_z, clip.z * 0.99), clip.w > 0.0 && clip.z > 0.0);
 
     // Precompute lightmap sample * cardinal directional shade.
     let eff_bl = max(block_light, emission);

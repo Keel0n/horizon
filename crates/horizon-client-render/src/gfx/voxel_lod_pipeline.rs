@@ -169,7 +169,8 @@ pub struct SsaoUniforms {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct CompositeUniforms {
-    pub inv_proj: [[f32; 4]; 4],
+    /// Inverse of camera-relative Reverse-Z `view_proj` (no absolute world translation).
+    pub inv_view_proj: [[f32; 4]; 4],
     pub fog_color: [f32; 4],
     pub fog_params: [f32; 4],
     pub misc: [f32; 4],
@@ -1636,8 +1637,9 @@ impl VoxelLodNinePhase {
         {
             let fade_start = frame.lod_distance_blocks * 0.9;
             let fade_end = frame.lod_distance_blocks.max(fade_start + 1.0);
+            let inv_view_proj = frame.view_proj.inverse();
             let cu = CompositeUniforms {
-                inv_proj: inv_proj.to_cols_array_2d(),
+                inv_view_proj: inv_view_proj.to_cols_array_2d(),
                 fog_color: frame.fog_color,
                 fog_params: [frame.fog_env[0], frame.fog_env[1], fade_start, fade_end],
                 misc: [
@@ -2196,5 +2198,50 @@ mod tests {
         assert_eq!(hiz_mip_count(1920, 1080), 7);
         assert_eq!(hiz_mip_count(64, 64), 7);
         assert_eq!(hiz_mip_count(16, 8), 5);
+    }
+
+    #[test]
+    fn composite_inv_view_proj_xz_distance_and_depth_bias_safe_at_y10000() {
+        // Finite Reverse-Z projection with far = 65536.0 (matching game.rs when voxel_lod is on).
+        let proj = Mat4::perspective_rh(70.0_f32.to_radians(), 16.0 / 9.0, 65536.0, 0.05);
+        // Camera looking straight down (-Y) from Y = 10000 toward terrain at Y = 70 (dy = -9930).
+        let view = Mat4::look_to_rh(Vec3::ZERO, Vec3::NEG_Y, Vec3::NEG_Z);
+        let view_proj = proj * view;
+        let inv_view_proj = view_proj.inverse();
+
+        let world_rel = Vec3::new(0.0, -9930.0, 0.0);
+        let clip = view_proj * world_rel.extend(1.0);
+        assert!(
+            clip.w > 0.0 && clip.z > 0.0,
+            "terrain at Y=10000 must not clip"
+        );
+
+        // Mirror the guarded bias in voxel_lod_draw.wgsl (`bias = -2e-6`).
+        let biased_z = clip.z + (-2e-6_f32) * clip.w;
+        let guarded_z = biased_z.max(clip.z * 0.99);
+        let ndc_z = guarded_z / clip.w;
+        assert!(
+            ndc_z > 0.0,
+            "guarded Reverse-Z depth must stay strictly positive: {ndc_z}"
+        );
+
+        // Reconstruct world_rel from NDC via inv_view_proj (matching voxel_lod_composite.wgsl).
+        let ndc = glam::Vec4::new(clip.x / clip.w, clip.y / clip.w, ndc_z, 1.0);
+        let recon_h = inv_view_proj * ndc;
+        let recon = recon_h.truncate() / recon_h.w;
+        let dist_xz = (recon.x * recon.x + recon.z * recon.z).sqrt();
+        assert!(
+            dist_xz < 1.0,
+            "straight-down dist_xz must be near 0 (not ~9930): {dist_xz}"
+        );
+
+        // Also check max LOD distance (16384 blocks) stays strictly positive after guarded bias.
+        let far_clip = view_proj * Vec3::new(0.0, -16384.0, 0.0).extend(1.0);
+        let far_biased = far_clip.z + (-2e-6_f32) * far_clip.w;
+        let far_guarded = far_biased.max(far_clip.z * 0.99);
+        assert!(
+            far_guarded / far_clip.w > 0.0,
+            "16384-block depth must remain strictly positive"
+        );
     }
 }
