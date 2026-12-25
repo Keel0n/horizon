@@ -162,15 +162,24 @@ impl MaterialLut {
 
 /// Live telemetry snapshot exposed by [`VoxelLodBridge`].
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct VoxelLodStats {
-    pub(super) bricks_gpu: usize,
-    pub(super) quads_gpu: u32,
-    pub(super) ingested_chunks: u64,
-    pub(super) surface_kept_pct: f32,
-    pub(super) cave_openings_inpainted: u64,
-    pub(super) upload_us_last: u64,
-    pub(super) worker_queue_len: usize,
-    pub(super) pregen: super::voxel_lod_pregen::PregenStats,
+pub(in crate::game) struct VoxelLodStats {
+    pub(in crate::game) bricks_gpu: usize,
+    pub(in crate::game) quads_gpu: u32,
+    pub(in crate::game) ingested_chunks: u64,
+    pub(in crate::game) surface_kept_pct: f32,
+    pub(in crate::game) cave_openings_inpainted: u64,
+    pub(in crate::game) upload_us_last: u64,
+    pub(in crate::game) worker_queue_len: usize,
+    pub(in crate::game) live_chunks_pending: usize,
+    pub(in crate::game) dirty_mesh_len: usize,
+    pub(in crate::game) dirty_pyramid_len: usize,
+    pub(in crate::game) pending_gpu_uploads: usize,
+    pub(in crate::game) anvil_regions_done: u64,
+    pub(in crate::game) anvil_regions_total: u64,
+    pub(in crate::game) anvil_active: bool,
+    pub(in crate::game) pregen_tasks_per_sec: f32,
+    pub(in crate::game) pregen_bricks_per_sec: f32,
+    pub(in crate::game) pregen: super::voxel_lod_pregen::PregenStats,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -180,6 +189,10 @@ struct WorkerTelemetry {
     cave_openings_inpainted: u64,
     anvil_regions_done: u64,
     anvil_regions_total: u64,
+    anvil_active: bool,
+    dirty_mesh_len: usize,
+    dirty_pyramid_len: usize,
+    pending_gpu_uploads: usize,
     pregen: super::voxel_lod_pregen::PregenStats,
 }
 
@@ -762,15 +775,15 @@ impl WorkerState {
     }
 
     fn maybe_emit_stats(&mut self, out_tx: &SyncSender<WorkerOut>) {
-        if self.last_stats_emit.elapsed() < Duration::from_secs(1) {
+        if self.last_stats_emit.elapsed() < Duration::from_millis(500) {
             return;
         }
         self.last_stats_emit = Instant::now();
         let surf = self.world.surface_stats();
-        let (anvil_done, anvil_total) = self
+        let (anvil_done, anvil_total, anvil_active) = self
             .anvil_scanner
             .as_ref()
-            .map_or((0, 0), |s| (s.regions_done, s.regions_total));
+            .map_or((0, 0, false), |s| (s.regions_done, s.regions_total, !s.is_finished()));
         let pregen = self.pregen_pool.as_ref().map_or_else(
             || super::voxel_lod_pregen::PregenStats {
                 radius_chunks: self.config.distance_chunks,
@@ -784,6 +797,10 @@ impl WorkerState {
             cave_openings_inpainted: surf.cave_openings_inpainted,
             anvil_regions_done: anvil_done,
             anvil_regions_total: anvil_total,
+            anvil_active,
+            dirty_mesh_len: self.world.dirty_mesh_len(),
+            dirty_pyramid_len: self.world.dirty_pyramid_len(),
+            pending_gpu_uploads: self.pending_out.len(),
             pregen,
         }));
     }
@@ -1471,6 +1488,11 @@ pub(super) struct VoxelLodBridge {
     telemetry: WorkerTelemetry,
     last_stats: VoxelLodStats,
     last_stats_log: Instant,
+    rate_sample_at: Instant,
+    rate_sample_tasks: u64,
+    rate_sample_bricks: u64,
+    pregen_tasks_per_sec: f32,
+    pregen_bricks_per_sec: f32,
 }
 
 impl Default for VoxelLodBridge {
@@ -1554,6 +1576,11 @@ impl VoxelLodBridge {
             telemetry: WorkerTelemetry::default(),
             last_stats: VoxelLodStats::default(),
             last_stats_log: Instant::now(),
+            rate_sample_at: Instant::now(),
+            rate_sample_tasks: 0,
+            rate_sample_bricks: 0,
+            pregen_tasks_per_sec: 0.0,
+            pregen_bricks_per_sec: 0.0,
         }
     }
 
@@ -1574,8 +1601,7 @@ impl VoxelLodBridge {
 
     /// Returns the most recent live telemetry snapshot.
     #[inline]
-    #[allow(dead_code)]
-    pub(super) fn stats(&self) -> VoxelLodStats {
+    pub(in crate::game) fn stats(&self) -> VoxelLodStats {
         self.last_stats
     }
 
@@ -1701,6 +1727,11 @@ impl VoxelLodBridge {
         self.pregen_diag_logged = false;
         self.telemetry = WorkerTelemetry::default();
         self.last_stats = VoxelLodStats::default();
+        self.rate_sample_at = Instant::now();
+        self.rate_sample_tasks = 0;
+        self.rate_sample_bricks = 0;
+        self.pregen_tasks_per_sec = 0.0;
+        self.pregen_bricks_per_sec = 0.0;
         while self.out_rx.try_recv().is_ok() {}
         if let Some(r) = renderer {
             r.clear_voxel_lod();
@@ -2350,11 +2381,54 @@ impl VoxelLodBridge {
                     }
                 }
                 Ok(WorkerOut::Stats(t)) => {
+                    let now = Instant::now();
+                    let dt = now.duration_since(self.rate_sample_at).as_secs_f32();
+                    let cur_bricks =
+                        t.pregen.l4_bricks + t.pregen.l3_bricks + t.pregen.l2_bricks;
+                    if t.pregen.tasks_pending == 0 && t.pregen.active_workers == 0 {
+                        self.pregen_tasks_per_sec = 0.0;
+                        self.pregen_bricks_per_sec = 0.0;
+                        self.rate_sample_at = now;
+                        self.rate_sample_tasks = t.pregen.tasks_done;
+                        self.rate_sample_bricks = cur_bricks;
+                    } else if dt >= 0.45 {
+                        if t.pregen.tasks_done < self.rate_sample_tasks
+                            || cur_bricks < self.rate_sample_bricks
+                        {
+                            self.rate_sample_tasks = t.pregen.tasks_done;
+                            self.rate_sample_bricks = cur_bricks;
+                            self.rate_sample_at = now;
+                        } else {
+                            let inst_tasks =
+                                (t.pregen.tasks_done - self.rate_sample_tasks) as f32 / dt;
+                            let inst_bricks =
+                                (cur_bricks - self.rate_sample_bricks) as f32 / dt;
+                            self.pregen_tasks_per_sec = if self.pregen_tasks_per_sec <= 0.01 {
+                                inst_tasks
+                            } else {
+                                self.pregen_tasks_per_sec * 0.4 + inst_tasks * 0.6
+                            };
+                            self.pregen_bricks_per_sec = if self.pregen_bricks_per_sec <= 0.01 {
+                                inst_bricks
+                            } else {
+                                self.pregen_bricks_per_sec * 0.4 + inst_bricks * 0.6
+                            };
+                            self.rate_sample_at = now;
+                            self.rate_sample_tasks = t.pregen.tasks_done;
+                            self.rate_sample_bricks = cur_bricks;
+                        }
+                    }
                     self.telemetry = t;
                 }
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
         }
+
+        let live_chunks_pending = world
+            .chunks
+            .keys()
+            .filter(|pos| !self.ingested_chunks.contains(*pos))
+            .count();
 
         let upload_us_last = upload_start.elapsed().as_micros() as u64;
         self.last_stats = VoxelLodStats {
@@ -2365,6 +2439,15 @@ impl VoxelLodBridge {
             cave_openings_inpainted: self.telemetry.cave_openings_inpainted,
             upload_us_last,
             worker_queue_len: self.queue_len.load(Ordering::Relaxed),
+            live_chunks_pending,
+            dirty_mesh_len: self.telemetry.dirty_mesh_len,
+            dirty_pyramid_len: self.telemetry.dirty_pyramid_len,
+            pending_gpu_uploads: self.telemetry.pending_gpu_uploads,
+            anvil_regions_done: self.telemetry.anvil_regions_done,
+            anvil_regions_total: self.telemetry.anvil_regions_total,
+            anvil_active: self.telemetry.anvil_active,
+            pregen_tasks_per_sec: self.pregen_tasks_per_sec,
+            pregen_bricks_per_sec: self.pregen_bricks_per_sec,
             pregen: self.telemetry.pregen,
         };
 

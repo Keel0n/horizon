@@ -68,14 +68,19 @@ impl PregenConfig {
 
 /// Snapshot of direct pregeneration progress exposed in telemetry and logs.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct PregenStats {
-    pub(super) l4_bricks: u64,
-    pub(super) l3_bricks: u64,
-    pub(super) l2_bricks: u64,
-    pub(super) l0_chunks: u64,
-    pub(super) rate_bps: f32,
-    pub(super) equiv_chunks: u64,
-    pub(super) radius_chunks: u32,
+pub(in crate::game) struct PregenStats {
+    pub(in crate::game) l4_bricks: u64,
+    pub(in crate::game) l3_bricks: u64,
+    pub(in crate::game) l2_bricks: u64,
+    pub(in crate::game) l0_chunks: u64,
+    pub(in crate::game) rate_bps: f32,
+    pub(in crate::game) equiv_chunks: u64,
+    pub(in crate::game) radius_chunks: u32,
+    pub(in crate::game) tasks_done: u64,
+    pub(in crate::game) tasks_pending: u64,
+    pub(in crate::game) tasks_total: u64,
+    pub(in crate::game) active_workers: u32,
+    pub(in crate::game) total_workers: u32,
 }
 
 /// Lightweight palette of leaf block classes used for deterministic distant
@@ -545,6 +550,8 @@ struct PoolShared {
     l4_done: AtomicU64,
     l3_done: AtomicU64,
     l2_done: AtomicU64,
+    tasks_done: AtomicU64,
+    active_workers: std::sync::atomic::AtomicUsize,
 }
 
 /// Low-priority background thread pool executing direct `L4 -> L3 -> L2` surface pregen.
@@ -585,6 +592,8 @@ impl PregenPool {
             l4_done: AtomicU64::new(0),
             l3_done: AtomicU64::new(0),
             l2_done: AtomicU64::new(0),
+            tasks_done: AtomicU64::new(0),
+            active_workers: std::sync::atomic::AtomicUsize::new(0),
         });
 
         let mut threads = Vec::with_capacity(num_threads);
@@ -645,6 +654,7 @@ impl PregenPool {
             q.generation = self.generation;
             q.priority_seen.clear();
             q.tasks = new_tasks;
+            self.shared.tasks_done.store(0, Ordering::Relaxed);
             self.shared.cv.notify_all();
         }
     }
@@ -741,6 +751,11 @@ impl PregenPool {
             + l3 * equiv_chunks_per_brick(3)
             + l2 * equiv_chunks_per_brick(2)
             + l0_chunks;
+        let queued = self.shared.queue.lock().map_or(0, |q| q.tasks.len() as u64);
+        let active = self.shared.active_workers.load(Ordering::Relaxed) as u64;
+        let tasks_done = self.shared.tasks_done.load(Ordering::Relaxed);
+        let tasks_pending = queued.saturating_add(active);
+        let tasks_total = tasks_done.saturating_add(tasks_pending);
         PregenStats {
             l4_bricks: l4,
             l3_bricks: l3,
@@ -749,6 +764,11 @@ impl PregenPool {
             rate_bps,
             equiv_chunks,
             radius_chunks: self.config.radius_chunks,
+            tasks_done,
+            tasks_pending,
+            tasks_total,
+            active_workers: active as u32,
+            total_workers: self.threads.len() as u32,
         }
     }
 
@@ -864,6 +884,7 @@ fn pregen_worker_loop(
         if shared.cancel.load(Ordering::Acquire) {
             break;
         }
+        shared.tasks_done.fetch_add(1, Ordering::Relaxed);
         let task = {
             let Ok(mut q) = shared.queue.lock() else {
                 break;
@@ -882,6 +903,15 @@ fn pregen_worker_loop(
         let Some(task) = task else {
             continue;
         };
+
+        struct ActiveGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        shared.active_workers.fetch_add(1, Ordering::AcqRel);
+        let _active_guard = ActiveGuard(&shared.active_workers);
 
         let mut bricks = Vec::new();
         if task.level == 4 {
@@ -909,6 +939,7 @@ fn pregen_worker_loop(
         if shared.cancel.load(Ordering::Acquire) {
             break;
         }
+        shared.tasks_done.fetch_add(1, Ordering::Relaxed);
 
         if !bricks.is_empty() {
             let count = bricks.len() as u64;
@@ -1130,6 +1161,8 @@ mod tests {
             l4_done: AtomicU64::new(0),
             l3_done: AtomicU64::new(0),
             l2_done: AtomicU64::new(0),
+            tasks_done: AtomicU64::new(0),
+            active_workers: std::sync::atomic::AtomicUsize::new(0),
         };
         shared.cancel.store(true, Ordering::Release);
         {

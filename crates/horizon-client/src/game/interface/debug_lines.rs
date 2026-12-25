@@ -169,6 +169,92 @@ impl Game<'_> {
                                 .text(" GB"),
                         };
                         d.fact(Group::Memory, "Voxel LOD VRAM", fact);
+
+                        let s = self.voxel_lod_bridge.stats();
+                        let p = s.pregen;
+                        let gen_fact = if p.tasks_pending > 0 || p.active_workers > 0 {
+                            let pct = if p.tasks_total > 0 {
+                                (p.tasks_done as f64 / p.tasks_total as f64 * 100.0).min(99.9)
+                            } else {
+                                0.0
+                            };
+                            let mut f = Fact::default()
+                                .value("Pregen ")
+                                .value(p.tasks_done)
+                                .text("/")
+                                .value(p.tasks_total)
+                                .text(" (")
+                                .value(format_args!("{pct:.1}%"))
+                                .text(") | ")
+                                .value(p.active_workers)
+                                .text("/")
+                                .value(p.total_workers)
+                                .text(" thr | ")
+                                .value(format_args!("{:.1}", s.pregen_bricks_per_sec))
+                                .text(" brk/s");
+                            if s.pregen_tasks_per_sec > 0.05 && p.tasks_pending > 0 {
+                                let rem = (p.tasks_pending as f32 / s.pregen_tasks_per_sec).ceil()
+                                    as u64;
+                                f = if rem >= 60 {
+                                    f.text(" | ETA ")
+                                        .value(format_args!("{}m {:02}s", rem / 60, rem % 60))
+                                } else {
+                                    f.text(" | ETA ").value(format_args!("{rem}s"))
+                                };
+                            }
+                            f
+                        } else if s.anvil_active {
+                            let pct = if s.anvil_regions_total > 0 {
+                                (s.anvil_regions_done as f64 / s.anvil_regions_total as f64 * 100.0)
+                                    .min(99.9)
+                            } else {
+                                0.0
+                            };
+                            Fact::default()
+                                .value("Anvil ")
+                                .value(s.anvil_regions_done)
+                                .text("/")
+                                .value(s.anvil_regions_total)
+                                .text(" reg (")
+                                .value(format_args!("{pct:.0}%"))
+                                .text(")")
+                        } else if s.live_chunks_pending > 0
+                            || s.dirty_mesh_len > 0
+                            || s.dirty_pyramid_len > 0
+                            || s.pending_gpu_uploads > 0
+                        {
+                            Fact::default()
+                                .value("Meshing")
+                                .text(" live:")
+                                .value(s.live_chunks_pending)
+                                .text(" pyr:")
+                                .value(s.dirty_pyramid_len)
+                                .text(" mesh:")
+                                .value(s.dirty_mesh_len)
+                                .text(" gpu:")
+                                .value(s.pending_gpu_uploads)
+                        } else {
+                            Fact::default().value("Idle").text(" (ready)")
+                        };
+                        d.fact(Group::Memory, "Voxel LOD Gen", gen_fact);
+
+                        let mut detail = Fact::default()
+                            .text("gpu:")
+                            .value(s.bricks_gpu)
+                            .text(" L4:")
+                            .value(p.l4_bricks)
+                            .text(" L3:")
+                            .value(p.l3_bricks)
+                            .text(" L2:")
+                            .value(p.l2_bricks)
+                            .text(" ch:")
+                            .value(s.ingested_chunks);
+                        if s.dirty_mesh_len > 0 || s.live_chunks_pending > 0 {
+                            detail = detail
+                                .text(" q:")
+                                .value(s.dirty_mesh_len + s.live_chunks_pending);
+                        }
+                        d.fact(Group::Memory, "Voxel LOD", detail);
                     }
                 }
                 "particle_render_stats" => d.fact(
