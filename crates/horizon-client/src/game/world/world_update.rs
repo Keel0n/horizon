@@ -1099,16 +1099,29 @@ impl Game<'_> {
                     lod_pregen,
                     horizon_client::gfx::detected_vram_mib(),
                 );
-                let store_world_dir =
-                    if self.remote.is_none() && !self.save.root.as_os_str().is_empty() {
-                        Some(self.save.root.clone())
-                    } else {
+                let store_world_dir = self
+                    .integrated
+                    .as_ref()
+                    .map(|int| int.save_dir.clone())
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .or_else(|| {
+                        (!self.save.root.as_os_str().is_empty()).then(|| self.save.root.clone())
+                    })
+                    .or_else(|| {
+                        (!self.world_root.as_os_str().is_empty()).then(|| self.world_root.clone())
+                    })
+                    .or_else(|| {
+                        self.world_icon
+                            .as_ref()
+                            .and_then(|icon| icon.path.parent().map(std::path::Path::to_path_buf))
+                    })
+                    .or_else(|| {
                         self.integrated.as_ref().and_then(|int| {
                             std::env::current_dir()
                                 .ok()
                                 .map(|cwd| cwd.join("saves").join(&int.save_folder))
                         })
-                    };
+                    });
                 if let Some(dir) = store_world_dir {
                     self.voxel_lod_bridge.ensure_store(&dir);
                 }
@@ -1120,6 +1133,20 @@ impl Game<'_> {
                 } else {
                     None
                 };
+                if lod_pregen && pregen_terrain.is_none() {
+                    let has_int = self.integrated.is_some();
+                    let raw_terrain = self
+                        .integrated
+                        .as_ref()
+                        .and_then(|server| server.terrain(self.dim.id()));
+                    let noise_ground = raw_terrain.as_ref().map(|t| t.noise_ground());
+                    self.voxel_lod_bridge.note_pregen_unavailable(
+                        self.dim.id(),
+                        has_int,
+                        raw_terrain.is_some(),
+                        noise_ground,
+                    );
+                }
                 self.voxel_lod_bridge.set_pregen_terrain(pregen_terrain);
                 let biomes = self
                     .world_biomes
@@ -1194,6 +1221,10 @@ impl Game<'_> {
             IMMEDIATE_MESH_LIMIT, NEARBY_IMMEDIATE_DIST_SQ,
         };
         let mode = self.settings.prioritize_chunk_updates;
+        if self.settings.horizon.voxel_lod && !self.world.immediate_sections.is_empty() {
+            self.voxel_lod_bridge
+                .mark_chunks_dirty(self.world.immediate_sections.columns().map(|(c, _)| c));
+        }
         if mode == 0 || self.title.is_some() || self.renderer.is_none() {
             self.world.immediate_sections.clear();
             return;

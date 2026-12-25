@@ -246,6 +246,7 @@ pub(super) mod tests {
             tasks,
             world_name: String::new(),
             save_folder: String::new(),
+            save_dir: std::path::PathBuf::new(),
             rule_registry: Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
         };
         // Release the fixture thread before Integrated joins, including on a failed assertion.

@@ -54,6 +54,8 @@ struct DrawUniforms {
     atlas_params: vec4<f32>,
     // x: tile_u (16/w), y: tile_v (16/h), z: cutout_alpha_ref (0.1), w: depth_bias_f32.
     render_params: vec4<f32>,
+    // x: min_cx, y: min_cz, z: width_chunks, w: height_chunks (0 when empty).
+    mask_bounds: vec4<i32>,
 }
 
 @group(0) @binding(0) var<uniform> u: DrawUniforms;
@@ -67,6 +69,7 @@ struct DrawUniforms {
 @group(0) @binding(8) var bound_depth_tex: texture_depth_2d;
 @group(0) @binding(9) var lightmap: texture_2d<f32>;
 @group(0) @binding(10) var lightmap_sampler: sampler;
+@group(0) @binding(11) var<storage, read> chunk_mask: array<u32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -76,6 +79,8 @@ struct VsOut {
     // .z = packed light_rgb (24b) | ssao_meta (8b)
     // .w = packed tint_rgb (24b) | 0xFF (8b)
     @location(1) @interpolate(flat) inter_data: vec4<u32>,
+    // Position relative to `cam_sec_bias * 32` (exact integer section origin, zero i64).
+    @location(2) world_rel: vec3<f32>,
 }
 
 fn sign_extend_24(v: u32) -> i32 {
@@ -339,6 +344,7 @@ fn vs_main(
         pack_rgba8(lit_rgb, ssao_meta),
         pack_rgba8(tint_rgb, 255u),
     );
+    out.world_rel = world_rel;
     return out;
 }
 
@@ -359,7 +365,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dx = dpdx(in.uv * tile_scale);
     let dy = dpdy(in.uv * tile_scale);
 
-    // 2. Resident Shell Cutout (Reverse-Z): bound_depth < 1.0 means pixel is
+    // 2. Exact 2D rendered-chunk bitmask cutout (zero i64/u64): discards any
+    // LOD fragment inside a chunk column that has uploaded near-world sections.
+    if u.mask_bounds.z > 0 && u.mask_bounds.w > 0 {
+        let rel_bx = i32(floor(in.world_rel.x));
+        let rel_bz = i32(floor(in.world_rel.z));
+        let cx = u.cam_sec_bias.x * 2 + (rel_bx >> 4u);
+        let cz = u.cam_sec_bias.z * 2 + (rel_bz >> 4u);
+        let lx = cx - u.mask_bounds.x;
+        let lz = cz - u.mask_bounds.y;
+        if lx >= 0 && lz >= 0 && lx < u.mask_bounds.z && lz < u.mask_bounds.w {
+            let bit_idx = u32(lz * u.mask_bounds.z + lx);
+            let word = chunk_mask[bit_idx >> 5u];
+            if (word & (1u << (bit_idx & 31u))) != 0u {
+                discard;
+            }
+        }
+    }
+
+    // 3. Resident Shell Cutout (Reverse-Z): bound_depth < 1.0 means pixel is
     // covered by a loaded near chunk whose farthest back-face is bound_depth.
     // Any LOD fragment strictly in front of/inside that shell is discarded.
     let px = vec2<i32>(in.clip_pos.xy);

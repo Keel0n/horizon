@@ -125,8 +125,9 @@ fn hiz_occluded(uv_min: vec2<f32>, uv_max: vec2<f32>, max_bb_z: f32) -> bool {
     if max_mip < 0 {
         return false;
     }
-    let cmin = clamp(uv_min, vec2<f32>(0.0), vec2<f32>(1.0));
-    let cmax = clamp(uv_max, vec2<f32>(0.0), vec2<f32>(1.0));
+    let pad_uv = vec2<f32>(2.0 / max(params.viewport.x, 1.0), 2.0 / max(params.viewport.y, 1.0));
+    let cmin = clamp(uv_min - pad_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let cmax = clamp(uv_max + pad_uv, vec2<f32>(0.0), vec2<f32>(1.0));
     if cmin.x >= cmax.x || cmin.y >= cmax.y {
         return false;
     }
@@ -152,8 +153,9 @@ fn hiz_occluded(uv_min: vec2<f32>, uv_max: vec2<f32>, max_bb_z: f32) -> bool {
             hiz_min = min(hiz_min, d);
         }
     }
-    // Reverse-Z: 0.0 = far, 1.0 = near. Culled when nearest box depth <= farthest occluder.
-    return max_bb_z <= hiz_min;
+    // Reverse-Z: 0.0 = far, 1.0 = near. Conservative epsilon prevents distant
+    // flat islands from losing precision ties and popping out during panning.
+    return (max_bb_z * 1.005 + 1e-5) <= hiz_min;
 }
 
 @compute @workgroup_size(64)
@@ -208,7 +210,9 @@ fn cs_traverse(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    // 2. 6-plane frustum culling in camera-relative coordinates.
+    // 2. 6-plane frustum culling in camera-relative coordinates with a conservative
+    // margin so bricks straddling the viewport edge never pop while panning.
+    let plane_margin = max(2.0, size * 0.05);
     for (var i = 0u; i < 6u; i = i + 1u) {
         let p = params.frustum_planes[i];
         let pv = vec3<f32>(
@@ -216,7 +220,7 @@ fn cs_traverse(@builtin(global_invocation_id) gid: vec3<u32>) {
             select(bmin.y, bmax.y, p.y >= 0.0),
             select(bmin.z, bmax.z, p.z >= 0.0),
         );
-        if dot(p.xyz, pv) + p.w < 0.0 {
+        if dot(p.xyz, pv) + p.w < -plane_margin {
             return;
         }
     }

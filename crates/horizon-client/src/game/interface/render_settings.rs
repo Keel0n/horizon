@@ -259,9 +259,14 @@ impl Game<'_> {
 
     /// LOD Distance and Far Detail Reduced as the player chose them, the
     /// distance no farther than a server sampling far terrain for us allows.
+    /// When 3D Voxel LOD is enabled, legacy 2D column LOD is automatically
+    /// suppressed (keeping the user's saved `lod_distance` intact on disk).
     pub(super) fn far_terrain_choice(&self) -> (u32, bool) {
         let g = &self.settings.horizon;
         let reduced = g.far_detail == horizon_client::graphics::FarDetail::Reduced;
+        if g.voxel_lod {
+            return (0, reduced);
+        }
         let distance = match self.server_far_terrain() {
             Some(offer) => g.lod_distance.min(offer.distance),
             None => g.lod_distance,

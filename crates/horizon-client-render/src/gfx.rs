@@ -12570,6 +12570,10 @@ impl Renderer {
                 // GreaterEqual) instead of coarse 16x16x16 chunk boxes so air gaps
                 // between trees and unbuilt/border RD chunks never carve sky moats.
                 let resident_columns: &[[i32; 4]] = &[];
+                // Build exact 2D bitmask of chunks with at least one uploaded near-world
+                // section so LOD never renders ghost blocks inside loaded RD chunks.
+                let (resident_mask_bounds, resident_mask_words) =
+                    voxel_lod_pipeline::build_chunk_mask(self.detail_columns.keys().copied());
                 let (mut fog_color, fog_params) = fog_uniform(frame);
                 let lod_dist = self.voxel_lod_distance_blocks.max(frame.distance);
                 let special_fog = frame.underwater || frame.sky_blocked || !frame.skybox;
@@ -12598,6 +12602,8 @@ impl Renderer {
                             proj: primary_proj,
                             cam_world: [camera.x, camera.y, camera.z],
                             resident_columns,
+                            resident_mask_bounds,
+                            resident_mask_words: &resident_mask_words,
                             near_depth_view: world_depth,
                             near_depth_texture: world_depth.texture(),
                             scene_color_view: world_view,

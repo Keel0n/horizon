@@ -116,8 +116,9 @@ fn hiz_occluded(uv_min: vec2<f32>, uv_max: vec2<f32>, max_bb_z: f32) -> bool {
     if max_mip < 0 {
         return false;
     }
-    let cmin = clamp(uv_min, vec2<f32>(0.0), vec2<f32>(1.0));
-    let cmax = clamp(uv_max, vec2<f32>(0.0), vec2<f32>(1.0));
+    let pad_uv = vec2<f32>(2.0 / max(params.viewport.x, 1.0), 2.0 / max(params.viewport.y, 1.0));
+    let cmin = clamp(uv_min - pad_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let cmax = clamp(uv_max + pad_uv, vec2<f32>(0.0), vec2<f32>(1.0));
     if cmin.x >= cmax.x || cmin.y >= cmax.y {
         return false;
     }
@@ -138,8 +139,9 @@ fn hiz_occluded(uv_min: vec2<f32>, uv_max: vec2<f32>, max_bb_z: f32) -> bool {
             hiz_min = min(hiz_min, textureLoad(hiz_tex, vec2<i32>(x, y), ml).r);
         }
     }
-    // Reverse-Z: culled when nearest box depth <= farthest occluder in footprint.
-    return max_bb_z <= hiz_min;
+    // Reverse-Z: conservative epsilon prevents distant flat islands from losing
+    // precision ties and popping out during camera rotation.
+    return (max_bb_z * 1.005 + 1e-5) <= hiz_min;
 }
 
 fn section_cam_rel_origin(pos_lvl: vec4<i32>) -> vec3<f32> {

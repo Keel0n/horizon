@@ -298,6 +298,8 @@ pub(super) struct Integrated {
     /// The world's name (`level.dat`'s `LevelName`), for the pause menu.
     pub world_name: String,
     pub save_folder: String,
+    /// Canonical absolute path to the world directory opened by this server.
+    pub save_dir: std::path::PathBuf,
     pub rule_registry: Arc<horizon_client::gamerules::RuleRegistry>,
 }
 impl Integrated {
@@ -911,6 +913,7 @@ impl Game<'_> {
             tasks,
             world_name: String::new(),
             save_folder: folder.to_owned(),
+            save_dir: world.clone(),
             rule_registry,
         };
         self.integrated_starting = Some(Starting {
@@ -1157,6 +1160,9 @@ impl Game<'_> {
         self.profile
             .server
             .get_or_insert_with(|| capture::ServerSide::new(slow_ms));
+        // Publish overworld terrain immediately so 3D Voxel LOD pregeneration
+        // sees it on frame 1 even if the game starts paused.
+        self.publish_terrain(&flags);
         self.integrated_tick_loop(&flags)
     }
 
@@ -2040,6 +2046,7 @@ fn test_server(
         tasks,
         world_name: String::new(),
         save_folder: String::new(),
+        save_dir: std::path::PathBuf::new(),
         rule_registry: Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
     }
 }
@@ -2430,6 +2437,7 @@ pub(super) mod tests {
                 tasks,
                 world_name: "test".into(),
                 save_folder: "test".into(),
+                save_dir: std::path::PathBuf::new(),
                 rule_registry: registry.clone(),
             });
             assert!(Arc::ptr_eq(
@@ -2459,6 +2467,7 @@ pub(super) mod tests {
                 tasks,
                 world_name: "First world".into(),
                 save_folder: "first_world".into(),
+                save_dir: std::path::PathBuf::new(),
                 rule_registry: Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
             });
             let local = game.client_session().client_server().unwrap();

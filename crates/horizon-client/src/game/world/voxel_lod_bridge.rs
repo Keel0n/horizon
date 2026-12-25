@@ -1314,6 +1314,8 @@ pub(super) struct VoxelLodBridge {
     clear_pending: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     ingested_chunks: horizon_client::fast_hash::FxHashSet<(i32, i32)>,
+    dirty_reingest: VecDeque<(i32, i32)>,
+    dirty_reingest_set: horizon_client::fast_hash::FxHashSet<(i32, i32)>,
     classes: Vec<BlockLodClass>,
     materials_uploaded: bool,
     biome_lut_uploaded: bool,
@@ -1328,7 +1330,8 @@ pub(super) struct VoxelLodBridge {
     store_dir: Option<PathBuf>,
     last_center: Option<(i32, i32)>,
     last_config: WorkerConfig,
-    last_pregen_terrain_ptr: Option<usize>,
+    last_pregen_terrain_key: Option<(usize, u64)>,
+    pregen_diag_logged: bool,
     telemetry: WorkerTelemetry,
     last_stats: VoxelLodStats,
     last_stats_log: Instant,
@@ -1394,6 +1397,8 @@ impl VoxelLodBridge {
             clear_pending,
             generation,
             ingested_chunks: Default::default(),
+            dirty_reingest: VecDeque::new(),
+            dirty_reingest_set: Default::default(),
             classes: Vec::new(),
             materials_uploaded: false,
             biome_lut_uploaded: false,
@@ -1408,7 +1413,8 @@ impl VoxelLodBridge {
             store_dir: None,
             last_center: None,
             last_config: WorkerConfig::default(),
-            last_pregen_terrain_ptr: None,
+            last_pregen_terrain_key: None,
+            pregen_diag_logged: false,
             telemetry: WorkerTelemetry::default(),
             last_stats: VoxelLodStats::default(),
             last_stats_log: Instant::now(),
@@ -1454,18 +1460,50 @@ impl VoxelLodBridge {
         }
     }
 
+    /// Queues modified chunk columns (e.g. player block break/place) for
+    /// immediate `L0` re-ingestion so `HVB2` and distant `L0..L4` stay in sync.
+    pub(super) fn mark_chunks_dirty(&mut self, chunks: impl IntoIterator<Item = (i32, i32)>) {
+        for (cx, cz) in chunks {
+            self.ingested_chunks.remove(&(cx, cz));
+            if self.dirty_reingest_set.insert((cx, cz)) {
+                self.dirty_reingest.push_back((cx, cz));
+            }
+        }
+    }
+
+    /// Logs once per world why direct pregeneration is waiting/unavailable.
+    pub(super) fn note_pregen_unavailable(
+        &mut self,
+        dim_id: &str,
+        has_integrated: bool,
+        has_terrain: bool,
+        noise_ground: Option<bool>,
+    ) {
+        if self.pregen_diag_logged {
+            return;
+        }
+        self.pregen_diag_logged = true;
+        log::info!(
+            "voxel-lod: pregen unavailable yet (dim={dim_id} has_integrated={has_integrated} has_terrain={has_terrain} noise_ground={noise_ground:?})"
+        );
+    }
+
     /// Sets or clears the active single-player overworld generator for direct
     /// hierarchical `L4 -> L3 -> L2` surface pregeneration.
     pub(super) fn set_pregen_terrain(
         &mut self,
         terrain: Option<Arc<horizon_client::vanillagen::VanillaTerrain>>,
     ) {
-        let next_ptr = terrain.as_ref().map(|t| Arc::as_ptr(t) as usize);
-        if next_ptr == self.last_pregen_terrain_ptr {
+        let epoch = self.generation.load(Ordering::Acquire);
+        let next_key = terrain.as_ref().map(|t| (Arc::as_ptr(t) as usize, epoch));
+        if next_key == self.last_pregen_terrain_key {
             return;
         }
+        if terrain.is_some() {
+            self.pregen_diag_logged = false;
+        }
         if self.try_send_cmd(WorkerCmd::SetPregenTerrain(terrain)) {
-            self.last_pregen_terrain_ptr = next_ptr;
+            self.last_pregen_terrain_key = next_key;
         }
     }
 
@@ -1475,7 +1513,16 @@ impl VoxelLodBridge {
         if self.store_dir.as_deref() == Some(dir.as_path()) {
             return;
         }
+        let has_region = world_dir.join("region").is_dir()
+            || world_dir
+                .join("dimensions/minecraft/overworld/region")
+                .is_dir();
         if self.try_send_cmd(WorkerCmd::OpenStore(world_dir.to_path_buf())) {
+            log::info!(
+                "voxel-lod: requesting store open path={} exists={} has_region={has_region}",
+                world_dir.display(),
+                world_dir.is_dir()
+            );
             self.store_dir = Some(dir);
         }
     }
@@ -1502,6 +1549,8 @@ impl VoxelLodBridge {
         self.clear_pending.store(true, Ordering::Release);
         let _ = self.try_send_cmd(WorkerCmd::Clear);
         self.ingested_chunks.clear();
+        self.dirty_reingest.clear();
+        self.dirty_reingest_set.clear();
         self.biome_lut_uploaded = false;
         self.models_uploaded = false;
         self.model_bake_in_flight = false;
@@ -1512,7 +1561,8 @@ impl VoxelLodBridge {
         self.bake_rx = None;
         self.store_dir = None;
         self.last_center = None;
-        self.last_pregen_terrain_ptr = None;
+        self.last_pregen_terrain_key = None;
+        self.pregen_diag_logged = false;
         self.telemetry = WorkerTelemetry::default();
         self.last_stats = VoxelLodStats::default();
         while self.out_rx.try_recv().is_ok() {}
@@ -1991,9 +2041,36 @@ impl VoxelLodBridge {
             self.last_center = Some(center);
         }
 
-        // Enqueue up to MAX_CHUNKS_ENQUEUED_PER_FRAME newly loaded chunks via try_send.
+        // Enqueue player-edited chunks first so block edits immediately resync L0..L4.
         let bottom_section_y = world.bottom_y().div_euclid(SECTION_SIZE as i32);
         let mut enqueued = 0usize;
+        if self.queue_len.load(Ordering::Relaxed) < CMD_CHANNEL_CAP {
+            while let Some((chunk_x, chunk_z)) = self.dirty_reingest.pop_front() {
+                self.dirty_reingest_set.remove(&(chunk_x, chunk_z));
+                if let Some(chunk) = world.chunks.get(&(chunk_x, chunk_z)) {
+                    let sections = extract_chunk_sections(chunk, bottom_section_y, &self.classes);
+                    if self.try_send_cmd(WorkerCmd::IngestChunk {
+                        chunk_x,
+                        chunk_z,
+                        sections,
+                    }) {
+                        self.ingested_chunks.insert((chunk_x, chunk_z));
+                        enqueued += 1;
+                    } else {
+                        self.dirty_reingest_set.insert((chunk_x, chunk_z));
+                        self.dirty_reingest.push_front((chunk_x, chunk_z));
+                        break;
+                    }
+                }
+                if enqueued >= MAX_CHUNKS_ENQUEUED_PER_FRAME
+                    || frame_start.elapsed() >= FRAME_BUDGET
+                    || self.queue_len.load(Ordering::Relaxed) >= CMD_CHANNEL_CAP
+                {
+                    break;
+                }
+            }
+        }
+        // Enqueue up to MAX_CHUNKS_ENQUEUED_PER_FRAME newly loaded chunks via try_send.
         if self.queue_len.load(Ordering::Relaxed) < CMD_CHANNEL_CAP {
             for (&(chunk_x, chunk_z), chunk) in &world.chunks {
                 if enqueued >= MAX_CHUNKS_ENQUEUED_PER_FRAME

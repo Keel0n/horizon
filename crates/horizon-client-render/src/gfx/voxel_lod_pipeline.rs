@@ -122,6 +122,62 @@ pub fn build_static_quad_indices(quad_count: u32) -> Vec<u16> {
     indices
 }
 
+/// Packs rendered near-world chunk columns `(cx, cz)` into a compact 2D
+/// 1-bit-per-chunk bitmask for exact fragment cutout in `voxel_lod_draw.wgsl`.
+///
+/// Returns `([min_cx, min_cz, width, height], words)` where bit
+/// `lz * width + lx` is `1` iff chunk `(min_cx + lx, min_cz + lz)` is present.
+/// Returns `([0, 0, 0, 0], vec![0])` when `columns` is empty.
+pub fn build_chunk_mask(columns: impl IntoIterator<Item = (i32, i32)>) -> ([i32; 4], Vec<u32>) {
+    let mut cols: Vec<(i32, i32)> = columns.into_iter().collect();
+    if cols.is_empty() {
+        return ([0, 0, 0, 0], vec![0]);
+    }
+    let mut min_cx = i32::MAX;
+    let mut max_cx = i32::MIN;
+    let mut min_cz = i32::MAX;
+    let mut max_cz = i32::MIN;
+    for &(cx, cz) in &cols {
+        min_cx = min_cx.min(cx);
+        max_cx = max_cx.max(cx);
+        min_cz = min_cz.min(cz);
+        max_cz = max_cz.max(cz);
+    }
+    let width_i64 = i64::from(max_cx) - i64::from(min_cx) + 1;
+    let height_i64 = i64::from(max_cz) - i64::from(min_cz) + 1;
+    // Guard against absurdly scattered columns (e.g. during teleport frame).
+    if width_i64 <= 0 || height_i64 <= 0 || width_i64 > 2048 || height_i64 > 2048 {
+        return ([0, 0, 0, 0], vec![0]);
+    }
+    let width = width_i64 as usize;
+    let height = height_i64 as usize;
+    let word_count = (width * height).div_ceil(32);
+    let mut words = vec![0u32; word_count.max(1)];
+    for (cx, cz) in cols.drain(..) {
+        let lx = (i64::from(cx) - i64::from(min_cx)) as usize;
+        let lz = (i64::from(cz) - i64::from(min_cz)) as usize;
+        let bit_idx = lz * width + lx;
+        words[bit_idx >> 5] |= 1u32 << (bit_idx & 31);
+    }
+    ([min_cx, min_cz, width as i32, height as i32], words)
+}
+
+/// Returns whether the camera matrix changed enough since the previous frame
+/// that stale previous-frame Hi-Z could falsely occlude newly exposed geometry.
+#[inline]
+pub fn camera_moved_for_hiz(prev_vp: Option<Mat4>, curr_vp: Mat4) -> bool {
+    let Some(prev) = prev_vp else {
+        return true;
+    };
+    let a = prev.to_cols_array();
+    let b = curr_vp.to_cols_array();
+    let mut max_diff = 0.0_f32;
+    for i in 0..16 {
+        max_diff = max_diff.max((a[i] - b[i]).abs());
+    }
+    max_diff > 1e-4
+}
+
 /// Returns the clamped number of Hi-Z mip levels (`1..=HIZ_MAX_MIPS`) for `width x height`.
 #[inline]
 pub fn hiz_mip_count(width: u32, height: u32) -> u32 {
@@ -155,6 +211,8 @@ pub struct DrawStageUniforms {
     pub cam_sec_bias: [i32; 4],
     pub atlas_params: [f32; 4],
     pub render_params: [f32; 4],
+    /// `[min_cx, min_cz, width_chunks, height_chunks]` (`0` when empty).
+    pub mask_bounds: [i32; 4],
 }
 
 #[repr(C)]
@@ -186,6 +244,10 @@ pub struct NinePhaseFrame<'a> {
     pub cam_world: [f64; 3],
     /// Resident near-chunk column boxes `[chunk_x, min_y_blocks, chunk_z, max_y_blocks]`.
     pub resident_columns: &'a [[i32; 4]],
+    /// Exact 2D rendered-chunk bitmask bounds `[min_cx, min_cz, width, height]`.
+    pub resident_mask_bounds: [i32; 4],
+    /// Packed 1-bit-per-chunk words matching `resident_mask_bounds` (`&[0]` when empty).
+    pub resident_mask_words: &'a [u32],
     /// Resolved single-sampled near-world opaque depth buffer (`Depth32Float`).
     pub near_depth_view: &'a wgpu::TextureView,
     pub near_depth_texture: &'a wgpu::Texture,
@@ -421,6 +483,8 @@ pub struct VoxelLodNinePhase {
     draw_translucent_pipeline: wgpu::RenderPipeline,
     draw_layout: wgpu::BindGroupLayout,
     draw_uniform_buf: wgpu::Buffer,
+    chunk_mask_buf: wgpu::Buffer,
+    chunk_mask_cap_words: u32,
     model_sampler: wgpu::Sampler,
 
     // Phase 7: Post-opaque SSAO
@@ -441,6 +505,7 @@ pub struct VoxelLodNinePhase {
     prev_frame_id: u32,
     write_parity: usize,
     prev_opaque_valid: bool,
+    prev_view_proj: Option<Mat4>,
     multi_draw_indirect_count: bool,
     r32float_storage: bool,
     rgba8_storage: bool,
@@ -846,6 +911,7 @@ impl VoxelLodNinePhase {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                storage_ro_entry(11, wgpu::ShaderStages::FRAGMENT), // chunk_mask
             ],
         });
         let draw_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -920,6 +986,12 @@ impl VoxelLodNinePhase {
             device,
             "voxel_lod_stage4_draw_uniforms",
             size_of_u64::<DrawStageUniforms>(),
+        );
+        let chunk_mask_cap_words = 256u32;
+        let chunk_mask_buf = storage_buf(
+            device,
+            "voxel_lod_chunk_mask",
+            u64::from(chunk_mask_cap_words) * 4,
         );
         let model_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("voxel_lod_model_sampler"),
@@ -1074,6 +1146,8 @@ impl VoxelLodNinePhase {
             draw_translucent_pipeline,
             draw_layout,
             draw_uniform_buf,
+            chunk_mask_buf,
+            chunk_mask_cap_words,
             model_sampler,
             ssao_pipeline,
             ssao_layout,
@@ -1086,6 +1160,7 @@ impl VoxelLodNinePhase {
             prev_frame_id: 0,
             write_parity: 0,
             prev_opaque_valid: false,
+            prev_view_proj: None,
             multi_draw_indirect_count,
             r32float_storage,
             rgba8_storage,
@@ -1187,6 +1262,7 @@ impl VoxelLodNinePhase {
     /// Resets frame history and visibility state (e.g. world exit / dimension change).
     pub fn clear(&mut self, queue: &wgpu::Queue) {
         self.prev_opaque_valid = false;
+        self.prev_view_proj = None;
         self.prev_frame_id = 0;
         self.write_parity = 0;
         queue.write_buffer(&self.opaque_count_buf[0], 0, &[0u8; 16]);
@@ -1308,6 +1384,20 @@ impl VoxelLodNinePhase {
             },
         );
 
+        // Upload exact 2D rendered-chunk bitmask for fragment cutout in Phases 1, 6, 8.
+        let mask_words = if frame.resident_mask_words.is_empty() {
+            &[0u32][..]
+        } else {
+            frame.resident_mask_words
+        };
+        if mask_words.len() as u32 > self.chunk_mask_cap_words {
+            let new_cap = (mask_words.len() as u32).next_power_of_two();
+            self.chunk_mask_buf =
+                storage_buf(device, "voxel_lod_chunk_mask", u64::from(new_cap) * 4);
+            self.chunk_mask_cap_words = new_cap;
+        }
+        queue.write_buffer(&self.chunk_mask_buf, 0, bytemuck::cast_slice(mask_words));
+
         // Prepare shared draw uniforms for Phases 1, 6, and 8.
         let packing = model_store.packing();
         let (atlas_w, atlas_h) = packing.layer_size(0);
@@ -1330,6 +1420,7 @@ impl VoxelLodNinePhase {
                 0.5,
                 -2e-6,
             ],
+            mask_bounds: frame.resident_mask_bounds,
         };
         queue.write_buffer(&self.draw_uniform_buf, 0, bytemuck::bytes_of(&draw_u));
 
@@ -1412,12 +1503,15 @@ impl VoxelLodNinePhase {
             ],
             misc_params: [0; 4],
         };
+        // Guard against stale previous-frame Hi-Z falsely occluding newly exposed
+        // islands during camera panning or rotation.
+        let use_hiz = !camera_moved_for_hiz(self.prev_view_proj, frame.view_proj);
         octree_gpu.dispatch_traversal(
             device,
             encoder,
             queue,
             trav_u,
-            Some(&targets.hiz_full_view),
+            use_hiz.then_some(&targets.hiz_full_view),
             dummy_hiz_view,
             frame.cleaner,
         );
@@ -1428,7 +1522,7 @@ impl VoxelLodNinePhase {
         // ---------------------------------------------------------------------
         let cmd_u = CmdGenUniforms {
             view_proj: vp_cols,
-            cam_sec: [cam_sec[0], cam_sec[1], cam_sec[2], 1],
+            cam_sec: [cam_sec[0], cam_sec[1], cam_sec[2], i32::from(use_hiz)],
             cam_sub: [
                 cam_sub[0],
                 cam_sub[1],
@@ -1568,48 +1662,47 @@ impl VoxelLodNinePhase {
         // Phase 7: Post-opaque SSAO (always runs when supported so output alpha
         // is clean 1.0/0.0 coverage even when SSAO shading itself is disabled).
         // ---------------------------------------------------------------------
-        let active_color_view = if let (Some(pipe), Some(layout)) =
-            (&self.ssao_pipeline, &self.ssao_layout)
-        {
-            let view_mat = inv_proj * frame.view_proj;
-            let enabled = f32::from(u8::from(self.ssao_mode == VoxelLodSsaoMode::On));
-            let su = SsaoUniforms {
-                inv_proj: inv_proj.to_cols_array_2d(),
-                proj: view_mat.to_cols_array_2d(),
-                params: [w as f32, h as f32, 0.55, enabled],
-                tuning: [1.5, 0.08, 0.0, 0.0],
+        let active_color_view =
+            if let (Some(pipe), Some(layout)) = (&self.ssao_pipeline, &self.ssao_layout) {
+                let view_mat = inv_proj * frame.view_proj;
+                let enabled = f32::from(u8::from(self.ssao_mode == VoxelLodSsaoMode::On));
+                let su = SsaoUniforms {
+                    inv_proj: inv_proj.to_cols_array_2d(),
+                    proj: view_mat.to_cols_array_2d(),
+                    params: [w as f32, h as f32, 0.55, enabled],
+                    tuning: [1.5, 0.08, 0.0, 0.0],
+                };
+                queue.write_buffer(&self.ssao_uniform_buf, 0, bytemuck::bytes_of(&su));
+                let sg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("voxel_lod_ssao_group"),
+                    layout,
+                    entries: &[
+                        buf_entry(0, &self.ssao_uniform_buf),
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&targets.lod_color_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&targets.lod_depth_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&targets.lod_ssao_view),
+                        },
+                    ],
+                });
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("voxel_lod_phase7_ssao"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(pipe);
+                cpass.set_bind_group(0, &sg, &[]);
+                cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                &targets.lod_ssao_view
+            } else {
+                &targets.lod_color_view
             };
-            queue.write_buffer(&self.ssao_uniform_buf, 0, bytemuck::bytes_of(&su));
-            let sg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("voxel_lod_ssao_group"),
-                layout,
-                entries: &[
-                    buf_entry(0, &self.ssao_uniform_buf),
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&targets.lod_color_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&targets.lod_depth_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&targets.lod_ssao_view),
-                    },
-                ],
-            });
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("voxel_lod_phase7_ssao"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(pipe);
-            cpass.set_bind_group(0, &sg, &[]);
-            cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
-            &targets.lod_ssao_view
-        } else {
-            &targets.lod_color_view
-        };
 
         // ---------------------------------------------------------------------
         // Phase 8: Translucent back-to-front pass (depth_write = false).
@@ -1731,6 +1824,7 @@ impl VoxelLodNinePhase {
 
         // Advance double-buffered temporal state (keep frame_id strictly in 1..=0x7FFF_FFFF).
         self.prev_opaque_valid = true;
+        self.prev_view_proj = Some(frame.view_proj);
         self.prev_frame_id = frame_id;
         self.frame_id = (frame_id & 0x7FFF_FFFF) + 1;
         if self.frame_id == 0 || self.frame_id > 0x7FFF_FFFF {
@@ -1926,6 +2020,7 @@ impl VoxelLodNinePhase {
                     binding: 10,
                     resource: wgpu::BindingResource::Sampler(lightmap_sampler),
                 },
+                buf_entry(11, &self.chunk_mask_buf),
             ],
         })
     }
@@ -2136,7 +2231,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuBlockModel>(), 64);
         assert_eq!(std::mem::size_of::<BoundUniforms>(), 96);
         assert_eq!(std::mem::size_of::<CmdGenUniforms>(), 144);
-        assert_eq!(std::mem::size_of::<DrawStageUniforms>(), 112);
+        assert_eq!(std::mem::size_of::<DrawStageUniforms>(), 128);
         assert_eq!(std::mem::size_of::<SsaoUniforms>(), 160);
         assert_eq!(std::mem::size_of::<CompositeUniforms>(), 112);
     }
@@ -2271,5 +2366,43 @@ mod tests {
             far_guarded / far_clip.w > 0.0,
             "16384-block depth must remain strictly positive"
         );
+    }
+
+    #[test]
+    fn chunk_mask_handles_negative_and_empty_coords() {
+        let (bounds, words) = build_chunk_mask(std::iter::empty());
+        assert_eq!(bounds, [0, 0, 0, 0]);
+        assert_eq!(words, vec![0]);
+
+        let present = [(-5, -3), (-5, 0), (0, 0), (3, -2), (3, 1)];
+        let (bounds, words) = build_chunk_mask(present.iter().copied());
+        assert_eq!(bounds, [-5, -3, 9, 5]);
+        let is_set = |cx: i32, cz: i32| -> bool {
+            let lx = cx - bounds[0];
+            let lz = cz - bounds[1];
+            if lx < 0 || lz < 0 || lx >= bounds[2] || lz >= bounds[3] {
+                return false;
+            }
+            let bit = (lz * bounds[2] + lx) as usize;
+            (words[bit >> 5] & (1u32 << (bit & 31))) != 0
+        };
+        for &(cx, cz) in &present {
+            assert!(is_set(cx, cz), "expected ({cx},{cz}) to be set");
+        }
+        assert!(!is_set(-4, -3));
+        assert!(!is_set(0, -1));
+        assert!(!is_set(-6, 0));
+        assert!(!is_set(4, 0));
+    }
+
+    #[test]
+    fn camera_moved_for_hiz_guards_panning_and_allows_steady() {
+        let proj = Mat4::perspective_rh(70.0_f32.to_radians(), 16.0 / 9.0, 65536.0, 0.05);
+        let v1 = proj * Mat4::look_to_rh(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
+        let v2 =
+            proj * Mat4::look_to_rh(Vec3::ZERO, Vec3::new(0.02, 0.0, -1.0).normalize(), Vec3::Y);
+        assert!(camera_moved_for_hiz(None, v1));
+        assert!(!camera_moved_for_hiz(Some(v1), v1));
+        assert!(camera_moved_for_hiz(Some(v1), v2));
     }
 }
