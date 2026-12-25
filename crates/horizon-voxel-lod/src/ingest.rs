@@ -9,7 +9,10 @@ use crate::coords::{BRICK_SIZE, BrickKey, LEVEL_COUNT, MAX_LEVEL};
 use crate::mesh::{BrickMesh, BrickNeighbors, mesh_brick};
 use crate::pyramid::downsample_2x2x2;
 use crate::store::VoxelLodStore;
-use crate::surface::{SurfaceFilterStats, extract_surface_shell, extract_surface_shell_with_lava};
+use crate::surface::{
+    ChunkSurfaceConfig, SurfaceFilterStats, extract_chunk_surface, extract_surface_shell,
+    extract_surface_shell_with_lava,
+};
 use crate::voxel::PackedVoxel;
 
 /// Edge length of a standard Minecraft section in blocks.
@@ -178,6 +181,62 @@ impl VoxelLodWorld {
         self.surface_stats.merge(stats);
         self.ingest_section(chunk_x, section_y, chunk_z, &shell);
         stats
+    }
+
+    /// Applies full-chunk top-down surface extraction and cave-opening inpainting
+    /// to `sections`, records compression stats, and ingests only non-empty
+    /// filtered sections into `L0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_chunk_surface<FWater, FLava, FVeg>(
+        &mut self,
+        chunk_x: i32,
+        chunk_z: i32,
+        sections: &[(i32, DenseSection)],
+        config: ChunkSurfaceConfig,
+        is_water: FWater,
+        is_lava: FLava,
+        is_vegetation: FVeg,
+    ) -> SurfaceFilterStats
+    where
+        FWater: Fn(PackedVoxel) -> bool,
+        FLava: Fn(PackedVoxel) -> bool,
+        FVeg: Fn(PackedVoxel) -> bool,
+    {
+        let (filtered, stats) =
+            extract_chunk_surface(sections, config, is_water, is_lava, is_vegetation);
+        self.surface_stats.merge(stats);
+        let kept_sections: HashSet<i32> = filtered.iter().map(|(sy, _)| *sy).collect();
+        for (section_y, sec) in &filtered {
+            self.ingest_section(chunk_x, *section_y, chunk_z, sec);
+        }
+        // Clear any input sections stripped completely to empty so stale cached L0 octants
+        // (e.g. from legacy per-section shells or reloads) are removed cleanly.
+        for &(section_y, _) in sections {
+            if !kept_sections.contains(&section_y) {
+                self.clear_section_if_present(chunk_x, section_y, chunk_z);
+            }
+        }
+        stats
+    }
+
+    fn clear_section_if_present(&mut self, chunk_x: i32, section_y: i32, chunk_z: i32) {
+        let key = BrickKey::new(
+            0,
+            chunk_x.div_euclid(2),
+            section_y.div_euclid(2),
+            chunk_z.div_euclid(2),
+        );
+        if !self.bricks.contains_key(&key) {
+            if let Some(store) = self.store.as_mut()
+                && let Ok(Some(loaded)) = store.get_brick(key)
+            {
+                let _ = self.insert_cached(key, loaded, false);
+            } else {
+                return;
+            }
+        }
+        let empty = DenseSection::empty();
+        self.ingest_section(chunk_x, section_y, chunk_z, &empty);
     }
 
     /// Returns a reference to a brick if it is resident in memory.
@@ -620,5 +679,39 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ingest_chunk_surface_clears_stale_underground_octants() {
+        let mut world = VoxelLodWorld::new(256);
+        let stone = PackedVoxel::new(1, 0, 0, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let grass = PackedVoxel::new(2, 0, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+
+        // Pre-populate an underground section (sy = 1) as if loaded from a legacy cache.
+        world.ingest_section(0, 1, 0, &DenseSection::filled(stone));
+        let k_under = BrickKey::new(0, 0, 0, 0);
+        assert!(world.get_brick(k_under).is_some());
+        assert!(!world.get_brick(k_under).unwrap().is_empty());
+
+        // Now ingest a full chunk covering sy = 1 (solid stone) and sy = 4 (grass surface).
+        let mut surface = DenseSection::empty();
+        for z in 0..SECTION_SIZE {
+            for x in 0..SECTION_SIZE {
+                surface.set(x, 0, z, grass);
+            }
+        }
+        world.ingest_chunk_surface(
+            0,
+            0,
+            &[(1, DenseSection::filled(stone)), (4, surface)],
+            ChunkSurfaceConfig::default(),
+            |_| false,
+            |_| false,
+            |_| false,
+        );
+
+        // Underground octant (0, 1, 0) must be cleared to air.
+        let b = world.get_brick(k_under).expect("brick tracked");
+        assert!(b.is_empty(), "stale underground octant was not cleared");
     }
 }

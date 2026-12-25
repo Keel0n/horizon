@@ -4,7 +4,8 @@
 //! `<world_dir>/horizon_voxel_lod/L{level}/r.{rx}.{rz}.hvxl`
 //!
 //! Each region file stores a versioned header protected by xxHash32 followed by
-//! sorted brick entries containing their own LZ4-framed payload and checksum.
+//! sorted brick entries containing their own compressed `HVB2` payload (reading
+//! legacy `HVB1` transparently) and checksum.
 //! Writes are performed atomically via temp file + sync + rename.
 
 use std::collections::HashMap;
@@ -79,7 +80,7 @@ impl VoxelLodStore {
         let Some(encoded) = region.bricks.get(&key) else {
             return Ok(None);
         };
-        match Brick32::decode_lz4(encoded) {
+        match Brick32::decode(encoded) {
             Ok(brick) => Ok(Some(brick)),
             Err(_) => Ok(None),
         }
@@ -89,7 +90,7 @@ impl VoxelLodStore {
     pub fn put_brick(&mut self, key: BrickKey, brick: &Brick32) -> io::Result<()> {
         let region_key = key.region_key();
         let region = self.ensure_region_loaded(region_key)?;
-        region.bricks.insert(key, brick.encode_lz4());
+        region.bricks.insert(key, brick.encode());
         region.dirty = true;
         Ok(())
     }

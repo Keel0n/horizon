@@ -22,8 +22,8 @@ use horizon_client::gfx::voxel_lod::{
 use horizon_core::nbt::Tag;
 use horizon_core::position::ChunkPos;
 use horizon_voxel_lod::{
-    BrickKey, BrickMesh, DenseSection, OpacityClass, PackedVoxel, SECTION_SIZE, ShapeHint,
-    VoxelLodStore, VoxelLodWorld,
+    BrickKey, BrickMesh, ChunkSurfaceConfig, DenseSection, OpacityClass, PackedVoxel, SECTION_SIZE,
+    ShapeHint, VoxelLodStore, VoxelLodWorld,
 };
 use horizon_world::region::RegionFile;
 
@@ -63,13 +63,25 @@ struct BlockLodClass {
 /// Shared lookup tables sent to the background worker for live & Anvil ingestion.
 struct MaterialLut {
     name_to_class: HashMap<String, BlockLodClass>,
+    water_mat_ids: HashSet<u16>,
     lava_mat_ids: HashSet<u16>,
+    vegetation_mat_ids: HashSet<u16>,
 }
 
 impl MaterialLut {
     #[inline]
+    fn is_water_mat(&self, mat_id: u32) -> bool {
+        mat_id <= u16::MAX as u32 && self.water_mat_ids.contains(&(mat_id as u16))
+    }
+
+    #[inline]
     fn is_lava_mat(&self, mat_id: u32) -> bool {
         mat_id <= u16::MAX as u32 && self.lava_mat_ids.contains(&(mat_id as u16))
+    }
+
+    #[inline]
+    fn is_vegetation_mat(&self, mat_id: u32) -> bool {
+        mat_id <= u16::MAX as u32 && self.vegetation_mat_ids.contains(&(mat_id as u16))
     }
 }
 
@@ -80,6 +92,7 @@ pub(super) struct VoxelLodStats {
     pub(super) quads_gpu: u32,
     pub(super) ingested_chunks: u64,
     pub(super) surface_kept_pct: f32,
+    pub(super) cave_openings_inpainted: u64,
     pub(super) upload_us_last: u64,
     pub(super) worker_queue_len: usize,
 }
@@ -88,6 +101,7 @@ pub(super) struct VoxelLodStats {
 struct WorkerTelemetry {
     ingested_chunks: u64,
     surface_kept_pct: f32,
+    cave_openings_inpainted: u64,
     anvil_regions_done: u64,
     anvil_regions_total: u64,
 }
@@ -237,11 +251,22 @@ impl WorkerState {
             return;
         }
         let lut = self.lut.clone();
+        let is_water =
+            |v: PackedVoxel| lut.as_deref().is_some_and(|l| l.is_water_mat(v.block_id()));
         let is_lava = |v: PackedVoxel| lut.as_deref().is_some_and(|l| l.is_lava_mat(v.block_id()));
-        for (section_y, sec) in sections {
-            self.world
-                .ingest_section_surface_with_lava(chunk_x, *section_y, chunk_z, sec, is_lava);
-        }
+        let is_vegetation = |v: PackedVoxel| {
+            lut.as_deref()
+                .is_some_and(|l| l.is_vegetation_mat(v.block_id()))
+        };
+        self.world.ingest_chunk_surface(
+            chunk_x,
+            chunk_z,
+            sections,
+            ChunkSurfaceConfig::default(),
+            is_water,
+            is_lava,
+            is_vegetation,
+        );
         if self.ingested_chunks.insert((chunk_x, chunk_z)) {
             self.ingested_count = self.ingested_count.saturating_add(1);
         }
@@ -364,6 +389,7 @@ impl WorkerState {
         let _ = out_tx.try_send(WorkerOut::Stats(WorkerTelemetry {
             ingested_chunks: self.ingested_count,
             surface_kept_pct: surf.kept_pct(),
+            cave_openings_inpainted: surf.cave_openings_inpainted,
             anvil_regions_done: anvil_done,
             anvil_regions_total: anvil_total,
         }));
@@ -547,12 +573,22 @@ fn decode_anvil_sections(root: &Tag, lut: &MaterialLut) -> Vec<(i32, DenseSectio
         let mut palette = Vec::with_capacity(palette_tags.len());
         let mut any_solid = false;
         for entry in palette_tags {
-            let class = match entry.get("Name") {
-                Some(Tag::String(name)) => {
+            let class = match entry {
+                Tag::String(name) => {
                     let s = name.to_string_lossy();
                     lut.name_to_class.get(&s).copied().unwrap_or_default()
                 }
-                _ => BlockLodClass::default(),
+                _ => match entry
+                    .get("Name")
+                    .or_else(|| entry.get("id"))
+                    .or_else(|| entry.get(""))
+                {
+                    Some(Tag::String(name)) => {
+                        let s = name.to_string_lossy();
+                        lut.name_to_class.get(&s).copied().unwrap_or_default()
+                    }
+                    _ => BlockLodClass::default(),
+                },
             };
             if class.mat_id != 0 && class.opacity != OpacityClass::Air {
                 any_solid = true;
@@ -919,7 +955,9 @@ impl VoxelLodBridge {
         let state_count = registry.len();
         let mut classes = vec![BlockLodClass::default(); state_count];
         let mut name_to_class: HashMap<String, BlockLodClass> = HashMap::new();
+        let mut water_mat_ids: HashSet<u16> = HashSet::new();
         let mut lava_mat_ids: HashSet<u16> = HashSet::new();
+        let mut vegetation_mat_ids: HashSet<u16> = HashSet::new();
         // Material index 0 is reserved for air/empty.
         let mut materials = vec![MaterialEntry::default()];
         let mut key_to_mat: HashMap<([u32; 6], u32, [u32; 4]), u16> = HashMap::new();
@@ -958,8 +996,24 @@ impl VoxelLodBridge {
                 }
             }
 
-            let is_water = name.contains("water");
-            let is_lava = name.contains("lava");
+            let is_water = (name.contains("water") && !name.contains("cauldron"))
+                || name == "minecraft:bubble_column";
+            let is_lava = name.contains("lava") && !name.contains("cauldron");
+            let is_vegetation = name.ends_with("_log")
+                || name.ends_with("_wood")
+                || name.ends_with("_stem")
+                || name.ends_with("_hyphae")
+                || name == "minecraft:cactus"
+                || name == "minecraft:bamboo"
+                || name == "minecraft:bamboo_block"
+                || name == "minecraft:stripped_bamboo_block"
+                || name == "minecraft:chorus_plant"
+                || name == "minecraft:chorus_flower"
+                || name == "minecraft:brown_mushroom_block"
+                || name == "minecraft:red_mushroom_block"
+                || name == "minecraft:mushroom_stem"
+                || name == "minecraft:mangrove_roots"
+                || name == "minecraft:muddy_mangrove_roots";
             let is_glass = name.contains("glass") || name.contains("ice");
             let is_leaves = name.contains("leaves");
             let is_cross = (name.contains("grass") && !name.contains("grass_block"))
@@ -1037,6 +1091,7 @@ impl VoxelLodBridge {
             };
 
             let tint_bits = tint.map(f32::to_bits);
+            let mut mat_overflow = false;
             let mat_id = if let Some(&existing) = key_to_mat.get(&(face_layers, flags, tint_bits)) {
                 existing
             } else if materials.len() < u16::MAX as usize {
@@ -1054,11 +1109,20 @@ impl VoxelLodBridge {
                 key_to_mat.insert((face_layers, flags, tint_bits), id);
                 id
             } else {
+                mat_overflow = true;
                 (materials.len() - 1) as u16
             };
 
-            if is_lava {
-                lava_mat_ids.insert(mat_id);
+            if !mat_overflow {
+                if is_water {
+                    water_mat_ids.insert(mat_id);
+                }
+                if is_lava {
+                    lava_mat_ids.insert(mat_id);
+                }
+                if is_vegetation {
+                    vegetation_mat_ids.insert(mat_id);
+                }
             }
 
             let class = BlockLodClass {
@@ -1074,7 +1138,9 @@ impl VoxelLodBridge {
         renderer.set_voxel_lod_materials(&materials);
         let lut = Arc::new(MaterialLut {
             name_to_class,
+            water_mat_ids,
             lava_mat_ids,
+            vegetation_mat_ids,
         });
         let _ = self.try_send_cmd(WorkerCmd::SetMaterialLut(lut));
         self.classes = classes;
@@ -1220,6 +1286,7 @@ impl VoxelLodBridge {
             quads_gpu: renderer.voxel_lod_quad_count(),
             ingested_chunks: self.telemetry.ingested_chunks,
             surface_kept_pct: self.telemetry.surface_kept_pct,
+            cave_openings_inpainted: self.telemetry.cave_openings_inpainted,
             upload_us_last,
             worker_queue_len: self.queue_len.load(Ordering::Relaxed),
         };
@@ -1231,11 +1298,12 @@ impl VoxelLodBridge {
         {
             self.last_stats_log = Instant::now();
             log::info!(
-                "voxel-lod: bricks_gpu={} quads_gpu={} ingested_chunks={} surface_kept_pct={:.1}% upload_us_last={} worker_queue_len={} anvil={}/{}",
+                "voxel-lod: bricks_gpu={} quads_gpu={} ingested_chunks={} surface_kept_pct={:.1}% cave_inpainted={} upload_us_last={} worker_queue_len={} anvil={}/{}",
                 self.last_stats.bricks_gpu,
                 self.last_stats.quads_gpu,
                 self.last_stats.ingested_chunks,
                 self.last_stats.surface_kept_pct,
+                self.last_stats.cave_openings_inpainted,
                 self.last_stats.upload_us_last,
                 self.last_stats.worker_queue_len,
                 self.telemetry.anvil_regions_done,

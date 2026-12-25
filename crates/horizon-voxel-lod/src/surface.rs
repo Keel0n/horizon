@@ -1,23 +1,40 @@
-//! Surface-shell extraction filter for `16^3` chunk sections.
+//! Full-chunk top-down surface extraction and cave-opening inpainting, plus
+//! legacy per-section surface-shell extraction helpers.
 //!
-//! Strips fully buried opaque solid interior voxels before they enter `L0` bricks
-//! while preserving every block exposed to air, transparent cutouts, water, or
-//! section borders (so adjacent section faces can never disappear).
+//! [`extract_chunk_surface`] scans every `(x, z)` column in a `16 x 16` chunk
+//! from the highest non-air block downward:
+//! - Preserves above-ground trees (trunks, leaves) and cross vegetation.
+//! - Ocean/river water: keeps water volume down to the top solid seabed block,
+//!   then stops (stripping everything below the seabed).
+//! - Lava pools: keeps the lava surface block, then stops immediately.
+//! - Solid ground: keeps the top solid block plus vertical cliff-wall skirt
+//!   blocks down to `min_neighbor_ground_y - 1` (with a conservative skirt on
+//!   chunk edges), stripping all underground caves, buried ores, and stone.
+//! - Detects surface cave mouths / sinkholes and inpaints them iteratively from
+//!   surrounding non-cave rim columns using smoothed height and mode block.
+
+use std::collections::HashMap;
 
 use crate::ingest::{DenseSection, SECTION_SIZE, SectionInput};
 use crate::voxel::PackedVoxel;
 
-/// Compression telemetry accumulated by [`extract_surface_shell`].
+const CHUNK_AREA: usize = SECTION_SIZE * SECTION_SIZE;
+const MAX_CAVE_RAY: usize = 5;
+const MAX_INPAINT_ITERS: usize = CHUNK_AREA;
+
+/// Compression and inpainting telemetry accumulated by surface extraction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SurfaceFilterStats {
     /// Total non-air voxels examined before filtering.
     pub total_non_air: u64,
-    /// Non-air voxels retained after stripping buried interiors.
+    /// Non-air voxels retained after stripping underground interiors.
     pub kept_surface: u64,
+    /// Number of surface cave-mouth / sinkhole columns patched via inpainting.
+    pub cave_openings_inpainted: u64,
 }
 
 impl SurfaceFilterStats {
-    /// Number of buried interior voxels stripped.
+    /// Number of buried/underground voxels stripped.
     #[inline]
     pub const fn stripped(&self) -> u64 {
         self.total_non_air.saturating_sub(self.kept_surface)
@@ -37,14 +54,866 @@ impl SurfaceFilterStats {
     pub fn merge(&mut self, other: Self) {
         self.total_non_air = self.total_non_air.saturating_add(other.total_non_air);
         self.kept_surface = self.kept_surface.saturating_add(other.kept_surface);
+        self.cave_openings_inpainted = self
+            .cave_openings_inpainted
+            .saturating_add(other.cave_openings_inpainted);
     }
 }
 
-/// Filters a `16^3` section down to its visible surface shell.
+/// Configuration controlling full-chunk surface extraction and cave-opening inpainting.
+#[derive(Clone, Copy, Debug)]
+pub struct ChunkSurfaceConfig {
+    /// Minimum drop (in blocks) below the non-cave rim median on `>= 3` cardinal
+    /// sides required to flag a dry column as a cave mouth / sinkhole.
+    pub cave_drop_threshold: i32,
+    /// Maximum sky light (`0..=15`) qualifying a roofed/deep pit as a dark cave cavity.
+    pub cave_dark_sky_light: u8,
+    /// Conservative vertical skirt depth kept on chunk-edge solid columns so cliffs
+    /// crossing chunk seams do not expose vertical cracks.
+    pub edge_skirt_depth: i32,
+    /// Maximum connected component area (columns) allowed for pit inpainting.
+    /// Prevents accidentally flattening wide valleys, canyons, or basins.
+    pub max_cave_component_area: usize,
+    /// Enables iterative rim-based inpainting of detected cave openings.
+    pub inpaint_caves: bool,
+}
+
+impl Default for ChunkSurfaceConfig {
+    fn default() -> Self {
+        Self {
+            cave_drop_threshold: 5,
+            cave_dark_sky_light: 8,
+            edge_skirt_depth: 3,
+            max_cave_component_area: 80,
+            inpaint_caves: true,
+        }
+    }
+}
+
+/// Surface classification for a single `(x, z)` chunk column.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColumnKind {
+    /// No non-air blocks found in the column.
+    #[default]
+    Empty,
+    /// Top surface is a solid terrain block (or inpainted patch).
+    Solid,
+    /// Top fluid surface is water extending down to a solid seabed.
+    Water,
+    /// Top surface is a lava pool (everything below lava is stripped).
+    Lava,
+}
+
+/// Per-column metadata produced during top-down surface scanning and inpainting.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SurfaceColumn {
+    /// Dominant surface kind.
+    pub kind: ColumnKind,
+    /// World Y of solid ground, top seabed (for `Water`), or lava surface (for `Lava`).
+    pub surface_y: i32,
+    /// Surface voxel at `surface_y`.
+    pub surface_voxel: PackedVoxel,
+    /// World Y of the highest water block in a `Water` column.
+    pub water_top_y: Option<i32>,
+    /// Baked sky light immediately above `surface_y` when explicit light data is present.
+    pub sky_above: Option<u8>,
+    /// `true` if a thin solid roof sits directly above a dark air cavity.
+    pub has_dark_overhang: bool,
+    /// `true` if this column was patched by [`inpaint_cave_openings`].
+    pub inpainted: bool,
+}
+
+struct ChunkGrid<'a> {
+    min_sec_y: i32,
+    max_sec_y: i32,
+    dense_slots: Option<Vec<Option<&'a DenseSection>>>,
+    map_slots: Option<HashMap<i32, &'a DenseSection>>,
+}
+
+impl<'a> ChunkGrid<'a> {
+    fn new(sections: &'a [(i32, DenseSection)]) -> Option<Self> {
+        let (min_sy, max_sy) =
+            sections
+                .iter()
+                .map(|(sy, _)| *sy)
+                .fold(None::<(i32, i32)>, |acc, sy| match acc {
+                    None => Some((sy, sy)),
+                    Some((lo, hi)) => Some((lo.min(sy), hi.max(sy))),
+                })?;
+        let span = (max_sy as i64 - min_sy as i64 + 1) as usize;
+        if span <= 256 {
+            let mut slots = vec![None; span];
+            for (sy, sec) in sections {
+                slots[(*sy - min_sy) as usize] = Some(sec);
+            }
+            Some(Self {
+                min_sec_y: min_sy,
+                max_sec_y: max_sy,
+                dense_slots: Some(slots),
+                map_slots: None,
+            })
+        } else {
+            let mut map = HashMap::with_capacity(sections.len());
+            for (sy, sec) in sections {
+                map.insert(*sy, sec);
+            }
+            Some(Self {
+                min_sec_y: min_sy,
+                max_sec_y: max_sy,
+                dense_slots: None,
+                map_slots: Some(map),
+            })
+        }
+    }
+
+    #[inline]
+    fn section(&self, sy: i32) -> Option<&'a DenseSection> {
+        if let Some(slots) = &self.dense_slots {
+            if sy < self.min_sec_y || sy > self.max_sec_y {
+                return None;
+            }
+            slots[(sy - self.min_sec_y) as usize]
+        } else {
+            self.map_slots.as_ref().and_then(|m| m.get(&sy).copied())
+        }
+    }
+
+    #[inline]
+    fn get(&self, x: usize, y: i32, z: usize) -> PackedVoxel {
+        let sy = y.div_euclid(SECTION_SIZE as i32);
+        let ly = y.rem_euclid(SECTION_SIZE as i32) as usize;
+        match self.section(sy) {
+            Some(sec) => sec.get(x, ly, z),
+            None => PackedVoxel::AIR,
+        }
+    }
+
+    #[inline]
+    fn min_y(&self) -> i32 {
+        self.min_sec_y * SECTION_SIZE as i32
+    }
+
+    #[inline]
+    fn max_y(&self) -> i32 {
+        self.max_sec_y * SECTION_SIZE as i32 + (SECTION_SIZE as i32 - 1)
+    }
+}
+
+/// Performs full-chunk top-down surface-only extraction and optional
+/// cave-opening inpainting across all `(x, z)` columns of a `16 x 16` chunk.
 ///
-/// - Preserves all section border voxels (`x/y/z` in `{0, 15}`) conservatively.
-/// - Preserves all non-opaque voxels (leaves, cross vegetation, water, glass, air light).
-/// - Strips interior opaque solid voxels surrounded on all 6 sides by opaque solid blocks.
+/// Returns only sections that contain at least one non-air voxel alongside
+/// compression and inpainting statistics.
+pub fn extract_chunk_surface<FWater, FLava, FVeg>(
+    sections: &[(i32, DenseSection)],
+    config: ChunkSurfaceConfig,
+    is_water: FWater,
+    is_lava: FLava,
+    is_vegetation: FVeg,
+) -> (Vec<(i32, DenseSection)>, SurfaceFilterStats)
+where
+    FWater: Fn(PackedVoxel) -> bool,
+    FLava: Fn(PackedVoxel) -> bool,
+    FVeg: Fn(PackedVoxel) -> bool,
+{
+    let Some(grid) = ChunkGrid::new(sections) else {
+        return (Vec::new(), SurfaceFilterStats::default());
+    };
+
+    let mut stats = SurfaceFilterStats::default();
+    let mut has_explicit_air_light = false;
+    for (_, sec) in sections {
+        for y in 0..SECTION_SIZE {
+            for z in 0..SECTION_SIZE {
+                for x in 0..SECTION_SIZE {
+                    let v = sec.get(x, y, z);
+                    if v.is_air() {
+                        if v.raw() != 0 {
+                            has_explicit_air_light = true;
+                        }
+                    } else {
+                        stats.total_non_air += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if stats.total_non_air == 0 {
+        return (Vec::new(), stats);
+    }
+
+    let min_y = grid.min_y();
+    let mut columns = [SurfaceColumn::default(); CHUNK_AREA];
+    let mut above_veg: Vec<Vec<(i32, PackedVoxel)>> = vec![Vec::new(); CHUNK_AREA];
+    let mut water_spans: Vec<Vec<(i32, PackedVoxel)>> = vec![Vec::new(); CHUNK_AREA];
+
+    for z in 0..SECTION_SIZE {
+        for x in 0..SECTION_SIZE {
+            let idx = (z << 4) | x;
+            let mut in_water = false;
+            let mut water_top_y: Option<i32> = None;
+            let mut last_air_raw: Option<PackedVoxel> = None;
+            let mut found_ground = false;
+
+            for sy in (grid.min_sec_y..=grid.max_sec_y).rev() {
+                let Some(sec) = grid.section(sy) else {
+                    last_air_raw = None;
+                    continue;
+                };
+                let base_y = sy * SECTION_SIZE as i32;
+                for ly in (0..SECTION_SIZE).rev() {
+                    let y = base_y + ly as i32;
+                    let v = sec.get(x, ly, z);
+                    if v.is_air() {
+                        last_air_raw = Some(v);
+                        continue;
+                    }
+
+                    // Lava pool: keep only the surface lava block and STOP immediately.
+                    if is_lava(v) && !in_water {
+                        columns[idx] = SurfaceColumn {
+                            kind: ColumnKind::Lava,
+                            surface_y: y,
+                            surface_voxel: v,
+                            water_top_y: None,
+                            sky_above: last_air_raw
+                                .filter(|a| a.raw() != 0)
+                                .map(PackedVoxel::sky_light),
+                            has_dark_overhang: false,
+                            inpainted: false,
+                        };
+                        found_ground = true;
+                        break;
+                    }
+
+                    // Water volume: record surface and continue down to top solid seabed.
+                    if is_water(v) {
+                        if !in_water {
+                            in_water = true;
+                            water_top_y = Some(y);
+                        }
+                        water_spans[idx].push((y, v));
+                        last_air_raw = None;
+                        continue;
+                    }
+
+                    // Trees (opaque trunks/stems via callback) and transparent/cross vegetation.
+                    if !in_water && (!v.is_opaque() || is_vegetation(v)) {
+                        above_veg[idx].push((y, v));
+                        last_air_raw = None;
+                        continue;
+                    }
+
+                    // Underwater transparent plants (seagrass, kelp) inside water volume.
+                    if in_water && !v.is_opaque() {
+                        water_spans[idx].push((y, v));
+                        last_air_raw = None;
+                        continue;
+                    }
+
+                    // First opaque terrain block (solid ground or seabed beneath water).
+                    let sky_above = last_air_raw
+                        .filter(|a| a.raw() != 0)
+                        .map(PackedVoxel::sky_light);
+                    let has_dark_overhang = if !in_water {
+                        detect_dark_overhang(&grid, x, y, z, min_y, config.cave_dark_sky_light)
+                    } else {
+                        false
+                    };
+                    columns[idx] = SurfaceColumn {
+                        kind: if in_water {
+                            ColumnKind::Water
+                        } else {
+                            ColumnKind::Solid
+                        },
+                        surface_y: y,
+                        surface_voxel: v,
+                        water_top_y,
+                        sky_above,
+                        has_dark_overhang,
+                        inpainted: false,
+                    };
+                    found_ground = true;
+                    break;
+                }
+                if found_ground {
+                    break;
+                }
+            }
+
+            // Edge case: water column reaching bottom of loaded sections with no solid seabed.
+            if !found_ground && in_water {
+                let bottom_y = water_spans[idx].last().map_or(min_y, |(y, _)| *y);
+                columns[idx] = SurfaceColumn {
+                    kind: ColumnKind::Water,
+                    surface_y: bottom_y,
+                    surface_voxel: PackedVoxel::AIR,
+                    water_top_y,
+                    sky_above: None,
+                    has_dark_overhang: false,
+                    inpainted: false,
+                };
+            }
+        }
+    }
+
+    if config.inpaint_caves {
+        stats.cave_openings_inpainted = inpaint_cave_openings(&mut columns, config);
+    }
+
+    let mut out_sections: HashMap<i32, DenseSection> = HashMap::new();
+    let mut kept_non_air = 0u64;
+
+    let set_out = |map: &mut HashMap<i32, DenseSection>,
+                   kept: &mut u64,
+                   x: usize,
+                   y: i32,
+                   z: usize,
+                   v: PackedVoxel| {
+        let sy = y.div_euclid(SECTION_SIZE as i32);
+        let ly = y.rem_euclid(SECTION_SIZE as i32) as usize;
+        let sec = map.entry(sy).or_insert_with(DenseSection::empty);
+        let prev = sec.get(x, ly, z);
+        if prev.is_air() && v.is_non_empty() {
+            *kept += 1;
+        } else if prev.is_non_empty() && v.is_air() {
+            *kept = kept.saturating_sub(1);
+        }
+        sec.set(x, ly, z, v);
+    };
+
+    for z in 0..SECTION_SIZE {
+        for x in 0..SECTION_SIZE {
+            let idx = (z << 4) | x;
+            let col = columns[idx];
+            if col.kind == ColumnKind::Empty {
+                continue;
+            }
+
+            // Always keep above-ground trees and cross vegetation above the final surface.
+            for &(vy, vv) in &above_veg[idx] {
+                if !col.inpainted || vy > col.surface_y {
+                    set_out(&mut out_sections, &mut kept_non_air, x, vy, z, vv);
+                }
+            }
+
+            match col.kind {
+                ColumnKind::Empty => {}
+                ColumnKind::Lava => {
+                    // Keep ONLY the lava surface block; store nothing below.
+                    set_out(
+                        &mut out_sections,
+                        &mut kept_non_air,
+                        x,
+                        col.surface_y,
+                        z,
+                        col.surface_voxel,
+                    );
+                }
+                ColumnKind::Water => {
+                    // Keep the full water column down to the single top seabed block.
+                    for &(wy, wv) in &water_spans[idx] {
+                        set_out(&mut out_sections, &mut kept_non_air, x, wy, z, wv);
+                    }
+                    if col.surface_voxel.is_non_empty() {
+                        set_out(
+                            &mut out_sections,
+                            &mut kept_non_air,
+                            x,
+                            col.surface_y,
+                            z,
+                            col.surface_voxel,
+                        );
+                    }
+                }
+                ColumnKind::Solid => {
+                    let gy = col.surface_y;
+                    let mut min_neighbor_y = gy;
+                    for (dx, dz) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                        let nx = x as isize + dx;
+                        let nz = z as isize + dz;
+                        if !(0..SECTION_SIZE as isize).contains(&nx)
+                            || !(0..SECTION_SIZE as isize).contains(&nz)
+                        {
+                            continue;
+                        }
+                        let n = columns[(nz as usize) << 4 | (nx as usize)];
+                        match n.kind {
+                            ColumnKind::Solid | ColumnKind::Water | ColumnKind::Lava => {
+                                min_neighbor_y = min_neighbor_y.min(n.surface_y);
+                            }
+                            ColumnKind::Empty => {}
+                        }
+                    }
+
+                    let mut skirt_bottom = if min_neighbor_y < gy {
+                        (min_neighbor_y - 1).max(min_y)
+                    } else {
+                        gy
+                    };
+
+                    // Conservative skirt on chunk edges prevents cracks at chunk-seam cliffs.
+                    let on_edge =
+                        x == 0 || x == SECTION_SIZE - 1 || z == 0 || z == SECTION_SIZE - 1;
+                    if on_edge && config.edge_skirt_depth > 0 {
+                        let edge_bottom = (gy - config.edge_skirt_depth).max(min_y);
+                        skirt_bottom = skirt_bottom.min(edge_bottom);
+                    }
+
+                    // Keep top solid block (and skirt strata down to skirt_bottom).
+                    set_out(
+                        &mut out_sections,
+                        &mut kept_non_air,
+                        x,
+                        gy,
+                        z,
+                        col.surface_voxel,
+                    );
+                    for sy in skirt_bottom..gy {
+                        let orig = grid.get(x, sy, z);
+                        let v = if !col.inpainted
+                            && orig.is_opaque()
+                            && !is_water(orig)
+                            && !is_lava(orig)
+                        {
+                            orig
+                        } else {
+                            col.surface_voxel
+                        };
+                        set_out(&mut out_sections, &mut kept_non_air, x, sy, z, v);
+                    }
+                }
+            }
+        }
+    }
+
+    // Preserve baked air light immediately adjacent to kept non-air voxels when
+    // the input chunk carries explicit light data (live chunks).
+    if has_explicit_air_light {
+        let mut lit_air: Vec<(usize, i32, usize, PackedVoxel)> = Vec::new();
+        for z in 0..SECTION_SIZE {
+            for x in 0..SECTION_SIZE {
+                let idx = (z << 4) | x;
+                let col = columns[idx];
+                if col.kind == ColumnKind::Empty {
+                    continue;
+                }
+                let top_y = col.water_top_y.unwrap_or(col.surface_y);
+                let above_y = top_y + 1;
+                if above_y <= grid.max_y() {
+                    let sy = above_y.div_euclid(SECTION_SIZE as i32);
+                    let ly = above_y.rem_euclid(SECTION_SIZE as i32) as usize;
+                    let occupied = out_sections
+                        .get(&sy)
+                        .is_some_and(|s| s.get(x, ly, z).is_non_empty());
+                    if !occupied {
+                        let v = if col.inpainted {
+                            PackedVoxel::air_with_light(15, 0)
+                        } else {
+                            let orig = grid.get(x, above_y, z);
+                            if orig.is_air() && orig.raw() != 0 {
+                                orig
+                            } else {
+                                PackedVoxel::air_with_light(15, 0)
+                            }
+                        };
+                        lit_air.push((x, above_y, z, v));
+                    }
+                }
+            }
+        }
+        for (x, y, z, v) in lit_air {
+            let sy = y.div_euclid(SECTION_SIZE as i32);
+            let ly = y.rem_euclid(SECTION_SIZE as i32) as usize;
+            // Only preserve lit air inside sections that already hold kept surface geometry,
+            // preventing empty air-light-only L0 bricks from being emitted.
+            if let Some(sec) = out_sections.get_mut(&sy)
+                && sec.get(x, ly, z).is_air()
+            {
+                sec.set(x, ly, z, v);
+            }
+        }
+    }
+
+    stats.kept_surface = kept_non_air;
+    let mut ordered: Vec<(i32, DenseSection)> = out_sections.into_iter().collect();
+    ordered.sort_by_key(|(sy, _)| *sy);
+    (ordered, stats)
+}
+
+/// Checks whether a solid surface block forms a thin roof (`1..=6` opaque blocks)
+/// directly above a dark air cavity (`>= 2` blocks tall).
+fn detect_dark_overhang(
+    grid: &ChunkGrid<'_>,
+    x: usize,
+    top_y: i32,
+    z: usize,
+    min_y: i32,
+    dark_sky_light: u8,
+) -> bool {
+    let mut roof_thickness = 0i32;
+    let mut y = top_y;
+    while y >= min_y && roof_thickness < 6 {
+        let v = grid.get(x, y, z);
+        if v.is_opaque() {
+            roof_thickness += 1;
+            y -= 1;
+        } else {
+            break;
+        }
+    }
+    if roof_thickness == 0 || y < min_y {
+        return false;
+    }
+    let first_below = grid.get(x, y, z);
+    if !first_below.is_air() {
+        return false;
+    }
+    // If explicit light is present, require dark sky light (<= dark_sky_light).
+    if first_below.raw() != 0 && first_below.sky_light() > dark_sky_light {
+        return false;
+    }
+    // Confirm the cavity is at least 2 blocks tall.
+    if y - 1 < min_y {
+        return false;
+    }
+    let second_below = grid.get(x, y - 1, z);
+    second_below.is_air() && (second_below.raw() == 0 || second_below.sky_light() <= dark_sky_light)
+}
+
+/// Detects surface cave mouths / sinkholes in `columns` and patches them
+/// iteratively from surrounding non-cave rim columns using smoothed height and
+/// mode surface block with sunlit `sky_light = 15`.
+///
+/// Ocean basins, rivers, lava pools, and open mountain slopes/cliffs are
+/// preserved untouched.
+pub fn inpaint_cave_openings(
+    columns: &mut [SurfaceColumn; CHUNK_AREA],
+    config: ChunkSurfaceConfig,
+) -> u64 {
+    let mut flagged = [false; CHUNK_AREA];
+
+    for z in 0..SECTION_SIZE {
+        for x in 0..SECTION_SIZE {
+            let idx = (z << 4) | x;
+            let col = columns[idx];
+            if col.kind != ColumnKind::Solid {
+                continue;
+            }
+            if is_sinkhole_candidate(columns, x, z, col, config)
+                || is_dark_overhang_mouth(columns, x, z, col, config)
+            {
+                flagged[idx] = true;
+            }
+        }
+    }
+
+    // Connected-component safety guard: do not flatten huge valleys or canyons.
+    // (Fluid-adjacent cells are already excluded by the individual detectors.)
+    let mut visited = [false; CHUNK_AREA];
+    let mut queue = Vec::with_capacity(64);
+    let mut comp = Vec::with_capacity(64);
+    for start in 0..CHUNK_AREA {
+        if !flagged[start] || visited[start] {
+            continue;
+        }
+        queue.clear();
+        comp.clear();
+        queue.push(start);
+        visited[start] = true;
+
+        while let Some(cur) = queue.pop() {
+            comp.push(cur);
+            let cx = cur & 15;
+            let cz = cur >> 4;
+            for (dx, dz) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                let nx = cx as isize + dx;
+                let nz = cz as isize + dz;
+                if !(0..SECTION_SIZE as isize).contains(&nx)
+                    || !(0..SECTION_SIZE as isize).contains(&nz)
+                {
+                    continue;
+                }
+                let nidx = (nz as usize) << 4 | (nx as usize);
+                if flagged[nidx] && !visited[nidx] {
+                    visited[nidx] = true;
+                    queue.push(nidx);
+                }
+            }
+        }
+
+        if comp.len() > config.max_cave_component_area {
+            for &cidx in &comp {
+                flagged[cidx] = false;
+            }
+        }
+    }
+
+    if !flagged.iter().any(|&f| f) {
+        return 0;
+    }
+
+    // Track resolved source columns (non-flagged Solid columns).
+    let mut resolved = [false; CHUNK_AREA];
+    for (idx, col) in columns.iter().enumerate() {
+        if col.kind == ColumnKind::Solid && !flagged[idx] {
+            resolved[idx] = true;
+        }
+    }
+
+    let mut patched_count = 0u64;
+    let mut next_updates: Vec<(usize, i32, PackedVoxel)> = Vec::new();
+
+    for _ in 0..MAX_INPAINT_ITERS {
+        next_updates.clear();
+
+        // First wave: fill from 4-connected resolved neighbors.
+        for z in 0..SECTION_SIZE {
+            for x in 0..SECTION_SIZE {
+                let idx = (z << 4) | x;
+                if !flagged[idx] {
+                    continue;
+                }
+                if let Some((y, v)) = sample_inpaint_target(columns, &resolved, x, z, false) {
+                    next_updates.push((idx, y, v));
+                }
+            }
+        }
+
+        // Fallback wave: allow 8-connected neighbors if no 4-connected frontier exists.
+        if next_updates.is_empty() {
+            for z in 0..SECTION_SIZE {
+                for x in 0..SECTION_SIZE {
+                    let idx = (z << 4) | x;
+                    if !flagged[idx] {
+                        continue;
+                    }
+                    if let Some((y, v)) = sample_inpaint_target(columns, &resolved, x, z, true) {
+                        next_updates.push((idx, y, v));
+                    }
+                }
+            }
+        }
+
+        if next_updates.is_empty() {
+            break;
+        }
+
+        for &(idx, y, v) in &next_updates {
+            columns[idx].surface_y = y;
+            columns[idx].surface_voxel = v.with_sky_light(15).with_block_light(0);
+            columns[idx].sky_above = Some(15);
+            columns[idx].has_dark_overhang = false;
+            columns[idx].inpainted = true;
+            flagged[idx] = false;
+            resolved[idx] = true;
+            patched_count += 1;
+        }
+    }
+
+    patched_count
+}
+
+fn is_sinkhole_candidate(
+    columns: &[SurfaceColumn; CHUNK_AREA],
+    x: usize,
+    z: usize,
+    col: SurfaceColumn,
+    config: ChunkSurfaceConfig,
+) -> bool {
+    let mut rim_heights = [0i32; 4];
+    let mut rim_count = 0usize;
+    let mut raised_sides = 0usize;
+    let dirs = [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)];
+
+    for (dx, dz) in dirs {
+        for dist in 1..=MAX_CAVE_RAY as isize {
+            let nx = x as isize + dx * dist;
+            let nz = z as isize + dz * dist;
+            if !(0..SECTION_SIZE as isize).contains(&nx)
+                || !(0..SECTION_SIZE as isize).contains(&nz)
+            {
+                break;
+            }
+            let n = columns[(nz as usize) << 4 | (nx as usize)];
+            match n.kind {
+                ColumnKind::Water | ColumnKind::Lava => {
+                    // Never treat shoreline/basin edges as cave sinkholes.
+                    return false;
+                }
+                ColumnKind::Solid => {
+                    let drop = n.surface_y - col.surface_y;
+                    if drop >= config.cave_drop_threshold {
+                        rim_heights[rim_count] = n.surface_y;
+                        rim_count += 1;
+                        raised_sides += 1;
+                        break;
+                    }
+                    // Continue scanning past fellow deep-pit floor columns, stop if
+                    // we hit a column of similar height when no drop exists yet.
+                    if drop <= -2 {
+                        break;
+                    }
+                }
+                ColumnKind::Empty => break,
+            }
+        }
+    }
+
+    if raised_sides == 4 {
+        let slice = &mut rim_heights[..rim_count];
+        slice.sort_unstable();
+        let median = slice[rim_count / 2];
+        return median - col.surface_y >= config.cave_drop_threshold;
+    }
+
+    // For 3-sided depressions (e.g. a sinkhole touching a chunk edge), require
+    // explicit dark sky light so sunlit open three-sided dry valley ends are never
+    // falsely flattened.
+    if raised_sides == 3
+        && let Some(sky) = col.sky_above
+        && sky <= config.cave_dark_sky_light
+    {
+        let slice = &mut rim_heights[..rim_count];
+        slice.sort_unstable();
+        let median = slice[rim_count / 2];
+        return median - col.surface_y >= config.cave_drop_threshold;
+    }
+
+    // Secondary dark pit check: explicitly dark sky light at floor sitting >= 3 blocks
+    // below at least 3 nearby solid rim columns.
+    if let Some(sky) = col.sky_above
+        && sky <= config.cave_dark_sky_light
+    {
+        let mut dark_raised = 0usize;
+        for (dx, dz) in dirs {
+            for dist in 1..=3isize {
+                let nx = x as isize + dx * dist;
+                let nz = z as isize + dz * dist;
+                if !(0..SECTION_SIZE as isize).contains(&nx)
+                    || !(0..SECTION_SIZE as isize).contains(&nz)
+                {
+                    break;
+                }
+                let n = columns[(nz as usize) << 4 | (nx as usize)];
+                if matches!(n.kind, ColumnKind::Water | ColumnKind::Lava) {
+                    return false;
+                }
+                if n.kind == ColumnKind::Solid && n.surface_y - col.surface_y >= 3 {
+                    dark_raised += 1;
+                    break;
+                }
+            }
+        }
+        return dark_raised >= 3;
+    }
+
+    false
+}
+
+/// Flags a non-fluid column directly in front of a solid roof overhang when it
+/// sits dark and sharply lower than the surrounding roofed columns.
+fn is_dark_overhang_mouth(
+    columns: &[SurfaceColumn; CHUNK_AREA],
+    x: usize,
+    z: usize,
+    col: SurfaceColumn,
+    config: ChunkSurfaceConfig,
+) -> bool {
+    let mut overhang_sides = 0usize;
+    let mut max_roof_y = col.surface_y;
+    for (dx, dz) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+        let nx = x as isize + dx;
+        let nz = z as isize + dz;
+        if !(0..SECTION_SIZE as isize).contains(&nx) || !(0..SECTION_SIZE as isize).contains(&nz) {
+            continue;
+        }
+        let n = columns[(nz as usize) << 4 | (nx as usize)];
+        if n.kind == ColumnKind::Water || n.kind == ColumnKind::Lava {
+            return false;
+        }
+        if n.kind == ColumnKind::Solid && n.has_dark_overhang && n.surface_y - col.surface_y >= 2 {
+            overhang_sides += 1;
+            max_roof_y = max_roof_y.max(n.surface_y);
+        }
+    }
+    if overhang_sides == 0 {
+        return false;
+    }
+    let is_dark = col
+        .sky_above
+        .is_some_and(|s| s <= config.cave_dark_sky_light);
+    let sharp_drop = max_roof_y - col.surface_y >= config.cave_drop_threshold;
+    sharp_drop && (overhang_sides >= 2 || is_dark)
+}
+
+fn sample_inpaint_target(
+    columns: &[SurfaceColumn; CHUNK_AREA],
+    resolved: &[bool; CHUNK_AREA],
+    x: usize,
+    z: usize,
+    include_diagonals: bool,
+) -> Option<(i32, PackedVoxel)> {
+    let offsets: &[(isize, isize)] = if include_diagonals {
+        &[
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+            (1, 1),
+        ]
+    } else {
+        &[(-1, 0), (1, 0), (0, -1), (0, 1)]
+    };
+
+    let mut y_sum = 0i64;
+    let mut count = 0i64;
+    let mut votes: Vec<(u32, usize, PackedVoxel)> = Vec::with_capacity(8);
+
+    for &(dx, dz) in offsets {
+        let nx = x as isize + dx;
+        let nz = z as isize + dz;
+        if !(0..SECTION_SIZE as isize).contains(&nx) || !(0..SECTION_SIZE as isize).contains(&nz) {
+            continue;
+        }
+        let nidx = (nz as usize) << 4 | (nx as usize);
+        if !resolved[nidx] {
+            continue;
+        }
+        let ncol = columns[nidx];
+        y_sum += ncol.surface_y as i64;
+        count += 1;
+
+        let bid = ncol.surface_voxel.block_id();
+        if let Some(entry) = votes.iter_mut().find(|(id, _, _)| *id == bid) {
+            entry.1 += 1;
+        } else {
+            votes.push((bid, 1, ncol.surface_voxel));
+        }
+    }
+
+    if count == 0 {
+        return None;
+    }
+
+    // Round mean symmetrically for both positive and negative world Y coordinates.
+    let target_y = if y_sum >= 0 {
+        ((y_sum + count / 2) / count) as i32
+    } else {
+        ((y_sum - count / 2) / count) as i32
+    };
+
+    // Deterministic mode selection (tie-break by smallest block_id).
+    votes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let target_voxel = votes[0].2;
+    Some((target_y, target_voxel))
+}
+
+/// Filters a single `16^3` section down to its visible surface shell (legacy helper).
 pub fn extract_surface_shell<S: SectionInput + ?Sized>(
     section: &S,
 ) -> (DenseSection, SurfaceFilterStats) {
@@ -52,8 +921,7 @@ pub fn extract_surface_shell<S: SectionInput + ?Sized>(
 }
 
 /// Like [`extract_surface_shell`], additionally treating voxels matched by `is_lava`
-/// as both preserved themselves (lava surface) and shielding solid blocks directly
-/// beneath them when no air, water, or transparent block touches the solid block.
+/// as both preserved themselves and shielding solid blocks directly beneath them.
 pub fn extract_surface_shell_with_lava<S, F>(
     section: &S,
     is_lava: F,
@@ -88,23 +956,18 @@ where
 
                 stats.total_non_air += 1;
 
-                // Keep all border voxels conservatively so neighbor section faces never vanish.
                 if on_yz_border || x == 0 || x == last {
                     out.set(x, y, z, v);
                     stats.kept_surface += 1;
                     continue;
                 }
 
-                // Always keep non-opaque blocks (water, glass, leaves, flowers, tall grass, etc.)
-                // and lava blocks themselves.
                 if !v.is_opaque() || is_lava(v) {
                     out.set(x, y, z, v);
                     stats.kept_surface += 1;
                     continue;
                 }
 
-                // Strip interior opaque solid blocks only when all 6 face neighbors are
-                // opaque solid blocks or lava.
                 let buried = shields_opaque(raw.get(x - 1, y, z), &is_lava)
                     && shields_opaque(raw.get(x + 1, y, z), &is_lava)
                     && shields_opaque(raw.get(x, y - 1, z), &is_lava)
@@ -135,40 +998,523 @@ mod tests {
     use super::*;
     use crate::voxel::{OpacityClass, ShapeHint};
 
+    const ID_STONE: u32 = 1;
+    const ID_GRASS: u32 = 2;
+    const ID_DIRT: u32 = 3;
+    const ID_ORE: u32 = 4;
+    const ID_WATER: u32 = 5;
+    const ID_LAVA: u32 = 6;
+    const ID_LEAVES: u32 = 7;
+    const ID_LOG: u32 = 8;
+    const ID_FLOWER: u32 = 9;
+    const ID_SAND: u32 = 10;
+
     fn stone() -> PackedVoxel {
-        PackedVoxel::new(1, 0, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube)
+        PackedVoxel::new(ID_STONE, 0, 0, 0, OpacityClass::Opaque, ShapeHint::FullCube)
+    }
+
+    fn grass() -> PackedVoxel {
+        PackedVoxel::new(
+            ID_GRASS,
+            1,
+            15,
+            0,
+            OpacityClass::Opaque,
+            ShapeHint::FullCube,
+        )
+    }
+
+    fn dirt() -> PackedVoxel {
+        PackedVoxel::new(ID_DIRT, 1, 0, 0, OpacityClass::Opaque, ShapeHint::FullCube)
+    }
+
+    fn ore() -> PackedVoxel {
+        PackedVoxel::new(ID_ORE, 0, 0, 0, OpacityClass::Opaque, ShapeHint::FullCube)
+    }
+
+    fn sand() -> PackedVoxel {
+        PackedVoxel::new(ID_SAND, 2, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube)
     }
 
     fn water() -> PackedVoxel {
-        PackedVoxel::new(2, 0, 12, 0, OpacityClass::Translucent, ShapeHint::FullCube)
+        PackedVoxel::new(
+            ID_WATER,
+            3,
+            12,
+            0,
+            OpacityClass::Translucent,
+            ShapeHint::FullCube,
+        )
     }
 
     fn lava() -> PackedVoxel {
-        PackedVoxel::new(3, 0, 15, 15, OpacityClass::Translucent, ShapeHint::FullCube)
+        PackedVoxel::new(
+            ID_LAVA,
+            0,
+            15,
+            15,
+            OpacityClass::Translucent,
+            ShapeHint::FullCube,
+        )
     }
 
     fn leaves() -> PackedVoxel {
-        PackedVoxel::new(4, 0, 10, 0, OpacityClass::Transparent, ShapeHint::FullCube)
-    }
-
-    fn flower() -> PackedVoxel {
-        PackedVoxel::new(5, 0, 15, 0, OpacityClass::Transparent, ShapeHint::Cross)
-    }
-
-    fn tall_grass() -> PackedVoxel {
-        PackedVoxel::new(6, 0, 15, 0, OpacityClass::Transparent, ShapeHint::Cross)
-    }
-
-    fn sapling() -> PackedVoxel {
-        PackedVoxel::new(7, 0, 15, 0, OpacityClass::Transparent, ShapeHint::Cross)
+        PackedVoxel::new(
+            ID_LEAVES,
+            1,
+            12,
+            0,
+            OpacityClass::Transparent,
+            ShapeHint::FullCube,
+        )
     }
 
     fn log() -> PackedVoxel {
-        PackedVoxel::new(8, 0, 14, 0, OpacityClass::Opaque, ShapeHint::FullCube)
+        PackedVoxel::new(ID_LOG, 1, 14, 0, OpacityClass::Opaque, ShapeHint::FullCube)
+    }
+
+    fn flower() -> PackedVoxel {
+        PackedVoxel::new(
+            ID_FLOWER,
+            1,
+            15,
+            0,
+            OpacityClass::Transparent,
+            ShapeHint::Cross,
+        )
+    }
+
+    fn set_block(
+        sections: &mut HashMap<i32, DenseSection>,
+        x: usize,
+        y: i32,
+        z: usize,
+        v: PackedVoxel,
+    ) {
+        let sy = y.div_euclid(16);
+        let ly = y.rem_euclid(16) as usize;
+        sections
+            .entry(sy)
+            .or_insert_with(DenseSection::empty)
+            .set(x, ly, z, v);
+    }
+
+    fn get_block(sections: &[(i32, DenseSection)], x: usize, y: i32, z: usize) -> PackedVoxel {
+        let sy = y.div_euclid(16);
+        let ly = y.rem_euclid(16) as usize;
+        sections
+            .iter()
+            .find(|(s, _)| *s == sy)
+            .map_or(PackedVoxel::AIR, |(_, sec)| sec.get(x, ly, z))
+    }
+
+    fn to_vec(map: HashMap<i32, DenseSection>) -> Vec<(i32, DenseSection)> {
+        let mut v: Vec<_> = map.into_iter().collect();
+        v.sort_by_key(|(sy, _)| *sy);
+        v
     }
 
     #[test]
-    fn solid_cube_strips_all_14_cubed_interior_voxels() {
+    fn underground_cave_and_ores_stripped_to_zero() {
+        let mut world = HashMap::new();
+        // Flat plains chunk from y=-32..=64 with a big underground cave and ore veins.
+        for y in -32i32..=64 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let v = if y == 64 {
+                        grass()
+                    } else if y >= 61 {
+                        dirt()
+                    } else if (x + z + y.rem_euclid(7) as usize).is_multiple_of(11) && y < 40 {
+                        ore()
+                    } else {
+                        stone()
+                    };
+                    set_block(&mut world, x, y, z, v);
+                }
+            }
+        }
+        // Carve a large underground cave chamber at y=10..=25.
+        for y in 10..=25 {
+            for z in 2..14 {
+                for x in 2..14 {
+                    set_block(&mut world, x, y, z, PackedVoxel::AIR);
+                }
+            }
+        }
+
+        let input = to_vec(world);
+        let (out, stats) = extract_chunk_surface(
+            &input,
+            ChunkSurfaceConfig::default(),
+            |v| v.block_id() == ID_WATER,
+            |v| v.block_id() == ID_LAVA,
+            |v| v.block_id() == ID_LOG,
+        );
+
+        assert_eq!(stats.cave_openings_inpainted, 0);
+        // Underground sections (< 3) must be completely dropped!
+        assert!(
+            out.iter().all(|(sy, _)| *sy >= 3),
+            "underground section survived: {:?}",
+            out.iter().map(|(sy, _)| sy).collect::<Vec<_>>()
+        );
+        // Every interior column keeps ONLY the surface grass block at y=64.
+        for z in 1..15 {
+            for x in 1..15 {
+                assert_eq!(get_block(&out, x, 64, z).block_id(), ID_GRASS);
+                for y in -32..64 {
+                    assert!(
+                        get_block(&out, x, y, z).is_air(),
+                        "buried voxel leaked at ({x},{y},{z})"
+                    );
+                }
+            }
+        }
+        assert!(
+            stats.kept_pct() < 5.0,
+            "expected huge reduction, got {:.2}%",
+            stats.kept_pct()
+        );
+    }
+
+    #[test]
+    fn steep_mountain_cliff_keeps_watertight_vertical_skirt() {
+        let mut world = HashMap::new();
+        for z in 0..16 {
+            for x in 0..16 {
+                // Vertical 20-block cliff along x=8.
+                let top_y = if x < 8 { 84 } else { 64 };
+                for y in 48..=top_y {
+                    let v = if y == top_y { grass() } else { stone() };
+                    set_block(&mut world, x, y, z, v);
+                }
+            }
+        }
+
+        let input = to_vec(world);
+        let (out, stats) = extract_chunk_surface(
+            &input,
+            ChunkSurfaceConfig::default(),
+            |v| v.block_id() == ID_WATER,
+            |v| v.block_id() == ID_LAVA,
+            |v| v.block_id() == ID_LOG,
+        );
+
+        assert_eq!(stats.cave_openings_inpainted, 0, "cliff falsely flattened");
+        // High edge at x=7 borders low side x=8 (y=64) -> must keep watertight skirt down to y=63.
+        for z in 0..16 {
+            for y in 63..=84 {
+                assert!(
+                    get_block(&out, 7, y, z).is_opaque(),
+                    "cliff skirt hole at (7,{y},{z})"
+                );
+            }
+            // Lower flat column at x=8 has no lower neighbor -> keeps y=64 only.
+            assert_eq!(get_block(&out, 8, 64, z).block_id(), ID_GRASS);
+            assert!(
+                get_block(&out, 7, 50, z).is_air(),
+                "deep cliff interior not stripped"
+            );
+        }
+    }
+
+    #[test]
+    fn ocean_keeps_water_and_seabed_and_strips_below() {
+        let mut world = HashMap::new();
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in 0..=45 {
+                    set_block(&mut world, x, y, z, if y == 45 { sand() } else { stone() });
+                }
+                for y in 46..=62 {
+                    set_block(&mut world, x, y, z, water());
+                }
+            }
+        }
+
+        let input = to_vec(world);
+        let (out, stats) = extract_chunk_surface(
+            &input,
+            ChunkSurfaceConfig::default(),
+            |v| v.block_id() == ID_WATER,
+            |v| v.block_id() == ID_LAVA,
+            |v| v.block_id() == ID_LOG,
+        );
+
+        assert_eq!(stats.cave_openings_inpainted, 0, "ocean falsely flattened");
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in 46..=62 {
+                    assert_eq!(get_block(&out, x, y, z).block_id(), ID_WATER);
+                }
+                assert_eq!(get_block(&out, x, 45, z).block_id(), ID_SAND);
+                for y in 0..45 {
+                    assert!(
+                        get_block(&out, x, y, z).is_air(),
+                        "below seabed kept at ({x},{y},{z})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lava_pool_keeps_surface_only_and_strips_everything_below() {
+        let mut world = HashMap::new();
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in 0..=40 {
+                    set_block(&mut world, x, y, z, stone());
+                }
+                if (4..12).contains(&x) && (4..12).contains(&z) {
+                    // Deep lava pool from y=41..=50.
+                    for y in 41..=50 {
+                        set_block(&mut world, x, y, z, lava());
+                    }
+                } else {
+                    for y in 41..=51 {
+                        set_block(&mut world, x, y, z, stone());
+                    }
+                }
+            }
+        }
+
+        let input = to_vec(world);
+        let (out, stats) = extract_chunk_surface(
+            &input,
+            ChunkSurfaceConfig::default(),
+            |v| v.block_id() == ID_WATER,
+            |v| v.block_id() == ID_LAVA,
+            |v| v.block_id() == ID_LOG,
+        );
+
+        assert_eq!(stats.cave_openings_inpainted, 0);
+        for z in 5..11 {
+            for x in 5..11 {
+                assert_eq!(get_block(&out, x, 50, z).block_id(), ID_LAVA);
+                for y in 0..50 {
+                    assert!(
+                        get_block(&out, x, y, z).is_air(),
+                        "voxel leaked below lava at ({x},{y},{z})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trees_and_cross_vegetation_preserved_above_ground() {
+        let mut world = HashMap::new();
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in 50..=64 {
+                    set_block(&mut world, x, y, z, if y == 64 { grass() } else { dirt() });
+                }
+            }
+        }
+        // Tree trunk + canopy + flower.
+        for y in 65..=70 {
+            set_block(&mut world, 8, y, 8, log());
+        }
+        for y in 69..=72 {
+            for z in 6..=10 {
+                for x in 6..=10 {
+                    if get_block(&to_vec(world.clone()), x, y, z).is_air() {
+                        set_block(&mut world, x, y, z, leaves());
+                    }
+                }
+            }
+        }
+        set_block(&mut world, 3, 65, 3, flower());
+
+        let input = to_vec(world);
+        let (out, _) = extract_chunk_surface(
+            &input,
+            ChunkSurfaceConfig::default(),
+            |v| v.block_id() == ID_WATER,
+            |v| v.block_id() == ID_LAVA,
+            |v| v.block_id() == ID_LOG,
+        );
+
+        for y in 65..=70 {
+            assert_eq!(get_block(&out, 8, y, 8).block_id(), ID_LOG);
+        }
+        assert_eq!(get_block(&out, 8, 64, 8).block_id(), ID_GRASS);
+        assert_eq!(get_block(&out, 6, 71, 6).block_id(), ID_LEAVES);
+        assert_eq!(get_block(&out, 3, 65, 3).block_id(), ID_FLOWER);
+        assert!(get_block(&out, 8, 60, 8).is_air());
+    }
+
+    #[test]
+    fn cave_mouth_in_plains_and_desert_is_inpainted() {
+        for (surface_vox, expected_id) in [(grass(), ID_GRASS), (sand(), ID_SAND)] {
+            let mut world = HashMap::new();
+            for z in 0..16 {
+                for x in 0..16 {
+                    let in_pit = (6..=9).contains(&x) && (6..=9).contains(&z);
+                    let top_y = if in_pit { 48 } else { 64 };
+                    for y in 40..=top_y {
+                        set_block(
+                            &mut world,
+                            x,
+                            y,
+                            z,
+                            if y == top_y { surface_vox } else { stone() },
+                        );
+                    }
+                    if in_pit {
+                        // Mark dark air above pit floor like a cave shaft.
+                        set_block(&mut world, x, 49, z, PackedVoxel::air_with_light(2, 0));
+                    } else {
+                        set_block(&mut world, x, 65, z, PackedVoxel::air_with_light(15, 0));
+                    }
+                }
+            }
+
+            let input = to_vec(world);
+            let (out, stats) = extract_chunk_surface(
+                &input,
+                ChunkSurfaceConfig::default(),
+                |v| v.block_id() == ID_WATER,
+                |v| v.block_id() == ID_LAVA,
+                |v| v.block_id() == ID_LOG,
+            );
+
+            assert_eq!(stats.cave_openings_inpainted, 16);
+            for z in 6..=9 {
+                for x in 6..=9 {
+                    let patched = get_block(&out, x, 64, z);
+                    assert_eq!(patched.block_id(), expected_id);
+                    assert_eq!(patched.sky_light(), 15);
+                    assert!(
+                        get_block(&out, x, 48, z).is_air(),
+                        "dark cave floor remained at ({x},48,{z})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn river_and_open_slope_not_falsely_inpainted() {
+        // River channel carved through plains filled with water.
+        let mut river = HashMap::new();
+        for z in 0..16 {
+            for x in 0..16 {
+                let in_river = (6..=9).contains(&x);
+                let bed_y = if in_river { 54 } else { 64 };
+                for y in 48..=bed_y {
+                    set_block(
+                        &mut river,
+                        x,
+                        y,
+                        z,
+                        if y == bed_y { sand() } else { stone() },
+                    );
+                }
+                if in_river {
+                    for y in 55..=62 {
+                        set_block(&mut river, x, y, z, water());
+                    }
+                }
+            }
+        }
+        let river_in = to_vec(river);
+        let (river_out, river_stats) = extract_chunk_surface(
+            &river_in,
+            ChunkSurfaceConfig::default(),
+            |v| v.block_id() == ID_WATER,
+            |v| v.block_id() == ID_LAVA,
+            |v| v.block_id() == ID_LOG,
+        );
+        assert_eq!(river_stats.cave_openings_inpainted, 0);
+        assert_eq!(get_block(&river_out, 7, 62, 7).block_id(), ID_WATER);
+        assert_eq!(get_block(&river_out, 7, 54, 7).block_id(), ID_SAND);
+
+        // Open mountain slope descending monotonically across X.
+        let mut slope = HashMap::new();
+        for z in 0..16 {
+            for x in 0..16 {
+                let top_y = 96 - x as i32 * 2;
+                for y in 50..=top_y {
+                    set_block(
+                        &mut slope,
+                        x,
+                        y,
+                        z,
+                        if y == top_y { grass() } else { stone() },
+                    );
+                }
+            }
+        }
+        let slope_in = to_vec(slope);
+        let (slope_out, slope_stats) = extract_chunk_surface(
+            &slope_in,
+            ChunkSurfaceConfig::default(),
+            |v| v.block_id() == ID_WATER,
+            |v| v.block_id() == ID_LAVA,
+            |v| v.block_id() == ID_LOG,
+        );
+        assert_eq!(slope_stats.cave_openings_inpainted, 0);
+        for x in 0..16 {
+            let expected_y = 96 - x as i32 * 2;
+            assert_eq!(get_block(&slope_out, x, expected_y, 8).block_id(), ID_GRASS);
+        }
+
+        // Dry sunlit 3-sided valley end (walls on -X, -Z, +Z; open toward +X) must not flatten.
+        let mut valley = HashMap::new();
+        for z in 0..16 {
+            for x in 0..16 {
+                let in_valley = x >= 4 && (5..=10).contains(&z);
+                let top_y = if in_valley { 54 } else { 66 };
+                for y in 48..=top_y {
+                    set_block(
+                        &mut valley,
+                        x,
+                        y,
+                        z,
+                        if y == top_y { grass() } else { stone() },
+                    );
+                }
+                set_block(
+                    &mut valley,
+                    x,
+                    top_y + 1,
+                    z,
+                    PackedVoxel::air_with_light(15, 0),
+                );
+            }
+        }
+        let valley_in = to_vec(valley);
+        let (valley_out, valley_stats) = extract_chunk_surface(
+            &valley_in,
+            ChunkSurfaceConfig::default(),
+            |v| v.block_id() == ID_WATER,
+            |v| v.block_id() == ID_LAVA,
+            |v| v.block_id() == ID_LOG,
+        );
+        assert_eq!(valley_stats.cave_openings_inpainted, 0);
+        assert_eq!(get_block(&valley_out, 5, 54, 7).block_id(), ID_GRASS);
+
+        // Verify no returned section is air-light-only (every returned section has non-air voxels).
+        for (sy, sec) in &valley_out {
+            let mut has_non_air = false;
+            for y in 0..SECTION_SIZE {
+                for z in 0..SECTION_SIZE {
+                    for x in 0..SECTION_SIZE {
+                        if sec.get(x, y, z).is_non_empty() {
+                            has_non_air = true;
+                        }
+                    }
+                }
+            }
+            assert!(has_non_air, "section {sy} contains only lit air");
+        }
+    }
+
+    #[test]
+    fn legacy_solid_cube_strips_all_14_cubed_interior_voxels() {
         let full = DenseSection::filled(stone());
         let (shell, stats) = extract_surface_shell(&full);
 
@@ -179,7 +1525,6 @@ mod tests {
         let expected_pct = 1352.0_f32 / 4096.0_f32 * 100.0_f32;
         assert!((stats.kept_pct() - expected_pct).abs() < 0.01);
 
-        // Verify exact interior is air and exact border is retained.
         for y in 0..SECTION_SIZE {
             for z in 0..SECTION_SIZE {
                 for x in 0..SECTION_SIZE {
@@ -192,121 +1537,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn ocean_water_and_seabed_are_preserved() {
-        let mut sec = DenseSection::empty();
-        // Solid seabed layers y=0..=5, water y=6..=10, air y=11..=15.
-        for y in 0..=5 {
-            for z in 0..SECTION_SIZE {
-                for x in 0..SECTION_SIZE {
-                    sec.set(x, y, z, stone());
-                }
-            }
-        }
-        for y in 6..=10 {
-            for z in 0..SECTION_SIZE {
-                for x in 0..SECTION_SIZE {
-                    sec.set(x, y, z, water());
-                }
-            }
-        }
-
-        let (shell, stats) = extract_surface_shell(&sec);
-        assert!(stats.stripped() > 0);
-
-        // Entire water column and top seabed layer (y=5) must remain intact.
-        for z in 1..15 {
-            for x in 1..15 {
-                assert_eq!(shell.get(x, 5, z), stone(), "seabed under water stripped");
-                for y in 6..=10 {
-                    assert_eq!(shell.get(x, y, z), water(), "water voxel stripped");
-                }
-                // Deep interior seabed (y=1..=4) should be stripped.
-                for y in 1..=4 {
-                    assert!(shell.get(x, y, z).is_air(), "buried seabed kept");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn lava_pool_surface_preserved_and_solid_beneath_stripped() {
-        let mut sec = DenseSection::filled(stone());
-        // Lava surface at y=10..=11 in the interior, air above at y=12..=15.
-        for y in 12..SECTION_SIZE {
-            for z in 0..SECTION_SIZE {
-                for x in 0..SECTION_SIZE {
-                    sec.set(x, y, z, PackedVoxel::AIR);
-                }
-            }
-        }
-        for y in 10..=11 {
-            for z in 1..15 {
-                for x in 1..15 {
-                    sec.set(x, y, z, lava());
-                }
-            }
-        }
-
-        let (shell, _stats) = extract_surface_shell_with_lava(&sec, |v| v.block_id() == 3);
-
-        for z in 2..14 {
-            for x in 2..14 {
-                assert_eq!(shell.get(x, 11, z), lava(), "lava surface stripped");
-                assert_eq!(shell.get(x, 10, z), lava(), "lava pool stripped");
-                assert!(
-                    shell.get(x, 9, z).is_air(),
-                    "solid directly beneath lava pool should be stripped"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn trees_and_cross_vegetation_are_preserved() {
-        let mut sec = DenseSection::empty();
-        // Ground at y=0, trunk at x=8,z=8 y=1..=6, canopy of leaves around y=5..=8.
-        for z in 0..SECTION_SIZE {
-            for x in 0..SECTION_SIZE {
-                sec.set(x, 0, z, stone());
-            }
-        }
-        for y in 1..=6 {
-            sec.set(8, y, 8, log());
-        }
-        for y in 5..=8 {
-            for z in 6..=10 {
-                for x in 6..=10 {
-                    if sec.get(x, y, z).is_air() {
-                        sec.set(x, y, z, leaves());
-                    }
-                }
-            }
-        }
-        sec.set(3, 1, 3, flower());
-        sec.set(4, 1, 3, tall_grass());
-        sec.set(5, 1, 3, sapling());
-
-        let (shell, stats) = extract_surface_shell(&sec);
-        assert_eq!(stats.stripped(), 0, "exposed tree/vegetation stripped");
-        assert_eq!(stats.kept_surface, stats.total_non_air);
-
-        for y in 1..=6 {
-            assert_eq!(shell.get(8, y, 8), log());
-        }
-        for y in 5..=8 {
-            for z in 6..=10 {
-                for x in 6..=10 {
-                    if !(x == 8 && z == 8 && y <= 6) {
-                        assert_eq!(shell.get(x, y, z), leaves());
-                    }
-                }
-            }
-        }
-        assert_eq!(shell.get(3, 1, 3), flower());
-        assert_eq!(shell.get(4, 1, 3), tall_grass());
-        assert_eq!(shell.get(5, 1, 3), sapling());
     }
 }
