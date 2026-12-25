@@ -1112,6 +1112,15 @@ impl Game<'_> {
                 if let Some(dir) = store_world_dir {
                     self.voxel_lod_bridge.ensure_store(&dir);
                 }
+                let pregen_terrain = if lod_pregen && self.dim == Dim::Overworld {
+                    self.integrated
+                        .as_ref()
+                        .and_then(|server| server.terrain(self.dim.id()))
+                        .filter(|terrain| terrain.noise_ground())
+                } else {
+                    None
+                };
+                self.voxel_lod_bridge.set_pregen_terrain(pregen_terrain);
                 let biomes = self
                     .world_biomes
                     .as_deref()
@@ -1124,6 +1133,8 @@ impl Game<'_> {
                     biomes,
                     renderer,
                 );
+            } else {
+                self.voxel_lod_bridge.set_pregen_terrain(None);
             }
         }
         // A headless server has no renderer block above: its own view settled

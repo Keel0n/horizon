@@ -358,6 +358,18 @@ impl VanillaTerrain {
     pub fn is_flat(&self) -> bool {
         self.flat
     }
+    /// World seed bound to this generator.
+    pub fn seed(&self) -> i64 {
+        self.seed
+    }
+    /// Generator biome index -> client biome table index.
+    pub fn biome_map(&self) -> &[u16] {
+        &self.biome_map
+    }
+    /// Returns a sibling generator sharing read-only tables for side-thread sampling.
+    pub fn generator_sibling(&self) -> OverworldGenerator {
+        self.generator.sibling()
+    }
     /// Whether the terrain is the noise's: not a superflat world's layers or a mod's chunk
     /// generator's terrain, whose `spawnOriginalMobs` places nothing and whose far ring is not
     /// the noise's.

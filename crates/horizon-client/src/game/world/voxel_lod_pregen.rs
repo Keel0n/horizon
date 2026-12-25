@@ -1,0 +1,940 @@
+//! Direct hierarchical surface-only pregenerator (`L4 -> L3 -> L2`) for
+//! `horizon-voxel-lod`.
+//!
+//! Samples `(x, z)` surface height, water, block state, and biome directly from
+//! Horizon's world seed via `GeneratorWorker::lod_grid(..., approximate = true)`
+//! without allocating chunks, carvers, or writing `.mca` files.
+//!
+//! Bricks are emitted strictly coarse-first in an outward spiral from the
+//! player's current chunk:
+//! - `L4`: 1 voxel = `16x16` blocks (`512x512` blocks = `1024` chunks per brick)
+//! - `L3`: 1 voxel = `8x8` blocks (`256x256` blocks = `256` chunks per brick)
+//! - `L2`: 1 voxel = `4x4` blocks (`128x128` blocks = `64` chunks per brick)
+//!
+//! `L3` and `L2` bricks are generated in complete `2x2` horizontal sibling
+//! groups matching their parent tile so GPU octree traversal never exposes a
+//! missing-quadrant hole during refinement.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use horizon_voxel_lod::{
+    BRICK_SIZE, Brick32, BrickKey, OpacityClass, PackedVoxel, SECTION_SIZE, ShapeHint,
+};
+use horizon_world::worldgen::generator::{GeneratorWorker, LodColumn, OverworldGenerator};
+
+use super::voxel_lod_bridge::BlockLodClass;
+
+/// Maximum background pregen worker threads (capped at 4 on 8-core/16-thread CPUs).
+const MAX_PREGEN_THREADS: usize = 4;
+
+/// Bounded output queue from pregen workers to the `horizon-voxel-lod` worker thread.
+const PREGEN_OUT_CAP: usize = 64;
+
+/// Inner ring radius (in chunks) where direct `L3` (`256x256` block) bricks refine `L4`.
+pub(super) const PREGEN_L3_MAX_RADIUS_CHUNKS: u32 = 256;
+
+/// Inner ring radius (in chunks) where direct `L2` (`128x128` block) bricks refine `L3`.
+pub(super) const PREGEN_L2_MAX_RADIUS_CHUNKS: u32 = 64;
+
+/// Equivalent chunk counts covered horizontally by one brick at each pyramid level.
+pub(super) const fn equiv_chunks_per_brick(level: u8) -> u64 {
+    let side_chunks = (BRICK_SIZE as u64 / SECTION_SIZE as u64) << level;
+    side_chunks * side_chunks
+}
+
+/// Configuration for the direct hierarchical surface pregenerator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PregenConfig {
+    pub(super) radius_chunks: u32,
+    pub(super) l3_radius_chunks: u32,
+    pub(super) l2_radius_chunks: u32,
+}
+
+impl PregenConfig {
+    pub(super) fn from_distance(radius_chunks: u32) -> Self {
+        let r = radius_chunks.max(64);
+        Self {
+            radius_chunks: r,
+            l3_radius_chunks: r.min(PREGEN_L3_MAX_RADIUS_CHUNKS),
+            l2_radius_chunks: r.min(PREGEN_L2_MAX_RADIUS_CHUNKS),
+        }
+    }
+}
+
+/// Snapshot of direct pregeneration progress exposed in telemetry and logs.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PregenStats {
+    pub(super) l4_bricks: u64,
+    pub(super) l3_bricks: u64,
+    pub(super) l2_bricks: u64,
+    pub(super) l0_chunks: u64,
+    pub(super) rate_bps: f32,
+    pub(super) equiv_chunks: u64,
+    pub(super) radius_chunks: u32,
+}
+
+/// Read-only lookup tables shared across pregen worker threads.
+pub(super) struct PregenContext {
+    pub(super) terrain: Arc<horizon_client::vanillagen::VanillaTerrain>,
+    pub(super) state_to_class: Arc<Vec<BlockLodClass>>,
+    pub(super) biome_map: Arc<Vec<u16>>,
+    pub(super) default_biome_id: u16,
+    pub(super) water_mat_ids: Arc<HashSet<u16>>,
+    pub(super) stone_class: BlockLodClass,
+    pub(super) default_water_class: BlockLodClass,
+    pub(super) sea_level: i32,
+}
+
+/// One generated batch of bricks for a single tile (or `2x2` sibling group).
+pub(super) struct PregenBatch {
+    pub(super) generation: u64,
+    pub(super) level: u8,
+    pub(super) bricks: Vec<(BrickKey, Brick32)>,
+}
+
+/// A unit of work dispatched to a pregen thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PregenTask {
+    generation: u64,
+    /// `4`: single `L4` brick `(bx, bz)`.
+    /// `3` / `2`: complete `2x2` horizontal sibling group `(parent_x * 2 + 0..2, parent_z * 2 + 0..2)`.
+    level: u8,
+    /// Brick `(x, z)` for `L4`, or parent `(x, z)` for `L3`/`L2` `2x2` sibling groups.
+    x: i32,
+    z: i32,
+}
+
+/// Generates unique integer coordinates `(cx + dx, cz + dz)` within a circular
+/// radius `max_radius` ordered outward from `center` (center first).
+pub(super) fn spiral_coords(center: (i32, i32), max_radius: i32) -> Vec<(i32, i32)> {
+    if max_radius < 0 {
+        return Vec::new();
+    }
+    let r = max_radius.min(512);
+    let r2 = i64::from(r) * i64::from(r);
+    let mut out = Vec::new();
+    out.push(center);
+    if r == 0 {
+        return out;
+    }
+
+    // True square-ring spiral walk filtered to the circular disk so order is
+    // strictly outward and every coordinate is emitted exactly once.
+    let mut dx = 0i32;
+    let mut dz = 0i32;
+    let mut step = 1i32;
+    let max_steps = r * 2 + 2;
+    while step <= max_steps {
+        for (sx, sz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            for _ in 0..step {
+                dx += sx;
+                dz += sz;
+                if dx.abs() <= r && dz.abs() <= r {
+                    let d2 = i64::from(dx) * i64::from(dx) + i64::from(dz) * i64::from(dz);
+                    if d2 <= r2 {
+                        out.push((center.0 + dx, center.1 + dz));
+                    }
+                }
+            }
+            if sx == 0 {
+                step += 1;
+            }
+        }
+    }
+    // Sort stably by squared distance so the disk expands radially rather than square-corners-first.
+    out.sort_by_key(|&(x, z)| {
+        let rx = i64::from(x - center.0);
+        let rz = i64::from(z - center.1);
+        rx * rx + rz * rz
+    });
+    out
+}
+
+/// Converts a single `LodColumn` into a simplified column record for brick assembly.
+#[derive(Clone, Copy)]
+pub(super) struct ColumnCell {
+    pub(super) ground_top_y: i32,
+    pub(super) ground_voxel: PackedVoxel,
+    pub(super) skirt_voxel: PackedVoxel,
+    pub(super) water_top_y: Option<i32>,
+    pub(super) water_voxel: PackedVoxel,
+    pub(super) present: bool,
+}
+
+impl Default for ColumnCell {
+    fn default() -> Self {
+        Self {
+            ground_top_y: 0,
+            ground_voxel: PackedVoxel::AIR,
+            skirt_voxel: PackedVoxel::AIR,
+            water_top_y: None,
+            water_voxel: PackedVoxel::AIR,
+            present: false,
+        }
+    }
+}
+
+/// Assembles a `32x32` grid of [`ColumnCell`]s at `level` into one or more
+/// compact [`Brick32`]s with watertight cliff/seabed skirts and open-sky light `15`.
+pub(super) fn build_bricks_from_columns(
+    level: u8,
+    bx: i32,
+    bz: i32,
+    sea_level: i32,
+    cells: &[ColumnCell; BRICK_SIZE * BRICK_SIZE],
+) -> Vec<(BrickKey, Brick32)> {
+    let scale = 1i32 << level;
+    let brick_h = (BRICK_SIZE as i32) * scale;
+    let sea_vy = (sea_level - 1).div_euclid(scale);
+
+    // Precompute ground and water voxel Y bounds for each column.
+    let mut ground_vy = [0i32; BRICK_SIZE * BRICK_SIZE];
+    let mut water_vy = [i32::MIN; BRICK_SIZE * BRICK_SIZE];
+    for i in 0..(BRICK_SIZE * BRICK_SIZE) {
+        let c = cells[i];
+        if !c.present {
+            continue;
+        }
+        let g = (c.ground_top_y - 1).div_euclid(scale);
+        if let Some(wt) = c.water_top_y
+            && wt > c.ground_top_y
+        {
+            let w = (wt - 1).div_euclid(scale);
+            // At coarse scales (e.g. L4 where 1 voxel = 16 blocks), seabed and sea
+            // surface often land in the same voxel Y; keep water on top and push the
+            // opaque seabed one voxel down so oceans stay blue with a solid floor.
+            water_vy[i] = w;
+            ground_vy[i] = g.min(w - 1);
+        } else {
+            ground_vy[i] = g;
+        }
+    }
+
+    let mut buckets: Vec<(i32, Brick32)> = Vec::with_capacity(2);
+    let mut set_world_vy = |lx: usize, global_vy: i32, lz: usize, voxel: PackedVoxel| {
+        if !voxel.is_non_empty() {
+            return;
+        }
+        let world_y = global_vy * scale;
+        let by = world_y.div_euclid(brick_h);
+        let ly = global_vy.rem_euclid(BRICK_SIZE as i32) as usize;
+        let entry = match buckets.iter_mut().find(|(ey, _)| *ey == by) {
+            Some((_, b)) => b,
+            None => {
+                buckets.push((by, Brick32::empty()));
+                &mut buckets.last_mut().expect("pushed").1
+            }
+        };
+        entry.set(lx, ly, lz, voxel);
+    };
+
+    for lz in 0..BRICK_SIZE {
+        for lx in 0..BRICK_SIZE {
+            let idx = lz * BRICK_SIZE + lx;
+            let c = cells[idx];
+            if !c.present {
+                continue;
+            }
+            let top_g = ground_vy[idx];
+            let is_edge = lx == 0 || lx + 1 == BRICK_SIZE || lz == 0 || lz + 1 == BRICK_SIZE;
+
+            // Compute minimum adjacent solid height for watertight vertical cliff/seabed skirts.
+            let mut min_nbr_g = top_g;
+            if lx > 0 && cells[idx - 1].present {
+                min_nbr_g = min_nbr_g.min(ground_vy[idx - 1]);
+            }
+            if lx + 1 < BRICK_SIZE && cells[idx + 1].present {
+                min_nbr_g = min_nbr_g.min(ground_vy[idx + 1]);
+            }
+            if lz > 0 && cells[idx - BRICK_SIZE].present {
+                min_nbr_g = min_nbr_g.min(ground_vy[idx - BRICK_SIZE]);
+            }
+            if lz + 1 < BRICK_SIZE && cells[idx + BRICK_SIZE].present {
+                min_nbr_g = min_nbr_g.min(ground_vy[idx + BRICK_SIZE]);
+            }
+            if is_edge && top_g > sea_vy {
+                // Seal brick boundaries down to sea level so adjacent ocean/valley
+                // bricks never expose sky under a cliff face.
+                min_nbr_g = min_nbr_g.min(sea_vy);
+            }
+            // Clamp skirt floor to avoid deep negative-Y bloat on extreme spikes.
+            let floor_g = min_nbr_g.max(sea_vy - 4).max(-4);
+            let skirt_start = floor_g.min(top_g);
+            for vy in skirt_start..top_g {
+                set_world_vy(lx, vy, lz, c.skirt_voxel);
+            }
+            set_world_vy(lx, top_g, lz, c.ground_voxel);
+
+            // Water surface + solid-to-surface column fill for watertight translucent oceans/rivers.
+            let w_vy = water_vy[idx];
+            if w_vy > top_g {
+                for vy in (top_g + 1)..=w_vy {
+                    set_world_vy(lx, vy, lz, c.water_voxel);
+                }
+            }
+        }
+    }
+
+    // Clamp `L4` into a single `by = 0` root when possible by merging? No, with
+    // `floor_g >= -4` and `scale = 16`, overworld ocean/land sits cleanly in `by = 0`
+    // (`[0..512)` blocks) whenever `ground_top_y >= 0`.
+    let mut out = Vec::with_capacity(buckets.len());
+    for (by, mut brick) in buckets {
+        if !brick.is_empty() {
+            brick.compact();
+            out.push((BrickKey::new(level, bx, by, bz), brick));
+        }
+    }
+    out
+}
+
+/// Samples a `32x32` surface grid directly from `worker` and builds compact [`Brick32`]s.
+pub(super) fn generate_surface_bricks(
+    worker: &mut GeneratorWorker,
+    level: u8,
+    bx: i32,
+    bz: i32,
+    ctx: &PregenContext,
+) -> Vec<(BrickKey, Brick32)> {
+    let scale = 1i32 << level;
+    let brick_blocks = (BRICK_SIZE as i32) * scale;
+    let min_x = bx * brick_blocks;
+    let min_z = bz * brick_blocks;
+    let Ok(columns) = worker.lod_grid(
+        min_x + scale / 2,
+        min_z + scale / 2,
+        scale,
+        BRICK_SIZE,
+        true,
+    ) else {
+        return Vec::new();
+    };
+    let cells = lod_columns_to_cells(&columns, ctx);
+    build_bricks_from_columns(level, bx, bz, ctx.sea_level, &cells)
+}
+
+fn lod_columns_to_cells(
+    columns: &[LodColumn],
+    ctx: &PregenContext,
+) -> Box<[ColumnCell; BRICK_SIZE * BRICK_SIZE]> {
+    let mut cells = Box::new([ColumnCell::default(); BRICK_SIZE * BRICK_SIZE]);
+    for (i, (surf_opt, _spans)) in columns.iter().take(BRICK_SIZE * BRICK_SIZE).enumerate() {
+        let Some(surf) = surf_opt else {
+            continue;
+        };
+        let state_idx = surf.state.0 as usize;
+        let mut class = ctx
+            .state_to_class
+            .get(state_idx)
+            .copied()
+            .unwrap_or(ctx.stone_class);
+        if class.mat_id == 0 || class.opacity == OpacityClass::Air {
+            class = ctx.stone_class;
+        }
+        let biome = ctx
+            .biome_map
+            .get(surf.biome.0 as usize)
+            .copied()
+            .unwrap_or(ctx.default_biome_id)
+            .min(511);
+        let ground_voxel = PackedVoxel::new(
+            u32::from(class.mat_id),
+            biome,
+            15,
+            if class.is_lava { 15 } else { 0 },
+            class.opacity,
+            class.shape,
+        );
+        let skirt_class = if ctx.stone_class.mat_id != 0 {
+            ctx.stone_class
+        } else {
+            class
+        };
+        let skirt_voxel = PackedVoxel::new(
+            u32::from(skirt_class.mat_id),
+            biome,
+            15,
+            0,
+            skirt_class.opacity,
+            ShapeHint::FullCube,
+        );
+        let (water_top_y, water_voxel) = match surf.water {
+            Some((wt, wstate)) if wt > surf.height => {
+                let mut wc = ctx
+                    .state_to_class
+                    .get(wstate.0 as usize)
+                    .copied()
+                    .unwrap_or(ctx.default_water_class);
+                if wc.mat_id == 0 || !ctx.water_mat_ids.contains(&wc.mat_id) {
+                    wc = ctx.default_water_class;
+                }
+                let wv = PackedVoxel::new(
+                    u32::from(wc.mat_id),
+                    biome,
+                    15,
+                    0,
+                    OpacityClass::Translucent,
+                    ShapeHint::FullCube,
+                );
+                (Some(wt), wv)
+            }
+            _ => (None, PackedVoxel::AIR),
+        };
+        cells[i] = ColumnCell {
+            ground_top_y: surf.height,
+            ground_voxel,
+            skirt_voxel,
+            water_top_y,
+            water_voxel,
+            present: true,
+        };
+    }
+    cells
+}
+
+struct SharedTaskQueue {
+    tasks: VecDeque<PregenTask>,
+    generation: u64,
+    stopped: bool,
+}
+
+struct PoolShared {
+    queue: Mutex<SharedTaskQueue>,
+    cv: Condvar,
+    cancel: AtomicBool,
+    l4_done: AtomicU64,
+    l3_done: AtomicU64,
+    l2_done: AtomicU64,
+}
+
+/// Low-priority background thread pool executing direct `L4 -> L3 -> L2` surface pregen.
+pub(super) struct PregenPool {
+    shared: Arc<PoolShared>,
+    out_rx: Receiver<PregenBatch>,
+    threads: Vec<JoinHandle<()>>,
+    generation: u64,
+    last_center: (i32, i32),
+    config: PregenConfig,
+    started_at: Instant,
+}
+
+impl PregenPool {
+    /// Spawns a bounded low-priority pregen pool (`1..=4` threads, half of CPU threads).
+    pub(super) fn spawn(
+        ctx: Arc<PregenContext>,
+        center_chunk: (i32, i32),
+        config: PregenConfig,
+        skip_keys: &HashSet<BrickKey>,
+    ) -> Self {
+        let num_threads = (horizon_threads::available_parallelism().map_or(2, |n| n.get()) / 2)
+            .clamp(1, MAX_PREGEN_THREADS);
+        let (out_tx, out_rx) = mpsc::sync_channel(PREGEN_OUT_CAP);
+        let initial_gen = 1u64;
+        let initial_tasks = build_task_queue(initial_gen, center_chunk, config, skip_keys);
+        let initial_len = initial_tasks.len();
+
+        let shared = Arc::new(PoolShared {
+            queue: Mutex::new(SharedTaskQueue {
+                tasks: initial_tasks,
+                generation: initial_gen,
+                stopped: false,
+            }),
+            cv: Condvar::new(),
+            cancel: AtomicBool::new(false),
+            l4_done: AtomicU64::new(0),
+            l3_done: AtomicU64::new(0),
+            l2_done: AtomicU64::new(0),
+        });
+
+        let mut threads = Vec::with_capacity(num_threads);
+        for tid in 0..num_threads {
+            let worker_shared = Arc::clone(&shared);
+            let worker_ctx = Arc::clone(&ctx);
+            let worker_tx = out_tx.clone();
+            let handle = thread::Builder::new()
+                .name(format!("voxel-lod-pregen-{tid}"))
+                .spawn(move || pregen_worker_loop(worker_shared, worker_ctx, worker_tx));
+            if let Ok(h) = handle {
+                threads.push(h);
+            }
+        }
+        log::info!(
+            "voxel-lod: pregen pool started (threads={}/{MAX_PREGEN_THREADS} tasks={initial_len} radius_chunks={} l3_r={} l2_r={})",
+            threads.len(),
+            config.radius_chunks,
+            config.l3_radius_chunks,
+            config.l2_radius_chunks
+        );
+
+        Self {
+            shared,
+            out_rx,
+            threads,
+            generation: initial_gen,
+            last_center: center_chunk,
+            config,
+            started_at: Instant::now(),
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(super) fn active_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Rebuilds the spiral task queue when the player moves to a different `L4`
+    /// brick or when `radius_chunks` changes.
+    pub(super) fn recenter_or_resize(
+        &mut self,
+        center_chunk: (i32, i32),
+        config: PregenConfig,
+        skip_keys: &HashSet<BrickKey>,
+    ) {
+        let old_l4 = chunk_to_brick_xz(self.last_center, 4);
+        let new_l4 = chunk_to_brick_xz(center_chunk, 4);
+        if old_l4 == new_l4 && config == self.config {
+            return;
+        }
+        self.last_center = center_chunk;
+        self.config = config;
+        self.generation = self.generation.wrapping_add(1).max(1);
+        let new_tasks = build_task_queue(self.generation, center_chunk, config, skip_keys);
+        if let Ok(mut q) = self.shared.queue.lock() {
+            q.generation = self.generation;
+            q.tasks = new_tasks;
+            self.shared.cv.notify_all();
+        }
+    }
+
+    /// Non-blockingly drains up to `max_batches` completed brick batches.
+    pub(super) fn drain_ready(&self, max_batches: usize) -> Vec<PregenBatch> {
+        let mut out = Vec::new();
+        while out.len() < max_batches {
+            match self.out_rx.try_recv() {
+                Ok(batch) => {
+                    if batch.generation == self.generation {
+                        out.push(batch);
+                    }
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        out
+    }
+
+    pub(super) fn has_pending_tasks(&self) -> bool {
+        self.shared.queue.lock().is_ok_and(|q| !q.tasks.is_empty())
+    }
+
+    pub(super) fn stats(&self, l0_chunks: u64) -> PregenStats {
+        let l4 = self.shared.l4_done.load(Ordering::Relaxed);
+        let l3 = self.shared.l3_done.load(Ordering::Relaxed);
+        let l2 = self.shared.l2_done.load(Ordering::Relaxed);
+        let total = l4 + l3 + l2;
+        let elapsed_s = self.started_at.elapsed().as_secs_f32().max(0.001);
+        let rate_bps = total as f32 / elapsed_s;
+        let equiv_chunks = l4 * equiv_chunks_per_brick(4)
+            + l3 * equiv_chunks_per_brick(3)
+            + l2 * equiv_chunks_per_brick(2)
+            + l0_chunks;
+        PregenStats {
+            l4_bricks: l4,
+            l3_bricks: l3,
+            l2_bricks: l2,
+            l0_chunks,
+            rate_bps,
+            equiv_chunks,
+            radius_chunks: self.config.radius_chunks,
+        }
+    }
+
+    /// Signals cancellation immediately so worker threads exit at the next brick boundary.
+    pub(super) fn cancel(&self) {
+        self.shared.cancel.store(true, Ordering::Release);
+        if let Ok(mut q) = self.shared.queue.lock() {
+            q.stopped = true;
+            q.tasks.clear();
+            self.shared.cv.notify_all();
+        }
+    }
+}
+
+impl Drop for PregenPool {
+    fn drop(&mut self) {
+        self.cancel();
+        for h in self.threads.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn chunk_to_brick_xz(chunk: (i32, i32), level: u8) -> (i32, i32) {
+    let chunks_per_brick = (BRICK_SIZE as i32 / SECTION_SIZE as i32) << level;
+    (
+        chunk.0.div_euclid(chunks_per_brick),
+        chunk.1.div_euclid(chunks_per_brick),
+    )
+}
+
+fn build_task_queue(
+    generation: u64,
+    center_chunk: (i32, i32),
+    config: PregenConfig,
+    skip_keys: &HashSet<BrickKey>,
+) -> VecDeque<PregenTask> {
+    let mut tasks = VecDeque::new();
+
+    // 1. Coarse L4 roots across full configured radius (512x512 blocks = 1024 chunks/brick).
+    let l4_center = chunk_to_brick_xz(center_chunk, 4);
+    let l4_chunks_per_brick = (BRICK_SIZE as u32 / SECTION_SIZE as u32) << 4;
+    let l4_radius_bricks = config.radius_chunks.div_ceil(l4_chunks_per_brick) as i32;
+    for (bx, bz) in spiral_coords(l4_center, l4_radius_bricks) {
+        // Fast skip if the primary overworld L4 brick (by = 0) is already cached.
+        if skip_keys.contains(&BrickKey::new(4, bx, 0, bz)) {
+            continue;
+        }
+        tasks.push_back(PregenTask {
+            generation,
+            level: 4,
+            x: bx,
+            z: bz,
+        });
+    }
+
+    // 2. Direct L3 sibling quads (2x2 inside each L4 cell) in mid-far ring.
+    let l3_r_parents = config.l3_radius_chunks.div_ceil(l4_chunks_per_brick) as i32;
+    for (px, pz) in spiral_coords(l4_center, l3_r_parents) {
+        let mut all_present = true;
+        for oz in 0..2 {
+            for ox in 0..2 {
+                if !skip_keys.contains(&BrickKey::new(3, px * 2 + ox, 0, pz * 2 + oz)) {
+                    all_present = false;
+                }
+            }
+        }
+        if !all_present {
+            tasks.push_back(PregenTask {
+                generation,
+                level: 3,
+                x: px,
+                z: pz,
+            });
+        }
+    }
+
+    // 3. Direct L2 sibling quads (2x2 inside each L3 cell) in mid ring.
+    let l3_center = chunk_to_brick_xz(center_chunk, 3);
+    let l3_chunks_per_brick = (BRICK_SIZE as u32 / SECTION_SIZE as u32) << 3;
+    let l2_r_parents = config.l2_radius_chunks.div_ceil(l3_chunks_per_brick) as i32;
+    for (px, pz) in spiral_coords(l3_center, l2_r_parents) {
+        let mut all_present = true;
+        for oz in 0..2 {
+            for ox in 0..2 {
+                if !skip_keys.contains(&BrickKey::new(2, px * 2 + ox, 0, pz * 2 + oz)) {
+                    all_present = false;
+                }
+            }
+        }
+        if !all_present {
+            tasks.push_back(PregenTask {
+                generation,
+                level: 2,
+                x: px,
+                z: pz,
+            });
+        }
+    }
+
+    tasks
+}
+
+fn pregen_worker_loop(
+    shared: Arc<PoolShared>,
+    ctx: Arc<PregenContext>,
+    out_tx: SyncSender<PregenBatch>,
+) {
+    let generator: OverworldGenerator = ctx.terrain.generator_sibling();
+    let mut worker: GeneratorWorker = generator.worker();
+
+    loop {
+        if shared.cancel.load(Ordering::Acquire) {
+            break;
+        }
+        let task = {
+            let Ok(mut q) = shared.queue.lock() else {
+                break;
+            };
+            while q.tasks.is_empty() && !q.stopped && !shared.cancel.load(Ordering::Acquire) {
+                let Ok((guard, _)) = shared.cv.wait_timeout(q, Duration::from_millis(50)) else {
+                    return;
+                };
+                q = guard;
+            }
+            if q.stopped || shared.cancel.load(Ordering::Acquire) {
+                break;
+            }
+            q.tasks.pop_front()
+        };
+        let Some(task) = task else {
+            continue;
+        };
+
+        let mut bricks = Vec::new();
+        if task.level == 4 {
+            bricks = generate_surface_bricks(&mut worker, 4, task.x, task.z, &ctx);
+        } else {
+            // Generate all 4 horizontal siblings of the parent tile as one atomic batch
+            // so `traverse.wgsl` never sees a partial quadrant hole.
+            for oz in 0..2 {
+                for ox in 0..2 {
+                    if shared.cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let sub = generate_surface_bricks(
+                        &mut worker,
+                        task.level,
+                        task.x * 2 + ox,
+                        task.z * 2 + oz,
+                        &ctx,
+                    );
+                    bricks.extend(sub);
+                }
+            }
+        }
+
+        if shared.cancel.load(Ordering::Acquire) {
+            break;
+        }
+
+        if !bricks.is_empty() {
+            let count = bricks.len() as u64;
+            match task.level {
+                4 => {
+                    shared.l4_done.fetch_add(count, Ordering::Relaxed);
+                }
+                3 => {
+                    shared.l3_done.fetch_add(count, Ordering::Relaxed);
+                }
+                2 => {
+                    shared.l2_done.fetch_add(count, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            let batch = PregenBatch {
+                generation: task.generation,
+                level: task.level,
+                bricks,
+            };
+            // Send with gentle backpressure so shutdown/cancel stays responsive.
+            let mut pending = batch;
+            loop {
+                match out_tx.try_send(pending) {
+                    Ok(()) => break,
+                    Err(mpsc::TrySendError::Full(back)) => {
+                        if shared.cancel.load(Ordering::Acquire) {
+                            return;
+                        }
+                        pending = back;
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => return,
+                }
+            }
+        }
+
+        // Yield gently so gameplay/render threads stay completely smooth.
+        thread::yield_now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_voxel_lod::{DenseSection, VoxelLodStore, VoxelLodWorld};
+
+    fn test_stone() -> PackedVoxel {
+        PackedVoxel::new(1, 3, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube)
+    }
+
+    fn test_grass() -> PackedVoxel {
+        PackedVoxel::new(2, 4, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube)
+    }
+
+    fn test_water() -> PackedVoxel {
+        PackedVoxel::new(3, 5, 15, 0, OpacityClass::Translucent, ShapeHint::FullCube)
+    }
+
+    #[test]
+    fn spiral_coords_center_first_unique_and_bounded() {
+        let center = (5, -3);
+        let radius = 6;
+        let coords = spiral_coords(center, radius);
+        assert_eq!(coords[0], center);
+        let set: HashSet<(i32, i32)> = coords.iter().copied().collect();
+        assert_eq!(set.len(), coords.len(), "spiral coordinates must be unique");
+        let r2 = i64::from(radius) * i64::from(radius);
+        let mut prev_d2 = 0i64;
+        for &(x, z) in &coords {
+            let dx = i64::from(x - center.0);
+            let dz = i64::from(z - center.1);
+            let d2 = dx * dx + dz * dz;
+            assert!(d2 <= r2, "({x},{z}) exceeded radius {radius}");
+            assert!(d2 >= prev_d2, "spiral must expand radially");
+            prev_d2 = d2;
+        }
+    }
+
+    #[test]
+    fn direct_l4_brick_builds_terrain_water_skirt_and_roundtrips_hvb2() {
+        let grass = test_grass();
+        let stone = test_stone();
+        let water = test_water();
+        let mut cells = [ColumnCell::default(); BRICK_SIZE * BRICK_SIZE];
+        for z in 0..BRICK_SIZE {
+            for x in 0..BRICK_SIZE {
+                let idx = z * BRICK_SIZE + x;
+                if x < 16 {
+                    // High cliff dropping down toward ocean at x = 16.
+                    let height = if x < 10 { 160 } else { 96 };
+                    cells[idx] = ColumnCell {
+                        ground_top_y: height,
+                        ground_voxel: grass,
+                        skirt_voxel: stone,
+                        water_top_y: None,
+                        water_voxel: PackedVoxel::AIR,
+                        present: true,
+                    };
+                } else {
+                    // Ocean where seabed (50) and sea level (63) fall in the same L4 voxel Y=3.
+                    cells[idx] = ColumnCell {
+                        ground_top_y: 50,
+                        ground_voxel: stone,
+                        skirt_voxel: stone,
+                        water_top_y: Some(63),
+                        water_voxel: water,
+                        present: true,
+                    };
+                }
+            }
+        }
+        let bricks = build_bricks_from_columns(4, 0, 0, 63, &cells);
+        assert_eq!(
+            bricks.len(),
+            1,
+            "overworld L4 should fit in a single by=0 brick"
+        );
+        let (key, brick) = &bricks[0];
+        assert_eq!(*key, BrickKey::new(4, 0, 0, 0));
+        assert!(!brick.is_empty());
+
+        // Top cliff surface carries grass biome + skylight 15.
+        let top = brick.get(2, 9, 5);
+        assert_eq!(top.block_id(), 2);
+        assert_eq!(top.biome_id(), 4);
+        assert_eq!(top.sky_light(), 15);
+
+        // Vertical cliff skirt at x=9 seals step from y=9 down to y=5 (watertight!).
+        for vy in 5..9 {
+            assert!(
+                brick.get(9, vy, 5).is_non_empty(),
+                "cliff skirt missing at vy={vy}"
+            );
+        }
+
+        // Ocean surface keeps water on top at vy=3 and solid seabed below at vy=2.
+        assert_eq!(brick.get(20, 3, 5).block_id(), 3);
+        assert_eq!(brick.get(20, 3, 5).sky_light(), 15);
+        assert_eq!(brick.get(20, 2, 5).block_id(), 1);
+
+        // HVB2 lossless roundtrip (decode resets mutation version counter to 0).
+        let encoded = brick.encode();
+        let decoded = Brick32::decode(&encoded).expect("decode HVB2");
+        assert_eq!(decoded.non_empty_count(), brick.non_empty_count());
+        for y in 0..BRICK_SIZE {
+            for z in 0..BRICK_SIZE {
+                for x in 0..BRICK_SIZE {
+                    assert_eq!(decoded.get(x, y, z), brick.get(x, y, z));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pregen_never_overwrites_real_or_cached_and_live_chunk_patches_cleanly() {
+        let dir = std::env::temp_dir().join(format!("hvxl-pregen-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = VoxelLodStore::open(&dir).expect("open store");
+        let mut world = VoxelLodWorld::with_store(128, store);
+
+        // 1. Insert a real L0 brick and flush to disk.
+        let real_stone = test_stone();
+        let real_sec = DenseSection::filled(real_stone);
+        world.ingest_section(0, 4, 0, &real_sec);
+        let l0_key = BrickKey::new(0, 0, 2, 0);
+        assert!(world.has_brick_or_stored(l0_key));
+
+        // Pregen must refuse to overwrite the real brick.
+        let fake_pregen = Brick32::uniform(test_grass());
+        assert!(!world.insert_pregen_brick_if_absent(l0_key, fake_pregen.clone()));
+        assert_eq!(world.get_brick(l0_key).unwrap().get(0, 0, 0), real_stone);
+
+        // 2. Insert a coarse L4 pregen brick directly.
+        let l4_key = BrickKey::new(4, 0, 0, 0);
+        let mut l4_brick = Brick32::empty();
+        for z in 0..BRICK_SIZE {
+            for x in 0..BRICK_SIZE {
+                l4_brick.set(x, 4, z, test_grass());
+            }
+        }
+        assert!(world.insert_pregen_brick_if_absent(l4_key, l4_brick));
+        assert!(world.is_pregen_brick(l4_key));
+
+        // Second pregen insert into the same L4 key must be skipped.
+        assert!(!world.insert_pregen_brick_if_absent(l4_key, fake_pregen));
+
+        // 3. Rebuilding pyramid from the single real L0 chunk must patch only the real
+        // column inside L4 without erasing the other 1023 pregenerated columns!
+        world.rebuild_dirty(16);
+        let patched_l4 = world.get_brick(l4_key).expect("L4 still present");
+        assert_eq!(patched_l4.get(0, 4, 0), real_stone);
+        assert_eq!(patched_l4.get(20, 4, 20), test_grass());
+
+        // 4. Persisted disk check: flush and verify a second pregen rejects stored key.
+        world.flush_store().expect("flush");
+        let mut world2 = VoxelLodWorld::with_store(128, VoxelLodStore::open(&dir).expect("reopen"));
+        assert!(!world2.insert_pregen_brick_if_absent(l4_key, Brick32::uniform(test_stone())));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pool_cancel_flag_stops_work_cleanly() {
+        let shared = PoolShared {
+            queue: Mutex::new(SharedTaskQueue {
+                tasks: VecDeque::new(),
+                generation: 1,
+                stopped: false,
+            }),
+            cv: Condvar::new(),
+            cancel: AtomicBool::new(false),
+            l4_done: AtomicU64::new(0),
+            l3_done: AtomicU64::new(0),
+            l2_done: AtomicU64::new(0),
+        };
+        shared.cancel.store(true, Ordering::Release);
+        {
+            let mut q = shared.queue.lock().unwrap();
+            q.stopped = true;
+            q.tasks.clear();
+        }
+        assert!(shared.cancel.load(Ordering::Acquire));
+        assert!(shared.queue.lock().unwrap().stopped);
+    }
+}

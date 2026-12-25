@@ -85,7 +85,8 @@ const FRAME_BUDGET: Duration = Duration::from_micros(500);
 
 /// Worker processing batch sizes per loop tick.
 const WORKER_PYRAMID_REBUILDS_PER_TICK: usize = 16;
-const WORKER_MESH_BRICKS_PER_TICK: usize = 8;
+const WORKER_MESH_BRICKS_PER_TICK: usize = 32;
+const WORKER_PREGEN_BATCHES_PER_TICK: usize = 16;
 
 /// Periodic telemetry log interval.
 const STATS_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -98,20 +99,23 @@ const ANVIL_CHUNKS_PER_TICK: usize = 4;
 
 /// Compact per-block-state classification cached once when the material LUT builds.
 #[derive(Clone, Copy, Default)]
-struct BlockLodClass {
-    mat_id: u16,
-    opacity: OpacityClass,
-    shape: ShapeHint,
-    is_lava: bool,
+pub(super) struct BlockLodClass {
+    pub(super) mat_id: u16,
+    pub(super) opacity: OpacityClass,
+    pub(super) shape: ShapeHint,
+    pub(super) is_lava: bool,
 }
 
-/// Shared lookup tables sent to the background worker for live & Anvil ingestion.
+/// Shared lookup tables sent to the background worker for live, Anvil, & pregen ingestion.
 struct MaterialLut {
     name_to_class: HashMap<String, BlockLodClass>,
     snowy_name_to_class: HashMap<String, BlockLodClass>,
+    state_to_class: Arc<Vec<BlockLodClass>>,
+    stone_class: BlockLodClass,
+    default_water_class: BlockLodClass,
     biome_name_to_id: HashMap<String, u16>,
     default_biome_id: u16,
-    water_mat_ids: HashSet<u16>,
+    water_mat_ids: Arc<HashSet<u16>>,
     lava_mat_ids: HashSet<u16>,
     vegetation_mat_ids: HashSet<u16>,
 }
@@ -143,6 +147,7 @@ pub(super) struct VoxelLodStats {
     pub(super) cave_openings_inpainted: u64,
     pub(super) upload_us_last: u64,
     pub(super) worker_queue_len: usize,
+    pub(super) pregen: super::voxel_lod_pregen::PregenStats,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -152,12 +157,14 @@ struct WorkerTelemetry {
     cave_openings_inpainted: u64,
     anvil_regions_done: u64,
     anvil_regions_total: u64,
+    pregen: super::voxel_lod_pregen::PregenStats,
 }
 
 enum WorkerCmd {
     OpenStore(PathBuf),
     SetMaterialLut(Arc<MaterialLut>),
     SetModelTable(Arc<ModelMetadataTable>),
+    SetPregenTerrain(Option<Arc<horizon_client::vanillagen::VanillaTerrain>>),
     SetCenter {
         chunk_x: i32,
         chunk_z: i32,
@@ -226,6 +233,8 @@ struct WorkerState {
     center: (i32, i32),
     config: WorkerConfig,
     anvil_scanner: Option<AnvilScanner>,
+    pregen_terrain: Option<Arc<horizon_client::vanillagen::VanillaTerrain>>,
+    pregen_pool: Option<super::voxel_lod_pregen::PregenPool>,
     last_stats_emit: Instant,
     last_flush: Instant,
     pending_out: VecDeque<WorkerOut>,
@@ -249,10 +258,72 @@ impl WorkerState {
             center: (0, 0),
             config,
             anvil_scanner: None,
+            pregen_terrain: None,
+            pregen_pool: None,
             last_stats_emit: Instant::now(),
             last_flush: Instant::now(),
             pending_out: VecDeque::new(),
         }
+    }
+
+    fn sync_pregen_pool(&mut self) {
+        let active =
+            self.config.pregen_enabled && self.pregen_terrain.is_some() && self.lut.is_some();
+        if !active {
+            if let Some(pool) = self.pregen_pool.take() {
+                pool.cancel();
+                log::info!("voxel-lod: pregen pool stopped");
+            }
+            return;
+        }
+        let cfg = super::voxel_lod_pregen::PregenConfig::from_distance(self.config.distance_chunks);
+        let skip_keys: HashSet<BrickKey> = self.world.cached_keys().collect();
+        if let Some(pool) = self.pregen_pool.as_mut() {
+            pool.recenter_or_resize(self.center, cfg, &skip_keys);
+            return;
+        }
+        let Some(terrain) = self.pregen_terrain.clone() else {
+            return;
+        };
+        let Some(lut) = self.lut.clone() else {
+            return;
+        };
+        let ctx = Arc::new(super::voxel_lod_pregen::PregenContext {
+            sea_level: terrain.sea_level(),
+            biome_map: Arc::new(terrain.biome_map().to_vec()),
+            terrain,
+            state_to_class: Arc::clone(&lut.state_to_class),
+            default_biome_id: lut.default_biome_id,
+            water_mat_ids: Arc::clone(&lut.water_mat_ids),
+            stone_class: lut.stone_class,
+            default_water_class: lut.default_water_class,
+        });
+        self.pregen_pool = Some(super::voxel_lod_pregen::PregenPool::spawn(
+            ctx,
+            self.center,
+            cfg,
+            &skip_keys,
+        ));
+    }
+
+    fn step_pregen(&mut self) -> bool {
+        let Some(pool) = self.pregen_pool.as_ref() else {
+            return false;
+        };
+        let batches = pool.drain_ready(WORKER_PREGEN_BATCHES_PER_TICK);
+        if batches.is_empty() {
+            return false;
+        }
+        let mut inserted = 0usize;
+        for batch in batches {
+            let _ = (batch.generation, batch.level);
+            for (key, brick) in batch.bricks {
+                if self.world.insert_pregen_brick_if_absent(key, brick) {
+                    inserted += 1;
+                }
+            }
+        }
+        inserted > 0
     }
 
     fn alloc_mesh_id(&mut self, key: BrickKey) -> u32 {
@@ -388,6 +459,7 @@ impl WorkerState {
                 self.store_dir = Some(dir);
                 self.last_flush = Instant::now();
                 self.anvil_scanner = AnvilScanner::discover(&world_dir, self.center);
+                self.sync_pregen_pool();
             }
             Err(err) => {
                 log::warn!(
@@ -399,6 +471,10 @@ impl WorkerState {
     }
 
     fn clear(&mut self) {
+        if let Some(pool) = self.pregen_pool.take() {
+            pool.cancel();
+        }
+        self.pregen_terrain = None;
         self.flush_store_logged("clear");
         self.world = VoxelLodWorld::new(self.config.max_cached_bricks);
         self.node_manager.clear();
@@ -599,12 +675,20 @@ impl WorkerState {
             .anvil_scanner
             .as_ref()
             .map_or((0, 0), |s| (s.regions_done, s.regions_total));
+        let pregen = self.pregen_pool.as_ref().map_or_else(
+            || super::voxel_lod_pregen::PregenStats {
+                radius_chunks: self.config.distance_chunks,
+                ..Default::default()
+            },
+            |p| p.stats(0),
+        );
         let _ = out_tx.try_send(WorkerOut::Stats(WorkerTelemetry {
             ingested_chunks: self.ingested_count,
             surface_kept_pct: surf.kept_pct(),
             cave_openings_inpainted: surf.cave_openings_inpainted,
             anvil_regions_done: anvil_done,
             anvil_regions_total: anvil_total,
+            pregen,
         }));
     }
 
@@ -613,6 +697,10 @@ impl WorkerState {
             || self.world.dirty_mesh_len() > 0
             || !self.pending_out.is_empty()
             || self.anvil_scanner.is_some()
+            || self
+                .pregen_pool
+                .as_ref()
+                .is_some_and(|p| p.has_pending_tasks())
     }
 }
 
@@ -937,13 +1025,37 @@ fn decode_anvil_sections(root: &Tag, lut: &MaterialLut) -> Vec<(i32, DenseSectio
 fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
     match cmd {
         WorkerCmd::OpenStore(dir) => state.open_store(dir),
-        WorkerCmd::SetMaterialLut(lut) => state.lut = Some(lut),
+        WorkerCmd::SetMaterialLut(lut) => {
+            state.lut = Some(lut);
+            state.sync_pregen_pool();
+        }
         WorkerCmd::SetModelTable(table) => state.model_table = Some(table),
+        WorkerCmd::SetPregenTerrain(terrain) => {
+            let changed = match (&state.pregen_terrain, &terrain) {
+                (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                (None, None) => false,
+                _ => true,
+            };
+            if changed {
+                if let Some(old) = state.pregen_pool.take() {
+                    old.cancel();
+                }
+                state.pregen_terrain = terrain;
+                log::info!(
+                    "voxel-lod: pregen terrain updated (active={} has_lut={} pregen_enabled={})",
+                    state.pregen_terrain.is_some(),
+                    state.lut.is_some(),
+                    state.config.pregen_enabled
+                );
+                state.sync_pregen_pool();
+            }
+        }
         WorkerCmd::SetCenter { chunk_x, chunk_z } => {
             state.center = (chunk_x, chunk_z);
             if let Some(scanner) = state.anvil_scanner.as_mut() {
                 scanner.recenter(state.center);
             }
+            state.sync_pregen_pool();
         }
         WorkerCmd::SetConfig(config) => {
             if config.max_cached_bricks != state.config.max_cached_bricks {
@@ -957,6 +1069,7 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
                 state.world.set_max_cached_bricks(config.max_cached_bricks);
             }
             state.config = config;
+            state.sync_pregen_pool();
         }
         WorkerCmd::IngestChunk {
             chunk_x,
@@ -1080,7 +1193,17 @@ fn worker_main(
                 Ok((cmd_epoch, cmd)) => {
                     queue_len.fetch_sub(1, Ordering::Relaxed);
                     let current_gen = generation.load(Ordering::Acquire);
-                    if !matches!(cmd, WorkerCmd::Shutdown) && cmd_epoch != current_gen {
+                    // Pack- and settings-scoped commands must never be discarded by a
+                    // world-entry generation bump, or `state.lut` stays `None` and stalls
+                    // both Anvil scanning and direct pregeneration.
+                    let epoch_independent = matches!(
+                        cmd,
+                        WorkerCmd::Shutdown
+                            | WorkerCmd::SetMaterialLut(_)
+                            | WorkerCmd::SetModelTable(_)
+                            | WorkerCmd::SetConfig(_)
+                    );
+                    if !epoch_independent && cmd_epoch != current_gen {
                         continue;
                     }
                     if handle_cmd(&mut state, cmd, current_gen) {
@@ -1122,7 +1245,8 @@ fn worker_main(
         }
 
         let current_gen = generation.load(Ordering::Acquire);
-        let did_work = state.step_work(current_gen);
+        let did_pregen = state.step_pregen();
+        let did_work = state.step_work(current_gen) || did_pregen;
         let _ = state.flush_pending_out(&out_tx);
 
         let did_anvil = if !did_work && state.pending_out.len() < OUT_CHANNEL_CAP {
@@ -1151,7 +1275,14 @@ fn worker_main(
             Ok((cmd_epoch, cmd)) => {
                 queue_len.fetch_sub(1, Ordering::Relaxed);
                 let current_gen = generation.load(Ordering::Acquire);
-                if !matches!(cmd, WorkerCmd::Shutdown) && cmd_epoch != current_gen {
+                let epoch_independent = matches!(
+                    cmd,
+                    WorkerCmd::Shutdown
+                        | WorkerCmd::SetMaterialLut(_)
+                        | WorkerCmd::SetModelTable(_)
+                        | WorkerCmd::SetConfig(_)
+                );
+                if !epoch_independent && cmd_epoch != current_gen {
                     continue;
                 }
                 if handle_cmd(&mut state, cmd, current_gen) {
@@ -1197,6 +1328,7 @@ pub(super) struct VoxelLodBridge {
     store_dir: Option<PathBuf>,
     last_center: Option<(i32, i32)>,
     last_config: WorkerConfig,
+    last_pregen_terrain_ptr: Option<usize>,
     telemetry: WorkerTelemetry,
     last_stats: VoxelLodStats,
     last_stats_log: Instant,
@@ -1276,6 +1408,7 @@ impl VoxelLodBridge {
             store_dir: None,
             last_center: None,
             last_config: WorkerConfig::default(),
+            last_pregen_terrain_ptr: None,
             telemetry: WorkerTelemetry::default(),
             last_stats: VoxelLodStats::default(),
             last_stats_log: Instant::now(),
@@ -1321,6 +1454,21 @@ impl VoxelLodBridge {
         }
     }
 
+    /// Sets or clears the active single-player overworld generator for direct
+    /// hierarchical `L4 -> L3 -> L2` surface pregeneration.
+    pub(super) fn set_pregen_terrain(
+        &mut self,
+        terrain: Option<Arc<horizon_client::vanillagen::VanillaTerrain>>,
+    ) {
+        let next_ptr = terrain.as_ref().map(|t| Arc::as_ptr(t) as usize);
+        if next_ptr == self.last_pregen_terrain_ptr {
+            return;
+        }
+        if self.try_send_cmd(WorkerCmd::SetPregenTerrain(terrain)) {
+            self.last_pregen_terrain_ptr = next_ptr;
+        }
+    }
+
     /// Requests the worker to open or switch its backing disk store at `<world_dir>/horizon_voxel_lod`.
     pub(super) fn ensure_store(&mut self, world_dir: &Path) {
         let dir = world_dir.join("horizon_voxel_lod");
@@ -1358,13 +1506,13 @@ impl VoxelLodBridge {
         self.models_uploaded = false;
         self.model_bake_in_flight = false;
         self.model_reload_gen = self.model_reload_gen.wrapping_add(1);
-        self.pending_lut = None;
         self.pending_model_table = None;
         self.pending_reemit = false;
         self.pending_resync = false;
         self.bake_rx = None;
         self.store_dir = None;
         self.last_center = None;
+        self.last_pregen_terrain_ptr = None;
         self.telemetry = WorkerTelemetry::default();
         self.last_stats = VoxelLodStats::default();
         while self.out_rx.try_recv().is_ok() {}
@@ -1711,12 +1859,37 @@ impl VoxelLodBridge {
             biome_name_to_id.entry(info.name.clone()).or_insert(id);
         }
         let default_biome_id = biomes.id("minecraft:plains").min(511);
+        let stone_class = name_to_class
+            .get("minecraft:stone")
+            .copied()
+            .or_else(|| {
+                classes
+                    .iter()
+                    .copied()
+                    .find(|c| c.mat_id != 0 && c.opacity == OpacityClass::Opaque)
+            })
+            .unwrap_or_default();
+        let default_water_class = name_to_class
+            .get("minecraft:water")
+            .copied()
+            .or_else(|| {
+                water_mat_ids.iter().next().map(|&mat_id| BlockLodClass {
+                    mat_id,
+                    opacity: OpacityClass::Translucent,
+                    shape: ShapeHint::FullCube,
+                    is_lava: false,
+                })
+            })
+            .unwrap_or_default();
         let lut = Arc::new(MaterialLut {
             name_to_class,
             snowy_name_to_class,
+            state_to_class: Arc::new(classes.clone()),
+            stone_class,
+            default_water_class,
             biome_name_to_id,
             default_biome_id,
-            water_mat_ids,
+            water_mat_ids: Arc::new(water_mat_ids),
             lava_mat_ids,
             vegetation_mat_ids,
         });
@@ -1914,16 +2087,19 @@ impl VoxelLodBridge {
             cave_openings_inpainted: self.telemetry.cave_openings_inpainted,
             upload_us_last,
             worker_queue_len: self.queue_len.load(Ordering::Relaxed),
+            pregen: self.telemetry.pregen,
         };
 
         if self.last_stats_log.elapsed() >= STATS_LOG_INTERVAL
             && (self.last_stats.bricks_gpu > 0
                 || self.last_stats.ingested_chunks > 0
-                || self.last_stats.worker_queue_len > 0)
+                || self.last_stats.worker_queue_len > 0
+                || self.last_stats.pregen.equiv_chunks > 0)
         {
             self.last_stats_log = Instant::now();
+            let p = self.last_stats.pregen;
             log::info!(
-                "voxel-lod: bricks_gpu={} quads_gpu={} ingested_chunks={} surface_kept_pct={:.1}% cave_inpainted={} upload_us_last={} worker_queue_len={} anvil={}/{}",
+                "voxel-lod: bricks_gpu={} quads_gpu={} ingested_chunks={} surface_kept_pct={:.1}% cave_inpainted={} upload_us_last={} worker_queue_len={} anvil={}/{} pregen_l4_bricks={} pregen_l3_bricks={} pregen_l2_bricks={} pregen_l0_chunks={} pregen_rate_bps={:.1} pregen_equiv_chunks={} pregen_radius_chunks={}",
                 self.last_stats.bricks_gpu,
                 self.last_stats.quads_gpu,
                 self.last_stats.ingested_chunks,
@@ -1933,6 +2109,13 @@ impl VoxelLodBridge {
                 self.last_stats.worker_queue_len,
                 self.telemetry.anvil_regions_done,
                 self.telemetry.anvil_regions_total,
+                p.l4_bricks,
+                p.l3_bricks,
+                p.l2_bricks,
+                p.l0_chunks,
+                p.rate_bps,
+                p.equiv_chunks,
+                p.radius_chunks,
             );
         }
     }

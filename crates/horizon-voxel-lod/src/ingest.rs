@@ -89,6 +89,7 @@ pub struct VoxelLodWorld {
     dirty_pyramid: [HashSet<BrickKey>; LEVEL_COUNT],
     dirty_mesh_queue: VecDeque<BrickKey>,
     dirty_mesh_set: HashSet<BrickKey>,
+    pregen_bricks: HashSet<BrickKey>,
     surface_stats: SurfaceFilterStats,
 }
 
@@ -104,6 +105,7 @@ impl VoxelLodWorld {
             dirty_pyramid: Default::default(),
             dirty_mesh_queue: VecDeque::new(),
             dirty_mesh_set: HashSet::new(),
+            pregen_bricks: HashSet::new(),
             surface_stats: SurfaceFilterStats::default(),
         }
     }
@@ -160,6 +162,59 @@ impl VoxelLodWorld {
     #[inline]
     pub fn surface_stats(&self) -> SurfaceFilterStats {
         self.surface_stats
+    }
+
+    /// Iterates over all brick keys currently resident in memory.
+    #[inline]
+    pub fn cached_keys(&self) -> impl Iterator<Item = BrickKey> + '_ {
+        self.bricks.keys().copied()
+    }
+
+    /// Returns `true` if `key` originated from coarse seed-sampled pregeneration.
+    #[inline]
+    pub fn is_pregen_brick(&self, key: BrickKey) -> bool {
+        self.pregen_bricks.contains(&key)
+    }
+
+    /// Returns `true` if `key` exists either in memory or in the attached disk store.
+    pub fn has_brick_or_stored(&mut self, key: BrickKey) -> bool {
+        if self.bricks.contains_key(&key) {
+            return true;
+        }
+        self.store
+            .as_mut()
+            .is_some_and(|s| s.contains_brick(key).unwrap_or(false))
+    }
+
+    /// Inserts a coarse seed-sampled pregeneration brick **only** if `key` is
+    /// absent from both memory and the backing disk store.
+    ///
+    /// Never overwrites real `L0`/`.mca`/live-chunk bricks or previously cached
+    /// bricks, and does **not** mark ancestors dirty so direct `L3`/`L2`
+    /// pregeneration never clobbers an existing `L4` root.
+    pub fn insert_pregen_brick_if_absent(&mut self, key: BrickKey, mut brick: Brick32) -> bool {
+        if self.has_brick_or_stored(key) || brick.is_empty() {
+            return false;
+        }
+        brick.compact();
+        let _ = self.insert_cached(key, brick, true);
+        self.pregen_bricks.insert(key);
+        self.enqueue_mesh_dirty(key);
+
+        let neighbors = [
+            BrickKey::new(key.level, key.x - 1, key.y, key.z),
+            BrickKey::new(key.level, key.x + 1, key.y, key.z),
+            BrickKey::new(key.level, key.x, key.y - 1, key.z),
+            BrickKey::new(key.level, key.x, key.y + 1, key.z),
+            BrickKey::new(key.level, key.x, key.y, key.z - 1),
+            BrickKey::new(key.level, key.x, key.y, key.z + 1),
+        ];
+        for n in neighbors {
+            if self.bricks.contains_key(&n) {
+                self.enqueue_mesh_dirty(n);
+            }
+        }
+        true
     }
 
     /// Applies [`extract_surface_shell`] to `section`, records compression stats,
@@ -345,6 +400,7 @@ impl VoxelLodWorld {
 
         if changed {
             brick.compact();
+            self.pregen_bricks.remove(&key);
             self.dirty_store.insert(key);
             self.enqueue_mesh_dirty(key);
             if touched_neg_x {
@@ -453,13 +509,55 @@ impl VoxelLodWorld {
                 });
                 let merged = downsample_2x2x2(children);
 
-                if merged.is_empty() {
+                if self.pregen_bricks.contains(&key)
+                    && let Some(existing) = self.bricks.get(&key)
+                {
+                    // Coarse pregen bricks cover full tiles (e.g. 512x512 at L4) even when
+                    // only a few real L0 chunks are loaded inside them. Patch only the
+                    // populated columns from real children so unvisited octants stay filled.
+                    let mut patched = existing.clone();
+                    let mut any_change = false;
+                    for (oct, child_opt) in children.iter().enumerate() {
+                        if child_opt.is_none() {
+                            continue;
+                        }
+                        let ox = (oct & 1) * 16;
+                        let oz = ((oct >> 1) & 1) * 16;
+                        let oy = ((oct >> 2) & 1) * 16;
+                        for lz in 0..16 {
+                            let z = oz + lz;
+                            for lx in 0..16 {
+                                let x = ox + lx;
+                                let col_has_real =
+                                    (0..16).any(|ly| merged.get(x, oy + ly, z).is_non_empty());
+                                if !col_has_real {
+                                    continue;
+                                }
+                                for ly in 0..16 {
+                                    let y = oy + ly;
+                                    let v = merged.get(x, y, z);
+                                    if patched.get(x, y, z) != v {
+                                        patched.set(x, y, z, v);
+                                        any_change = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if any_change {
+                        patched.compact();
+                        let _ = self.insert_cached(key, patched, true);
+                        self.enqueue_mesh_dirty(key);
+                    }
+                } else if merged.is_empty() {
                     if self.bricks.remove(&key).is_some() {
                         self.remove_access(key);
                     }
+                    self.pregen_bricks.remove(&key);
                     self.dirty_store.insert(key);
                     self.enqueue_mesh_dirty(key);
                 } else {
+                    self.pregen_bricks.remove(&key);
                     let _ = self.insert_cached(key, merged, true);
                     self.enqueue_mesh_dirty(key);
                 }

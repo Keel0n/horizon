@@ -205,6 +205,10 @@ name = "structures_reach_bench"
 path = "examples/structures_reach_bench.rs"
 required-features = ["structures-reach-bench"]
 
+[[example]]
+name = "voxel_lod_pregen_bench"
+path = "examples/voxel_lod_pregen_bench.rs"
+
 [lints]
 workspace = true
 

@@ -1274,13 +1274,10 @@ impl H {
             H::AnimatedTextures => labelled("Animated Textures", on_off(g.animated_textures)),
             H::DitherCutoutMips => labelled("Distant Plant Dither", on_off(g.dither_cutout_mips)),
             H::VoxelLod => labelled("3D Voxel LOD", on_off(g.voxel_lod)),
-            H::VoxelLodDistance => {
-                let blocks = g.voxel_lod_distance * 16;
-                Text::option_name_value(
-                    Text::literal(lang::get("3D Voxel LOD Distance")),
-                    Text::literal(format!("{} chunks ({blocks} blk)", g.voxel_lod_distance)),
-                )
-            }
+            H::VoxelLodDistance => Text::option_name_value(
+                Text::literal(lang::get("3D Voxel LOD Distance")),
+                Text::literal(format!("{} chunks", g.voxel_lod_distance)),
+            ),
             H::VoxelLodPregen => labelled("3D Voxel LOD Pregen", on_off(g.voxel_lod_pregen)),
             H::VoxelLodVram => {
                 let est = estimate_voxel_lod_vram_mib(

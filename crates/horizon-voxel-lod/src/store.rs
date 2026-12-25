@@ -72,6 +72,13 @@ impl VoxelLodStore {
             .join(key.file_name())
     }
 
+    /// Returns `true` if the store contains an entry for `key` without decoding it.
+    pub fn contains_brick(&mut self, key: BrickKey) -> io::Result<bool> {
+        let region_key = key.region_key();
+        let region = self.ensure_region_loaded(region_key)?;
+        Ok(region.bricks.contains_key(&key))
+    }
+
     /// Loads and decodes a brick from the store, returning `Ok(None)` if absent
     /// or if the stored entry cannot be decoded cleanly.
     pub fn get_brick(&mut self, key: BrickKey) -> io::Result<Option<Brick32>> {
