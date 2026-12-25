@@ -79,6 +79,10 @@ impl Renderer {
             ray_looks,
             look_groups,
             looks_layout,
+            voxel_lod,
+            voxel_lod_enabled,
+            voxel_lod_live_bounds,
+            voxel_lod_distance_blocks,
         );
         // Until the game gives this renderer its pack again (`world_held`).
         self.world_held = from.external.is_some();

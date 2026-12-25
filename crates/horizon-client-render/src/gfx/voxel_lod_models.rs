@@ -335,11 +335,11 @@ fn tint_source_to_quad_tint(src: Option<TintSource>) -> QuadTint {
     }
 }
 
-/// Extracts a 256-entry `[grass, foliage, dry_foliage, water]` RGB table (`0x00RRGGBB`)
-/// from [`Biomes`] for thread-safe handoff to background model baking.
+/// Extracts a 512-entry `[grass, foliage, dry_foliage, water]` RGB table (`0x00RRGGBB`)
+/// from [`Biomes`] matching the 9-bit `biome_id` field (`0..=511`) in `PackedQuad`.
 pub fn biome_rgb_table_from_biomes(biomes: &Biomes) -> Vec<[u32; 4]> {
-    let mut table = Vec::with_capacity(256);
-    for id in 0..256usize {
+    let mut table = Vec::with_capacity(512);
+    for id in 0..512usize {
         let info = biomes.get(id as u16);
         table.push([
             info.grass & 0x00FF_FFFF,
@@ -349,6 +349,34 @@ pub fn biome_rgb_table_from_biomes(biomes: &Biomes) -> Vec<[u32; 4]> {
         ]);
     }
     table
+}
+
+#[inline]
+fn is_cross_vegetation_block(name: &str) -> bool {
+    (name.contains("grass") && !name.contains("grass_block"))
+        || name.contains("dead_bush")
+        || name.contains("bush")
+        || (name.contains("azalea") && !name.contains("leaves"))
+        || name.contains("flower")
+        || name.contains("dandelion")
+        || name.contains("poppy")
+        || name.contains("sapling")
+        || name.contains("fern")
+        || name.contains("tulip")
+        || name.contains("daisy")
+        || name.contains("orchid")
+        || name.contains("allium")
+        || name.contains("mushroom")
+        || name.contains("seagrass")
+        || name.contains("sugar_cane")
+        || name.contains("vine")
+        || (name.contains("roots") && !name.contains("mangrove_roots"))
+        || name.contains("sprouts")
+        || name.contains("dripleaf")
+        || name.contains("spore_blossom")
+        || name.contains("pink_petals")
+        || name.contains("wildflowers")
+        || name.contains("leaf_litter")
 }
 
 /// Bakes all block states into a deduplicated [`ModelBakery`] using CPU-resident
@@ -458,7 +486,8 @@ pub fn bake_models_from_render_assets(
                 } else {
                     tint_source_to_quad_tint(tables.tint_source(state_id, q.tint_index))
                 };
-                let double_sided = q.cull.is_none();
+                let is_cross = is_cross_vegetation_block(name);
+                let double_sided = is_cross;
                 quads.push(ModelQuadInput {
                     positions: q.positions,
                     uvs: q.uv,

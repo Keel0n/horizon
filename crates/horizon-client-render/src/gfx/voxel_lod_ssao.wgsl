@@ -9,7 +9,8 @@
 
 struct SsaoUniforms {
     inv_proj: mat4x4<f32>,
-    proj: mat4x4<f32>,
+    // Camera view matrix (inv_proj * view_proj) used to rotate cardinal face normals into view space.
+    view_mat: mat4x4<f32>,
     // x: width, y: height, z: intensity, w: enabled (1/0).
     params: vec4<f32>,
     // x: radius_blocks, y: bias, z: unused, w: unused.
@@ -57,9 +58,15 @@ fn cs_ssao(@builtin(global_invocation_id) gid: vec3<u32>) {
     let has_ao = (ssao_bits >> 6u) & 1u;
     let d_center = textureLoad(combined_depth, px, 0);
 
-    // Skip empty/untouched pixels (bit 7 = LOD_DRAWN_BIT), unshaded blocks, or when disabled.
-    if (ssao_bits & 0x80u) == 0u || has_ao == 0u || d_center <= 0.0 || u.params.w < 0.5 {
-        textureStore(out_color, px, c);
+    // Skip empty/untouched pixels (bit 7 = LOD_DRAWN_BIT).
+    // Always output clean coverage alpha (1.0 for drawn opaque, 0.0 for empty)
+    // so Phase 9 composite never confuses metadata bits with translucency alpha.
+    if (ssao_bits & 0x80u) == 0u || d_center <= 0.0 {
+        textureStore(out_color, px, vec4<f32>(0.0));
+        return;
+    }
+    if has_ao == 0u || u.params.w < 0.5 {
+        textureStore(out_color, px, vec4<f32>(c.rgb, 1.0));
         return;
     }
 
@@ -76,7 +83,10 @@ fn cs_ssao(@builtin(global_invocation_id) gid: vec3<u32>) {
     let angle0 = hash12(vec2<f32>(px)) * 6.2831853;
     var occ = 0.0;
     let bias = u.tuning.y * f32(1u << min(lod_level, 4u));
-    let normal_hint = face_normal(face);
+    let world_n = face_normal(face);
+    let view_n_raw = (u.view_mat * vec4<f32>(world_n, 0.0)).xyz;
+    let view_n_len = length(view_n_raw);
+    let normal_hint = select(vec3<f32>(0.0, 0.0, 1.0), view_n_raw / max(view_n_len, 1e-6), view_n_len > 1e-5);
 
     for (var i = 0u; i < 8u; i = i + 1u) {
         let frac = (f32(i) + 0.5) / 8.0;
@@ -105,5 +115,5 @@ fn cs_ssao(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let ao = clamp(1.0 - (occ / 8.0) * u.params.z, 0.35, 1.0);
-    textureStore(out_color, px, vec4<f32>(c.rgb * ao, c.a));
+    textureStore(out_color, px, vec4<f32>(c.rgb * ao, 1.0));
 }

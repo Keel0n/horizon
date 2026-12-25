@@ -770,7 +770,8 @@ impl ModelBakery {
             let mut rgba_raw = [0u8; MODEL_FACE_PIXELS * 4];
             let mut tint_mask = [false; MODEL_FACE_PIXELS];
             let mut face_has_translucent = input.is_fluid;
-            let face_has_cutout = any_cutout_quad;
+            let mut face_has_cutout = false;
+            let mut face_any_alpha_zero = false;
 
             for py in 0..MODEL_TEX_SIZE {
                 for px in 0..MODEL_TEX_SIZE {
@@ -782,7 +783,12 @@ impl ModelBakery {
                     let r = (cell & 0xFF) as u8;
                     let g = ((cell >> 8) & 0xFF) as u8;
                     let b = ((cell >> 16) & 0xFF) as u8;
-                    let a = ((cell >> 24) & 0xFF) as u8;
+                    let mut a = ((cell >> 24) & 0xFF) as u8;
+                    // Preserve translucent appearance for pure water-like fluids whose
+                    // pack sprite stores opaque alpha=255 (unless lava/emissive).
+                    if input.is_fluid && input.light_emission == 0 && stencil > 0 && a == 255 {
+                        a = 184;
+                    }
 
                     face_depths[fi][idx] = depth;
                     rgba_raw[idx * 4] = r;
@@ -802,11 +808,20 @@ impl ModelBakery {
                         max_v = max_v.max(py);
                         depth_sum += depth as f64 / 0x00FF_FFFFu32 as f64;
                         depth_min = depth_min.min(depth);
-                        if a < 255 && !face_has_cutout {
+                        if a < 255 && !any_cutout_quad {
                             face_has_translucent = true;
                         }
+                        if any_cutout_quad && a < 255 {
+                            face_has_cutout = true;
+                        }
+                    } else {
+                        face_any_alpha_zero = true;
                     }
                 }
+            }
+
+            if any_cutout_quad && face_any_alpha_zero {
+                face_has_cutout = true;
             }
 
             if written_count == 0 {
@@ -892,12 +907,9 @@ impl ModelBakery {
 
         let face_data = std::array::from_fn(|i| faces[i].pack());
         let full_occluding = faces.iter().all(|f| f.occludes_face);
-        let missing_opposite_pair = (!faces[ModelFace::Down as usize].exists
-            && !faces[ModelFace::Up as usize].exists)
-            || (!faces[ModelFace::North as usize].exists
-                && !faces[ModelFace::South as usize].exists)
-            || (!faces[ModelFace::West as usize].exists && !faces[ModelFace::East as usize].exists);
-        let double_sided = any_double_sided_quad || missing_opposite_pair;
+        // Only mark models double-sided when explicitly tagged as cross/double-sided
+        // geometry (not merely because one face pair happens to be absent or uncullable).
+        let double_sided = any_double_sided_quad;
         let is_translucent = any_translucent_quad || any_translucent_pixel;
 
         let (constant_tint, biome_channel) = match model_tint {

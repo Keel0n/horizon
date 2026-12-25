@@ -851,9 +851,6 @@ impl VoxelLodOctreeGpu {
                     | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
-            encoder.copy_buffer_to_buffer(&self.node_buffer, 0, &new_nodes, 0, old_nodes);
-            self.node_buffer = new_nodes;
-
             let old_frames = self.last_render_frame_buffer.size();
             let new_frames = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("voxel_lod_last_render_frame"),
@@ -863,16 +860,25 @@ impl VoxelLodOctreeGpu {
                     | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
-            encoder.copy_buffer_to_buffer(
+            // Submit copy immediately BEFORE queue.write_buffer touches new_nodes,
+            // since pending queue writes execute prior to encoder commands in the same submit.
+            let mut copy_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("voxel_lod_octree_grow"),
+            });
+            copy_enc.copy_buffer_to_buffer(&self.node_buffer, 0, &new_nodes, 0, old_nodes);
+            copy_enc.copy_buffer_to_buffer(
                 &self.last_render_frame_buffer,
                 0,
                 &new_frames,
                 0,
                 old_frames,
             );
+            queue.submit(std::iter::once(copy_enc.finish()));
+            self.node_buffer = new_nodes;
             self.last_render_frame_buffer = new_frames;
             self.node_capacity = new_cap;
             grew = true;
+            let _ = encoder;
         }
 
         if let Some(roots) = batch.top_level_roots.as_deref() {
@@ -1708,7 +1714,7 @@ impl VoxelLodRenderer {
             None => {
                 self.grow_quad_buffer(
                     device,
-                    encoder,
+                    queue,
                     self.quad_alloc.capacity().max(quad_len) * 2,
                 );
                 self.quad_alloc
@@ -1851,12 +1857,7 @@ impl VoxelLodRenderer {
         );
     }
 
-    fn grow_quad_buffer(
-        &mut self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        new_cap: u32,
-    ) {
+    fn grow_quad_buffer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, new_cap: u32) {
         let old_size = self.quad_buffer.size();
         let new_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("voxel_lod_quads"),
@@ -1866,7 +1867,11 @@ impl VoxelLodRenderer {
                 | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        encoder.copy_buffer_to_buffer(&self.quad_buffer, 0, &new_buf, 0, old_size);
+        let mut copy_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("voxel_lod_quad_grow"),
+        });
+        copy_enc.copy_buffer_to_buffer(&self.quad_buffer, 0, &new_buf, 0, old_size);
+        queue.submit(std::iter::once(copy_enc.finish()));
         self.quad_buffer = new_buf;
         self.quad_alloc.grow(new_cap);
     }

@@ -12513,7 +12513,9 @@ impl Renderer {
                             lightmap_sampler: &self.lightmap_sampler,
                             fog_color,
                             fog_env: [fog_params[0], fog_params[1]],
-                            fog_enabled: frame.fog.is_some() || fog_color[3] > 0.0,
+                            fog_enabled: frame.fog.is_some()
+                                || frame.underwater
+                                || frame.environment_fog.is_some(),
                             lod_distance_blocks: lod_dist,
                             subdivision_px: 64.0,
                             request_queue_limit: 128,
@@ -15327,7 +15329,7 @@ impl Renderer {
                 wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
             );
             let format = self.output.frame.format;
-            self.voxel_lod = Some(voxel_lod::VoxelLodRenderer::new(
+            let mut vlod = voxel_lod::VoxelLodRenderer::new(
                 &self.device,
                 &self.queue,
                 &self.terrain_layout,
@@ -15335,7 +15337,11 @@ impl Renderer {
                 multi_draw_indirect_count,
                 r32float_storage,
                 rgba8_storage,
-            ));
+            );
+            if std::env::var_os("HORIZON_VOXEL_LOD_SSAO").is_some_and(|v| v == "0") {
+                vlod.set_ssao_mode(voxel_lod_pipeline::VoxelLodSsaoMode::Off);
+            }
+            self.voxel_lod = Some(vlod);
         }
         self.voxel_lod.as_mut().expect("voxel_lod initialized")
     }

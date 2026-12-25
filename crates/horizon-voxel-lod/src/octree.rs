@@ -1089,6 +1089,23 @@ impl NodeManager {
         }
     }
 
+    /// Produces a complete GPU snapshot containing all live nodes and `top_level_roots`
+    /// (used when a fresh `Renderer` replaces the previous one on pack reload).
+    pub fn full_snapshot_batch(&self) -> NodeUpdateBatch {
+        let hw = self.arena.high_water() as u32;
+        let arena_ranges = if hw > 0 {
+            vec![(0, self.nodes[..hw as usize].to_vec())]
+        } else {
+            Vec::new()
+        };
+        NodeUpdateBatch {
+            arena_ranges,
+            top_level_roots: Some(self.top_level_roots.clone()),
+            reclaimed_mesh_ids: Vec::new(),
+            high_water: hw,
+        }
+    }
+
     /// Verifies all octree, arena, bijection, and backlink invariants.
     pub fn verify_invariants(&self) -> Result<(), String> {
         self.arena.verify_invariants()?;

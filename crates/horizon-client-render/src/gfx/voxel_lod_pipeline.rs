@@ -218,6 +218,8 @@ struct ScreenTargets {
     lod_color_view: wgpu::TextureView,
     _lod_ssao_tex: wgpu::Texture,
     lod_ssao_view: wgpu::TextureView,
+    _lod_trans_tex: wgpu::Texture,
+    lod_trans_view: wgpu::TextureView,
     lod_depth_tex: wgpu::Texture,
     lod_depth_view: wgpu::TextureView,
     _hiz_tex: wgpu::Texture,
@@ -286,6 +288,19 @@ impl ScreenTargets {
         });
         let lod_ssao_view = lod_ssao_tex.create_view(&Default::default());
 
+        let lod_trans_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("voxel_lod_trans_color"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let lod_trans_view = lod_trans_tex.create_view(&Default::default());
+
         let lod_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("voxel_lod_depth"),
             size,
@@ -345,6 +360,8 @@ impl ScreenTargets {
             lod_color_view,
             _lod_ssao_tex: lod_ssao_tex,
             lod_ssao_view,
+            _lod_trans_tex: lod_trans_tex,
+            lod_trans_view,
             lod_depth_tex,
             lod_depth_view,
             _hiz_tex: hiz_tex,
@@ -877,8 +894,10 @@ impl VoxelLodNinePhase {
                 cache: None,
             })
         };
-        let draw_solid_pipeline =
-            make_draw("voxel_lod_stage4_solid", Some(wgpu::Face::Back), None, true);
+        // Disable back-face culling here because bucket 1 (DoubleSided cross quads)
+        // shares this indirect stream; directional buckets 2..7 are already camera-facing
+        // culled in `cs_cmdgen`.
+        let draw_solid_pipeline = make_draw("voxel_lod_stage4_solid", None, None, true);
         let draw_translucent_pipeline = make_draw(
             "voxel_lod_stage4_trans",
             None,
@@ -965,6 +984,7 @@ impl VoxelLodNinePhase {
                 float_tex_entry(1, wgpu::ShaderStages::FRAGMENT),
                 depth_tex_entry(2, wgpu::ShaderStages::FRAGMENT),
                 depth_tex_entry(3, wgpu::ShaderStages::FRAGMENT),
+                float_tex_entry(4, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let comp_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -990,7 +1010,7 @@ impl VoxelLodNinePhase {
                 entry_point: Some("fs_composite"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: scene_color_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -1097,17 +1117,21 @@ impl VoxelLodNinePhase {
                 "voxel_lod_section_meta",
                 u64::from(new_cap) * std::mem::size_of::<SectionMeta>() as u64,
             );
-            encoder.copy_buffer_to_buffer(&self.section_meta_buf, 0, &new_meta, 0, old_meta_bytes);
-            self.section_meta_buf = new_meta;
-
             let old_vis_bytes = self.visibility_buf.size();
             let new_vis = storage_buf(device, "voxel_lod_visibility", u64::from(new_cap) * 4);
-            encoder.copy_buffer_to_buffer(&self.visibility_buf, 0, &new_vis, 0, old_vis_bytes);
+            let mut copy_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("voxel_lod_section_meta_grow"),
+            });
+            copy_enc.copy_buffer_to_buffer(&self.section_meta_buf, 0, &new_meta, 0, old_meta_bytes);
+            copy_enc.copy_buffer_to_buffer(&self.visibility_buf, 0, &new_vis, 0, old_vis_bytes);
+            queue.submit(std::iter::once(copy_enc.finish()));
+            self.section_meta_buf = new_meta;
             self.visibility_buf = new_vis;
 
             self.visible_sections_buf =
                 storage_buf(device, "voxel_lod_visible_sections", u64::from(new_cap) * 4);
             self.section_meta_cap = new_cap;
+            let _ = encoder;
         }
         let off = u64::from(mesh_id) * std::mem::size_of::<SectionMeta>() as u64;
         queue.write_buffer(&self.section_meta_buf, off, bytemuck::bytes_of(&meta));
@@ -1274,8 +1298,8 @@ impl VoxelLodNinePhase {
             render_params: [
                 16.0 / atlas_w.max(1) as f32,
                 16.0 / atlas_h.max(1) as f32,
-                0.1,
-                2e-6,
+                0.5,
+                -2e-6,
             ],
         };
         queue.write_buffer(&self.draw_uniform_buf, 0, bytemuck::bytes_of(&draw_u));
@@ -1512,15 +1536,18 @@ impl VoxelLodNinePhase {
         }
 
         // ---------------------------------------------------------------------
-        // Phase 7: Post-opaque SSAO (optional, lightweight compute).
+        // Phase 7: Post-opaque SSAO (always runs when supported so output alpha
+        // is clean 1.0/0.0 coverage even when SSAO shading itself is disabled).
         // ---------------------------------------------------------------------
-        let active_color_view = if self.ssao_mode == VoxelLodSsaoMode::On
-            && let (Some(pipe), Some(layout)) = (&self.ssao_pipeline, &self.ssao_layout)
+        let active_color_view = if let (Some(pipe), Some(layout)) =
+            (&self.ssao_pipeline, &self.ssao_layout)
         {
+            let view_mat = inv_proj * frame.view_proj;
+            let enabled = f32::from(u8::from(self.ssao_mode == VoxelLodSsaoMode::On));
             let su = SsaoUniforms {
                 inv_proj: inv_proj.to_cols_array_2d(),
-                proj: frame.proj.to_cols_array_2d(),
-                params: [w as f32, h as f32, 0.55, 1.0],
+                proj: view_mat.to_cols_array_2d(),
+                params: [w as f32, h as f32, 0.55, enabled],
                 tuning: [1.5, 0.08, 0.0, 0.0],
             };
             queue.write_buffer(&self.ssao_uniform_buf, 0, bytemuck::bytes_of(&su));
@@ -1571,11 +1598,11 @@ impl VoxelLodNinePhase {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("voxel_lod_phase8_translucent"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: active_color_view,
+                    view: &targets.lod_trans_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1637,6 +1664,10 @@ impl VoxelLodNinePhase {
                     wgpu::BindGroupEntry {
                         binding: 3,
                         resource: wgpu::BindingResource::TextureView(&targets.bound_depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&targets.lod_trans_view),
                     },
                 ],
             });

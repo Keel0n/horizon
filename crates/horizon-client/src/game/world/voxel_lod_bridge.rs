@@ -125,6 +125,7 @@ enum WorkerCmd {
         chunk_z: i32,
     },
     ReemitAll,
+    ResyncOctree,
     OctreeRequests(Vec<BrickKey>),
     CleanerCandidates {
         candidates: Vec<(u32, u32)>,
@@ -208,8 +209,11 @@ impl WorkerState {
             return existing;
         }
         let id = self.mesh_id_free.pop().unwrap_or_else(|| {
-            let id = self.next_octree_mesh_id;
-            self.next_octree_mesh_id = self.next_octree_mesh_id.wrapping_add(1);
+            let mut id = self.next_octree_mesh_id;
+            while id == EMPTY_MESH || id == horizon_voxel_lod::NULL_MESH {
+                id = id.wrapping_add(1);
+            }
+            self.next_octree_mesh_id = id.wrapping_add(1);
             id
         });
         self.mesh_ids.insert(key, id);
@@ -223,39 +227,52 @@ impl WorkerState {
     }
 
     /// Synchronizes `key`'s `mesh_id` into `NodeManager` so `GpuNode::mesh_id`
-    /// matches `SectionMeta`'s slot on GPU without clobbering existing subtrees.
+    /// matches `SectionMeta`'s slot on GPU regardless of arrival order (bottom-up
+    /// or top-down) and without clobbering existing nested subtrees.
     fn register_octree_mesh(&mut self, key: BrickKey, mesh_id: u32) {
-        if key.level == MAX_LEVEL {
-            if self.node_manager.node_id(key).is_none() {
-                let _ = self.node_manager.insert_root(key, mesh_id);
-            } else {
-                let _ = self.node_manager.set_node_mesh(key, mesh_id);
-            }
-            return;
+        // Build top-down ancestor chain [root (L4), ..., parent, key].
+        let mut chain = vec![key];
+        let mut cur = key;
+        while let Some(p) = cur.parent() {
+            chain.push(p);
+            cur = p;
         }
+        chain.reverse();
 
-        // If this node already exists in the octree, update its mesh_id in place.
-        if self.node_manager.node_id(key).is_some() {
-            let _ = self.node_manager.set_node_mesh(key, mesh_id);
-            return;
-        }
-
-        // Ensure the enclosing L4 root exists so GPU traversal can reach descendants.
-        let mut root = key;
-        while let Some(p) = root.parent() {
-            root = p;
-        }
+        let root = chain[0];
         if root.level == MAX_LEVEL && self.node_manager.node_id(root).is_none() {
-            let root_mesh = self.mesh_ids.get(&root).copied().unwrap_or(EMPTY_MESH);
+            let root_mesh = if root == key {
+                mesh_id
+            } else {
+                self.mesh_ids.get(&root).copied().unwrap_or(EMPTY_MESH)
+            };
             let _ = self.node_manager.insert_root(root, root_mesh);
+        } else if root == key {
+            let _ = self.node_manager.set_node_mesh(root, mesh_id);
         }
 
-        // Attach to direct parent if present and none of its existing direct children
-        // hold nested subtrees that `set_children` would replace.
-        if let Some(parent) = key.parent()
-            && let Some(pid) = self.node_manager.node_id(parent)
-            && let Some(pnode) = self.node_manager.node(pid)
-        {
+        for pair in chain.windows(2) {
+            let parent = pair[0];
+            let child = pair[1];
+            let target_mesh = if child == key {
+                mesh_id
+            } else {
+                self.mesh_ids.get(&child).copied().unwrap_or(EMPTY_MESH)
+            };
+
+            if self.node_manager.node_id(child).is_some() {
+                if child == key {
+                    let _ = self.node_manager.set_node_mesh(child, mesh_id);
+                }
+                continue;
+            }
+
+            let Some(pid) = self.node_manager.node_id(parent) else {
+                break;
+            };
+            let Some(pnode) = self.node_manager.node(pid) else {
+                break;
+            };
             let can_replace = match pnode.child_range() {
                 None => true,
                 Some((ptr, count)) => (0..count).all(|i| {
@@ -264,16 +281,24 @@ impl WorkerState {
                         .is_some_and(|c| !c.has_children())
                 }),
             };
-            if can_replace && let Some(children_keys) = parent.children() {
-                let mut children: Vec<(BrickKey, u32)> = Vec::new();
-                for ck in children_keys {
-                    if let Some(&cid) = self.mesh_ids.get(&ck) {
-                        children.push((ck, cid));
-                    }
+            if !can_replace {
+                break;
+            }
+            let Some(children_keys) = parent.children() else {
+                break;
+            };
+            let mut children: Vec<(BrickKey, u32)> = Vec::new();
+            for ck in children_keys {
+                if ck == child {
+                    children.push((ck, target_mesh));
+                } else if let Some(&cid) = self.mesh_ids.get(&ck) {
+                    children.push((ck, cid));
+                } else if self.node_manager.node_id(ck).is_some() {
+                    children.push((ck, EMPTY_MESH));
                 }
-                if !children.is_empty() {
-                    let _ = self.node_manager.set_children(parent, &children);
-                }
+            }
+            if !children.is_empty() {
+                let _ = self.node_manager.set_children(parent, &children);
             }
         }
     }
@@ -311,6 +336,7 @@ impl WorkerState {
         if self.store_dir.as_deref() == Some(dir.as_path()) {
             return;
         }
+        let switching = self.store_dir.is_some();
         self.flush_store_logged("switch");
         match VoxelLodStore::open(&world_dir) {
             Ok(store) => {
@@ -319,6 +345,16 @@ impl WorkerState {
                     "voxel-lod: opened disk store at {} (existing files={files} bytes={bytes})",
                     dir.display()
                 );
+                if switching {
+                    self.node_manager.clear();
+                    self.node_cleaner = NodeCleaner::default();
+                    self.mesh_ids.clear();
+                    self.mesh_id_free.clear();
+                    self.next_octree_mesh_id = 0;
+                    self.ingested_chunks.clear();
+                    self.ingested_count = 0;
+                    self.pending_out.clear();
+                }
                 self.world = VoxelLodWorld::with_store(MAX_CACHED_BRICKS, store);
                 self.store_dir = Some(dir);
                 self.last_flush = Instant::now();
@@ -441,6 +477,9 @@ impl WorkerState {
                     let _ = mesh_id;
                 } else {
                     self.node_manager.reject_request(key);
+                    if self.node_manager.node_id(key).is_some() {
+                        let _ = self.node_manager.set_node_mesh(key, EMPTY_MESH);
+                    }
                     let mesh_id = self.free_mesh_id(key);
                     self.pending_out.push_back(WorkerOut::Remove {
                         epoch,
@@ -815,12 +854,37 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
                 log::info!("voxel-lod: re-queued {count} cached bricks after pack reload");
             }
         }
+        WorkerCmd::ResyncOctree => {
+            let snap = state.node_manager.full_snapshot_batch();
+            if !snap.is_empty() {
+                state.pending_out.push_back(WorkerOut::OctreeBatch {
+                    epoch,
+                    batch: Box::new(snap),
+                });
+            }
+        }
         WorkerCmd::OctreeRequests(keys) => {
             let accepted = state.node_manager.submit_gpu_requests(&keys);
             for key in accepted {
                 if state.world.get_brick(key).is_none() {
                     state.node_manager.reject_request(key);
+                } else {
+                    // Ensure existing children are registered if already meshed.
+                    if let Some(children) = key.children() {
+                        for ck in children {
+                            if let Some(&cid) = state.mesh_ids.get(&ck) {
+                                state.register_octree_mesh(ck, cid);
+                            }
+                        }
+                    }
                 }
+            }
+            let batch = state.node_manager.take_update_batch();
+            if !batch.is_empty() {
+                state.pending_out.push_back(WorkerOut::OctreeBatch {
+                    epoch,
+                    batch: Box::new(batch),
+                });
             }
         }
         WorkerCmd::CleanerCandidates {
@@ -866,7 +930,7 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
 }
 
 fn worker_main(
-    cmd_rx: Receiver<WorkerCmd>,
+    cmd_rx: Receiver<(u64, WorkerCmd)>,
     out_tx: SyncSender<WorkerOut>,
     queue_len: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
@@ -892,9 +956,12 @@ fn worker_main(
                 break;
             }
             match cmd_rx.try_recv() {
-                Ok(cmd) => {
+                Ok((cmd_epoch, cmd)) => {
                     queue_len.fetch_sub(1, Ordering::Relaxed);
                     let current_gen = generation.load(Ordering::Acquire);
+                    if !matches!(cmd, WorkerCmd::Shutdown) && cmd_epoch != current_gen {
+                        continue;
+                    }
                     if handle_cmd(&mut state, cmd, current_gen) {
                         shutting_down = true;
                         break;
@@ -960,9 +1027,12 @@ fn worker_main(
 
         // Idle: block cleanly until the next command arrives.
         match cmd_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(cmd) => {
+            Ok((cmd_epoch, cmd)) => {
                 queue_len.fetch_sub(1, Ordering::Relaxed);
                 let current_gen = generation.load(Ordering::Acquire);
+                if !matches!(cmd, WorkerCmd::Shutdown) && cmd_epoch != current_gen {
+                    continue;
+                }
                 if handle_cmd(&mut state, cmd, current_gen) {
                     state.flush_store_logged("shutdown");
                     break;
@@ -984,7 +1054,7 @@ struct BakedModelsMsg {
 
 /// Non-blocking render-thread handle to the `horizon-voxel-lod` background worker.
 pub(super) struct VoxelLodBridge {
-    cmd_tx: Option<SyncSender<WorkerCmd>>,
+    cmd_tx: Option<SyncSender<(u64, WorkerCmd)>>,
     out_rx: Receiver<WorkerOut>,
     worker: Option<JoinHandle<()>>,
     queue_len: Arc<AtomicUsize>,
@@ -998,6 +1068,10 @@ pub(super) struct VoxelLodBridge {
     models_uploaded: bool,
     model_bake_in_flight: bool,
     model_reload_gen: u64,
+    pending_lut: Option<Arc<MaterialLut>>,
+    pending_model_table: Option<Arc<ModelMetadataTable>>,
+    pending_reemit: bool,
+    pending_resync: bool,
     bake_rx: Option<Receiver<BakedModelsMsg>>,
     store_dir: Option<PathBuf>,
     last_center: Option<(i32, i32)>,
@@ -1016,7 +1090,7 @@ impl Drop for VoxelLodBridge {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(tx) = self.cmd_tx.take() {
-            let _ = tx.try_send(WorkerCmd::Shutdown);
+            let _ = tx.try_send((self.generation.load(Ordering::Acquire), WorkerCmd::Shutdown));
         }
         // Join briefly on exit so pending dirty bricks are flushed cleanly to disk.
         if let Some(handle) = self.worker.take() {
@@ -1072,6 +1146,10 @@ impl VoxelLodBridge {
             models_uploaded: false,
             model_bake_in_flight: false,
             model_reload_gen: 0,
+            pending_lut: None,
+            pending_model_table: None,
+            pending_reemit: false,
+            pending_resync: false,
             bake_rx: None,
             store_dir: None,
             last_center: None,
@@ -1086,7 +1164,8 @@ impl VoxelLodBridge {
         let Some(tx) = &self.cmd_tx else {
             return false;
         };
-        match tx.try_send(cmd) {
+        let epoch = self.generation.load(Ordering::Acquire);
+        match tx.try_send((epoch, cmd)) {
             Ok(()) => {
                 self.queue_len.fetch_add(1, Ordering::Relaxed);
                 true
@@ -1139,6 +1218,10 @@ impl VoxelLodBridge {
         self.models_uploaded = false;
         self.model_bake_in_flight = false;
         self.model_reload_gen = self.model_reload_gen.wrapping_add(1);
+        self.pending_lut = None;
+        self.pending_model_table = None;
+        self.pending_reemit = false;
+        self.pending_resync = false;
         self.bake_rx = None;
         self.store_dir = None;
         self.last_center = None;
@@ -1166,8 +1249,9 @@ impl VoxelLodBridge {
             r.invalidate_voxel_lod_models();
         }
         // Pack reload installs a fresh Renderer, so re-emit cached brick meshes
-        // from the preserved VoxelLodWorld without touching disk storage.
-        let _ = self.try_send_cmd(WorkerCmd::ReemitAll);
+        // and send a full octree snapshot without touching disk storage.
+        self.pending_reemit = !self.try_send_cmd(WorkerCmd::ReemitAll);
+        self.pending_resync = !self.try_send_cmd(WorkerCmd::ResyncOctree);
     }
 
     /// Kicks off non-blocking background baking of 6-face model impostors from
@@ -1206,10 +1290,16 @@ impl VoxelLodBridge {
                                 mat_to_model[c.mat_id as usize] = model_id;
                             }
                         }
-                        let table = ModelMetadataTable::from_bakery(&msg.catalog.bakery)
-                            .with_block_map(mat_to_model);
-                        let _ = self.try_send_cmd(WorkerCmd::SetModelTable(Arc::new(table)));
-                        let _ = self.try_send_cmd(WorkerCmd::ReemitAll);
+                        let table = Arc::new(
+                            ModelMetadataTable::from_bakery(&msg.catalog.bakery)
+                                .with_block_map(mat_to_model),
+                        );
+                        if !self.try_send_cmd(WorkerCmd::SetModelTable(Arc::clone(&table))) {
+                            self.pending_model_table = Some(table);
+                        }
+                        if !self.try_send_cmd(WorkerCmd::ReemitAll) {
+                            self.pending_reemit = true;
+                        }
                         self.models_uploaded = true;
                         log::info!(
                             "voxel-lod: uploaded {} deduplicated 6-face models (gen={})",
@@ -1284,7 +1374,7 @@ impl VoxelLodBridge {
         let mut vegetation_mat_ids: HashSet<u16> = HashSet::new();
         // Material index 0 is reserved for air/empty.
         let mut materials = vec![MaterialEntry::default()];
-        let mut key_to_mat: HashMap<([u32; 6], u32, [u32; 4]), u16> = HashMap::new();
+        let mut key_to_mat: HashMap<(String, [u32; 6], u32, [u32; 4]), u16> = HashMap::new();
 
         for raw_id in 0..state_count {
             let state_id = horizon_world::registry::BlockStateId(raw_id as u32);
@@ -1415,8 +1505,9 @@ impl VoxelLodBridge {
             };
 
             let tint_bits = tint.map(f32::to_bits);
+            let mat_key = (name.to_owned(), face_layers, flags, tint_bits);
             let mut mat_overflow = false;
-            let mat_id = if let Some(&existing) = key_to_mat.get(&(face_layers, flags, tint_bits)) {
+            let mat_id = if let Some(&existing) = key_to_mat.get(&mat_key) {
                 existing
             } else if materials.len() < u16::MAX as usize {
                 let id = materials.len() as u16;
@@ -1430,7 +1521,7 @@ impl VoxelLodBridge {
                     flags,
                     tint,
                 ));
-                key_to_mat.insert((face_layers, flags, tint_bits), id);
+                key_to_mat.insert(mat_key, id);
                 id
             } else {
                 mat_overflow = true;
@@ -1466,7 +1557,9 @@ impl VoxelLodBridge {
             lava_mat_ids,
             vegetation_mat_ids,
         });
-        let _ = self.try_send_cmd(WorkerCmd::SetMaterialLut(lut));
+        if !self.try_send_cmd(WorkerCmd::SetMaterialLut(Arc::clone(&lut))) {
+            self.pending_lut = Some(lut);
+        }
         self.classes = classes;
         self.materials_uploaded = true;
         log::info!(
@@ -1521,6 +1614,24 @@ impl VoxelLodBridge {
         self.ensure_materials(pack, renderer);
         self.ensure_biome_lut(biomes, renderer);
         self.ensure_models(pack, biomes, renderer);
+
+        // Retry any essential one-shot worker commands dropped during channel pressure.
+        if let Some(lut) = self.pending_lut.take()
+            && !self.try_send_cmd(WorkerCmd::SetMaterialLut(Arc::clone(&lut)))
+        {
+            self.pending_lut = Some(lut);
+        }
+        if let Some(table) = self.pending_model_table.take()
+            && !self.try_send_cmd(WorkerCmd::SetModelTable(Arc::clone(&table)))
+        {
+            self.pending_model_table = Some(table);
+        }
+        if self.pending_reemit && self.try_send_cmd(WorkerCmd::ReemitAll) {
+            self.pending_reemit = false;
+        }
+        if self.pending_resync && self.try_send_cmd(WorkerCmd::ResyncOctree) {
+            self.pending_resync = false;
+        }
 
         let frame_start = Instant::now();
 
@@ -1726,7 +1837,7 @@ fn extract_chunk_sections(
                         continue;
                     }
                     any_non_air = true;
-                    let biome = section.biome_at_block(idx).min(u16::MAX as u32) as u16;
+                    let biome = section.biome_at_block(idx).min(511) as u16;
                     dense.set(
                         lx,
                         ly,
