@@ -120,6 +120,8 @@ struct MaterialLut {
     water_mat_ids: Arc<HashSet<u16>>,
     lava_mat_ids: HashSet<u16>,
     vegetation_mat_ids: HashSet<u16>,
+    grassy_surface_mat_ids: HashSet<u16>,
+    dirt_mat_id: Option<u16>,
 }
 
 impl MaterialLut {
@@ -136,6 +138,25 @@ impl MaterialLut {
     #[inline]
     fn is_vegetation_mat(&self, mat_id: u32) -> bool {
         mat_id <= u16::MAX as u32 && self.vegetation_mat_ids.contains(&(mat_id as u16))
+    }
+
+    #[inline]
+    fn skirt_voxel(&self, v: PackedVoxel) -> PackedVoxel {
+        if let Some(dirt_id) = self.dirt_mat_id
+            && v.block_id() <= u16::MAX as u32
+            && self.grassy_surface_mat_ids.contains(&(v.block_id() as u16))
+        {
+            PackedVoxel::new(
+                u32::from(dirt_id),
+                v.biome_id(),
+                v.sky_light(),
+                v.block_light(),
+                OpacityClass::Opaque,
+                ShapeHint::FullCube,
+            )
+        } else {
+            v
+        }
     }
 }
 
@@ -511,7 +532,8 @@ impl WorkerState {
             lut.as_deref()
                 .is_some_and(|l| l.is_vegetation_mat(v.block_id()))
         };
-        self.world.ingest_chunk_surface(
+        let skirt_voxel = |v: PackedVoxel| lut.as_deref().map_or(v, |l| l.skirt_voxel(v));
+        self.world.ingest_chunk_surface_with_skirt(
             chunk_x,
             chunk_z,
             sections,
@@ -519,6 +541,7 @@ impl WorkerState {
             is_water,
             is_lava,
             is_vegetation,
+            skirt_voxel,
         );
         if self.ingested_chunks.insert((chunk_x, chunk_z)) {
             self.ingested_count = self.ingested_count.saturating_add(1);
@@ -1734,6 +1757,7 @@ impl VoxelLodBridge {
         let mut water_mat_ids: HashSet<u16> = HashSet::new();
         let mut lava_mat_ids: HashSet<u16> = HashSet::new();
         let mut vegetation_mat_ids: HashSet<u16> = HashSet::new();
+        let mut grassy_surface_mat_ids: HashSet<u16> = HashSet::new();
         // Material index 0 is reserved for air/empty.
         let mut materials = vec![MaterialEntry::default()];
         let mut key_to_mat: HashMap<(String, [u32; 6], u32, [u32; 4], bool), u16> = HashMap::new();
@@ -1915,6 +1939,12 @@ impl VoxelLodBridge {
                 if is_vegetation {
                     vegetation_mat_ids.insert(mat_id);
                 }
+                if name == "minecraft:grass_block"
+                    || name == "minecraft:podzol"
+                    || name == "minecraft:mycelium"
+                {
+                    grassy_surface_mat_ids.insert(mat_id);
+                }
             }
 
             let class = BlockLodClass {
@@ -1986,6 +2016,7 @@ impl VoxelLodBridge {
                 })
             })
             .unwrap_or_default();
+        let dirt_mat_id = name_to_class.get("minecraft:dirt").map(|c| c.mat_id);
         let lut = Arc::new(MaterialLut {
             name_to_class,
             snowy_name_to_class,
@@ -1999,6 +2030,8 @@ impl VoxelLodBridge {
             water_mat_ids: Arc::new(water_mat_ids),
             lava_mat_ids,
             vegetation_mat_ids,
+            grassy_surface_mat_ids,
+            dirt_mat_id,
         });
         if !self.try_send_cmd(WorkerCmd::SetMaterialLut(Arc::clone(&lut))) {
             self.pending_lut = Some(lut);

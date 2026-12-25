@@ -12,8 +12,8 @@ use crate::mesh::{
 use crate::pyramid::downsample_2x2x2;
 use crate::store::VoxelLodStore;
 use crate::surface::{
-    ChunkSurfaceConfig, SurfaceFilterStats, extract_chunk_surface, extract_surface_shell,
-    extract_surface_shell_with_lava,
+    ChunkSurfaceConfig, SurfaceFilterStats, extract_chunk_surface_with_skirt,
+    extract_surface_shell, extract_surface_shell_with_lava,
 };
 use crate::voxel::PackedVoxel;
 
@@ -348,8 +348,46 @@ impl VoxelLodWorld {
         FLava: Fn(PackedVoxel) -> bool,
         FVeg: Fn(PackedVoxel) -> bool,
     {
-        let (filtered, stats) =
-            extract_chunk_surface(sections, config, is_water, is_lava, is_vegetation);
+        self.ingest_chunk_surface_with_skirt(
+            chunk_x,
+            chunk_z,
+            sections,
+            config,
+            is_water,
+            is_lava,
+            is_vegetation,
+            |v| v,
+        )
+    }
+
+    /// Applies full-chunk top-down surface extraction with a subsurface
+    /// `skirt_voxel` fallback (preventing stacked grass sides on cliff skirts).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_chunk_surface_with_skirt<FWater, FLava, FVeg, FSkirt>(
+        &mut self,
+        chunk_x: i32,
+        chunk_z: i32,
+        sections: &[(i32, DenseSection)],
+        config: ChunkSurfaceConfig,
+        is_water: FWater,
+        is_lava: FLava,
+        is_vegetation: FVeg,
+        skirt_voxel: FSkirt,
+    ) -> SurfaceFilterStats
+    where
+        FWater: Fn(PackedVoxel) -> bool,
+        FLava: Fn(PackedVoxel) -> bool,
+        FVeg: Fn(PackedVoxel) -> bool,
+        FSkirt: Fn(PackedVoxel) -> PackedVoxel,
+    {
+        let (filtered, stats) = extract_chunk_surface_with_skirt(
+            sections,
+            config,
+            is_water,
+            is_lava,
+            is_vegetation,
+            skirt_voxel,
+        );
         self.surface_stats.merge(stats);
         let kept_sections: HashSet<i32> = filtered.iter().map(|(sy, _)| *sy).collect();
         for (section_y, sec) in &filtered {

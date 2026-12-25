@@ -404,11 +404,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let u_clamped = clamp(in.uv.x, 0.0, max_u_tile + 0.999);
     let v_clamped = clamp(in.uv.y, 0.0, max_v_tile + 0.999);
-    let local_uv = clamp(
-        fract(vec2<f32>(u_clamped, v_clamped)),
-        vec2<f32>(0.5 / 16.0),
-        vec2<f32>(15.5 / 16.0),
-    );
+    let raw_local_uv = fract(vec2<f32>(u_clamped, v_clamped));
+    // Mip-aware inset: keep bilinear/trilinear taps strictly inside the 16x16
+    // face tile on mip 0..3 so adjacent faces/models in the packed atlas
+    // cannot bleed across block boundaries.
+    let dx_face = (dx / max(tile_scale, vec2<f32>(1e-6))) * 16.0;
+    let dy_face = (dy / max(tile_scale, vec2<f32>(1e-6))) * 16.0;
+    let rho = max(length(dx_face), length(dy_face));
+    let mip = clamp(log2(max(rho, 1.0)), 0.0, 3.0);
+    let inset = clamp(0.5 * exp2(ceil(mip)) / 16.0, 0.5 / 16.0, 0.49);
+    let local_uv = clamp(raw_local_uv, vec2<f32>(inset), vec2<f32>(1.0 - inset));
     let origin_layer = atlas_face_origin(model_id, face_idx);
     let tex_pos = origin_layer.xy + local_uv * tile_scale;
     let layer = i32(origin_layer.z);
@@ -417,9 +422,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var texel = textureSampleGrad(model_atlas, model_sampler, tex_pos, layer, dx, dy);
 
     // 4. Mip-0 alpha cutout & partial-tint LSB check (prevents vanishing foliage).
+    // Uses mip-0 0.5-texel inset so cutout silhouettes stay crisp at distance.
     var mip0_alpha = texel.a;
     if use_discard || tint_state == 1u {
-        mip0_alpha = textureSampleLevel(model_atlas, model_sampler, tex_pos, layer, 0.0).a;
+        let local_uv_mip0 = clamp(
+            raw_local_uv,
+            vec2<f32>(0.5 / 16.0),
+            vec2<f32>(15.5 / 16.0),
+        );
+        let tex_pos_mip0 = origin_layer.xy + local_uv_mip0 * tile_scale;
+        mip0_alpha = textureSampleLevel(model_atlas, model_sampler, tex_pos_mip0, layer, 0.0).a;
         if use_discard && mip0_alpha <= u.render_params.z {
             discard;
         }

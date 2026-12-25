@@ -216,6 +216,27 @@ where
     FLava: Fn(PackedVoxel) -> bool,
     FVeg: Fn(PackedVoxel) -> bool,
 {
+    extract_chunk_surface_with_skirt(sections, config, is_water, is_lava, is_vegetation, |v| v)
+}
+
+/// Performs full-chunk top-down surface-only extraction with a caller-supplied
+/// subsurface `skirt_voxel` fallback (e.g. mapping `grass_block` -> `dirt` so
+/// cliff skirts and inpainted columns never stack grass sides vertically).
+#[allow(clippy::too_many_arguments)]
+pub fn extract_chunk_surface_with_skirt<FWater, FLava, FVeg, FSkirt>(
+    sections: &[(i32, DenseSection)],
+    config: ChunkSurfaceConfig,
+    is_water: FWater,
+    is_lava: FLava,
+    is_vegetation: FVeg,
+    skirt_voxel: FSkirt,
+) -> (Vec<(i32, DenseSection)>, SurfaceFilterStats)
+where
+    FWater: Fn(PackedVoxel) -> bool,
+    FLava: Fn(PackedVoxel) -> bool,
+    FVeg: Fn(PackedVoxel) -> bool,
+    FSkirt: Fn(PackedVoxel) -> PackedVoxel,
+{
     let Some(grid) = ChunkGrid::new(sections) else {
         return (Vec::new(), SurfaceFilterStats::default());
     };
@@ -453,7 +474,7 @@ where
                             {
                                 orig
                             } else {
-                                col.surface_voxel
+                                skirt_voxel(col.surface_voxel)
                             };
                             set_out(&mut out_sections, &mut kept_non_air, x, sy, z, v);
                         }
@@ -482,7 +503,7 @@ where
                         {
                             orig
                         } else {
-                            col.surface_voxel
+                            skirt_voxel(col.surface_voxel)
                         };
                         set_out(&mut out_sections, &mut kept_non_air, x, sy, z, v);
                     }
@@ -1645,6 +1666,58 @@ mod tests {
                 }
             }
             assert!(has_non_air, "section {sy} contains only lit air");
+        }
+    }
+
+    #[test]
+    fn grass_cliff_skirt_and_inpaint_emit_dirt_not_stacked_grass() {
+        let mut world = HashMap::new();
+        // Build a cliff along x=7 (top y=40) dropping sharply to x=8 (top y=33).
+        // Leave air immediately underneath x=7 to exercise the non-opaque skirt fallback.
+        for z in 0..SECTION_SIZE {
+            for x in 0..SECTION_SIZE {
+                let top_y = if x <= 7 { 40 } else { 33 };
+                set_block(&mut world, x, top_y, z, grass());
+                if x != 7 {
+                    for y in 32..top_y {
+                        set_block(&mut world, x, y, z, stone());
+                    }
+                }
+            }
+        }
+
+        let input = to_vec(world);
+        let (out, _stats) = extract_chunk_surface_with_skirt(
+            &input,
+            ChunkSurfaceConfig::default(),
+            |_| false,
+            |_| false,
+            |_| false,
+            |v| {
+                if v.block_id() == ID_GRASS {
+                    PackedVoxel::new(
+                        ID_STONE,
+                        v.biome_id(),
+                        v.sky_light(),
+                        v.block_light(),
+                        OpacityClass::Opaque,
+                        ShapeHint::FullCube,
+                    )
+                } else {
+                    v
+                }
+            },
+        );
+
+        for z in 0..SECTION_SIZE {
+            assert_eq!(get_block(&out, 7, 40, z).block_id(), ID_GRASS);
+            for y in 32..40 {
+                assert_eq!(
+                    get_block(&out, 7, y, z).block_id(),
+                    ID_STONE,
+                    "cliff skirt at (7,{y},{z}) must emit subsurface block, not stacked grass_block"
+                );
+            }
         }
     }
 
