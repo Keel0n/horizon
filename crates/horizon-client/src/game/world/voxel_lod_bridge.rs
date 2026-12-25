@@ -1736,7 +1736,7 @@ impl VoxelLodBridge {
         let mut vegetation_mat_ids: HashSet<u16> = HashSet::new();
         // Material index 0 is reserved for air/empty.
         let mut materials = vec![MaterialEntry::default()];
-        let mut key_to_mat: HashMap<(String, [u32; 6], u32, [u32; 4]), u16> = HashMap::new();
+        let mut key_to_mat: HashMap<(String, [u32; 6], u32, [u32; 4], bool), u16> = HashMap::new();
 
         for raw_id in 0..state_count {
             let state_id = horizon_world::registry::BlockStateId(raw_id as u32);
@@ -1792,6 +1792,10 @@ impl VoxelLodBridge {
                 || name == "minecraft:muddy_mangrove_roots";
             let is_glass = name.contains("glass") || name.contains("ice");
             let is_leaves = name.contains("leaves");
+            let is_waterlogged = state
+                .properties
+                .get("waterlogged")
+                .is_some_and(|v| v == "true");
             let is_cross = (name.contains("grass") && !name.contains("grass_block"))
                 || name == "minecraft:bamboo"
                 || name.contains("dead_bush")
@@ -1808,6 +1812,7 @@ impl VoxelLodBridge {
                 || name.contains("allium")
                 || name.contains("mushroom")
                 || name.contains("seagrass")
+                || name.contains("kelp")
                 || name.contains("sugar_cane")
                 || name.contains("vine")
                 || (name.contains("roots") && !name.contains("mangrove_roots"))
@@ -1868,7 +1873,15 @@ impl VoxelLodBridge {
             };
 
             let tint_bits = tint.map(f32::to_bits);
-            let mat_key = (name.to_owned(), face_layers, flags, tint_bits);
+            // Keep waterlogged and dry states distinct so blocks like *_leaves, slabs,
+            // and stairs never inherit `fluid_model_id = water` from a waterlogged sibling.
+            let mat_key = (
+                name.to_owned(),
+                face_layers,
+                flags,
+                tint_bits,
+                is_waterlogged,
+            );
             let mut mat_overflow = false;
             let mat_id = if let Some(&existing) = key_to_mat.get(&mat_key) {
                 existing
@@ -1919,7 +1932,7 @@ impl VoxelLodBridge {
                 // Prefer the registry's default block state (e.g. grass_block[snowy=false])
                 // instead of the first enumerated state in registry order.
                 name_to_class.insert(name.to_owned(), class);
-            } else {
+            } else if !is_waterlogged {
                 name_to_class.entry(name.to_owned()).or_insert(class);
             }
         }
