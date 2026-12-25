@@ -80,8 +80,9 @@ const OCTREE_READBACK_SLOTS: usize = 3;
 const TRAVERSE_UNIFORM_STRIDE: u64 = 256;
 
 const READBACK_FREE: u8 = 0;
-const READBACK_PENDING: u8 = 1;
-const READBACK_MAPPED: u8 = 2;
+const READBACK_NEEDS_MAP: u8 = 1;
+const READBACK_PENDING: u8 = 2;
+const READBACK_MAPPED: u8 = 3;
 
 /// Uniform parameters consumed by `voxel_lod_traverse.wgsl` (240 B, stride 256 B).
 #[repr(C)]
@@ -1073,20 +1074,9 @@ impl VoxelLodOctreeGpu {
             }
             slot.frame_id = base_uniforms.frame_params[0];
             slot.cleaner_ran = cleaner_ran;
-            slot.state.store(READBACK_PENDING, Ordering::Release);
-            let state = Arc::clone(&slot.state);
-            slot.buffer
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |res| {
-                    state.store(
-                        if res.is_ok() {
-                            READBACK_MAPPED
-                        } else {
-                            READBACK_FREE
-                        },
-                        Ordering::Release,
-                    );
-                });
+            // Defer map_async until after the command encoder containing the copy
+            // has been submitted (in poll_readback on the next frame).
+            slot.state.store(READBACK_NEEDS_MAP, Ordering::Release);
         }
     }
 
@@ -1094,7 +1084,25 @@ impl VoxelLodOctreeGpu {
     pub fn poll_readback(&mut self) -> Vec<OctreeReadbackData> {
         let mut out = Vec::new();
         for slot in &mut self.readback_slots {
-            if slot.state.load(Ordering::Acquire) != READBACK_MAPPED {
+            let st = slot.state.load(Ordering::Acquire);
+            if st == READBACK_NEEDS_MAP {
+                slot.state.store(READBACK_PENDING, Ordering::Release);
+                let state = Arc::clone(&slot.state);
+                slot.buffer
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |res| {
+                        state.store(
+                            if res.is_ok() {
+                                READBACK_MAPPED
+                            } else {
+                                READBACK_FREE
+                            },
+                            Ordering::Release,
+                        );
+                    });
+                continue;
+            }
+            if st != READBACK_MAPPED {
                 continue;
             }
             let data = {
