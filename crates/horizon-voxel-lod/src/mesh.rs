@@ -1562,7 +1562,14 @@ fn face_light(
     let (sky, mut blk) = if meta.face_self_light(face) {
         (voxel.sky_light(), voxel.block_light())
     } else if let Some(n) = neighbor {
-        (n.sky_light(), n.block_light())
+        if n.is_empty() {
+            // Stripped/unlit air neighbor (raw == 0) carries no explicit light data;
+            // fall back to the voxel's own stored sky/block light so Anvil-scanned
+            // foliage, mushrooms, and cliffs stay properly sunlit.
+            (voxel.sky_light(), voxel.block_light())
+        } else {
+            (n.sky_light(), n.block_light())
+        }
     } else {
         (voxel.sky_light(), voxel.block_light())
     };
