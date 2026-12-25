@@ -282,6 +282,33 @@ impl BrickKey {
             self.z.rem_euclid(REGION_SIDE) as u8,
         )
     }
+
+    /// Encodes this brick key into the 64-bit positional `SectionKey` (spec §4.2):
+    /// - `[63..60]` (4b): `level` (`0..=15`)
+    /// - `[59..52]` (8b signed): `y` (`-128..=127`)
+    /// - `[51..28]` (24b signed): `z` (`±8_388_608`)
+    /// - `[27..4]`  (24b signed): `x` (`±8_388_608`)
+    /// - `[3..0]`   (4b): reserved (`0`)
+    #[inline]
+    pub const fn to_section_key(self) -> u64 {
+        let lvl = (self.level as u64 & 0x0F) << 60;
+        let y = (self.y as u8 as u64) << 52;
+        let z = ((self.z as u32 & 0x00FF_FFFF) as u64) << 28;
+        let x = ((self.x as u32 & 0x00FF_FFFF) as u64) << 4;
+        lvl | y | z | x
+    }
+
+    /// Decodes a 64-bit positional `SectionKey` (spec §4.2) back into a `BrickKey`.
+    #[inline]
+    pub const fn from_section_key(key: u64) -> Self {
+        let level = ((key >> 60) & 0x0F) as u8;
+        let y = ((key >> 52) as u8 as i8) as i32;
+        let z_raw = ((key >> 28) & 0x00FF_FFFF) as i32;
+        let z = (z_raw << 8) >> 8;
+        let x_raw = ((key >> 4) & 0x00FF_FFFF) as i32;
+        let x = (x_raw << 8) >> 8;
+        Self { level, x, y, z }
+    }
 }
 
 #[cfg(test)]
@@ -368,5 +395,20 @@ mod tests {
         assert_eq!(r, RegionKey::new(0, -1, -2));
         assert_eq!(b.local_in_region(), (7, 7));
         assert_eq!(r.file_name(), "r.-1.-2.hvxl");
+    }
+
+    #[test]
+    fn section_key_64_roundtrip_signed() {
+        let cases = [
+            BrickKey::new(0, 0, 0, 0),
+            BrickKey::new(4, -1, -128, -8_388_608),
+            BrickKey::new(3, 8_388_607, 127, 8_388_607),
+            BrickKey::new(1, -12345, 7, 54321),
+        ];
+        for k in cases {
+            let encoded = k.to_section_key();
+            assert_eq!(encoded & 0x0F, 0, "reserved low nibble must be zero");
+            assert_eq!(BrickKey::from_section_key(encoded), k);
+        }
     }
 }

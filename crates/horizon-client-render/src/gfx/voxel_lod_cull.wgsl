@@ -76,14 +76,16 @@ fn bucket_count(brick: BrickGpuMeta, b: u32) -> u32 {
 
 fn bucket_faces_camera(b: u32, bmin: vec3<f32>, bmax: vec3<f32>) -> bool {
     // Camera is at origin in camera-relative coordinates.
+    // Bucket order matches spec §6.4:
+    // [0: Translucent, 1: DoubleSided, 2: -Y, 3: +Y, 4: -Z, 5: +Z, 6: -X, 7: +X].
     switch b {
-        case 0u: { return 0.0 > bmin.x; } // +X faces camera when cam.x > min.x
-        case 1u: { return 0.0 < bmax.x; } // -X faces camera when cam.x < max.x
-        case 2u: { return 0.0 > bmin.y; } // +Y
-        case 3u: { return 0.0 < bmax.y; } // -Y
-        case 4u: { return 0.0 > bmin.z; } // +Z
-        case 5u: { return 0.0 < bmax.z; } // -Z
-        default: { return true; }         // Cross (6) and Translucent (7) always considered
+        case 2u: { return 0.0 < bmax.y; } // -Y faces camera when cam.y < max.y
+        case 3u: { return 0.0 > bmin.y; } // +Y
+        case 4u: { return 0.0 < bmax.z; } // -Z
+        case 5u: { return 0.0 > bmin.z; } // +Z
+        case 6u: { return 0.0 < bmax.x; } // -X
+        case 7u: { return 0.0 > bmin.x; } // +X
+        default: { return true; }         // Translucent (0) and DoubleSided (1) always considered
     }
 }
 

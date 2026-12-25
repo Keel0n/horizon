@@ -1128,11 +1128,11 @@ impl VoxelLodRenderer {
         pass.set_bind_group(1, &self.draw_group, &[]);
 
         pass.set_pipeline(&self.draw_solid_pipeline);
-        for b in 0..6usize {
+        for b in 2..8usize {
             self.draw_bucket(pass, b);
         }
 
-        let cross = MeshBucket::DoubleSidedCross as usize;
+        let cross = MeshBucket::DoubleSided as usize;
         if self.active_bucket_counts[cross] > 0 {
             pass.set_pipeline(&self.draw_cross_pipeline);
             self.draw_bucket(pass, cross);

@@ -84,55 +84,33 @@ fn unpack_rgb(packed: u32) -> vec3<f32> {
 }
 
 fn sprite_layer_for_face(mat: MaterialEntry, face: u32) -> u32 {
+    // FaceDir order (spec §6.3 / ModelFace): 0=-Y, 1=+Y, 2=-Z, 3=+Z, 4=-X, 5=+X.
+    // MaterialEntry stores .x = PosX | (NegX<<16), .y = PosY | (NegY<<16), .z = PosZ | (NegZ<<16).
     switch face {
-        case 0u: { return mat.faces_flags.x & 0xFFFFu; }         // +X
-        case 1u: { return (mat.faces_flags.x >> 16u) & 0xFFFFu; } // -X
-        case 2u: { return mat.faces_flags.y & 0xFFFFu; }         // +Y
-        case 3u: { return (mat.faces_flags.y >> 16u) & 0xFFFFu; } // -Y
-        case 4u: { return mat.faces_flags.z & 0xFFFFu; }         // +Z
-        case 5u: { return (mat.faces_flags.z >> 16u) & 0xFFFFu; } // -Z
+        case 0u: { return (mat.faces_flags.y >> 16u) & 0xFFFFu; } // -Y
+        case 1u: { return mat.faces_flags.y & 0xFFFFu; }         // +Y
+        case 2u: { return (mat.faces_flags.z >> 16u) & 0xFFFFu; } // -Z
+        case 3u: { return mat.faces_flags.z & 0xFFFFu; }         // +Z
+        case 4u: { return (mat.faces_flags.x >> 16u) & 0xFFFFu; } // -X
+        case 5u: { return mat.faces_flags.x & 0xFFFFu; }         // +X
         default: { return mat.faces_flags.y & 0xFFFFu; }         // Cross uses top/side sprite
     }
 }
 
 fn cardinal_shade(face: u32) -> f32 {
     switch face {
-        case 2u: { return 1.0; } // Up
-        case 3u: { return 0.5; } // Down
-        case 4u, 5u: { return 0.8; } // North / South (+/-Z)
-        case 0u, 1u: { return 0.6; } // East / West (+/-X)
-        default: { return 0.85; } // Cross vegetation
+        case 1u: { return 1.0; }      // +Y Up
+        case 0u: { return 0.5; }      // -Y Down
+        case 2u, 3u: { return 0.8; }  // -Z / +Z
+        case 4u, 5u: { return 0.6; }  // -X / +X
+        default: { return 0.85; }     // Cross vegetation
     }
 }
 
 fn corner_pos(x: f32, y: f32, z: f32, du: f32, dv: f32, face: u32, corner: u32) -> vec3<f32> {
     // Exact mirror of DecodedQuad::corners() in horizon-voxel-lod/src/mesh.rs (outward CCW).
     switch face {
-        case 0u: { // +X
-            switch corner {
-                case 0u: { return vec3<f32>(x + 1.0, y, z + du); }
-                case 1u: { return vec3<f32>(x + 1.0, y, z); }
-                case 2u: { return vec3<f32>(x + 1.0, y + dv, z); }
-                default: { return vec3<f32>(x + 1.0, y + dv, z + du); }
-            }
-        }
-        case 1u: { // -X
-            switch corner {
-                case 0u: { return vec3<f32>(x, y, z); }
-                case 1u: { return vec3<f32>(x, y, z + du); }
-                case 2u: { return vec3<f32>(x, y + dv, z + du); }
-                default: { return vec3<f32>(x, y + dv, z); }
-            }
-        }
-        case 2u: { // +Y
-            switch corner {
-                case 0u: { return vec3<f32>(x, y + 1.0, z); }
-                case 1u: { return vec3<f32>(x, y + 1.0, z + dv); }
-                case 2u: { return vec3<f32>(x + du, y + 1.0, z + dv); }
-                default: { return vec3<f32>(x + du, y + 1.0, z); }
-            }
-        }
-        case 3u: { // -Y
+        case 0u: { // -Y
             switch corner {
                 case 0u: { return vec3<f32>(x, y, z + dv); }
                 case 1u: { return vec3<f32>(x, y, z); }
@@ -140,7 +118,23 @@ fn corner_pos(x: f32, y: f32, z: f32, du: f32, dv: f32, face: u32, corner: u32) 
                 default: { return vec3<f32>(x + du, y, z + dv); }
             }
         }
-        case 4u: { // +Z
+        case 1u: { // +Y
+            switch corner {
+                case 0u: { return vec3<f32>(x, y + 1.0, z); }
+                case 1u: { return vec3<f32>(x, y + 1.0, z + dv); }
+                case 2u: { return vec3<f32>(x + du, y + 1.0, z + dv); }
+                default: { return vec3<f32>(x + du, y + 1.0, z); }
+            }
+        }
+        case 2u: { // -Z
+            switch corner {
+                case 0u: { return vec3<f32>(x + du, y, z); }
+                case 1u: { return vec3<f32>(x, y, z); }
+                case 2u: { return vec3<f32>(x, y + dv, z); }
+                default: { return vec3<f32>(x + du, y + dv, z); }
+            }
+        }
+        case 3u: { // +Z
             switch corner {
                 case 0u: { return vec3<f32>(x, y, z + 1.0); }
                 case 1u: { return vec3<f32>(x + du, y, z + 1.0); }
@@ -148,12 +142,20 @@ fn corner_pos(x: f32, y: f32, z: f32, du: f32, dv: f32, face: u32, corner: u32) 
                 default: { return vec3<f32>(x, y + dv, z + 1.0); }
             }
         }
-        case 5u: { // -Z
+        case 4u: { // -X
             switch corner {
-                case 0u: { return vec3<f32>(x + du, y, z); }
-                case 1u: { return vec3<f32>(x, y, z); }
-                case 2u: { return vec3<f32>(x, y + dv, z); }
-                default: { return vec3<f32>(x + du, y + dv, z); }
+                case 0u: { return vec3<f32>(x, y, z); }
+                case 1u: { return vec3<f32>(x, y, z + du); }
+                case 2u: { return vec3<f32>(x, y + dv, z + du); }
+                default: { return vec3<f32>(x, y + dv, z); }
+            }
+        }
+        case 5u: { // +X
+            switch corner {
+                case 0u: { return vec3<f32>(x + 1.0, y, z + du); }
+                case 1u: { return vec3<f32>(x + 1.0, y, z); }
+                case 2u: { return vec3<f32>(x + 1.0, y + dv, z); }
+                default: { return vec3<f32>(x + 1.0, y + dv, z + du); }
             }
         }
         case 6u: { // CrossA
@@ -261,18 +263,18 @@ fn vs_main(
     let w0 = packed.x;
     let w1 = packed.y;
 
-    let x = f32(w0 & 0x1Fu);
-    let y = f32((w0 >> 5u) & 0x1Fu);
-    let z = f32((w0 >> 10u) & 0x1Fu);
-    let du = f32(((w0 >> 15u) & 0x0Fu) + 1u);
-    let dv = f32(((w0 >> 19u) & 0x0Fu) + 1u);
-    let face = (w0 >> 23u) & 0x07u;
-    let ao_level = (w0 >> 27u) & 0x03u;
-
-    let block_id = w1 & 0xFFFFu;
-    let biome_id = (w1 >> 16u) & 0xFFu;
-    let sky_light = f32((w1 >> 24u) & 0x0Fu);
-    let block_light = f32((w1 >> 28u) & 0x0Fu);
+    // Exact spec §6.3 unpack (mirrors decode_quad() in horizon-voxel-lod/src/mesh.rs).
+    let face = w0 & 0x07u;
+    let du = f32(((w0 >> 3u) & 0x0Fu) + 1u);
+    let dv = f32(((w0 >> 7u) & 0x0Fu) + 1u);
+    let z = f32((w0 >> 11u) & 0x1Fu);
+    let y = f32((w0 >> 16u) & 0x1Fu);
+    let x = f32((w0 >> 21u) & 0x1Fu);
+    let block_id = ((w0 >> 26u) & 0x3Fu) | ((w1 & 0x3FFu) << 6u);
+    let biome_id = ((w1 >> 14u) & 0x1FFu) & 0xFFu;
+    let sky_light = f32((w1 >> 23u) & 0x0Fu);
+    let block_light = f32((w1 >> 27u) & 0x0Fu);
+    let ao_level = 0u;
 
     let brick = bricks[brick_idx];
     let scale = f32(1u << min(level, 4u));
