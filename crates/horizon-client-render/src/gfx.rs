@@ -8659,7 +8659,25 @@ impl Renderer {
         let sun_angle = frame.sky.sun_angle.to_radians();
         // Celestial bodies rotate around the X axis; angle 0 = noon.
         let sun = Vec3::new(0.0, sun_angle.cos(), -sun_angle.sin());
-        let (fog_color, fog) = fog_uniform(frame);
+        let (fog_color, mut fog) = fog_uniform(frame);
+        let voxel_lod_active = self.voxel_lod_enabled
+            && !frame.title
+            && !frame.underwater
+            && !frame.sky_blocked
+            && frame.skybox
+            && self.voxel_lod.as_ref().is_some_and(|v| {
+                !v.is_empty()
+                    && v.octree_gpu().root_count() > 0
+                    && v.model_store().model_count() > 1
+            });
+        if voxel_lod_active {
+            // Extend near-world render-distance fog out to the 3D voxel LOD far edge
+            // so outer RD chunks (especially RD=2 trees & RD=32 ridges) never fade
+            // into sky-blue fog right in front of crisp distant LOD terrain.
+            let lod_dist = self.voxel_lod_distance_blocks.max(frame.distance);
+            let env_start = frame.distance.max(384.0).min(lod_dist * 0.35);
+            fog = [env_start, lod_dist * 1.15, lod_dist * 0.9, lod_dist];
+        }
         let sky_visible = sky_open(frame);
         let globals = Globals {
             view_proj: jittered.to_cols_array_2d(),
