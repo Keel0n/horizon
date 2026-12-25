@@ -12,8 +12,8 @@ use crate::mesh::{
 use crate::pyramid::downsample_2x2x2;
 use crate::store::VoxelLodStore;
 use crate::surface::{
-    ChunkSurfaceConfig, SurfaceFilterStats, extract_chunk_surface_with_skirt,
-    extract_surface_shell, extract_surface_shell_with_lava,
+    ChunkEdgeProfile, ChunkSurfaceConfig, EdgeSunlitStrip, SurfaceFilterStats,
+    extract_chunk_surface_with_neighbors, extract_surface_shell, extract_surface_shell_with_lava,
 };
 use crate::voxel::PackedVoxel;
 
@@ -380,9 +380,46 @@ impl VoxelLodWorld {
         FVeg: Fn(PackedVoxel) -> bool,
         FSkirt: Fn(PackedVoxel) -> PackedVoxel,
     {
-        let (filtered, stats) = extract_chunk_surface_with_skirt(
+        let (stats, _edges) = self.ingest_chunk_surface_with_neighbors(
+            chunk_x,
+            chunk_z,
             sections,
             config,
+            [None, None, None, None],
+            is_water,
+            is_lava,
+            is_vegetation,
+            skirt_voxel,
+        );
+        stats
+    }
+
+    /// Applies full-chunk top-down surface extraction using optional adjacent-chunk
+    /// sunlit edge profiles (`[NegX, PosX, NegZ, PosZ]`) and returns this chunk's
+    /// [`ChunkEdgeProfile`] for order-independent cross-chunk seam sealing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_chunk_surface_with_neighbors<FWater, FLava, FVeg, FSkirt>(
+        &mut self,
+        chunk_x: i32,
+        chunk_z: i32,
+        sections: &[(i32, DenseSection)],
+        config: ChunkSurfaceConfig,
+        neighbors: [Option<&EdgeSunlitStrip>; 4],
+        is_water: FWater,
+        is_lava: FLava,
+        is_vegetation: FVeg,
+        skirt_voxel: FSkirt,
+    ) -> (SurfaceFilterStats, ChunkEdgeProfile)
+    where
+        FWater: Fn(PackedVoxel) -> bool,
+        FLava: Fn(PackedVoxel) -> bool,
+        FVeg: Fn(PackedVoxel) -> bool,
+        FSkirt: Fn(PackedVoxel) -> PackedVoxel,
+    {
+        let (filtered, stats, edge_profile) = extract_chunk_surface_with_neighbors(
+            sections,
+            config,
+            neighbors,
             is_water,
             is_lava,
             is_vegetation,
@@ -400,7 +437,95 @@ impl VoxelLodWorld {
                 self.clear_section_if_present(chunk_x, section_y, chunk_z);
             }
         }
-        stats
+        (stats, edge_profile)
+    }
+
+    /// Patches previously stripped empty `L0` cells (e.g. deferred cross-chunk cliff
+    /// walls or dark boundary caps), batching compaction, store dirtying, meshing,
+    /// and ancestor pyramid rebuilds per touched brick.
+    pub fn patch_empty_world_blocks(&mut self, patches: &[(i32, i32, i32, PackedVoxel)]) -> usize {
+        if patches.is_empty() {
+            return 0;
+        }
+        let mut by_brick: HashMap<BrickKey, Vec<(usize, usize, usize, PackedVoxel)>> =
+            HashMap::new();
+        for &(wx, wy, wz, v) in patches {
+            if v.is_air() {
+                continue;
+            }
+            let key = BrickKey::from_world_block(0, wx, wy, wz);
+            let local = key.local_voxel_for_block(wx, wy, wz);
+            by_brick
+                .entry(key)
+                .or_default()
+                .push((local.0, local.1, local.2, v));
+        }
+
+        let last = BRICK_SIZE - 1;
+        let mut patched = 0usize;
+        for (key, list) in by_brick {
+            if !self.bricks.contains_key(&key)
+                && let Some(store) = self.store.as_mut()
+                && let Ok(Some(loaded)) = store.get_brick(key)
+            {
+                let _ = self.insert_cached(key, loaded, false);
+            }
+            let brick = self.bricks.entry(key).or_insert_with(Brick32::empty);
+            let mut changed = false;
+            let mut t = [false; 6];
+            for (lx, ly, lz, v) in list {
+                if brick.get(lx, ly, lz).is_air() {
+                    brick.set(lx, ly, lz, v);
+                    changed = true;
+                    patched += 1;
+                    if lx == 0 {
+                        t[0] = true;
+                    } else if lx == last {
+                        t[1] = true;
+                    }
+                    if ly == 0 {
+                        t[2] = true;
+                    } else if ly == last {
+                        t[3] = true;
+                    }
+                    if lz == 0 {
+                        t[4] = true;
+                    } else if lz == last {
+                        t[5] = true;
+                    }
+                }
+            }
+            if changed {
+                brick.compact();
+                self.pregen_bricks.remove(&key);
+                self.dirty_store.insert(key);
+                self.enqueue_mesh_dirty(key);
+                let offsets = [
+                    (-1, 0, 0),
+                    (1, 0, 0),
+                    (0, -1, 0),
+                    (0, 1, 0),
+                    (0, 0, -1),
+                    (0, 0, 1),
+                ];
+                for (i, (dx, dy, dz)) in offsets.into_iter().enumerate() {
+                    if t[i] {
+                        self.enqueue_mesh_dirty(BrickKey::new(
+                            0,
+                            key.x + dx,
+                            key.y + dy,
+                            key.z + dz,
+                        ));
+                    }
+                }
+                self.mark_ancestors_dirty(key);
+                self.touch_access(key);
+            }
+        }
+        if patched > 0 {
+            let _ = self.evict_if_needed();
+        }
+        patched
     }
 
     fn clear_section_if_present(&mut self, chunk_x: i32, section_y: i32, chunk_z: i32) {

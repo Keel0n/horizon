@@ -22,9 +22,9 @@ use horizon_client::gfx::voxel_lod::{
 use horizon_core::nbt::Tag;
 use horizon_core::position::ChunkPos;
 use horizon_voxel_lod::{
-    BrickKey, BrickMesh, ChunkSurfaceConfig, DenseSection, EMPTY_MESH, MAX_LEVEL,
-    MAX_NODE_CAPACITY, ModelMetadataTable, NodeCleaner, NodeManager, NodeUpdateBatch, OpacityClass,
-    PackedVoxel, SECTION_SIZE, ShapeHint, VoxelLodStore, VoxelLodWorld,
+    BorderCell, BrickKey, BrickMesh, ChunkSurfaceConfig, DenseSection, EMPTY_MESH, EdgeSunlitStrip,
+    MAX_LEVEL, MAX_NODE_CAPACITY, ModelMetadataTable, NodeCleaner, NodeManager, NodeUpdateBatch,
+    OpacityClass, PackedVoxel, SECTION_SIZE, ShapeHint, VoxelLodStore, VoxelLodWorld,
 };
 use horizon_world::region::RegionFile;
 
@@ -253,6 +253,8 @@ struct WorkerState {
     store_dir: Option<PathBuf>,
     ingested_chunks: HashSet<(i32, i32)>,
     ingested_count: u64,
+    edge_sunlit: HashMap<(i32, i32), [EdgeSunlitStrip; 4]>,
+    pending_borders: HashMap<(i32, i32), [Vec<BorderCell>; 4]>,
     center: (i32, i32),
     config: WorkerConfig,
     anvil_scanner: Option<AnvilScanner>,
@@ -278,6 +280,8 @@ impl WorkerState {
             store_dir: None,
             ingested_chunks: HashSet::new(),
             ingested_count: 0,
+            edge_sunlit: HashMap::new(),
+            pending_borders: HashMap::new(),
             center: (0, 0),
             config,
             anvil_scanner: None,
@@ -468,6 +472,8 @@ impl WorkerState {
                     self.next_octree_mesh_id = 0;
                     self.ingested_chunks.clear();
                     self.ingested_count = 0;
+                    self.edge_sunlit.clear();
+                    self.pending_borders.clear();
                     self.pending_out.clear();
                 }
                 self.world = VoxelLodWorld::with_store(self.config.max_cached_bricks, store);
@@ -510,6 +516,8 @@ impl WorkerState {
         self.store_dir = None;
         self.ingested_chunks.clear();
         self.ingested_count = 0;
+        self.edge_sunlit.clear();
+        self.pending_borders.clear();
         self.anvil_scanner = None;
         self.last_flush = Instant::now();
         self.pending_out.clear();
@@ -533,7 +541,19 @@ impl WorkerState {
                 .is_some_and(|l| l.is_vegetation_mat(v.block_id()))
         };
         let skirt_voxel = |v: PackedVoxel| lut.as_deref().map_or(v, |l| l.skirt_voxel(v));
-        self.world.ingest_chunk_surface_with_skirt(
+        let nbr_coords = [
+            (chunk_x - 1, chunk_z),
+            (chunk_x + 1, chunk_z),
+            (chunk_x, chunk_z - 1),
+            (chunk_x, chunk_z + 1),
+        ];
+        let neighbors = [
+            self.edge_sunlit.get(&nbr_coords[0]).map(|e| &e[1]),
+            self.edge_sunlit.get(&nbr_coords[1]).map(|e| &e[0]),
+            self.edge_sunlit.get(&nbr_coords[2]).map(|e| &e[3]),
+            self.edge_sunlit.get(&nbr_coords[3]).map(|e| &e[2]),
+        ];
+        let (_stats, edge_profile) = self.world.ingest_chunk_surface_with_neighbors(
             chunk_x,
             chunk_z,
             sections,
@@ -541,11 +561,57 @@ impl WorkerState {
                 inpaint_caves: false,
                 ..ChunkSurfaceConfig::default()
             },
+            neighbors,
             is_water,
             is_lava,
             is_vegetation,
             skirt_voxel,
         );
+
+        // Seal any already-ingested neighbor borders newly exposed by this chunk's sunlit edges.
+        let mut patches = Vec::new();
+        for (d, &(nx, nz)) in nbr_coords.iter().enumerate() {
+            let opp = d ^ 1;
+            let my_sunlit = &edge_profile.sunlit[d];
+            if let Some(nbr_borders) = self.pending_borders.get_mut(&(nx, nz)) {
+                let cells = std::mem::take(&mut nbr_borders[opp]);
+                for cell in cells {
+                    let Some(sky) = my_sunlit.sunlit_sky(cell.u as usize, cell.y) else {
+                        continue;
+                    };
+                    let (lx, lz) = match opp {
+                        0 => (0, cell.u as i32),
+                        1 => (SECTION_SIZE as i32 - 1, cell.u as i32),
+                        2 => (cell.u as i32, 0),
+                        _ => (cell.u as i32, SECTION_SIZE as i32 - 1),
+                    };
+                    let wx = nx * SECTION_SIZE as i32 + lx;
+                    let wz = nz * SECTION_SIZE as i32 + lz;
+                    let v = if cell.is_dark_air {
+                        cell.voxel
+                    } else {
+                        cell.voxel.with_sky_light(cell.voxel.sky_light().max(sky))
+                    };
+                    patches.push((wx, cell.y, wz, v));
+                }
+                if nbr_borders.iter().all(Vec::is_empty) {
+                    self.pending_borders.remove(&(nx, nz));
+                }
+            }
+        }
+        if !patches.is_empty() {
+            self.world.patch_empty_world_blocks(&patches);
+        }
+
+        if edge_profile.border_cells.iter().any(|v| !v.is_empty()) {
+            self.pending_borders
+                .insert((chunk_x, chunk_z), edge_profile.border_cells);
+        } else {
+            self.pending_borders.remove(&(chunk_x, chunk_z));
+        }
+        self.edge_sunlit
+            .insert((chunk_x, chunk_z), edge_profile.sunlit);
+
         if self.ingested_chunks.insert((chunk_x, chunk_z)) {
             self.ingested_count = self.ingested_count.saturating_add(1);
         }

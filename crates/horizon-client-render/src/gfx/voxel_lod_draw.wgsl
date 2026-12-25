@@ -315,7 +315,7 @@ fn vs_main(
     let is_dark_cave = sky_light < 0.5 && eff_bl < 0.5;
     let ambient_floor = select(
         max(vec3<f32>(0.10), sky_ref * 0.42),
-        vec3<f32>(0.03),
+        vec3<f32>(0.09),
         is_dark_cave,
     );
     let raw_light = select(

@@ -54,8 +54,8 @@ pub use octree::{
 pub use pyramid::downsample_2x2x2;
 pub use store::VoxelLodStore;
 pub use surface::{
-    ChunkSurfaceConfig, SurfaceFilterStats, extract_chunk_surface,
-    extract_chunk_surface_with_skirt, extract_surface_shell, extract_surface_shell_with_lava,
-    inpaint_cave_openings,
+    BorderCell, ChunkEdgeProfile, ChunkSurfaceConfig, EdgeSunlitStrip, SurfaceFilterStats,
+    extract_chunk_surface, extract_chunk_surface_with_neighbors, extract_chunk_surface_with_skirt,
+    extract_surface_shell, extract_surface_shell_with_lava, inpaint_cave_openings,
 };
 pub use voxel::{OpacityClass, PackedVoxel, ShapeHint};

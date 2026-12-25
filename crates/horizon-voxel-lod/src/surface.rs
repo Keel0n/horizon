@@ -219,6 +219,54 @@ where
     extract_chunk_surface_with_skirt(sections, config, is_water, is_lava, is_vegetation, |v| v)
 }
 
+/// Exposed sunlit-air profile along one `16`-column edge of a chunk.
+///
+/// Edge indices follow `[NegX, PosX, NegZ, PosZ]` (`u = z` for `X` edges,
+/// `u = x` for `Z` edges).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EdgeSunlitStrip {
+    /// Lowest `Y` above the column's highest non-air voxel (always open sky `15`).
+    pub open_sky_from_y: [i32; SECTION_SIZE],
+    /// Sorted `(y, sky_light)` air cells with `sky_light > 0` strictly below `open_sky_from_y[u]`.
+    pub subsurface_sunlit: [Vec<(i32, u8)>; SECTION_SIZE],
+}
+
+impl EdgeSunlitStrip {
+    /// Returns `Some(sky_light)` if `(u, y)` on this edge is real sunlit air (`sky_light > 0`).
+    #[inline]
+    pub fn sunlit_sky(&self, u: usize, y: i32) -> Option<u8> {
+        if y >= self.open_sky_from_y[u] {
+            return Some(15);
+        }
+        let col = &self.subsurface_sunlit[u];
+        col.binary_search_by_key(&y, |&(cy, _)| cy)
+            .ok()
+            .map(|i| col[i].1)
+    }
+}
+
+/// Stripped chunk-edge cell deferred until the adjacent chunk's sunlit profile arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BorderCell {
+    /// Column index along the edge (`z` for `±X`, `x` for `±Z`).
+    pub u: u8,
+    /// World `Y` coordinate.
+    pub y: i32,
+    /// Original solid/fluid voxel or precomputed dark boundary cap voxel.
+    pub voxel: PackedVoxel,
+    /// `true` when this cell is a dark-air boundary cap (`sky_light = 0, block_light = 0`).
+    pub is_dark_air: bool,
+}
+
+/// Four-edge sunlit air summary and deferred unkept border cells for a single chunk.
+///
+/// Indexed `[0 = -X (x=0), 1 = +X (x=15), 2 = -Z (z=0), 3 = +Z (z=15)]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChunkEdgeProfile {
+    pub sunlit: [EdgeSunlitStrip; 4],
+    pub border_cells: [Vec<BorderCell>; 4],
+}
+
 /// Performs full-chunk top-down surface-only extraction with a caller-supplied
 /// subsurface `skirt_voxel` fallback (e.g. mapping `grass_block` -> `dirt` so
 /// cliff skirts and inpainted columns never stack grass sides vertically).
@@ -237,8 +285,49 @@ where
     FVeg: Fn(PackedVoxel) -> bool,
     FSkirt: Fn(PackedVoxel) -> PackedVoxel,
 {
+    let (ordered, stats, _edges) = extract_chunk_surface_with_neighbors(
+        sections,
+        config,
+        [None, None, None, None],
+        is_water,
+        is_lava,
+        is_vegetation,
+        skirt_voxel,
+    );
+    (ordered, stats)
+}
+
+/// Like [`extract_chunk_surface_with_skirt`], additionally accepting optional
+/// adjacent-chunk sunlit-air strips indexed `[NegX, PosX, NegZ, PosZ]` and
+/// returning this chunk's [`ChunkEdgeProfile`] so cross-chunk cliff walls,
+/// overhangs, and sunlit-to-dark cave boundaries stay watertight in any
+/// ingestion order.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_chunk_surface_with_neighbors<FWater, FLava, FVeg, FSkirt>(
+    sections: &[(i32, DenseSection)],
+    config: ChunkSurfaceConfig,
+    neighbors: [Option<&EdgeSunlitStrip>; 4],
+    is_water: FWater,
+    is_lava: FLava,
+    is_vegetation: FVeg,
+    skirt_voxel: FSkirt,
+) -> (
+    Vec<(i32, DenseSection)>,
+    SurfaceFilterStats,
+    ChunkEdgeProfile,
+)
+where
+    FWater: Fn(PackedVoxel) -> bool,
+    FLava: Fn(PackedVoxel) -> bool,
+    FVeg: Fn(PackedVoxel) -> bool,
+    FSkirt: Fn(PackedVoxel) -> PackedVoxel,
+{
     let Some(grid) = ChunkGrid::new(sections) else {
-        return (Vec::new(), SurfaceFilterStats::default());
+        return (
+            Vec::new(),
+            SurfaceFilterStats::default(),
+            ChunkEdgeProfile::default(),
+        );
     };
 
     let mut stats = SurfaceFilterStats::default();
@@ -261,7 +350,7 @@ where
     }
 
     if stats.total_non_air == 0 {
-        return (Vec::new(), stats);
+        return (Vec::new(), stats, ChunkEdgeProfile::default());
     }
 
     let min_y = grid.min_y();
@@ -527,10 +616,73 @@ where
 
     // Preserve real 3D sunlit/open cave & ravine shells beneath overhangs:
     // keep any non-air voxel below `col.surface_y` (including adjacent water/lava)
-    // when at least one of its 6 in-chunk neighbors is air with `sky_light > 0`.
-    // Deep enclosed underground caves (`sky_light == 0`) remain 100% stripped.
+    // when at least one of its 6 neighbors (in-chunk or known adjacent chunk edge)
+    // is air with `sky_light > 0`. Deep enclosed underground caves (`sky_light == 0`)
+    // remain 100% stripped.
     let max_y = grid.max_y();
     let is_sunlit_air = |v: PackedVoxel| v.is_air() && v.sky_light() > 0;
+    let cross_sunlit_sky = |x: usize, y: i32, z: usize| -> Option<u8> {
+        let mut best: Option<u8> = None;
+        if x == 0
+            && let Some(s) = neighbors[0].and_then(|e| e.sunlit_sky(z, y))
+        {
+            best = Some(best.map_or(s, |b| b.max(s)));
+        }
+        if x + 1 == SECTION_SIZE
+            && let Some(s) = neighbors[1].and_then(|e| e.sunlit_sky(z, y))
+        {
+            best = Some(best.map_or(s, |b| b.max(s)));
+        }
+        if z == 0
+            && let Some(s) = neighbors[2].and_then(|e| e.sunlit_sky(x, y))
+        {
+            best = Some(best.map_or(s, |b| b.max(s)));
+        }
+        if z + 1 == SECTION_SIZE
+            && let Some(s) = neighbors[3].and_then(|e| e.sunlit_sky(x, y))
+        {
+            best = Some(best.map_or(s, |b| b.max(s)));
+        }
+        best
+    };
+
+    let pick_dark_cap = |x: usize, y: i32, z: usize, col: SurfaceColumn| -> Option<PackedVoxel> {
+        let mut mat = [
+            (y < max_y).then(|| grid.get(x, y + 1, z)),
+            (y > min_y).then(|| grid.get(x, y - 1, z)),
+            (x > 0).then(|| grid.get(x - 1, y, z)),
+            (x + 1 < SECTION_SIZE).then(|| grid.get(x + 1, y, z)),
+            (z > 0).then(|| grid.get(x, y, z - 1)),
+            (z + 1 < SECTION_SIZE).then(|| grid.get(x, y, z + 1)),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|n| n.is_opaque() && !is_water(*n) && !is_lava(*n) && !is_vegetation(*n));
+
+        if mat.is_none() {
+            for ry in (y + 1)..col.surface_y {
+                let rv = grid.get(x, ry, z);
+                if rv.is_opaque() && !is_water(rv) && !is_lava(rv) && !is_vegetation(rv) {
+                    mat = Some(rv);
+                    break;
+                }
+            }
+        }
+
+        let chosen = mat.unwrap_or_else(|| skirt_voxel(col.surface_voxel));
+        if chosen.is_air() {
+            return None;
+        }
+        Some(
+            chosen
+                .with_sky_light(0)
+                .with_block_light(0)
+                .with_opacity_class(crate::voxel::OpacityClass::Opaque)
+                .with_shape_hint(ShapeHint::FullCube),
+        )
+    };
+
+    let mut exposed_water: Vec<(usize, i32, usize)> = Vec::new();
     for (sy, sec) in sections {
         let base_y = *sy * SECTION_SIZE as i32;
         for ly in 0..SECTION_SIZE {
@@ -546,28 +698,58 @@ where
                     if v.is_air() {
                         continue;
                     }
-                    let exposed = (y < max_y && is_sunlit_air(grid.get(x, y + 1, z)))
+                    let in_chunk_exposed = (y < max_y && is_sunlit_air(grid.get(x, y + 1, z)))
                         || (y > min_y && is_sunlit_air(grid.get(x, y - 1, z)))
                         || (x > 0 && is_sunlit_air(grid.get(x - 1, y, z)))
                         || (x + 1 < SECTION_SIZE && is_sunlit_air(grid.get(x + 1, y, z)))
                         || (z > 0 && is_sunlit_air(grid.get(x, y, z - 1)))
                         || (z + 1 < SECTION_SIZE && is_sunlit_air(grid.get(x, y, z + 1)));
-                    if exposed {
-                        set_out(&mut out_sections, &mut kept_non_air, x, y, z, v);
+                    let cross_sky = if in_chunk_exposed {
+                        None
+                    } else {
+                        cross_sunlit_sky(x, y, z)
+                    };
+                    if in_chunk_exposed || cross_sky.is_some() {
+                        let kept_v = match cross_sky {
+                            Some(s) => v.with_sky_light(v.sky_light().max(s)),
+                            None => v,
+                        };
+                        set_out(&mut out_sections, &mut kept_non_air, x, y, z, kept_v);
+                        if is_water(v) {
+                            exposed_water.push((x, y, z));
+                        }
                     }
                 }
             }
         }
     }
 
+    // Keep water column + first opaque seabed beneath any sunlit overhang water
+    // so translucent subterranean/ravine pools never expose sky void underneath.
+    for (x, wy_top, z) in exposed_water {
+        let mut wy = wy_top - 1;
+        while wy >= min_y {
+            let sy = wy.div_euclid(SECTION_SIZE as i32);
+            if grid.section(sy).is_none() {
+                break;
+            }
+            let wv = grid.get(x, wy, z);
+            if wv.is_air() {
+                break;
+            }
+            set_out(&mut out_sections, &mut kept_non_air, x, wy, z, wv);
+            if wv.is_opaque() && !is_water(wv) && !is_lava(wv) {
+                break;
+            }
+            wy -= 1;
+        }
+    }
+
     // Watertight dark boundary cap for real chunks (`!config.inpaint_caves`):
     // every real loaded-section air cell strictly below `col.surface_y` with
-    // `sky_light == 0` that shares a 6-connected face with in-chunk sunlit air
-    // (`sky_light > 0`) becomes a dark opaque cap voxel (`sky_light = 0`,
-    // `block_light = 0`). Every 6-connected path from sunlit cave air into
-    // stripped dark cave air terminates on solid dark stone with zero magic
-    // depth constants, while deeper dark cave cells stay stripped and
-    // above-surface air is never modified.
+    // `sky_light == 0` that shares a 6-connected face with sunlit air
+    // (`sky_light > 0`, in-chunk or from a known adjacent chunk edge) becomes a
+    // dark opaque cap voxel (`sky_light = 0`, `block_light = 0`).
     if !config.inpaint_caves {
         let mut dark_caps: Vec<(usize, i32, usize, PackedVoxel)> = Vec::new();
         for (sy, sec) in sections {
@@ -590,59 +772,86 @@ where
                             || (x > 0 && is_sunlit_air(grid.get(x - 1, y, z)))
                             || (x + 1 < SECTION_SIZE && is_sunlit_air(grid.get(x + 1, y, z)))
                             || (z > 0 && is_sunlit_air(grid.get(x, y, z - 1)))
-                            || (z + 1 < SECTION_SIZE && is_sunlit_air(grid.get(x, y, z + 1)));
+                            || (z + 1 < SECTION_SIZE && is_sunlit_air(grid.get(x, y, z + 1)))
+                            || cross_sunlit_sky(x, y, z).is_some();
                         if !borders_sunlit {
                             continue;
                         }
-
-                        let mut mat = [
-                            (y < max_y).then(|| grid.get(x, y + 1, z)),
-                            (y > min_y).then(|| grid.get(x, y - 1, z)),
-                            (x > 0).then(|| grid.get(x - 1, y, z)),
-                            (x + 1 < SECTION_SIZE).then(|| grid.get(x + 1, y, z)),
-                            (z > 0).then(|| grid.get(x, y, z - 1)),
-                            (z + 1 < SECTION_SIZE).then(|| grid.get(x, y, z + 1)),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .find(|n| {
-                            n.is_opaque() && !is_water(*n) && !is_lava(*n) && !is_vegetation(*n)
-                        });
-
-                        // Mid-air mouth cell not touching a wall: borrow from the
-                        // nearest opaque stratum overhead (the overhang roof rock)
-                        // before falling back to the column's skirt material.
-                        if mat.is_none() {
-                            for ry in (y + 1)..col.surface_y {
-                                let rv = grid.get(x, ry, z);
-                                if rv.is_opaque()
-                                    && !is_water(rv)
-                                    && !is_lava(rv)
-                                    && !is_vegetation(rv)
-                                {
-                                    mat = Some(rv);
-                                    break;
-                                }
-                            }
+                        if let Some(cap) = pick_dark_cap(x, y, z, col) {
+                            dark_caps.push((x, y, z, cap));
                         }
-
-                        let fallback = skirt_voxel(col.surface_voxel);
-                        let chosen = mat.unwrap_or(fallback);
-                        if chosen.is_air() {
-                            continue;
-                        }
-                        let cap = chosen
-                            .with_sky_light(0)
-                            .with_block_light(0)
-                            .with_opacity_class(crate::voxel::OpacityClass::Opaque)
-                            .with_shape_hint(ShapeHint::FullCube);
-                        dark_caps.push((x, y, z, cap));
                     }
                 }
             }
         }
         for (x, y, z, cap) in dark_caps {
             set_out(&mut out_sections, &mut kept_non_air, x, y, z, cap);
+        }
+    }
+
+    // Build this chunk's 4-edge sunlit profile and defer unkept border cells for
+    // whichever adjacent chunks have not arrived yet.
+    let mut edge_profile = ChunkEdgeProfile::default();
+    if !config.inpaint_caves {
+        for d in 0..4usize {
+            let need_border = neighbors[d].is_none();
+            for u in 0..SECTION_SIZE {
+                let (x, z) = match d {
+                    0 => (0, u),
+                    1 => (SECTION_SIZE - 1, u),
+                    2 => (u, 0),
+                    _ => (u, SECTION_SIZE - 1),
+                };
+                let idx = (z << 4) | x;
+                let col = columns[idx];
+                if col.kind == ColumnKind::Empty {
+                    edge_profile.sunlit[d].open_sky_from_y[u] = min_y;
+                    continue;
+                }
+                let top_base = col.water_top_y.unwrap_or(col.surface_y);
+                let top_non_air = above_veg[idx]
+                    .iter()
+                    .map(|&(vy, _)| vy)
+                    .fold(top_base, i32::max);
+                edge_profile.sunlit[d].open_sky_from_y[u] = top_non_air + 1;
+
+                for (sy, sec) in sections {
+                    let base_y = *sy * SECTION_SIZE as i32;
+                    for ly in 0..SECTION_SIZE {
+                        let y = base_y + ly as i32;
+                        let v = sec.get(x, ly, z);
+                        if v.is_air() && v.sky_light() > 0 && y <= top_non_air {
+                            edge_profile.sunlit[d].subsurface_sunlit[u].push((y, v.sky_light()));
+                        }
+                        if !need_border || col.inpainted || y >= col.surface_y {
+                            continue;
+                        }
+                        let already_kept = out_sections
+                            .get(sy)
+                            .is_some_and(|s| s.get(x, ly, z).is_non_empty());
+                        if v.is_non_empty() && !already_kept {
+                            edge_profile.border_cells[d].push(BorderCell {
+                                u: u as u8,
+                                y,
+                                voxel: v,
+                                is_dark_air: false,
+                            });
+                        } else if v.is_air()
+                            && v.sky_light() == 0
+                            && !already_kept
+                            && let Some(cap) = pick_dark_cap(x, y, z, col)
+                        {
+                            edge_profile.border_cells[d].push(BorderCell {
+                                u: u as u8,
+                                y,
+                                voxel: cap,
+                                is_dark_air: true,
+                            });
+                        }
+                    }
+                }
+                edge_profile.sunlit[d].subsurface_sunlit[u].sort_unstable_by_key(|&(y, _)| y);
+            }
         }
     }
 
@@ -697,7 +906,7 @@ where
     stats.kept_surface = kept_non_air;
     let mut ordered: Vec<(i32, DenseSection)> = out_sections.into_iter().collect();
     ordered.sort_by_key(|(sy, _)| *sy);
-    (ordered, stats)
+    (ordered, stats, edge_profile)
 }
 
 /// Computes the lowest Y stratum to keep beneath a solid or seabed surface block
@@ -2064,6 +2273,133 @@ mod tests {
         assert!(get_block(&out, 2, 65, 2).is_air());
         // Missing unloaded section (sy = 1, y = 31) untouched.
         assert!(get_block(&out, 1, 31, 1).is_air());
+    }
+
+    #[test]
+    fn sunlit_water_under_overhang_keeps_water_column_and_seabed() {
+        let mut world = HashMap::new();
+        let sky_air = || PackedVoxel::air_with_light(8, 0);
+        for z in 0..SECTION_SIZE {
+            for x in 0..SECTION_SIZE {
+                for y in 40..=59 {
+                    set_block(&mut world, x, y, z, stone());
+                }
+                for y in 60..=62 {
+                    set_block(&mut world, x, y, z, water());
+                }
+                for y in 63..=74 {
+                    set_block(&mut world, x, y, z, sky_air());
+                }
+                // Stone overhang across the entire chunk so col.kind == Solid.
+                set_block(&mut world, x, 75, z, stone());
+                set_block(&mut world, x, 76, z, grass());
+                set_block(&mut world, x, 77, z, PackedVoxel::air_with_light(15, 0));
+            }
+        }
+        let input = to_vec(world);
+        let cfg = ChunkSurfaceConfig {
+            inpaint_caves: false,
+            ..ChunkSurfaceConfig::default()
+        };
+        let (out, _) = extract_chunk_surface(
+            &input,
+            cfg,
+            |v| v.block_id() == ID_WATER,
+            |v| v.block_id() == ID_LAVA,
+            |v| v.block_id() == ID_LOG,
+        );
+        for y in 60..=62 {
+            assert_eq!(get_block(&out, 8, y, 8).block_id(), ID_WATER);
+        }
+        assert_eq!(get_block(&out, 8, 59, 8).block_id(), ID_STONE);
+        assert!(get_block(&out, 8, 58, 8).is_air());
+    }
+
+    #[test]
+    fn cross_chunk_neighbor_seals_cliff_wall_and_dark_cave_seam() {
+        // Chunk A (cliff facing -Z at z=0): surface y=88, edge_skirt keeps 82..=88,
+        // solid cliff wall at y=75..=81, dark cave air at y=70..=72, solid floor below.
+        let mut chunk_a = HashMap::new();
+        for z in 0..SECTION_SIZE {
+            for x in 0..SECTION_SIZE {
+                for y in 64..=88 {
+                    if z == 0 && (70..=72).contains(&y) && (4..=6).contains(&x) {
+                        set_block(&mut chunk_a, x, y, z, PackedVoxel::AIR);
+                    } else {
+                        set_block(&mut chunk_a, x, y, z, stone());
+                    }
+                }
+                set_block(&mut chunk_a, x, 89, z, PackedVoxel::air_with_light(15, 0));
+            }
+        }
+        // Chunk B (open valley immediately north at z=15, surface y=64 -> open sky from y=65).
+        let mut chunk_b = HashMap::new();
+        for z in 0..SECTION_SIZE {
+            for x in 0..SECTION_SIZE {
+                set_block(&mut chunk_b, x, 64, z, stone());
+                set_block(&mut chunk_b, x, 65, z, PackedVoxel::air_with_light(15, 0));
+            }
+        }
+        let cfg = ChunkSurfaceConfig {
+            inpaint_caves: false,
+            ..ChunkSurfaceConfig::default()
+        };
+        let in_b = to_vec(chunk_b);
+        let (_, _, edge_b) = extract_chunk_surface_with_neighbors(
+            &in_b,
+            cfg,
+            [None, None, None, None],
+            |_| false,
+            |_| false,
+            |_| false,
+            |v| v,
+        );
+        // Pass Chunk B's +Z edge strip as Chunk A's -Z neighbor (index 2).
+        let in_a = to_vec(chunk_a);
+        let (out_a, _, _) = extract_chunk_surface_with_neighbors(
+            &in_a,
+            cfg,
+            [None, None, Some(&edge_b.sunlit[3]), None],
+            |_| false,
+            |_| false,
+            |_| false,
+            |v| v,
+        );
+        // Exposed cliff face y=75..=81 at z=0 must be kept with sky_light=15.
+        for y in 75..=81 {
+            let v = get_block(&out_a, 5, y, 0);
+            assert_eq!(v.block_id(), ID_STONE, "missing cross-chunk cliff at y={y}");
+            assert_eq!(v.sky_light(), 15);
+        }
+        // Dark cave mouth y=70..=72 at z=0 must be sealed by a dark cap (sky=0, blk=0).
+        for y in 70..=72 {
+            let cap = get_block(&out_a, 5, y, 0);
+            assert!(cap.is_opaque(), "missing cross-chunk dark cap at y={y}");
+            assert_eq!(cap.sky_light(), 0);
+            assert_eq!(cap.block_light(), 0);
+        }
+        // Interior dark cave cell at z=1 (not bordering sunlit air) remains stripped.
+        assert!(get_block(&out_a, 5, 76, 1).is_air());
+        // Verify order-independent deferral: ingesting Chunk A without neighbor B populates border_cells[2].
+        let (_, _, edge_a_deferred) = extract_chunk_surface_with_neighbors(
+            &in_a,
+            cfg,
+            [None, None, None, None],
+            |_| false,
+            |_| false,
+            |_| false,
+            |v| v,
+        );
+        assert!(
+            edge_a_deferred.border_cells[2]
+                .iter()
+                .any(|c| c.u == 5 && c.y == 78 && !c.is_dark_air)
+        );
+        assert!(
+            edge_a_deferred.border_cells[2]
+                .iter()
+                .any(|c| c.u == 5 && c.y == 71 && c.is_dark_air)
+        );
     }
 
     #[test]
