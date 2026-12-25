@@ -240,6 +240,16 @@ impl VoxelLodModelStore {
     pub fn biome_color_buffer(&self) -> &wgpu::Buffer {
         &self.biome_color_buffer
     }
+
+    /// Estimated GPU memory used by the model atlas (including 4 mips) and SSBOs.
+    #[inline]
+    pub fn estimated_vram_bytes(&self) -> u64 {
+        let (w, h) = self.packing.layer_size(0);
+        // RGBA8 base layer + ~1/3 mipmap chain overhead (4 mip levels).
+        let base_atlas = u64::from(w) * u64::from(h) * u64::from(self.layer_count) * 4;
+        let atlas_with_mips = (base_atlas * 4) / 3;
+        atlas_with_mips + self.model_buffer.size() + self.biome_color_buffer.size()
+    }
 }
 
 fn create_atlas_texture(

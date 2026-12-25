@@ -1101,6 +1101,34 @@ impl VoxelLodNinePhase {
         self.ssao_mode
     }
 
+    /// Estimated GPU memory used by indirect buffers, section metadata, and screen targets.
+    pub fn estimated_vram_bytes(&self) -> u64 {
+        let mut bytes = self.section_meta_buf.size()
+            + self.visibility_buf.size()
+            + self.visible_sections_buf.size()
+            + self.cmd_counters_buf.size()
+            + self.opaque_draws_buf[0].size()
+            + self.opaque_draws_buf[1].size()
+            + self.opaque_meta_buf[0].size()
+            + self.opaque_meta_buf[1].size()
+            + self.opaque_count_buf[0].size()
+            + self.opaque_count_buf[1].size()
+            + self.temporal_draws_buf.size()
+            + self.temporal_meta_buf.size()
+            + self.hist_buf.size()
+            + self.translucent_items_buf.size()
+            + self.translucent_draws_buf.size()
+            + self.translucent_meta_buf.size()
+            + self.static_index_buf.size();
+        if let Some(t) = &self.targets {
+            let px = u64::from(t.width) * u64::from(t.height);
+            // bound_depth (4) + lod_depth (4) + lod_color (8) + lod_trans (8)
+            // + lod_ssao (1) + hiz chain (~5.33).
+            bytes += px * 31;
+        }
+        bytes
+    }
+
     /// Writes a single 32-byte [`SectionMeta`] record at `mesh_id` and resets its visibility slot.
     pub fn write_section_meta(
         &mut self,

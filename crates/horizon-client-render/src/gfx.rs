@@ -15572,6 +15572,103 @@ impl Renderer {
             voxel_lod::VoxelLodRenderer::geometry_arena_usage_bytes,
         )
     }
+
+    /// Estimated GPU memory currently allocated by the 3D voxel LOD renderer, in MiB.
+    pub fn voxel_lod_vram_used_mib(&self) -> u64 {
+        self.voxel_lod
+            .as_ref()
+            .map_or(0, |v| v.vram_used_bytes().div_ceil(1 << 20))
+    }
+}
+
+/// Detected GPU video memory capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VramInfo {
+    /// Total dedicated (or estimated) video memory in MiB.
+    pub total_mib: u64,
+    /// `true` when queried from the OS/driver via `horizon_system::vram_mb`;
+    /// `false` when derived from the `wgpu::DeviceType` fallback heuristic.
+    pub exact: bool,
+}
+
+static DETECTED_VRAM: std::sync::Mutex<Option<VramInfo>> = std::sync::Mutex::new(None);
+
+/// Fallback video-memory estimate in MiB when the OS does not expose dedicated VRAM.
+pub fn heuristic_vram_mib(device_type: wgpu::DeviceType, ram_bytes: Option<u64>) -> u64 {
+    match device_type {
+        wgpu::DeviceType::DiscreteGpu => 4_096,
+        wgpu::DeviceType::IntegratedGpu => ram_bytes
+            .map(|b| (b >> 20) / 4)
+            .map_or(2_048, |mib| mib.clamp(1_024, 8_192)),
+        wgpu::DeviceType::VirtualGpu => 2_048,
+        wgpu::DeviceType::Cpu => 1_024,
+        wgpu::DeviceType::Other => 2_048,
+    }
+}
+
+/// Returns the cached adapter VRAM info, if an adapter has been initialized.
+pub fn detected_vram_info() -> Option<VramInfo> {
+    *DETECTED_VRAM.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Returns the cached adapter VRAM in MiB, if an adapter has been initialized.
+pub fn detected_vram_mib() -> Option<u64> {
+    detected_vram_info().map(|info| info.total_mib)
+}
+
+/// Records a fallback VRAM estimate immediately and refines it in the background
+/// using `horizon_system::vram_mb` (which reads OS/driver dedicated VRAM without
+/// adding any new dependencies or stalling startup).
+pub(crate) fn record_adapter_vram(info: &wgpu::AdapterInfo) {
+    let heuristic = VramInfo {
+        total_mib: heuristic_vram_mib(info.device_type, horizon_system::ram_bytes()),
+        exact: false,
+    };
+    *DETECTED_VRAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(heuristic);
+
+    // Avoid spawning OS probes for software/virtual adapters.
+    if matches!(
+        info.device_type,
+        wgpu::DeviceType::Cpu | wgpu::DeviceType::VirtualGpu
+    ) {
+        log::info!(
+            "voxel-lod: GPU VRAM estimate {} MiB (exact=false, device_type={:?})",
+            heuristic.total_mib,
+            info.device_type
+        );
+        return;
+    }
+
+    let vendor = horizon_system::gpu_vendor(&info.name, info.vendor).to_owned();
+    let device_type = info.device_type;
+    let spawned = std::thread::Builder::new()
+        .name("horizon-vram-probe".into())
+        .spawn(move || {
+            if let Some(mb) = horizon_system::vram_mb(&vendor)
+                && mb > 0
+            {
+                let exact = VramInfo {
+                    total_mib: u64::from(mb),
+                    exact: true,
+                };
+                *DETECTED_VRAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(exact);
+                log::info!(
+                    "voxel-lod: GPU VRAM detected {} MiB (exact=true, vendor={vendor}, device_type={device_type:?})",
+                    exact.total_mib
+                );
+            } else {
+                log::info!(
+                    "voxel-lod: GPU VRAM probe unavailable, using heuristic {} MiB (exact=false, vendor={vendor}, device_type={device_type:?})",
+                    heuristic.total_mib
+                );
+            }
+        });
+    if spawned.is_err() {
+        log::info!(
+            "voxel-lod: GPU VRAM estimate {} MiB (exact=false, thread spawn failed)",
+            heuristic.total_mib
+        );
+    }
 }
 
 #[cfg(test)]

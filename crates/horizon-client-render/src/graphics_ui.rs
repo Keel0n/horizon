@@ -11,7 +11,8 @@ use crate::{
         HdrMode, HdrSetup as Setup, LOD_DISK_CACHE_STEPS, LeafCullingMode, Overlay, Pacing,
         ParallelTickMode, ParticleCullingMode, PresentMode, Preset, RayTracingMode,
         SIMPLE_DECORATION_STEPS, SIMPLE_DISTANT_MOBS_STEPS, SIMPLE_DISTANT_STEPS,
-        TerrainPipelineMode, Upscaling, lod_disk_cache_label,
+        TerrainPipelineMode, Upscaling, VOXEL_LOD_DISTANCE_STEPS, lod_disk_cache_label,
+        step_voxel_lod_distance, voxel_lod_distance_index,
     },
     graphics_style::Cost,
     lang,
@@ -141,6 +142,9 @@ pub enum H {
     SimpleDistantDecorations,
     SimpleDistantMobs,
     VoxelLod,
+    VoxelLodDistance,
+    VoxelLodPregen,
+    VoxelLodVram,
     PresentMode,
     Pacing,
     Workers,
@@ -554,6 +558,21 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             Low,
                             "GPU-driven 3D voxel bricks for distant real terrain.",
                         ),
+                        h(
+                            H::VoxelLodDistance,
+                            Medium,
+                            "Maximum draw and cache radius for 3D voxel bricks.",
+                        ),
+                        h(
+                            H::VoxelLodPregen,
+                            Low,
+                            "Pre-generate distant surface terrain in the background.",
+                        ),
+                        h(
+                            H::VoxelLodVram,
+                            None,
+                            "Estimated video memory used by terrain and 3D voxel LOD.",
+                        ),
                         e(crate::extras::Item::LodZoomDetail, Low),
                         h(
                             H::LodDiskCache,
@@ -870,6 +889,116 @@ fn estimated_mesh_memory_gb(distance: i32) -> u32 {
     (columns * 300.0 * 1024.0 / 1e9).round() as u32
 }
 
+/// Warning severity comparing estimated VRAM usage against detected GPU VRAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VramStatus {
+    /// Under 75% of total VRAM (or total VRAM unknown).
+    Ok,
+    /// Between 75% and 95% of total VRAM.
+    High,
+    /// 95% or more of total VRAM.
+    Exceeds,
+}
+
+/// Classifies estimated `used_mib` against `total_mib` (`High >= 75%`, `Exceeds >= 95%`).
+pub fn vram_status(used_mib: u64, total_mib: u64) -> VramStatus {
+    if total_mib == 0 {
+        return VramStatus::Ok;
+    }
+    let scaled = used_mib.saturating_mul(100);
+    if scaled >= total_mib.saturating_mul(95) {
+        VramStatus::Exceeds
+    } else if scaled >= total_mib.saturating_mul(75) {
+        VramStatus::High
+    } else {
+        VramStatus::Ok
+    }
+}
+
+/// Estimates total VRAM in MiB for near-world terrain meshes plus the 3D voxel LOD pyramid.
+///
+/// Grounded in real measured numbers at `RD=32`: `5 459` bricks ≈ `14.2M` quads ≈ `114 MiB`
+/// quads + metadata/octree (`~28 KiB/brick` with slab headroom), `~40 MiB` `ModelStore`,
+/// and `~80 MiB` screen/Hi-Z/SSAO/indirect buffers. Higher distances accumulate `L0..=L4`
+/// geometric surface rings out to `4096` chunks.
+pub fn estimate_voxel_lod_vram_mib(voxel_lod_distance_chunks: u32, render_distance: u32) -> u64 {
+    let d = f64::from(voxel_lod_distance_chunks.max(64));
+    let rd = f64::from(render_distance.max(2));
+
+    // Near-world mesh budget matching `estimated_mesh_memory_gb` (~1 002 MiB at RD=32).
+    let near_mib = std::f64::consts::PI * (rd + 1.0).powi(2) * 300.0 / 1024.0;
+
+    // Fixed 3D voxel LOD overhead: ModelStore (~40 MiB) + targets/Hi-Z/SSAO/indirect (~80 MiB).
+    let base_lod_mib = 120.0;
+
+    // Geometric L0..=L4 octree ring coverage (chunk spans: 2, 4, 8, 16, 32).
+    let spans = [2.0_f64, 4.0, 8.0, 16.0, 32.0];
+    let vlayers = [1.8_f64, 1.5, 1.35, 1.25, 1.15];
+    let limits = [
+        (rd * 2.0).max(64.0),
+        (rd * 4.0).max(128.0),
+        (rd * 8.0).max(256.0),
+        (rd * 16.0).max(512.0),
+        d,
+    ];
+    let mut r_in = 0.0_f64;
+    let mut bricks = 0.0_f64;
+    for ((span, vl), lim) in spans.into_iter().zip(vlayers).zip(limits) {
+        let r_out = d.min(lim);
+        if r_out > r_in {
+            bricks += std::f64::consts::PI * (r_out * r_out - r_in * r_in) / (span * span) * vl;
+            r_in = r_out;
+        }
+    }
+    // Scale 0.94 matches measured ~5 459 bricks at D=64; 1.25 accounts for interior parent nodes.
+    let resident_bricks = bricks * 0.94 * 1.25;
+    let lod_mib = base_lod_mib + resident_bricks * (28.0 / 1024.0);
+    (near_mib + lod_mib).round() as u64
+}
+
+fn format_voxel_lod_vram_status(
+    est_mib: u64,
+    vram: Option<crate::gfx::VramInfo>,
+) -> (String, VramStatus) {
+    let est_gb = est_mib as f64 / 1024.0;
+    let Some(info) = vram.filter(|v| v.total_mib > 0) else {
+        return (format!("~{est_gb:.1} GB"), VramStatus::Ok);
+    };
+    let total_gb = info.total_mib as f64 / 1024.0;
+    let status = vram_status(est_mib, info.total_mib);
+    let prefix = if info.exact { "" } else { "~" };
+    let text = match status {
+        VramStatus::Ok => format!("~{est_gb:.1} / {prefix}{total_gb:.1} GB"),
+        VramStatus::High => format!(
+            "~{est_gb:.1} / {prefix}{total_gb:.1} GB — {}",
+            lang::get("HIGH VRAM")
+        ),
+        VramStatus::Exceeds => format!(
+            "~{est_gb:.1} / {prefix}{total_gb:.1} GB — {}",
+            lang::get("EXCEEDS VRAM!")
+        ),
+    };
+    (text, status)
+}
+
+fn voxel_lod_vram_warning(status: VramStatus) -> Option<&'static str> {
+    match status {
+        VramStatus::Ok => None,
+        VramStatus::High => Some("HIGH VRAM: Lower 3D Voxel LOD Distance or Render Distance."),
+        VramStatus::Exceeds => {
+            Some("EXCEEDS VRAM: Lower 3D Voxel LOD Distance or Render Distance.")
+        }
+    }
+}
+
+fn voxel_lod_vram_tag(status: VramStatus) -> Option<&'static str> {
+    match status {
+        VramStatus::Ok => None,
+        VramStatus::High => Some("HIGH VRAM"),
+        VramStatus::Exceeds => Some("EXCEEDS VRAM!"),
+    }
+}
+
 fn displayed_pipeline(mode: TerrainPipelineMode) -> TerrainPipelineMode {
     match mode {
         TerrainPipelineMode::Flat if !crate::graphics::flat_pipeline_offered() => {
@@ -1025,6 +1154,10 @@ impl H {
                     .unwrap_or(LOD_STEPS.len() - 1);
                 Some(i as f32 / (LOD_STEPS.len() - 1) as f32)
             }
+            H::VoxelLodDistance => {
+                let i = voxel_lod_distance_index(g.voxel_lod_distance);
+                Some(i as f32 / (VOXEL_LOD_DISTANCE_STEPS.len() - 1) as f32)
+            }
             H::Workers => Some(g.workers as f32 / max_workers() as f32),
             H::ResolutionScale => Some((g.resolution_scale as f32 - 50.0) / 150.0),
             H::TargetFps => Some((g.target_fps as f32 - 30.0) / 210.0),
@@ -1050,6 +1183,7 @@ impl H {
             H::SimpleDistantChunks => Some((SIMPLE_DISTANT_STEPS.len() - 1) as u32),
             H::SimpleDistantDecorations => Some((SIMPLE_DECORATION_STEPS.len() - 1) as u32),
             H::SimpleDistantMobs => Some((SIMPLE_DISTANT_MOBS_STEPS.len() - 1) as u32),
+            H::VoxelLodDistance => Some((VOXEL_LOD_DISTANCE_STEPS.len() - 1) as u32),
             H::Workers => Some(max_workers()),
             H::ResolutionScale => Some(30),
             H::TargetFps => Some(42),
@@ -1140,6 +1274,26 @@ impl H {
             H::AnimatedTextures => labelled("Animated Textures", on_off(g.animated_textures)),
             H::DitherCutoutMips => labelled("Distant Plant Dither", on_off(g.dither_cutout_mips)),
             H::VoxelLod => labelled("3D Voxel LOD", on_off(g.voxel_lod)),
+            H::VoxelLodDistance => {
+                let blocks = g.voxel_lod_distance * 16;
+                Text::option_name_value(
+                    Text::literal(lang::get("3D Voxel LOD Distance")),
+                    Text::literal(format!("{} chunks ({blocks} blk)", g.voxel_lod_distance)),
+                )
+            }
+            H::VoxelLodPregen => labelled("3D Voxel LOD Pregen", on_off(g.voxel_lod_pregen)),
+            H::VoxelLodVram => {
+                let est = estimate_voxel_lod_vram_mib(
+                    g.voxel_lod_distance,
+                    s.render_distance.max(0) as u32,
+                );
+                let (summary, _) =
+                    format_voxel_lod_vram_status(est, crate::gfx::detected_vram_info());
+                Text::option_name_value(
+                    Text::literal(lang::get("VRAM (3D LOD)")),
+                    Text::literal(summary),
+                )
+            }
             H::SimpleDistantChunks => match g.simple_distant_chunks {
                 0 => labelled("Simple Distant Chunks", "Off"),
                 n => labelled("Simple Distant Chunks", lang::tr("%s chunks", &[&n])),
@@ -1268,6 +1422,10 @@ impl H {
             H::LodDistance => {
                 g.lod_distance = LOD_STEPS[(v * (LOD_STEPS.len() - 1) as f32).round() as usize]
             }
+            H::VoxelLodDistance => {
+                let i = (v * (VOXEL_LOD_DISTANCE_STEPS.len() - 1) as f32).round() as usize;
+                g.voxel_lod_distance = VOXEL_LOD_DISTANCE_STEPS[i];
+            }
             H::Workers => g.workers = (v * max_workers() as f32).round() as u32,
             H::ResolutionScale => g.resolution_scale = (50.0 + (v * 30.0).round() * 5.0) as u32,
             H::TargetFps => g.target_fps = (30.0 + (v * 42.0).round() * 5.0) as u32,
@@ -1340,6 +1498,11 @@ impl H {
             H::DynamicResolution => g.dynamic_resolution = !g.dynamic_resolution,
             H::DitherCutoutMips => g.dither_cutout_mips = !g.dither_cutout_mips,
             H::VoxelLod => g.voxel_lod = !g.voxel_lod,
+            H::VoxelLodDistance => {
+                g.voxel_lod_distance = step_voxel_lod_distance(g.voxel_lod_distance, back)
+            }
+            H::VoxelLodPregen => g.voxel_lod_pregen = !g.voxel_lod_pregen,
+            H::VoxelLodVram => {}
             H::PresentMode => g.present_mode = step(&PresentMode::ALL, g.present_mode, back),
             // Off, FXAA, TAA, and 4x MSAA where the renderer can draw it.
             H::Antialiasing => {
@@ -1488,6 +1651,8 @@ fn graphics_key_item(key: &str) -> Option<H> {
         "simpleDistantDecorations" => H::SimpleDistantDecorations,
         "simpleDistantMobs" => H::SimpleDistantMobs,
         "voxelLod" => H::VoxelLod,
+        "voxelLodDistance" => H::VoxelLodDistance,
+        "voxelLodPregen" => H::VoxelLodPregen,
         "presentMode" => H::PresentMode,
         "framePacing" => H::Pacing,
         "workers" => H::Workers,
@@ -1699,7 +1864,7 @@ impl Item {
     fn has_default(self) -> bool {
         !matches!(
             self,
-            Item::Horizon(H::Preset | H::HdrCalibrate | H::ShaderPacks)
+            Item::Horizon(H::Preset | H::HdrCalibrate | H::ShaderPacks | H::VoxelLodVram)
                 | Item::Vanilla(Opt::ExclusiveMode)
                 | Item::Benchmark(_)
         )
@@ -1710,7 +1875,8 @@ impl Item {
             && self.slider(s).is_none()
             && !matches!(
                 self,
-                Item::Horizon(H::HdrCalibrate | H::ShaderPacks) | Item::Benchmark(_)
+                Item::Horizon(H::HdrCalibrate | H::ShaderPacks | H::VoxelLodVram)
+                    | Item::Benchmark(_)
             )
     }
     /// On/off settings and their value.
@@ -1734,6 +1900,7 @@ impl Item {
             Item::Horizon(H::DynamicResolution) => g.dynamic_resolution,
             Item::Horizon(H::DitherCutoutMips) => g.dither_cutout_mips,
             Item::Horizon(H::VoxelLod) => g.voxel_lod,
+            Item::Horizon(H::VoxelLodPregen) => g.voxel_lod_pregen,
             Item::Horizon(H::BatteryMode) => g.battery,
             Item::Horizon(H::ShadowCache) => g.shadow_cache,
             Item::Horizon(H::TranslucentBatching) => {
@@ -1829,6 +1996,9 @@ impl Item {
                         | H::TranslucentBatching
                         | H::SimpleDistantDecorations
                         | H::SimpleDistantMobs
+                        | H::VoxelLodDistance
+                        | H::VoxelLodPregen
+                        | H::VoxelLodVram
                 )
                 | Item::Vanilla(
                     Opt::GuiScale
@@ -1909,6 +2079,29 @@ fn row(setting: Setting, s: &Settings, out: &EffectiveOutput) -> Row<Item> {
             .cost(setting.cost)
             .blocked(blocked.map(lang::get))
     };
+    if matches!(item, Item::Horizon(H::VoxelLodDistance | H::VoxelLodVram)) {
+        let est = estimate_voxel_lod_vram_mib(
+            s.horizon.voxel_lod_distance,
+            s.render_distance.max(0) as u32,
+        );
+        let (_, status) = format_voxel_lod_vram_status(est, crate::gfx::detected_vram_info());
+        if let Some(warning) = voxel_lod_vram_warning(status) {
+            row.warning = Some(lang::get(warning));
+        }
+        if item == Item::Horizon(H::VoxelLodDistance)
+            && let Some(tag) = voxel_lod_vram_tag(status)
+        {
+            row.tag = Some(lang::get(tag));
+        }
+        if item == Item::Horizon(H::VoxelLodVram) {
+            let rgb = match status {
+                VramStatus::Ok => Cost::Low.rgb(),
+                VramStatus::High => Cost::Medium.rgb(),
+                VramStatus::Exceeds => Cost::High.rgb(),
+            };
+            row.tint = Some(crate::menu_style::hud_colour(rgb, 255));
+        }
+    }
     if let Some(value) = default {
         row.default = Row {
             value,
@@ -1921,6 +2114,9 @@ fn row(setting: Setting, s: &Settings, out: &EffectiveOutput) -> Row<Item> {
 /// `item`'s name and its value, as its control shows it.
 fn value(item: Item, s: &Settings, out: &EffectiveOutput) -> (String, Value) {
     let (name, value) = parts(item, s, out);
+    if item == Item::Horizon(H::VoxelLodVram) {
+        return (name, Value::Read(value.unwrap_or_default()));
+    }
     let value = match (item.switch(s), item.slider(s)) {
         (Some(on), _) => Value::Switch(on),
         (None, Some(position)) => Value::Slider {
@@ -2082,6 +2278,7 @@ impl Screen for GraphicsScreen {
             // What the OS reports, not whether it reports something: a reason that changes without a
             // moment of nothing (the saver, then the CPU's heat) has to rebuild the sheets too.
             os_limit(),
+            crate::gfx::detected_vram_info(),
         );
         shell::stamp_of(&(
             read(s),
@@ -3526,6 +3723,10 @@ mod tests {
                 "Done",
                 "Only with the default resource pack.",
                 MESH_MEMORY,
+                "HIGH VRAM",
+                "EXCEEDS VRAM!",
+                "HIGH VRAM: Lower 3D Voxel LOD Distance or Render Distance.",
+                "EXCEEDS VRAM: Lower 3D Voxel LOD Distance or Render Distance.",
             ] {
                 lang::get(text);
             }
@@ -3547,6 +3748,7 @@ mod tests {
         let missed: Vec<_> = missed
             .into_iter()
             .filter(|m| !m.starts_with(|c: char| c.is_ascii_digit()) && !m.starts_with("Auto ("))
+            .filter(|m| !m.starts_with('~'))
             .filter(|m| !["An", "Aus", "FSR 3.1", "key.keyboard.unknown"].contains(&m.as_str()))
             .collect();
         assert_eq!(missed, Vec::<String>::new());
@@ -3884,6 +4086,98 @@ mod tests {
             set_key(&mut s, "lodDiskCacheMiB", value).expect(value);
             assert_eq!(s.horizon.lod_disk_cache_mib, mib);
         }
+    }
+
+    #[test]
+    fn voxel_lod_vram_estimate_is_monotonic_and_thresholds_match() {
+        let mut prev = 0u64;
+        for &d in &VOXEL_LOD_DISTANCE_STEPS {
+            let est = estimate_voxel_lod_vram_mib(d, 32);
+            assert!(
+                est > prev,
+                "estimate must grow strictly with distance: D={d} gave {est} <= {prev}"
+            );
+            prev = est;
+        }
+        // Realistic scale bounds at RD=32: 64 ch (~1.3 GB) up to 4096 ch (~3.4 GB).
+        let est_64 = estimate_voxel_lod_vram_mib(64, 32);
+        let est_1024 = estimate_voxel_lod_vram_mib(1024, 32);
+        let est_4096 = estimate_voxel_lod_vram_mib(4096, 32);
+        assert!((1_000..=2_000).contains(&est_64), "est_64={est_64}");
+        assert!((1_400..=3_000).contains(&est_1024), "est_1024={est_1024}");
+        assert!((2_800..=6_000).contains(&est_4096), "est_4096={est_4096}");
+        assert!(estimate_voxel_lod_vram_mib(1024, 48) > est_1024);
+
+        // Thresholds: High >= 75%, Exceeds >= 95%, unknown total => Ok.
+        assert_eq!(vram_status(500, 0), VramStatus::Ok);
+        assert_eq!(vram_status(749, 1_000), VramStatus::Ok);
+        assert_eq!(vram_status(750, 1_000), VramStatus::High);
+        assert_eq!(vram_status(949, 1_000), VramStatus::High);
+        assert_eq!(vram_status(950, 1_000), VramStatus::Exceeds);
+        assert_eq!(vram_status(2_000, 1_000), VramStatus::Exceeds);
+
+        // Formatting covers exact and heuristic VRAM labels.
+        let (ok_txt, ok_st) = format_voxel_lod_vram_status(
+            1_229,
+            Some(crate::gfx::VramInfo {
+                total_mib: 12_288,
+                exact: true,
+            }),
+        );
+        assert_eq!(ok_st, VramStatus::Ok);
+        assert!(
+            ok_txt.contains("12.0 GB") && !ok_txt.contains("HIGH"),
+            "{ok_txt}"
+        );
+
+        let (hi_txt, hi_st) = format_voxel_lod_vram_status(
+            9_600,
+            Some(crate::gfx::VramInfo {
+                total_mib: 12_288,
+                exact: false,
+            }),
+        );
+        assert_eq!(hi_st, VramStatus::High);
+        assert!(
+            hi_txt.contains("~12.0 GB") && hi_txt.contains("HIGH VRAM"),
+            "{hi_txt}"
+        );
+
+        let (ex_txt, ex_st) = format_voxel_lod_vram_status(
+            15_000,
+            Some(crate::gfx::VramInfo {
+                total_mib: 12_288,
+                exact: true,
+            }),
+        );
+        assert_eq!(ex_st, VramStatus::Exceeds);
+        assert!(ex_txt.contains("EXCEEDS VRAM!"), "{ex_txt}");
+    }
+
+    #[test]
+    fn voxel_lod_controls_sit_next_to_toggle_in_distant_terrain() {
+        let distant = rows()
+            .into_iter()
+            .find(|(page, _)| *page == Page::Performance)
+            .and_then(|(_, groups)| {
+                groups
+                    .into_iter()
+                    .find(|(name, _)| *name == "Distant terrain")
+                    .map(|(_, items)| items)
+            })
+            .expect("Distant terrain group");
+        let idx = distant
+            .iter()
+            .position(|s| s.item == Item::Horizon(H::VoxelLod))
+            .unwrap();
+        assert_eq!(distant[idx + 1].item, Item::Horizon(H::VoxelLodDistance));
+        assert_eq!(distant[idx + 2].item, Item::Horizon(H::VoxelLodPregen));
+        assert_eq!(distant[idx + 3].item, Item::Horizon(H::VoxelLodVram));
+        assert_eq!(
+            graphics_key_item("voxelLodDistance"),
+            Some(H::VoxelLodDistance)
+        );
+        assert_eq!(graphics_key_item("voxelLodPregen"), Some(H::VoxelLodPregen));
     }
 }
 

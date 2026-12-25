@@ -361,6 +361,36 @@ pub const SIMPLE_DISTANT_MOBS_STEPS: [u32; 6] = [0, 16, 24, 32, 48, 64];
 pub const SIMPLE_DISTANT_STEPS: [u32; 11] = [0, 8, 12, 16, 20, 24, 28, 32, 40, 48, 64];
 /// The choices of `simpleDistantDecorations`, in blocks.
 pub const SIMPLE_DECORATION_STEPS: [u32; 6] = [0, 8, 16, 24, 32, 48];
+/// Choices for `voxelLodDistance`, in chunks (radius).
+pub const VOXEL_LOD_DISTANCE_STEPS: [u32; 11] =
+    [64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096];
+/// Default `voxelLodDistance`, in chunks (`1024` chunks = `16 384` blocks).
+pub const VOXEL_LOD_DISTANCE_DEFAULT: u32 = 1024;
+
+/// Clamps and snaps a chunk distance to the nearest entry in [`VOXEL_LOD_DISTANCE_STEPS`].
+pub fn snap_voxel_lod_distance(chunks: u32) -> u32 {
+    VOXEL_LOD_DISTANCE_STEPS
+        .into_iter()
+        .min_by_key(|&step| (step.abs_diff(chunks), step))
+        .unwrap_or(VOXEL_LOD_DISTANCE_DEFAULT)
+}
+
+/// Returns the index in [`VOXEL_LOD_DISTANCE_STEPS`] nearest to `chunks`.
+pub fn voxel_lod_distance_index(chunks: u32) -> usize {
+    let snapped = snap_voxel_lod_distance(chunks);
+    VOXEL_LOD_DISTANCE_STEPS
+        .iter()
+        .position(|&step| step == snapped)
+        .unwrap_or(0)
+}
+
+/// Steps `current` across [`VOXEL_LOD_DISTANCE_STEPS`], wrapping at either end.
+pub fn step_voxel_lod_distance(current: u32, back: bool) -> u32 {
+    let n = VOXEL_LOD_DISTANCE_STEPS.len();
+    let i = voxel_lod_distance_index(current);
+    VOXEL_LOD_DISTANCE_STEPS[if back { (i + n - 1) % n } else { (i + 1) % n }]
+}
+
 /// Default distant terrain disk cache limit, in MiB (`lod::bake::DEFAULT_LIMIT`).
 pub const LOD_DISK_CACHE_DEFAULT_MIB: u32 = 512;
 /// Sentinel value for `lod_disk_cache_mib` meaning no eviction limit.
@@ -1081,6 +1111,10 @@ pub struct Graphics {
     pub simple_distant_mobs: u32,
     /// GPU-driven 3D voxel LOD pyramid rendered beyond live chunks.
     pub voxel_lod: bool,
+    /// Maximum 3D voxel LOD draw/cache distance, in chunks ([`VOXEL_LOD_DISTANCE_STEPS`]).
+    pub voxel_lod_distance: u32,
+    /// Background surface-only pregeneration into the `HVB2` disk cache.
+    pub voxel_lod_pregen: bool,
     pub present_mode: PresentMode,
     pub pacing: Pacing,
     /// Chunk worker threads; 0 uses every core but one. Applies at the next start.
@@ -1211,6 +1245,8 @@ impl Default for Graphics {
             simple_distant_decorations: 0,
             simple_distant_mobs: 0,
             voxel_lod: true,
+            voxel_lod_distance: VOXEL_LOD_DISTANCE_DEFAULT,
+            voxel_lod_pregen: true,
             present_mode: PresentMode::Auto,
             pacing: Pacing::Efficient,
             workers: 0,
@@ -1387,6 +1423,10 @@ impl Graphics {
                     }
                 }
                 "voxelLod" => g.voxel_lod = flag(g.voxel_lod),
+                "voxelLodDistance" => {
+                    g.voxel_lod_distance = snap_voxel_lod_distance(number(g.voxel_lod_distance));
+                }
+                "voxelLodPregen" => g.voxel_lod_pregen = flag(g.voxel_lod_pregen),
                 "presentMode" => g.present_mode = PresentMode::parse(value),
                 "framePacing" => {
                     g.pacing = if value == "precise" {
@@ -1474,7 +1514,7 @@ impl Graphics {
     }
     pub fn serialize(&self) -> String {
         let mut text = format!(
-            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nopaqueIce:{}\ngreedyMeshing:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\nsimpleDistantChunks:{}\nsimpleDistantDecorations:{}\nsimpleDistantMobs:{}\nvoxelLod:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
+            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nopaqueIce:{}\ngreedyMeshing:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\nsimpleDistantChunks:{}\nsimpleDistantDecorations:{}\nsimpleDistantMobs:{}\nvoxelLod:{}\nvoxelLodDistance:{}\nvoxelLodPregen:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
             self.preset.name(),
             self.lod_distance,
             self.far_detail.name(),
@@ -1505,6 +1545,8 @@ impl Graphics {
             self.simple_distant_decorations,
             self.simple_distant_mobs,
             bool_text(self.voxel_lod),
+            self.voxel_lod_distance,
+            bool_text(self.voxel_lod_pregen),
             self.present_mode.name(),
             match self.pacing {
                 Pacing::Efficient => "efficient",
@@ -1926,6 +1968,8 @@ mod tests {
             simple_distant_decorations: 16,
             simple_distant_mobs: 32,
             voxel_lod: true,
+            voxel_lod_distance: VOXEL_LOD_DISTANCE_DEFAULT,
+            voxel_lod_pregen: true,
             present_mode: PresentMode::Mailbox,
             pacing: Pacing::Precise,
             workers: 6,
@@ -2352,5 +2396,54 @@ mod tests {
         assert_eq!(g.battery_limit(260, false, true), 30);
         assert_eq!(g.battery_limit(260, true, false), 30);
         assert_eq!(g.battery_limit(10, true, false), 10);
+    }
+
+    #[test]
+    fn voxel_lod_distance_and_pregen_round_trip_and_clamp() {
+        assert_eq!(
+            VOXEL_LOD_DISTANCE_STEPS,
+            [64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096]
+        );
+        let defaults = Graphics::default();
+        assert_eq!(defaults.voxel_lod_distance, 1024);
+        assert!(defaults.voxel_lod_pregen);
+
+        // Snap/clamp helper covers out-of-range and intermediate values.
+        assert_eq!(snap_voxel_lod_distance(0), 64);
+        assert_eq!(snap_voxel_lod_distance(32), 64);
+        assert_eq!(snap_voxel_lod_distance(300), 256);
+        assert_eq!(snap_voxel_lod_distance(350), 384);
+        assert_eq!(snap_voxel_lod_distance(99_999), 4096);
+
+        // Stepping wraps cleanly across all steps.
+        assert_eq!(step_voxel_lod_distance(4096, false), 64);
+        assert_eq!(step_voxel_lod_distance(64, true), 4096);
+        assert_eq!(step_voxel_lod_distance(1024, false), 1536);
+        assert_eq!(step_voxel_lod_distance(1024, true), 768);
+
+        // Parse/serialize round-trip for every valid step plus pregen toggle.
+        for &step in &VOXEL_LOD_DISTANCE_STEPS {
+            let mut g = Graphics {
+                voxel_lod_distance: step,
+                voxel_lod_pregen: step % 256 == 0,
+                ..Graphics::default()
+            };
+            let text = g.serialize();
+            assert!(text.contains(&format!("voxelLodDistance:{step}\n")));
+            assert!(text.contains(&format!(
+                "voxelLodPregen:{}\n",
+                if g.voxel_lod_pregen { "true" } else { "false" }
+            )));
+            g = Graphics::parse(&text);
+            assert_eq!(g.voxel_lod_distance, step);
+            assert_eq!(g.voxel_lod_pregen, step % 256 == 0);
+        }
+
+        // Clamping on parse.
+        let low = Graphics::parse("voxelLodDistance:10\nvoxelLodPregen:false\n");
+        assert_eq!(low.voxel_lod_distance, 64);
+        assert!(!low.voxel_lod_pregen);
+        let high = Graphics::parse("voxelLodDistance:50000\n");
+        assert_eq!(high.voxel_lod_distance, 4096);
     }
 }

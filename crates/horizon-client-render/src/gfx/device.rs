@@ -197,6 +197,7 @@ pub(crate) fn describe_adapter(adapter: &wgpu::Adapter) {
             .to_owned(),
         backend: format!("{:?}", info.backend),
     });
+    super::record_adapter_vram(&info);
     crate::crash::set_detail(
         "Graphics Adapter",
         format!(

@@ -28,8 +28,52 @@ use horizon_voxel_lod::{
 };
 use horizon_world::region::RegionFile;
 
-/// Maximum resident bricks kept in CPU RAM on the worker thread.
-const MAX_CACHED_BRICKS: usize = 4096;
+/// Minimum resident brick cache capacity (double the legacy 4096 cap).
+pub(super) const MIN_DYNAMIC_BRICKS: usize = 8_192;
+/// Maximum resident brick cache capacity (matches `MAX_DRAW_CMDS` on the GPU pipeline).
+pub(super) const MAX_DYNAMIC_BRICKS: usize = 65_536;
+
+/// Computes the resident brick cache budget from the user's configured
+/// 3D Voxel LOD distance (in chunks) and detected GPU VRAM (in MiB).
+///
+/// Always stays within [`MIN_DYNAMIC_BRICKS`]..=[`MAX_DYNAMIC_BRICKS`] so small
+/// worlds grow well past `4 096` bricks while keeping `NodeCleaner` VRAM
+/// pressure eviction active at `80%` of the GPU geometry arena budget.
+pub(super) fn compute_dynamic_brick_budget(
+    voxel_lod_distance_chunks: u32,
+    detected_vram_mib: Option<u64>,
+) -> usize {
+    let d = f64::from(voxel_lod_distance_chunks.max(64));
+    let desired = (6_000.0 + d * 10.0 + (d / 64.0).powi(2) * 14.0).round() as usize;
+
+    // Allocate up to 35% of detected dedicated VRAM at ~32 KiB/brick
+    // (measured ~21.4 KiB quads + metadata/octree/slab headroom).
+    let vram_mib = detected_vram_mib.unwrap_or(8_192).max(1_024);
+    let vram_budget_kib = (vram_mib * 1_024 * 35) / 100;
+    let vram_cap_bricks = (vram_budget_kib / 32) as usize;
+
+    desired
+        .min(vram_cap_bricks)
+        .clamp(MIN_DYNAMIC_BRICKS, MAX_DYNAMIC_BRICKS)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkerConfig {
+    distance_chunks: u32,
+    pregen_enabled: bool,
+    max_cached_bricks: usize,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        let distance_chunks = horizon_client::graphics::VOXEL_LOD_DISTANCE_DEFAULT;
+        Self {
+            distance_chunks,
+            pregen_enabled: true,
+            max_cached_bricks: compute_dynamic_brick_budget(distance_chunks, None),
+        }
+    }
+}
 
 /// Bounded channel capacities (non-blocking backpressure in both directions).
 const CMD_CHANNEL_CAP: usize = 128;
@@ -118,6 +162,7 @@ enum WorkerCmd {
         chunk_x: i32,
         chunk_z: i32,
     },
+    SetConfig(WorkerConfig),
     IngestChunk {
         chunk_x: i32,
         chunk_z: i32,
@@ -179,6 +224,7 @@ struct WorkerState {
     ingested_chunks: HashSet<(i32, i32)>,
     ingested_count: u64,
     center: (i32, i32),
+    config: WorkerConfig,
     anvil_scanner: Option<AnvilScanner>,
     last_stats_emit: Instant,
     last_flush: Instant,
@@ -187,8 +233,9 @@ struct WorkerState {
 
 impl WorkerState {
     fn new() -> Self {
+        let config = WorkerConfig::default();
         Self {
-            world: VoxelLodWorld::new(MAX_CACHED_BRICKS),
+            world: VoxelLodWorld::new(config.max_cached_bricks),
             node_manager: NodeManager::new(MAX_NODE_CAPACITY),
             node_cleaner: NodeCleaner::default(),
             mesh_ids: HashMap::new(),
@@ -200,6 +247,7 @@ impl WorkerState {
             ingested_chunks: HashSet::new(),
             ingested_count: 0,
             center: (0, 0),
+            config,
             anvil_scanner: None,
             last_stats_emit: Instant::now(),
             last_flush: Instant::now(),
@@ -326,14 +374,15 @@ impl WorkerState {
                     self.ingested_count = 0;
                     self.pending_out.clear();
                 }
-                self.world = VoxelLodWorld::with_store(MAX_CACHED_BRICKS, store);
+                self.world = VoxelLodWorld::with_store(self.config.max_cached_bricks, store);
                 let preloaded = self
                     .world
-                    .preload_from_store(self.center, MAX_CACHED_BRICKS);
+                    .preload_from_store(self.center, self.config.max_cached_bricks);
                 if preloaded > 0 {
                     log::info!(
-                        "voxel-lod: preloaded {preloaded} cached brick(s) from disk store around chunk {:?}",
-                        self.center
+                        "voxel-lod: preloaded {preloaded} cached brick(s) from disk store around chunk {:?} (budget={})",
+                        self.center,
+                        self.config.max_cached_bricks
                     );
                 }
                 self.store_dir = Some(dir);
@@ -351,7 +400,7 @@ impl WorkerState {
 
     fn clear(&mut self) {
         self.flush_store_logged("clear");
-        self.world = VoxelLodWorld::new(MAX_CACHED_BRICKS);
+        self.world = VoxelLodWorld::new(self.config.max_cached_bricks);
         self.node_manager.clear();
         self.node_cleaner = NodeCleaner::default();
         self.mesh_ids.clear();
@@ -896,6 +945,19 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
                 scanner.recenter(state.center);
             }
         }
+        WorkerCmd::SetConfig(config) => {
+            if config.max_cached_bricks != state.config.max_cached_bricks {
+                log::info!(
+                    "voxel-lod: dynamic brick budget updated {} -> {} (distance={} chunks, pregen={})",
+                    state.config.max_cached_bricks,
+                    config.max_cached_bricks,
+                    config.distance_chunks,
+                    config.pregen_enabled
+                );
+                state.world.set_max_cached_bricks(config.max_cached_bricks);
+            }
+            state.config = config;
+        }
         WorkerCmd::IngestChunk {
             chunk_x,
             chunk_z,
@@ -1134,6 +1196,7 @@ pub(super) struct VoxelLodBridge {
     bake_rx: Option<Receiver<BakedModelsMsg>>,
     store_dir: Option<PathBuf>,
     last_center: Option<(i32, i32)>,
+    last_config: WorkerConfig,
     telemetry: WorkerTelemetry,
     last_stats: VoxelLodStats,
     last_stats_log: Instant,
@@ -1212,6 +1275,7 @@ impl VoxelLodBridge {
             bake_rx: None,
             store_dir: None,
             last_center: None,
+            last_config: WorkerConfig::default(),
             telemetry: WorkerTelemetry::default(),
             last_stats: VoxelLodStats::default(),
             last_stats_log: Instant::now(),
@@ -1238,6 +1302,23 @@ impl VoxelLodBridge {
     #[allow(dead_code)]
     pub(super) fn stats(&self) -> VoxelLodStats {
         self.last_stats
+    }
+
+    /// Updates runtime 3D Voxel LOD distance, pregen toggle, and dynamic brick budget.
+    pub(super) fn set_config(
+        &mut self,
+        distance_chunks: u32,
+        pregen_enabled: bool,
+        detected_vram_mib: Option<u64>,
+    ) {
+        let next = WorkerConfig {
+            distance_chunks,
+            pregen_enabled,
+            max_cached_bricks: compute_dynamic_brick_budget(distance_chunks, detected_vram_mib),
+        };
+        if next != self.last_config && self.try_send_cmd(WorkerCmd::SetConfig(next)) {
+            self.last_config = next;
+        }
     }
 
     /// Requests the worker to open or switch its backing disk store at `<world_dir>/horizon_voxel_lod`.
@@ -2024,5 +2105,22 @@ mod tests {
             bridge.store_dir.as_deref(),
             Some(Path::new("saves/test/horizon_voxel_lod"))
         );
+    }
+
+    #[test]
+    fn dynamic_brick_budget_scales_and_clamps() {
+        let low_dist = compute_dynamic_brick_budget(64, Some(12_288));
+        let default_dist = compute_dynamic_brick_budget(1024, Some(12_288));
+        let mid_dist = compute_dynamic_brick_budget(2048, Some(12_288));
+        let high_dist = compute_dynamic_brick_budget(4096, Some(12_288));
+        assert_eq!(low_dist, MIN_DYNAMIC_BRICKS);
+        assert!(default_dist > low_dist);
+        assert!(mid_dist > default_dist);
+        assert_eq!(high_dist, MAX_DYNAMIC_BRICKS);
+
+        // Low-VRAM GPUs cap cleanly below MAX_DYNAMIC_BRICKS while staying >= MIN_DYNAMIC_BRICKS.
+        let low_vram = compute_dynamic_brick_budget(4096, Some(2_048));
+        assert!(low_vram >= MIN_DYNAMIC_BRICKS);
+        assert!(low_vram < MAX_DYNAMIC_BRICKS);
     }
 }

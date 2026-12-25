@@ -1091,6 +1091,14 @@ impl Game<'_> {
             let voxel_lod_on = self.settings.horizon.voxel_lod;
             renderer.set_voxel_lod_enabled(voxel_lod_on);
             if voxel_lod_on {
+                let lod_distance_chunks = self.settings.horizon.voxel_lod_distance;
+                let lod_pregen = self.settings.horizon.voxel_lod_pregen;
+                renderer.set_voxel_lod_distance((lod_distance_chunks * 16) as f32);
+                self.voxel_lod_bridge.set_config(
+                    lod_distance_chunks,
+                    lod_pregen,
+                    horizon_client::gfx::detected_vram_mib(),
+                );
                 let store_world_dir =
                     if self.remote.is_none() && !self.save.root.as_os_str().is_empty() {
                         Some(self.save.root.clone())

@@ -121,6 +121,18 @@ impl VoxelLodWorld {
         self.bricks.len()
     }
 
+    /// Returns the configured maximum number of resident bricks in memory.
+    #[inline]
+    pub fn max_cached_bricks(&self) -> usize {
+        self.max_cached_bricks
+    }
+
+    /// Updates the maximum number of resident bricks in memory dynamically.
+    #[inline]
+    pub fn set_max_cached_bricks(&mut self, max_cached_bricks: usize) {
+        self.max_cached_bricks = max_cached_bricks.max(1);
+    }
+
     /// Returns the number of bricks queued for greedy meshing / GPU upload.
     #[inline]
     pub fn dirty_mesh_len(&self) -> usize {

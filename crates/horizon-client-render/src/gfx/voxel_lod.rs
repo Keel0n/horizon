@@ -1197,6 +1197,18 @@ impl VoxelLodOctreeGpu {
         self.root_count
     }
 
+    /// Estimated GPU memory used by octree node, traversal queue, and readback buffers.
+    pub fn estimated_vram_bytes(&self) -> u64 {
+        self.node_buffer.size()
+            + self.last_render_frame_buffer.size()
+            + self.root_ids_buffer.size()
+            + self.queue_a_buffer.size()
+            + self.queue_b_buffer.size()
+            + self.render_queue_buffer.size()
+            + self.request_queue_buffer.size()
+            + self.counters_buffer.size()
+    }
+
     /// Resets root count and high-water marker without reallocating buffers.
     pub fn clear(&mut self) {
         self.root_count = 0;
@@ -1680,6 +1692,14 @@ impl VoxelLodRenderer {
         )
     }
 
+    /// Estimated total GPU memory currently allocated for the 3D voxel LOD renderer, in bytes.
+    pub fn vram_used_bytes(&self) -> u64 {
+        self.quad_buffer.size()
+            + self.octree_gpu.estimated_vram_bytes()
+            + self.nine_phase.estimated_vram_bytes()
+            + self.model_store.estimated_vram_bytes()
+    }
+
     /// Returns `true` if no bricks are currently resident on the GPU.
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -2087,6 +2107,26 @@ mod tests {
         assert!(
             draw.contains("clamp(\n        (vec2<f32>(eff_bl, sky_light) + 0.5) / 16.0"),
             "voxel_lod_draw.wgsl must clamp light_uv to texel centers"
+        );
+    }
+
+    #[test]
+    fn vram_heuristic_handles_device_types() {
+        assert_eq!(
+            crate::gfx::heuristic_vram_mib(wgpu::DeviceType::DiscreteGpu, None),
+            4_096
+        );
+        assert_eq!(
+            crate::gfx::heuristic_vram_mib(wgpu::DeviceType::IntegratedGpu, Some(16 << 30)),
+            4_096
+        );
+        assert_eq!(
+            crate::gfx::heuristic_vram_mib(wgpu::DeviceType::IntegratedGpu, Some(2 << 30)),
+            1_024
+        );
+        assert_eq!(
+            crate::gfx::heuristic_vram_mib(wgpu::DeviceType::Cpu, None),
+            1_024
         );
     }
 }
