@@ -1919,6 +1919,55 @@ fn extract_chunk_sections(
                         continue;
                     }
                     any_non_air = true;
+                    // Opaque blocks in Minecraft store 0 light (light lives in adjacent air).
+                    // Propagate the brightest adjacent air/column skylight into non-air voxels
+                    // so cliffs, trunks, red mushrooms, mountains, and seabed stay properly lit
+                    // after surface-shell stripping removes side/interior air voxels.
+                    let (mut eff_sky, mut eff_blk) = (sky_light, block_light);
+                    if eff_sky == 0 || eff_blk == 0 {
+                        let mut nbr_sky = 0u8;
+                        let mut nbr_blk = 0u8;
+                        if lx > 0 {
+                            let l = section.light.get(idx - 1);
+                            nbr_sky = nbr_sky.max(l >> 4);
+                            nbr_blk = nbr_blk.max(l & 0x0F);
+                        }
+                        if lx + 1 < SECTION_SIZE {
+                            let l = section.light.get(idx + 1);
+                            nbr_sky = nbr_sky.max(l >> 4);
+                            nbr_blk = nbr_blk.max(l & 0x0F);
+                        }
+                        if lz > 0 {
+                            let l = section.light.get(idx - SECTION_SIZE);
+                            nbr_sky = nbr_sky.max(l >> 4);
+                            nbr_blk = nbr_blk.max(l & 0x0F);
+                        }
+                        if lz + 1 < SECTION_SIZE {
+                            let l = section.light.get(idx + SECTION_SIZE);
+                            nbr_sky = nbr_sky.max(l >> 4);
+                            nbr_blk = nbr_blk.max(l & 0x0F);
+                        }
+                        if ly > 0 {
+                            let l = section.light.get(idx - SECTION_SIZE * SECTION_SIZE);
+                            nbr_sky = nbr_sky.max(l >> 4);
+                            nbr_blk = nbr_blk.max(l & 0x0F);
+                        }
+                        if ly + 1 < SECTION_SIZE {
+                            let l = section.light.get(idx + SECTION_SIZE * SECTION_SIZE);
+                            nbr_sky = nbr_sky.max(l >> 4);
+                            nbr_blk = nbr_blk.max(l & 0x0F);
+                        }
+                        if eff_sky == 0 {
+                            eff_sky = if use_section_sky {
+                                nbr_sky.max(above_sky[col])
+                            } else {
+                                nbr_sky.max(above_sky[col]).max(15)
+                            };
+                        }
+                        if eff_blk == 0 {
+                            eff_blk = nbr_blk;
+                        }
+                    }
                     let biome = section.biome_at_block(idx).min(511) as u16;
                     dense.set(
                         lx,
@@ -1927,8 +1976,8 @@ fn extract_chunk_sections(
                         PackedVoxel::new(
                             u32::from(class.mat_id),
                             biome,
-                            sky_light,
-                            block_light,
+                            eff_sky,
+                            eff_blk,
                             class.opacity,
                             class.shape,
                         ),

@@ -297,7 +297,7 @@ fn vs_main(
         vec2<f32>(0.5 / 16.0, 15.5 / 16.0),
         0.0,
     ).rgb;
-    let ambient_floor = max(vec3<f32>(0.08), sky_ref * 0.30);
+    let ambient_floor = max(vec3<f32>(0.10), sky_ref * 0.42);
     let raw_light = select(
         max(textureSampleLevel(lightmap, lightmap_sampler, light_uv, 0.0).rgb, ambient_floor),
         vec3<f32>(1.0),

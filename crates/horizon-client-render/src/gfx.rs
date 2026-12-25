@@ -12490,16 +12490,10 @@ impl Renderer {
                 })
             {
                 drop(pass);
-                let from = resident::camera_column(camera);
-                let rd_radius = (frame.distance / 16.0).round() as i32;
-                let resident_columns: Vec<[i32; 4]> = self
-                    .sections
-                    .drawn_section_boxes(|key, s| {
-                        s.solid > 0
-                            && !s.gpu_fading
-                            && crate::streaming::in_view_distance(from, rd_radius, key.0, key.2)
-                    })
-                    .collect();
+                // Rely on exact per-pixel near-world opaque depth (`lod_depth_tex`,
+                // GreaterEqual) instead of coarse 16x16x16 chunk boxes so air gaps
+                // between trees and unbuilt/border RD chunks never carve sky moats.
+                let resident_columns: &[[i32; 4]] = &[];
                 let (mut fog_color, fog_params) = fog_uniform(frame);
                 let lod_dist = self.voxel_lod_distance_blocks.max(frame.distance);
                 let special_fog = frame.underwater || frame.sky_blocked || !frame.skybox;
@@ -12510,10 +12504,11 @@ impl Renderer {
                     )
                 } else {
                     // In clear open air (including high-altitude aerial views like Y=762),
-                    // apply gentle atmospheric haze scaled to the LOD render distance instead
-                    // of the short near-world RD fog that obscures distant mountains.
-                    fog_color[3] = fog_color[3].min(0.55);
-                    ([lod_dist * 0.55, lod_dist * 1.35], true)
+                    // apply gentle aerial perspective scaled to the LOD render distance
+                    // rather than the short near-world RD fog that obscures distant peaks.
+                    fog_color[3] = fog_color[3].min(0.45);
+                    let env_start = frame.distance.max(384.0).min(lod_dist * 0.35);
+                    ([env_start, lod_dist * 1.15], true)
                 };
                 let primary_proj = views.primary().projection;
                 let primary_vp = view_proj;
@@ -12526,7 +12521,7 @@ impl Renderer {
                             view_proj: primary_vp,
                             proj: primary_proj,
                             cam_world: [camera.x, camera.y, camera.z],
-                            resident_columns: &resident_columns,
+                            resident_columns,
                             near_depth_view: world_depth,
                             near_depth_texture: world_depth.texture(),
                             scene_color_view: world_view,
