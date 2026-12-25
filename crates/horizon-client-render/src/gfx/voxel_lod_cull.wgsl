@@ -131,16 +131,16 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
         f32(brick.origin_level.z),
     );
 
-    // Optional live-chunk cutout: skip only bricks wholly contained inside the live chunk box
-    // so neither RD = 2 nor RD = 32 ever leaves holes at brick-boundary edges.
+    // Strict live-chunk overlap cutout across ALL levels (L0..=L4) so coarse
+    // bricks and partially-overlapping L0 bricks never draw on top of live chunks.
     let cutout_enabled = (params.counts.z & 1u) != 0u;
     if cutout_enabled {
         let bx0 = origin_f.x;
         let bz0 = origin_f.z;
         let bx1 = bx0 + brick_size;
         let bz1 = bz0 + brick_size;
-        if bx0 >= params.live_bounds.x && bx1 <= params.live_bounds.z
-            && bz0 >= params.live_bounds.y && bz1 <= params.live_bounds.w {
+        if bx1 > params.live_bounds.x && bx0 < params.live_bounds.z
+            && bz1 > params.live_bounds.y && bz0 < params.live_bounds.w {
             return;
         }
     }
@@ -152,6 +152,11 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
         bmin.x <= 0.0 && bmax.x >= 0.0
         && bmin.y <= 0.0 && bmax.y >= 0.0
         && bmin.z <= 0.0 && bmax.z >= 0.0;
+
+    // Never draw any brick (L0..=L4) that encloses the camera position.
+    if camera_inside {
+        return;
+    }
 
     // Project all 8 AABB corners once for frustum, SSE, and optional Hi-Z checks.
     var out_neg_x = true;
@@ -190,7 +195,7 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    if !camera_inside && (out_neg_x || out_pos_x || out_neg_y || out_pos_y || out_neg_z || out_pos_z) {
+    if out_neg_x || out_pos_x || out_neg_y || out_pos_y || out_neg_z || out_pos_z {
         return;
     }
 
@@ -198,21 +203,19 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Only skip a coarse brick when its finer children are actually resident (`has_children_mask != 0`)
     // so there are never holes at any distance or FOV.
     if level > 0u && brick.flags.x != 0u {
-        if camera_inside {
+        if crosses_near {
             return;
         }
-        if !crosses_near {
-            let px_w = (ndc_max.x - ndc_min.x) * 0.5 * params.viewport.x;
-            let px_h = (ndc_max.y - ndc_min.y) * 0.5 * params.viewport.y;
-            let voxel_px = max(px_w, px_h) / BRICK_SIZE_F32;
-            if voxel_px > params.lod_params.x {
-                return;
-            }
+        let px_w = (ndc_max.x - ndc_min.x) * 0.5 * params.viewport.x;
+        let px_h = (ndc_max.y - ndc_min.y) * 0.5 * params.viewport.y;
+        let voxel_px = max(px_w, px_h) / BRICK_SIZE_F32;
+        if voxel_px > params.lod_params.x {
+            return;
         }
     }
 
     // Optional conservative reversed-Z Hi-Z occlusion culling.
-    if params.counts.w != 0u && !camera_inside && !crosses_near {
+    if params.counts.w != 0u && !crosses_near {
         if hiz_occluded(ndc_min, ndc_max, box_max_z) {
             return;
         }

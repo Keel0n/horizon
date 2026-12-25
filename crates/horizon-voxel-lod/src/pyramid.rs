@@ -94,7 +94,7 @@ fn merge_2x2x2(samples: &[PackedVoxel; 8]) -> PackedVoxel {
             light_count += 1;
         }
 
-        if v.is_air() {
+        if v.is_air() || v.shape_hint() == ShapeHint::Cross {
             continue;
         }
         non_air_count += 1;
@@ -133,13 +133,13 @@ fn merge_2x2x2(samples: &[PackedVoxel; 8]) -> PackedVoxel {
     let mut best_biome = best_voxel.biome_id();
     let mut best_biome_count = 0u32;
     for &v in samples {
-        if v.is_air() {
+        if v.is_air() || v.shape_hint() == ShapeHint::Cross {
             continue;
         }
         let b = v.biome_id();
         let count = samples
             .iter()
-            .filter(|s| s.is_non_empty() && s.biome_id() == b)
+            .filter(|s| s.is_non_empty() && s.shape_hint() != ShapeHint::Cross && s.biome_id() == b)
             .count() as u32;
         let better_biome = count > best_biome_count
             || (count == best_biome_count && b == best_voxel.biome_id() && best_biome != b)
@@ -267,5 +267,36 @@ mod tests {
         let v = parent.get(0, 0, 0);
         assert_eq!(v.sky_light(), 15);
         assert_eq!(v.block_light(), 11);
+    }
+
+    #[test]
+    fn sparse_cross_vegetation_never_promotes_to_l1_block() {
+        let mut child = Brick32::empty();
+        // Fill 2x2x2 cell with bright desert air and a single dead-bush cross voxel.
+        for y in 0..2 {
+            for z in 0..2 {
+                for x in 0..2 {
+                    child.set(x, y, z, PackedVoxel::air_with_light(15, 0));
+                }
+            }
+        }
+        let dead_bush = PackedVoxel::new(88, 2, 15, 0, OpacityClass::Transparent, ShapeHint::Cross);
+        child.set(0, 0, 0, dead_bush);
+
+        let parent = downsample_2x2x2([Some(&child), None, None, None, None, None, None, None]);
+        let v = parent.get(0, 0, 0);
+        assert!(
+            v.is_air(),
+            "Cross vegetation must not promote into L1+ blocks"
+        );
+        assert_eq!(v.sky_light(), 15);
+
+        // If sand sits next to the dead bush, sand must win cleanly.
+        let sand = PackedVoxel::new(12, 2, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        child.set(1, 0, 0, sand);
+        let parent2 = downsample_2x2x2([Some(&child), None, None, None, None, None, None, None]);
+        let v2 = parent2.get(0, 0, 0);
+        assert_eq!(v2.block_id(), 12);
+        assert_eq!(v2.shape_hint(), ShapeHint::FullCube);
     }
 }

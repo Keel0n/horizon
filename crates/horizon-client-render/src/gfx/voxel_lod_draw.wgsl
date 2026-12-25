@@ -302,12 +302,22 @@ fn vs_main(
     var clip = globals.view_proj * vec4<f32>(rel_pos, 1.0);
     clip.z = clip.z + lod_uniforms.cam_pos.w * clip.w;
     out.clip_pos = clip;
-    out.tiled_uv = corner_uv(du, dv, scale, corner_idx);
+    // Crossed vegetation quads (face >= 6) must always sample the full sprite once in [0, 1].
+    let is_cross = face >= 6u;
+    out.tiled_uv = select(
+        corner_uv(du, dv, scale, corner_idx),
+        corner_uv(1.0, 1.0, 1.0, corner_idx),
+        is_cross,
+    );
     out.layer = sprite_layer_for_face(mat, face);
-    // Lightmap UV maps 0..15 -> texel centers in 16x16 lightmap.
-    out.light_uv = (vec2<f32>(block_light, sky_light) + 0.5) / 16.0;
+    // Lightmap UV maps 0..15 -> clamped texel centers in 16x16 lightmap (matches terrain.wgsl).
+    out.light_uv = clamp(
+        (vec2<f32>(block_light, sky_light) + 0.5) / 16.0,
+        vec2<f32>(0.5 / 16.0),
+        vec2<f32>(15.5 / 16.0),
+    );
     out.face_shade = cardinal_shade(face);
-    out.flags = flags;
+    out.flags = select(flags, flags | 1u, is_cross);
     out.tint = tint;
     out.view_dist = length(rel_pos);
     // 2-bit quantized AO: 0 -> 1.00, 1 -> 0.88, 2 -> 0.76, 3 -> 0.64.

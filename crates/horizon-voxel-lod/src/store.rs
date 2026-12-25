@@ -147,6 +147,34 @@ impl VoxelLodStore {
         Ok(())
     }
 
+    /// Walks `<root>/L*/*.hvxl` and returns `(file_count, total_bytes)`.
+    pub fn disk_stats(&self) -> (usize, u64) {
+        let mut files = 0usize;
+        let mut bytes = 0u64;
+        let Ok(level_dirs) = fs::read_dir(&self.root) else {
+            return (0, 0);
+        };
+        for level in level_dirs.flatten() {
+            let lpath = level.path();
+            if !lpath.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&lpath) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("hvxl")
+                    && let Ok(meta) = entry.metadata()
+                {
+                    files += 1;
+                    bytes += meta.len();
+                }
+            }
+        }
+        (files, bytes)
+    }
+
     fn ensure_region_loaded(&mut self, region_key: RegionKey) -> io::Result<&mut LoadedRegion> {
         if !self.regions.contains_key(&region_key) {
             let path = self.region_path(region_key);
@@ -345,6 +373,8 @@ mod tests {
             store.put_brick(k1, &b1).expect("put k1");
             store.put_brick(k_neg, &b2).expect("put k_neg");
             store.flush().expect("flush");
+            assert_eq!(store.disk_stats().0, 2);
+            assert!(store.disk_stats().1 > 0);
             assert!(store.region_path(k1.region_key()).exists());
             assert!(store.region_path(k_neg.region_key()).exists());
         }

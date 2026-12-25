@@ -211,18 +211,15 @@ pub struct VoxelLodDrawUniforms {
     pub render_params: [f32; 4],
 }
 
-/// Returns `true` if an `L0` brick at `key` lies strictly inside `[min_x, max_x] x [min_z, max_z]`.
+/// Returns `true` if a brick at `key` (any level `L0..=L4`) overlaps `[min_x, max_x] x [min_z, max_z]`.
 #[inline]
-pub fn brick_inside_live_bounds(key: BrickKey, live_bounds: [f32; 4]) -> bool {
-    if key.level != 0 {
-        return false;
-    }
+pub fn brick_overlaps_live_bounds(key: BrickKey, live_bounds: [f32; 4]) -> bool {
     let aabb = key.world_aabb();
     let bx0 = aabb.min[0] as f32;
     let bz0 = aabb.min[2] as f32;
     let bx1 = aabb.max[0] as f32;
     let bz1 = aabb.max[2] as f32;
-    bx0 >= live_bounds[0] && bx1 <= live_bounds[2] && bz0 >= live_bounds[1] && bz1 <= live_bounds[3]
+    bx1 > live_bounds[0] && bx0 < live_bounds[2] && bz1 > live_bounds[1] && bz0 < live_bounds[3]
 }
 
 /// Allocation handle returned by [`QuadSlabAllocator`].
@@ -1348,17 +1345,61 @@ mod tests {
     }
 
     #[test]
-    fn live_bounds_cutout_only_skips_contained_l0_bricks() {
+    fn live_bounds_cutout_overlaps_all_levels() {
         let bounds = [-32.0, -32.0, 64.0, 64.0];
-        assert!(brick_inside_live_bounds(BrickKey::new(0, 0, 0, 0), bounds));
-        assert!(brick_inside_live_bounds(BrickKey::new(0, -1, 2, 1), bounds));
-        // Outside X/Z.
-        assert!(!brick_inside_live_bounds(BrickKey::new(0, 2, 0, 0), bounds));
-        assert!(!brick_inside_live_bounds(
+        // Fully inside L0.
+        assert!(brick_overlaps_live_bounds(
+            BrickKey::new(0, 0, 0, 0),
+            bounds
+        ));
+        assert!(brick_overlaps_live_bounds(
+            BrickKey::new(0, -1, 2, 1),
+            bounds
+        ));
+        // Touching edge only (strict inequality) is NOT overlapping.
+        assert!(!brick_overlaps_live_bounds(
+            BrickKey::new(0, 2, 0, 0),
+            bounds
+        ));
+        assert!(!brick_overlaps_live_bounds(
             BrickKey::new(0, -2, 0, 0),
             bounds
         ));
-        // Coarser levels are never skipped by live-chunk cutout.
-        assert!(!brick_inside_live_bounds(BrickKey::new(1, 0, 0, 0), bounds));
+        // Partially overlapping L0 is culled too.
+        assert!(brick_overlaps_live_bounds(
+            BrickKey::new(0, 1, 0, 0),
+            [-32.0, -32.0, 40.0, 40.0]
+        ));
+        // Coarser levels L1..=L4 overlapping live bounds MUST be culled.
+        for level in 1..=4 {
+            assert!(
+                brick_overlaps_live_bounds(BrickKey::new(level, 0, 0, 0), bounds),
+                "L{level} brick overlapping live bounds must be culled"
+            );
+        }
+        let cull = CULL_WGSL.replace("\r\n", "\n");
+        let draw = DRAW_WGSL.replace("\r\n", "\n");
+        // Cull WGSL must enforce strict overlap cutout and unconditional camera_inside guard.
+        assert!(
+            cull.contains("bx1 > params.live_bounds.x && bx0 < params.live_bounds.z"),
+            "voxel_lod_cull.wgsl must use strict X overlap cutout"
+        );
+        assert!(
+            cull.contains("bz1 > params.live_bounds.y && bz0 < params.live_bounds.w"),
+            "voxel_lod_cull.wgsl must use strict Z overlap cutout"
+        );
+        assert!(
+            cull.contains("if camera_inside {\n        return;\n    }"),
+            "voxel_lod_cull.wgsl must guard camera_inside on all levels"
+        );
+        // Draw WGSL must clamp lightmap UV and force Cross UVs to [0, 1].
+        assert!(
+            draw.contains("corner_uv(1.0, 1.0, 1.0, corner_idx)"),
+            "voxel_lod_draw.wgsl must keep Cross UVs in [0, 1]"
+        );
+        assert!(
+            draw.contains("clamp(\n        (vec2<f32>(block_light, sky_light) + 0.5) / 16.0"),
+            "voxel_lod_draw.wgsl must clamp light_uv to texel centers"
+        );
     }
 }

@@ -1078,8 +1078,18 @@ impl Game<'_> {
             let voxel_lod_on = self.settings.horizon.voxel_lod;
             renderer.set_voxel_lod_enabled(voxel_lod_on);
             if voxel_lod_on {
-                if self.remote.is_none() && !self.save.root.as_os_str().is_empty() {
-                    self.voxel_lod_bridge.ensure_store(&self.save.root);
+                let store_world_dir =
+                    if self.remote.is_none() && !self.save.root.as_os_str().is_empty() {
+                        Some(self.save.root.clone())
+                    } else {
+                        self.integrated.as_ref().and_then(|int| {
+                            std::env::current_dir()
+                                .ok()
+                                .map(|cwd| cwd.join("saves").join(&int.save_folder))
+                        })
+                    };
+                if let Some(dir) = store_world_dir {
+                    self.voxel_lod_bridge.ensure_store(&dir);
                 }
                 let biomes = self
                     .world_biomes

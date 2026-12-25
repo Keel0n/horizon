@@ -127,6 +127,18 @@ impl VoxelLodWorld {
         self.dirty_pyramid.iter().map(HashSet::len).sum()
     }
 
+    /// Returns the number of bricks with unflushed writes pending for the disk store.
+    #[inline]
+    pub fn dirty_store_len(&self) -> usize {
+        self.dirty_store.len()
+    }
+
+    /// Returns `(hvxl_file_count, total_bytes)` on disk for the attached store, if any.
+    #[inline]
+    pub fn store_disk_stats(&self) -> Option<(usize, u64)> {
+        self.store.as_ref().map(VoxelLodStore::disk_stats)
+    }
+
     /// Returns accumulated surface-shell compression statistics.
     #[inline]
     pub fn surface_stats(&self) -> SurfaceFilterStats {
@@ -439,12 +451,16 @@ impl VoxelLodWorld {
             return Ok(());
         };
         let keys: Vec<BrickKey> = self.dirty_store.drain().collect();
-        for key in keys {
-            match self.bricks.get(&key) {
-                Some(brick) => store.put_brick(key, brick)?,
-                None => {
-                    let _ = store.remove_brick(key)?;
-                }
+        let mut iter = keys.into_iter();
+        while let Some(key) = iter.next() {
+            let res = match self.bricks.get(&key) {
+                Some(brick) => store.put_brick(key, brick),
+                None => store.remove_brick(key).map(|_| ()),
+            };
+            if let Err(err) = res {
+                self.dirty_store.insert(key);
+                self.dirty_store.extend(iter);
+                return Err(err);
             }
         }
         store.flush()

@@ -45,6 +45,9 @@ const WORKER_MESH_BRICKS_PER_TICK: usize = 8;
 /// Periodic telemetry log interval.
 const STATS_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Periodic disk cache flush interval on the worker thread.
+const STORE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Maximum Anvil region chunks decoded per worker tick before yielding.
 const ANVIL_CHUNKS_PER_TICK: usize = 1;
 
@@ -138,6 +141,7 @@ struct WorkerState {
     center: (i32, i32),
     anvil_scanner: Option<AnvilScanner>,
     last_stats_emit: Instant,
+    last_flush: Instant,
     pending_out: VecDeque<WorkerOut>,
 }
 
@@ -152,8 +156,37 @@ impl WorkerState {
             center: (0, 0),
             anvil_scanner: None,
             last_stats_emit: Instant::now(),
+            last_flush: Instant::now(),
             pending_out: VecDeque::new(),
         }
+    }
+
+    fn flush_store_logged(&mut self, reason: &str) {
+        let Some(dir) = self.store_dir.as_ref() else {
+            return;
+        };
+        let dirty = self.world.dirty_store_len();
+        if dirty == 0 && reason == "periodic" {
+            return;
+        }
+        match self.world.flush_store() {
+            Ok(()) => {
+                if dirty > 0 || reason != "periodic" {
+                    let (files, bytes) = self.world.store_disk_stats().unwrap_or((0, 0));
+                    log::info!(
+                        "voxel-lod: flushed store ({reason}) path={} dirty_bricks={dirty} files={files} bytes={bytes}",
+                        dir.display()
+                    );
+                }
+            }
+            Err(err) => {
+                log::warn!(
+                    "voxel-lod: failed to flush disk store ({reason}) at {}: {err}",
+                    dir.display()
+                );
+            }
+        }
+        self.last_flush = Instant::now();
     }
 
     fn open_store(&mut self, world_dir: PathBuf) {
@@ -161,11 +194,17 @@ impl WorkerState {
         if self.store_dir.as_deref() == Some(dir.as_path()) {
             return;
         }
-        let _ = self.world.flush_store();
+        self.flush_store_logged("switch");
         match VoxelLodStore::open(&world_dir) {
             Ok(store) => {
+                let (files, bytes) = store.disk_stats();
+                log::info!(
+                    "voxel-lod: opened disk store at {} (existing files={files} bytes={bytes})",
+                    dir.display()
+                );
                 self.world = VoxelLodWorld::with_store(MAX_CACHED_BRICKS, store);
                 self.store_dir = Some(dir);
+                self.last_flush = Instant::now();
                 self.anvil_scanner = AnvilScanner::discover(&world_dir, self.center);
             }
             Err(err) => {
@@ -178,12 +217,13 @@ impl WorkerState {
     }
 
     fn clear(&mut self) {
-        let _ = self.world.flush_store();
+        self.flush_store_logged("clear");
         self.world = VoxelLodWorld::new(MAX_CACHED_BRICKS);
         self.store_dir = None;
         self.ingested_chunks.clear();
         self.ingested_count = 0;
         self.anvil_scanner = None;
+        self.last_flush = Instant::now();
         self.pending_out.clear();
     }
 
@@ -354,22 +394,37 @@ struct OpenRegionCursor {
 
 impl AnvilScanner {
     fn discover(world_dir: &Path, center_chunk: (i32, i32)) -> Option<Self> {
-        let region_dir = world_dir.join("region");
-        let entries = std::fs::read_dir(&region_dir).ok()?;
+        let candidates = [
+            world_dir.join("region"),
+            world_dir.join("dimensions/minecraft/overworld/region"),
+        ];
+        let mut region_dir = None;
         let mut files = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("mca") {
+        for candidate in candidates {
+            let Ok(entries) = std::fs::read_dir(&candidate) else {
                 continue;
+            };
+            let mut found = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("mca") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Some((rx, rz)) = parse_mca_coords(stem) else {
+                    continue;
+                };
+                found.push((rx, rz, path));
             }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Some((rx, rz)) = parse_mca_coords(stem) else {
-                continue;
-            };
-            files.push((rx, rz, path));
+            if !found.is_empty() {
+                region_dir = Some(candidate);
+                files = found;
+                break;
+            }
         }
+        let region_dir = region_dir?;
         if files.is_empty() {
             return None;
         }
@@ -572,11 +627,7 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd) -> bool {
             // Allow re-ingestion if the chunk is later reloaded.
             state.ingested_chunks.remove(&(chunk_x, chunk_z));
         }
-        WorkerCmd::Flush => {
-            if let Err(err) = state.world.flush_store() {
-                log::warn!("voxel-lod: failed to flush disk store: {err}");
-            }
-        }
+        WorkerCmd::Flush => state.flush_store_logged("explicit"),
         WorkerCmd::Clear => state.clear(),
         WorkerCmd::Shutdown => return true,
     }
@@ -596,7 +647,8 @@ fn worker_main(
 
     loop {
         if stop.load(Ordering::Acquire) {
-            shutting_down = true;
+            state.flush_store_logged("shutdown");
+            break;
         }
         if clear_pending.swap(false, Ordering::AcqRel) {
             state.clear();
@@ -604,6 +656,10 @@ fn worker_main(
 
         // Drain all immediately available commands first (live updates take priority).
         loop {
+            if stop.load(Ordering::Acquire) {
+                shutting_down = true;
+                break;
+            }
             match cmd_rx.try_recv() {
                 Ok(cmd) => {
                     queue_len.fetch_sub(1, Ordering::Relaxed);
@@ -621,14 +677,22 @@ fn worker_main(
         }
 
         if shutting_down {
-            let _ = state.world.flush_store();
+            state.flush_store_logged("shutdown");
             break;
         }
 
         let out_alive = state.flush_pending_out(&out_tx);
         if !out_alive {
-            let _ = state.world.flush_store();
+            state.flush_store_logged("disconnect");
             break;
+        }
+
+        // Flush dirty bricks periodically so disk cache stays populated during play.
+        if state.store_dir.is_some()
+            && state.world.dirty_store_len() > 0
+            && state.last_flush.elapsed() >= STORE_FLUSH_INTERVAL
+        {
+            state.flush_store_logged("periodic");
         }
 
         // Respect output backpressure: pause meshing and disk scanning while output buffer is full.
@@ -667,13 +731,13 @@ fn worker_main(
             Ok(cmd) => {
                 queue_len.fetch_sub(1, Ordering::Relaxed);
                 if handle_cmd(&mut state, cmd) {
-                    let _ = state.world.flush_store();
+                    state.flush_store_logged("shutdown");
                     break;
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = state.world.flush_store();
+                state.flush_store_logged("disconnect");
                 break;
             }
         }
@@ -712,9 +776,10 @@ impl Drop for VoxelLodBridge {
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.try_send(WorkerCmd::Shutdown);
         }
-        // Detach cleanly if busy so closing a world never stalls the UI thread;
-        // `stop` cancels Anvil scanning immediately and the worker flushes and exits.
-        let _ = self.worker.take();
+        // Join briefly on exit so pending dirty bricks are flushed cleanly to disk.
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -897,7 +962,10 @@ impl VoxelLodBridge {
             let is_lava = name.contains("lava");
             let is_glass = name.contains("glass") || name.contains("ice");
             let is_leaves = name.contains("leaves");
-            let is_cross = name.contains("grass") && !name.contains("grass_block")
+            let is_cross = (name.contains("grass") && !name.contains("grass_block"))
+                || name.contains("dead_bush")
+                || name.contains("bush")
+                || (name.contains("azalea") && !name.contains("leaves"))
                 || name.contains("flower")
                 || name.contains("dandelion")
                 || name.contains("poppy")
@@ -907,7 +975,17 @@ impl VoxelLodBridge {
                 || name.contains("daisy")
                 || name.contains("orchid")
                 || name.contains("allium")
-                || name.contains("mushroom");
+                || name.contains("mushroom")
+                || name.contains("seagrass")
+                || name.contains("sugar_cane")
+                || name.contains("vine")
+                || (name.contains("roots") && !name.contains("mangrove_roots"))
+                || name.contains("sprouts")
+                || name.contains("dripleaf")
+                || name.contains("spore_blossom")
+                || name.contains("pink_petals")
+                || name.contains("wildflowers")
+                || name.contains("leaf_litter");
             let is_emissive = name.contains("glowstone")
                 || is_lava
                 || name.contains("sea_lantern")
@@ -1169,29 +1247,61 @@ impl VoxelLodBridge {
 
 /// Copies non-empty sections of a live chunk into owned `DenseSection` buffers
 /// for handoff to the background worker.
+///
+/// Propagates sky light top-down so sections above the highest stored sky-light
+/// layer (or sections with uninitialized `0` sky light) receive open-sky light
+/// (`15`) instead of producing pitch-black brick faces.
 fn extract_chunk_sections(
     chunk: &horizon_client::chunk::Chunk,
     bottom_section_y: i32,
     classes: &[BlockLodClass],
 ) -> Vec<(i32, DenseSection)> {
-    let mut out = Vec::with_capacity(chunk.sections.len());
+    let mut above_sky = [15u8; SECTION_SIZE * SECTION_SIZE];
+    let mut section_has_sky = vec![false; chunk.sections.len()];
     for (sy_idx, section) in chunk.sections.iter().enumerate() {
+        let mut any_sky = false;
+        for idx in 0..(SECTION_SIZE * SECTION_SIZE * SECTION_SIZE) {
+            if (section.light.get(idx) >> 4) != 0 {
+                any_sky = true;
+                break;
+            }
+        }
+        section_has_sky[sy_idx] = any_sky;
+    }
+
+    let top_sky = section_has_sky.iter().rposition(|&has| has);
+    let mut out = Vec::with_capacity(chunk.sections.len());
+
+    for (sy_idx, section) in chunk.sections.iter().enumerate().rev() {
+        let use_section_sky = section_has_sky[sy_idx] && top_sky.is_some_and(|top| sy_idx <= top);
         let mut dense = DenseSection::empty();
         let mut any_non_air = false;
-        for ly in 0..SECTION_SIZE {
+        let mut next_above = [15u8; SECTION_SIZE * SECTION_SIZE];
+
+        for ly in (0..SECTION_SIZE).rev() {
             for lz in 0..SECTION_SIZE {
                 for lx in 0..SECTION_SIZE {
-                    let idx = (ly << 8) | (lz << 4) | lx;
+                    let col = (lz << 4) | lx;
+                    let idx = (ly << 8) | col;
                     let state = section.blocks.get(idx) as usize;
                     let class = classes.get(state).copied().unwrap_or_default();
-                    let light = section.light.get(idx);
+                    let raw_light = section.light.get(idx);
+                    let block_light = raw_light & 0x0F;
+                    let sky_light = if use_section_sky {
+                        raw_light >> 4
+                    } else {
+                        above_sky[col]
+                    };
+                    if ly == 0 {
+                        next_above[col] = sky_light;
+                    }
                     if class.mat_id == 0 || class.opacity == OpacityClass::Air {
-                        if light != 0 {
+                        if sky_light != 0 || block_light != 0 {
                             dense.set(
                                 lx,
                                 ly,
                                 lz,
-                                PackedVoxel::air_with_light(light >> 4, light & 0x0F),
+                                PackedVoxel::air_with_light(sky_light, block_light),
                             );
                         }
                         continue;
@@ -1205,8 +1315,8 @@ fn extract_chunk_sections(
                         PackedVoxel::new(
                             u32::from(class.mat_id),
                             biome,
-                            light >> 4,
-                            light & 0x0F,
+                            sky_light,
+                            block_light,
                             class.opacity,
                             class.shape,
                         ),
@@ -1214,9 +1324,11 @@ fn extract_chunk_sections(
                 }
             }
         }
+        above_sky = next_above;
         if any_non_air {
             out.push((bottom_section_y + sy_idx as i32, dense));
         }
     }
+    out.reverse();
     out
 }

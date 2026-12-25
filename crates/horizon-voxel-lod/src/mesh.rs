@@ -1122,4 +1122,33 @@ mod tests {
         assert_eq!(ao_at(5, 0, 15), 2);
         assert_eq!(ao_at(15, 0, 15), 3);
     }
+
+    #[test]
+    fn cross_vegetation_never_greedy_merges() {
+        let mut brick = Brick32::empty();
+        let bush = PackedVoxel::new(77, 1, 15, 0, OpacityClass::Transparent, ShapeHint::Cross);
+        // Place a 4x4 patch of identical cross vegetation; every voxel must emit
+        // exactly two 1x1 quads (CrossA + CrossB) and never merge into larger quads.
+        for z in 0..4 {
+            for x in 0..4 {
+                brick.set(x, 0, z, bush);
+            }
+        }
+        let mesh = mesh_brick(&brick, BrickNeighbors::none());
+        for b in 0..6 {
+            assert!(
+                mesh.bucket(unsafe { std::mem::transmute::<usize, MeshBucket>(b) })
+                    .is_empty()
+            );
+        }
+        let cross = mesh.bucket(MeshBucket::DoubleSidedCross);
+        assert_eq!(cross.len(), 32);
+        for q in cross {
+            let d = q.decode();
+            assert_eq!(d.du, 1);
+            assert_eq!(d.dv, 1);
+            assert!(matches!(d.face, FaceDir::CrossA | FaceDir::CrossB));
+            assert_eq!(d.sky_light, 15);
+        }
+    }
 }
