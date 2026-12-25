@@ -12,6 +12,7 @@ pub mod coords;
 pub mod ingest;
 pub mod mesh;
 pub mod model_bakery;
+pub mod octree;
 pub mod pyramid;
 pub mod store;
 pub mod surface;
@@ -43,6 +44,12 @@ pub use model_bakery::{
     MODEL_TILE_HEIGHT, MODEL_TILE_WIDTH, ModelBakeInput, ModelBakery, ModelFace, ModelQuadInput,
     QuadLayer, QuadTint, SpriteSource, TINT_STATE_FULL, TINT_STATE_NONE, TINT_STATE_PARTIAL,
     VecSpriteSource, decode_indent_64, solidify_face,
+};
+pub use octree::{
+    ChildBlockArena, CleanerReport, CollapseOutcome, DEFAULT_CLEANER_CANDIDATE_CAP, EMPTY_CHILDREN,
+    EMPTY_MESH, GpuNode, MAX_CHILDREN_PER_NODE, MAX_NODE_CAPACITY, NO_CHILDREN, NO_PARENT,
+    NODE_CHILD_COUNT_MASK, NODE_FLAG_IS_ROOT, NODE_FLAG_REQUEST_SUBMITTED, NODE_PTR_MASK,
+    NULL_MESH, NodeCleaner, NodeCleanerConfig, NodeManager, NodeUpdateBatch,
 };
 pub use pyramid::downsample_2x2x2;
 pub use store::VoxelLodStore;

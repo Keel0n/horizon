@@ -13,15 +13,26 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use bytemuck::{Pod, Zeroable};
-use horizon_voxel_lod::{BUCKET_COUNT, BrickKey, BrickMesh, MeshBucket};
+use horizon_voxel_lod::{
+    BUCKET_COUNT, BrickKey, BrickMesh, DEFAULT_CLEANER_CANDIDATE_CAP, GpuNode, MeshBucket,
+    NodeUpdateBatch,
+};
 
 /// WGSL compute shader for traversal, culling, and indirect draw generation.
 pub const CULL_WGSL: &str = include_str!("voxel_lod_cull.wgsl");
 
 /// WGSL vertex/fragment shader for decoding 8-byte quads and rendering bricks.
 pub const DRAW_WGSL: &str = include_str!("voxel_lod_draw.wgsl");
+
+/// WGSL compute shader for 5-pass ping-pong octree traversal (`L4 -> L0`).
+pub const TRAVERSE_WGSL: &str = include_str!("voxel_lod_traverse.wgsl");
+
+/// WGSL compute shader for GPU LRU VRAM-pressure node candidate collection.
+pub const CLEANER_WGSL: &str = include_str!("voxel_lod_cleaner.wgsl");
 
 /// Initial quad capacity inside the GPU storage buffer (1M quads = 8 MiB).
 const INITIAL_QUAD_CAPACITY: u32 = 1 << 20;
@@ -58,6 +69,1114 @@ pub const MAT_FLAG_TINT_FOLIAGE: u32 = 1 << 3;
 pub const MAT_FLAG_TINT_WATER: u32 = 1 << 4;
 /// Material flag: emissive (fullbright, skips lightmap attenuation).
 pub const MAT_FLAG_EMISSIVE: u32 = 1 << 5;
+
+/// Initial octree GPU node capacity (65k nodes = 1 MiB, grows up to 2^21 = 32 MiB).
+const OCTREE_INITIAL_NODE_CAPACITY: u32 = 65_536;
+/// Initial ping-pong traversal queue capacity (node indices per queue).
+const OCTREE_INITIAL_QUEUE_CAPACITY: u32 = 65_536;
+/// Initial top-level `L4` root ID buffer capacity.
+const OCTREE_INITIAL_ROOT_CAPACITY: u32 = 4096;
+/// Candidate render-queue capacity (`mesh_id` values emitted by traversal).
+const OCTREE_RENDER_QUEUE_CAPACITY: u32 = 131_072;
+/// GPU `request_queue` capacity (`vec2<u32>` `SectionKey` entries per frame).
+const OCTREE_REQUEST_QUEUE_CAPACITY: u32 = 1024;
+/// Number of `QueueMeta` indirect-dispatch slots (one per LOD level `0..=4`).
+const OCTREE_QUEUE_META_SLOTS: usize = 5;
+/// Maximum LRU cleaner candidates read back per pass (spec §7.3).
+const OCTREE_CLEANER_CANDIDATE_CAP: u32 = DEFAULT_CLEANER_CANDIDATE_CAP as u32;
+/// Non-blocking staging readback ring size (matches `gfx/cull.rs`).
+const OCTREE_READBACK_SLOTS: usize = 3;
+/// Uniform dynamic-offset alignment required by WebGPU (`256` bytes).
+const TRAVERSE_UNIFORM_STRIDE: u64 = 256;
+
+const READBACK_FREE: u8 = 0;
+const READBACK_PENDING: u8 = 1;
+const READBACK_MAPPED: u8 = 2;
+
+/// Uniform parameters consumed by `voxel_lod_traverse.wgsl` (240 B, stride 256 B).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct TraverseUniforms {
+    /// Camera-relative reversed-Z view-projection matrix (pre-translated by `-cam_sub`).
+    pub view_proj: [[f32; 4]; 4],
+    /// 6 inward-facing camera-relative frustum planes (`dot(n, p) + d >= 0` is inside).
+    pub frustum_planes: [[f32; 4]; 6],
+    /// `xyz`: integer `L0` section coord `floor(cam_world) >> 5`; `w`: pass index (`0..=4`).
+    pub cam_sec: [i32; 4],
+    /// `xyz`: fractional camera offset inside `L0` section `[0..32)`; `w`: render distance (blocks).
+    pub cam_sub: [f32; 4],
+    /// `x`: viewport width, `y`: viewport height, `z`: `min_sss`, `w`: `hiz_mip_count`.
+    pub viewport: [f32; 4],
+    /// `x`: `frame_id`, `y`: `src_is_roots` (`1`/`0`), `z`: `request_queue_limit`, `w`: `render_queue_cap`.
+    pub frame_params: [u32; 4],
+    /// `x`: `hiz_enabled`, `y`: `root_count`, `z`: `request_queue_cap`, `w`: `ping_pong_queue_cap`.
+    pub misc_params: [u32; 4],
+}
+
+/// Uniform parameters consumed by `voxel_lod_cleaner.wgsl` (32 B).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct CleanerUniforms {
+    pub node_count: u32,
+    pub current_frame: u32,
+    pub min_idle_frames: u32,
+    pub max_candidates: u32,
+    pub age_threshold: u32,
+    pub _pad: [u32; 3],
+}
+
+/// Non-blocking GPU readback payload produced by [`VoxelLodOctreeGpu::poll_readback`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OctreeReadbackData {
+    /// Deduplicated `SectionKey` requests pushed by GPU traversal.
+    pub requests: Vec<BrickKey>,
+    /// `(node_id, last_render_frame)` candidates collected by `voxel_lod_cleaner.wgsl`.
+    pub cleaner_candidates: Vec<(u32, u32)>,
+    /// Oldest `last_render_frame` observed across eligible nodes during cleaner scan.
+    pub oldest_frame: u32,
+    /// Frame ID associated with this readback.
+    pub frame_id: u32,
+    /// `true` if `voxel_lod_cleaner.wgsl` ran on this frame.
+    pub cleaner_ran: bool,
+}
+
+/// Splits an exact world camera coordinate into integer `L0` section coords
+/// (`floor(world / 32)`) and sub-section fractional offset `[0, 32)` (spec §8.2).
+#[inline]
+pub fn split_camera_position(cam_world: [f64; 3]) -> ([i32; 3], [f32; 3]) {
+    let sx = (cam_world[0] / 32.0).floor();
+    let sy = (cam_world[1] / 32.0).floor();
+    let sz = (cam_world[2] / 32.0).floor();
+    (
+        [sx as i32, sy as i32, sz as i32],
+        [
+            (cam_world[0] - sx * 32.0) as f32,
+            (cam_world[1] - sy * 32.0) as f32,
+            (cam_world[2] - sz * 32.0) as f32,
+        ],
+    )
+}
+
+/// Extracts 6 normalized inward-facing frustum planes from a column-major
+/// reversed-Z `[0, 1]` view-projection matrix (`dot(n, p) + d >= 0` is inside).
+pub fn extract_frustum_planes(vp: [[f32; 4]; 4]) -> [[f32; 4]; 6] {
+    let row = |r: usize| [vp[0][r], vp[1][r], vp[2][r], vp[3][r]];
+    let r0 = row(0);
+    let r1 = row(1);
+    let r2 = row(2);
+    let r3 = row(3);
+    let add = |a: [f32; 4], b: [f32; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+    let sub = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+    let normalize = |p: [f32; 4]| {
+        let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        if len > 1e-8 {
+            let inv = 1.0 / len;
+            [p[0] * inv, p[1] * inv, p[2] * inv, p[3] * inv]
+        } else {
+            p
+        }
+    };
+    [
+        normalize(add(r3, r0)), // Left:   x + w >= 0
+        normalize(sub(r3, r0)), // Right:  w - x >= 0
+        normalize(add(r3, r1)), // Bottom: y + w >= 0
+        normalize(sub(r3, r1)), // Top:    w - y >= 0
+        normalize(r2),          // Far (Reverse-Z 0):  z >= 0
+        normalize(sub(r3, r2)), // Near (Reverse-Z 1): w - z >= 0
+    ]
+}
+
+struct OctreeReadbackSlot {
+    buffer: wgpu::Buffer,
+    state: Arc<AtomicU8>,
+    frame_id: u32,
+    cleaner_ran: bool,
+}
+
+/// GPU-side 16-byte `GpuNode` octree buffers, 5-pass ping-pong traversal pipelines,
+/// LRU cleaner scanner, and non-blocking 3-slot staging readback ring (spec §7).
+pub struct VoxelLodOctreeGpu {
+    traverse_pipeline: wgpu::ComputePipeline,
+    traverse_layout: wgpu::BindGroupLayout,
+    cleaner_pipeline: wgpu::ComputePipeline,
+    cleaner_layout: wgpu::BindGroupLayout,
+
+    node_buffer: wgpu::Buffer,
+    node_capacity: u32,
+    last_render_frame_buffer: wgpu::Buffer,
+    root_ids_buffer: wgpu::Buffer,
+    root_capacity: u32,
+    root_count: u32,
+
+    queue_a_buffer: wgpu::Buffer,
+    queue_b_buffer: wgpu::Buffer,
+    queue_capacity: u32,
+    queue_meta_buffer: wgpu::Buffer,
+    queue_meta_init_buffer: wgpu::Buffer,
+
+    render_queue_buffer: wgpu::Buffer,
+    request_queue_buffer: wgpu::Buffer,
+    counters_buffer: wgpu::Buffer,
+
+    cleaner_header_buffer: wgpu::Buffer,
+    cleaner_header_init_buffer: wgpu::Buffer,
+    cleaner_candidates_buffer: wgpu::Buffer,
+
+    traverse_uniform_buffer: wgpu::Buffer,
+    cleaner_uniform_buffer: wgpu::Buffer,
+
+    group_pass0: wgpu::BindGroup,
+    group_a_to_b: wgpu::BindGroup,
+    group_b_to_a: wgpu::BindGroup,
+    cleaner_group: wgpu::BindGroup,
+    bound_dummy_hiz: bool,
+
+    readback_slots: Vec<OctreeReadbackSlot>,
+    readback_cleaner_hdr_off: u64,
+    readback_cleaner_cand_off: u64,
+    high_water: u32,
+}
+
+impl VoxelLodOctreeGpu {
+    /// Allocates initial octree SSBOs, ping-pong traversal queues, indirect args,
+    /// cleaner buffers, and the 3-slot non-blocking staging readback ring.
+    pub fn new(device: &wgpu::Device, dummy_hiz_view: &wgpu::TextureView) -> Self {
+        let traverse_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("voxel_lod_traverse_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<TraverseUniforms>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let cleaner_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("voxel_lod_cleaner_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<CleanerUniforms>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let traverse_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("voxel_lod_traverse_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(TRAVERSE_WGSL.into()),
+        });
+        let traverse_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("voxel_lod_traverse_pipeline_layout"),
+                bind_group_layouts: &[Some(&traverse_layout)],
+                immediate_size: 0,
+            });
+        let traverse_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("voxel_lod_traverse_pipeline"),
+            layout: Some(&traverse_pipeline_layout),
+            module: &traverse_module,
+            entry_point: Some("cs_traverse"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let cleaner_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("voxel_lod_cleaner_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(CLEANER_WGSL.into()),
+        });
+        let cleaner_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("voxel_lod_cleaner_pipeline_layout"),
+                bind_group_layouts: &[Some(&cleaner_layout)],
+                immediate_size: 0,
+            });
+        let cleaner_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("voxel_lod_cleaner_pipeline"),
+            layout: Some(&cleaner_pipeline_layout),
+            module: &cleaner_module,
+            entry_point: Some("cs_collect_lru"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let node_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_octree_nodes"),
+            size: u64::from(OCTREE_INITIAL_NODE_CAPACITY) * std::mem::size_of::<GpuNode>() as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let last_render_frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_last_render_frame"),
+            size: u64::from(OCTREE_INITIAL_NODE_CAPACITY) * 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let root_ids_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_root_ids"),
+            size: u64::from(OCTREE_INITIAL_ROOT_CAPACITY) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let queue_a_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_queue_a"),
+            size: u64::from(OCTREE_INITIAL_QUEUE_CAPACITY) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let queue_b_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_queue_b"),
+            size: u64::from(OCTREE_INITIAL_QUEUE_CAPACITY) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let queue_meta_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_queue_meta"),
+            size: (OCTREE_QUEUE_META_SLOTS as u64) * 16,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let queue_meta_init_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_queue_meta_init"),
+            size: (OCTREE_QUEUE_META_SLOTS as u64) * 16,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        {
+            let init: [[u32; 4]; OCTREE_QUEUE_META_SLOTS] = [[0, 1, 1, 0]; OCTREE_QUEUE_META_SLOTS];
+            queue_meta_init_buffer
+                .slice(..)
+                .get_mapped_range_mut()
+                .expect("mapped queue_meta_init")
+                .copy_from_slice(bytemuck::cast_slice(&init));
+        }
+        queue_meta_init_buffer.unmap();
+
+        let render_queue_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_render_queue"),
+            size: u64::from(OCTREE_RENDER_QUEUE_CAPACITY) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let request_queue_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_request_queue"),
+            size: u64::from(OCTREE_REQUEST_QUEUE_CAPACITY) * 8,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let counters_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_traverse_counters"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cleaner_header_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_cleaner_header"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cleaner_header_init_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_cleaner_header_init"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        {
+            let init = [0u32, u32::MAX, 0u32, 0u32];
+            cleaner_header_init_buffer
+                .slice(..)
+                .get_mapped_range_mut()
+                .expect("mapped cleaner_header_init")
+                .copy_from_slice(bytemuck::cast_slice(&init));
+        }
+        cleaner_header_init_buffer.unmap();
+
+        let cleaner_candidates_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_cleaner_candidates"),
+            size: u64::from(OCTREE_CLEANER_CANDIDATE_CAP) * 8,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let traverse_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_traverse_uniforms"),
+            size: (OCTREE_QUEUE_META_SLOTS as u64) * TRAVERSE_UNIFORM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cleaner_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_cleaner_uniforms"),
+            size: std::mem::size_of::<CleanerUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let readback_cleaner_hdr_off = 16 + u64::from(OCTREE_REQUEST_QUEUE_CAPACITY) * 8;
+        let readback_cleaner_cand_off = readback_cleaner_hdr_off + 16;
+        let readback_bytes =
+            readback_cleaner_cand_off + u64::from(OCTREE_CLEANER_CANDIDATE_CAP) * 8;
+        let readback_slots = (0..OCTREE_READBACK_SLOTS)
+            .map(|i| OctreeReadbackSlot {
+                buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("voxel_lod_octree_readback_{i}")),
+                    size: readback_bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                state: Arc::new(AtomicU8::new(READBACK_FREE)),
+                frame_id: 0,
+                cleaner_ran: false,
+            })
+            .collect();
+
+        let group_pass0 = Self::make_traverse_group(
+            device,
+            &traverse_layout,
+            "voxel_lod_traverse_pass0",
+            &traverse_uniform_buffer,
+            &node_buffer,
+            &last_render_frame_buffer,
+            &root_ids_buffer,
+            &queue_b_buffer,
+            &queue_meta_buffer,
+            &render_queue_buffer,
+            &request_queue_buffer,
+            &counters_buffer,
+            dummy_hiz_view,
+        );
+        let group_a_to_b = Self::make_traverse_group(
+            device,
+            &traverse_layout,
+            "voxel_lod_traverse_a_to_b",
+            &traverse_uniform_buffer,
+            &node_buffer,
+            &last_render_frame_buffer,
+            &queue_a_buffer,
+            &queue_b_buffer,
+            &queue_meta_buffer,
+            &render_queue_buffer,
+            &request_queue_buffer,
+            &counters_buffer,
+            dummy_hiz_view,
+        );
+        let group_b_to_a = Self::make_traverse_group(
+            device,
+            &traverse_layout,
+            "voxel_lod_traverse_b_to_a",
+            &traverse_uniform_buffer,
+            &node_buffer,
+            &last_render_frame_buffer,
+            &queue_b_buffer,
+            &queue_a_buffer,
+            &queue_meta_buffer,
+            &render_queue_buffer,
+            &request_queue_buffer,
+            &counters_buffer,
+            dummy_hiz_view,
+        );
+        let cleaner_group = Self::make_cleaner_group(
+            device,
+            &cleaner_layout,
+            &cleaner_uniform_buffer,
+            &node_buffer,
+            &last_render_frame_buffer,
+            &cleaner_header_buffer,
+            &cleaner_candidates_buffer,
+        );
+
+        Self {
+            traverse_pipeline,
+            traverse_layout,
+            cleaner_pipeline,
+            cleaner_layout,
+            node_buffer,
+            node_capacity: OCTREE_INITIAL_NODE_CAPACITY,
+            last_render_frame_buffer,
+            root_ids_buffer,
+            root_capacity: OCTREE_INITIAL_ROOT_CAPACITY,
+            root_count: 0,
+            queue_a_buffer,
+            queue_b_buffer,
+            queue_capacity: OCTREE_INITIAL_QUEUE_CAPACITY,
+            queue_meta_buffer,
+            queue_meta_init_buffer,
+            render_queue_buffer,
+            request_queue_buffer,
+            counters_buffer,
+            cleaner_header_buffer,
+            cleaner_header_init_buffer,
+            cleaner_candidates_buffer,
+            traverse_uniform_buffer,
+            cleaner_uniform_buffer,
+            group_pass0,
+            group_a_to_b,
+            group_b_to_a,
+            cleaner_group,
+            bound_dummy_hiz: true,
+            readback_slots,
+            readback_cleaner_hdr_off,
+            readback_cleaner_cand_off,
+            high_water: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_traverse_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        label: &str,
+        uniforms: &wgpu::Buffer,
+        nodes: &wgpu::Buffer,
+        last_render_frame: &wgpu::Buffer,
+        src_queue: &wgpu::Buffer,
+        dst_queue: &wgpu::Buffer,
+        queue_meta: &wgpu::Buffer,
+        render_queue: &wgpu::Buffer,
+        request_queue: &wgpu::Buffer,
+        counters: &wgpu::Buffer,
+        hiz_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: uniforms,
+                        offset: 0,
+                        size: NonZeroU64::new(std::mem::size_of::<TraverseUniforms>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: nodes.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: last_render_frame.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: src_queue.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: dst_queue.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: queue_meta.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: render_queue.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: request_queue.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: counters.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(hiz_view),
+                },
+            ],
+        })
+    }
+
+    fn make_cleaner_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniforms: &wgpu::Buffer,
+        nodes: &wgpu::Buffer,
+        last_render_frame: &wgpu::Buffer,
+        header: &wgpu::Buffer,
+        candidates: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("voxel_lod_cleaner_group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: nodes.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: last_render_frame.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: header.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: candidates.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    fn rebuild_groups(&mut self, device: &wgpu::Device, hiz_view: &wgpu::TextureView) {
+        self.group_pass0 = Self::make_traverse_group(
+            device,
+            &self.traverse_layout,
+            "voxel_lod_traverse_pass0",
+            &self.traverse_uniform_buffer,
+            &self.node_buffer,
+            &self.last_render_frame_buffer,
+            &self.root_ids_buffer,
+            &self.queue_b_buffer,
+            &self.queue_meta_buffer,
+            &self.render_queue_buffer,
+            &self.request_queue_buffer,
+            &self.counters_buffer,
+            hiz_view,
+        );
+        self.group_a_to_b = Self::make_traverse_group(
+            device,
+            &self.traverse_layout,
+            "voxel_lod_traverse_a_to_b",
+            &self.traverse_uniform_buffer,
+            &self.node_buffer,
+            &self.last_render_frame_buffer,
+            &self.queue_a_buffer,
+            &self.queue_b_buffer,
+            &self.queue_meta_buffer,
+            &self.render_queue_buffer,
+            &self.request_queue_buffer,
+            &self.counters_buffer,
+            hiz_view,
+        );
+        self.group_b_to_a = Self::make_traverse_group(
+            device,
+            &self.traverse_layout,
+            "voxel_lod_traverse_b_to_a",
+            &self.traverse_uniform_buffer,
+            &self.node_buffer,
+            &self.last_render_frame_buffer,
+            &self.queue_b_buffer,
+            &self.queue_a_buffer,
+            &self.queue_meta_buffer,
+            &self.render_queue_buffer,
+            &self.request_queue_buffer,
+            &self.counters_buffer,
+            hiz_view,
+        );
+        self.cleaner_group = Self::make_cleaner_group(
+            device,
+            &self.cleaner_layout,
+            &self.cleaner_uniform_buffer,
+            &self.node_buffer,
+            &self.last_render_frame_buffer,
+            &self.cleaner_header_buffer,
+            &self.cleaner_candidates_buffer,
+        );
+    }
+
+    /// Uploads a minimal [`NodeUpdateBatch`] emitted by `NodeManager`.
+    pub fn apply_update_batch(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        batch: &NodeUpdateBatch,
+        dummy_hiz_view: &wgpu::TextureView,
+    ) {
+        let mut grew = false;
+        if batch.high_water > self.node_capacity {
+            let new_cap = batch
+                .high_water
+                .next_power_of_two()
+                .min(horizon_voxel_lod::MAX_NODE_CAPACITY as u32);
+            let old_nodes = self.node_buffer.size();
+            let new_nodes = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("voxel_lod_octree_nodes"),
+                size: u64::from(new_cap) * std::mem::size_of::<GpuNode>() as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            encoder.copy_buffer_to_buffer(&self.node_buffer, 0, &new_nodes, 0, old_nodes);
+            self.node_buffer = new_nodes;
+
+            let old_frames = self.last_render_frame_buffer.size();
+            let new_frames = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("voxel_lod_last_render_frame"),
+                size: u64::from(new_cap) * 4,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            encoder.copy_buffer_to_buffer(
+                &self.last_render_frame_buffer,
+                0,
+                &new_frames,
+                0,
+                old_frames,
+            );
+            self.last_render_frame_buffer = new_frames;
+            self.node_capacity = new_cap;
+            grew = true;
+        }
+
+        if let Some(roots) = batch.top_level_roots.as_deref() {
+            let needed = roots.len() as u32;
+            if needed > self.root_capacity {
+                let new_cap = needed.next_power_of_two();
+                self.root_ids_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("voxel_lod_root_ids"),
+                    size: u64::from(new_cap) * 4,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.root_capacity = new_cap;
+                grew = true;
+            }
+            if !roots.is_empty() {
+                queue.write_buffer(&self.root_ids_buffer, 0, bytemuck::cast_slice(roots));
+            }
+            self.root_count = needed;
+        }
+
+        if grew {
+            self.rebuild_groups(device, dummy_hiz_view);
+            self.bound_dummy_hiz = true;
+        }
+
+        let node_bytes = std::mem::size_of::<GpuNode>() as u64;
+        for (start, nodes) in &batch.arena_ranges {
+            if !nodes.is_empty() {
+                queue.write_buffer(
+                    &self.node_buffer,
+                    u64::from(*start) * node_bytes,
+                    bytemuck::cast_slice(nodes),
+                );
+            }
+        }
+        self.high_water = batch.high_water;
+    }
+
+    /// Dispatches the 5-pass ping-pong compute traversal (`L4 -> L0`), optional
+    /// LRU cleaner scan, and schedules a **non-blocking** staging readback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_traversal(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        base_uniforms: TraverseUniforms,
+        hiz_view: Option<&wgpu::TextureView>,
+        dummy_hiz_view: &wgpu::TextureView,
+        cleaner: Option<CleanerUniforms>,
+    ) {
+        if self.root_count == 0 || self.high_water == 0 {
+            return;
+        }
+
+        match hiz_view {
+            Some(view) => {
+                self.rebuild_groups(device, view);
+                self.bound_dummy_hiz = false;
+            }
+            None if !self.bound_dummy_hiz => {
+                self.rebuild_groups(device, dummy_hiz_view);
+                self.bound_dummy_hiz = true;
+            }
+            None => {}
+        }
+
+        // Write 5 dynamic-offset uniform slices (`pass_idx = 0..=4`).
+        let mut uniform_slab = [0u8; OCTREE_QUEUE_META_SLOTS * TRAVERSE_UNIFORM_STRIDE as usize];
+        for pass in 0..OCTREE_QUEUE_META_SLOTS {
+            let mut u = base_uniforms;
+            u.cam_sec[3] = pass as i32;
+            u.frame_params[1] = u32::from(pass == 0);
+            u.frame_params[3] = OCTREE_RENDER_QUEUE_CAPACITY;
+            u.misc_params[0] = u32::from(hiz_view.is_some());
+            u.misc_params[1] = self.root_count;
+            u.misc_params[2] = OCTREE_REQUEST_QUEUE_CAPACITY;
+            u.misc_params[3] = self.queue_capacity;
+            let off = pass * TRAVERSE_UNIFORM_STRIDE as usize;
+            let bytes = bytemuck::bytes_of(&u);
+            uniform_slab[off..off + bytes.len()].copy_from_slice(bytes);
+        }
+        queue.write_buffer(&self.traverse_uniform_buffer, 0, &uniform_slab);
+
+        encoder.copy_buffer_to_buffer(
+            &self.queue_meta_init_buffer,
+            0,
+            &self.queue_meta_buffer,
+            0,
+            (OCTREE_QUEUE_META_SLOTS as u64) * 16,
+        );
+        encoder.clear_buffer(&self.counters_buffer, 0, None);
+
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("voxel_lod_traverse_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.traverse_pipeline);
+
+            // Pass 0 (L4): roots -> queue_b.
+            cpass.set_bind_group(0, &self.group_pass0, &[0]);
+            cpass.dispatch_workgroups(self.root_count.div_ceil(64), 1, 1);
+
+            // Passes 1..=4 (L3 -> L0): indirect ping-pong between queue_a and queue_b.
+            for pass in 1..OCTREE_QUEUE_META_SLOTS {
+                let dyn_off = (pass as u32) * TRAVERSE_UNIFORM_STRIDE as u32;
+                let group = if (pass & 1) == 1 {
+                    &self.group_b_to_a
+                } else {
+                    &self.group_a_to_b
+                };
+                let indirect_off = ((pass - 1) as u64) * 16;
+                cpass.set_bind_group(0, group, &[dyn_off]);
+                cpass.dispatch_workgroups_indirect(&self.queue_meta_buffer, indirect_off);
+            }
+        }
+
+        let cleaner_ran = if let Some(cu) = cleaner {
+            queue.write_buffer(&self.cleaner_uniform_buffer, 0, bytemuck::bytes_of(&cu));
+            encoder.copy_buffer_to_buffer(
+                &self.cleaner_header_init_buffer,
+                0,
+                &self.cleaner_header_buffer,
+                0,
+                16,
+            );
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("voxel_lod_cleaner_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.cleaner_pipeline);
+            cpass.set_bind_group(0, &self.cleaner_group, &[]);
+            cpass.dispatch_workgroups(self.high_water.div_ceil(64), 1, 1);
+            true
+        } else {
+            false
+        };
+
+        // Schedule non-blocking staging readback on the first FREE slot.
+        if let Some(slot) = self
+            .readback_slots
+            .iter_mut()
+            .find(|s| s.state.load(Ordering::Acquire) == READBACK_FREE)
+        {
+            encoder.copy_buffer_to_buffer(&self.counters_buffer, 0, &slot.buffer, 0, 16);
+            encoder.copy_buffer_to_buffer(
+                &self.request_queue_buffer,
+                0,
+                &slot.buffer,
+                16,
+                u64::from(OCTREE_REQUEST_QUEUE_CAPACITY) * 8,
+            );
+            if cleaner_ran {
+                encoder.copy_buffer_to_buffer(
+                    &self.cleaner_header_buffer,
+                    0,
+                    &slot.buffer,
+                    self.readback_cleaner_hdr_off,
+                    16,
+                );
+                encoder.copy_buffer_to_buffer(
+                    &self.cleaner_candidates_buffer,
+                    0,
+                    &slot.buffer,
+                    self.readback_cleaner_cand_off,
+                    u64::from(OCTREE_CLEANER_CANDIDATE_CAP) * 8,
+                );
+            }
+            slot.frame_id = base_uniforms.frame_params[0];
+            slot.cleaner_ran = cleaner_ran;
+            slot.state.store(READBACK_PENDING, Ordering::Release);
+            let state = Arc::clone(&slot.state);
+            slot.buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |res| {
+                    state.store(
+                        if res.is_ok() {
+                            READBACK_MAPPED
+                        } else {
+                            READBACK_FREE
+                        },
+                        Ordering::Release,
+                    );
+                });
+        }
+    }
+
+    /// Harvests completed readback slots **without blocking** (zero `device.poll(Wait)`).
+    pub fn poll_readback(&mut self) -> Vec<OctreeReadbackData> {
+        let mut out = Vec::new();
+        for slot in &mut self.readback_slots {
+            if slot.state.load(Ordering::Acquire) != READBACK_MAPPED {
+                continue;
+            }
+            let data = {
+                let view = slot.buffer.slice(..).get_mapped_range();
+                let Ok(view) = view else {
+                    slot.buffer.unmap();
+                    slot.state.store(READBACK_FREE, Ordering::Release);
+                    continue;
+                };
+                let bytes: &[u8] = &view;
+                let counters: &[u32] = bytemuck::cast_slice(&bytes[0..16]);
+                let req_count = (counters[1]).min(OCTREE_REQUEST_QUEUE_CAPACITY) as usize;
+                let mut requests = Vec::with_capacity(req_count);
+                if req_count > 0 {
+                    let req_end = 16 + req_count * 8;
+                    let raw_reqs: &[[u32; 2]] = bytemuck::cast_slice(&bytes[16..req_end]);
+                    for &[w0, w1] in raw_reqs {
+                        let key64 = u64::from(w0) | (u64::from(w1) << 32);
+                        requests.push(BrickKey::from_section_key(key64));
+                    }
+                }
+
+                let mut cleaner_candidates = Vec::new();
+                let mut oldest_frame = u32::MAX;
+                if slot.cleaner_ran {
+                    let h_off = self.readback_cleaner_hdr_off as usize;
+                    let hdr: &[u32] = bytemuck::cast_slice(&bytes[h_off..h_off + 16]);
+                    let c_count = (hdr[0]).min(OCTREE_CLEANER_CANDIDATE_CAP) as usize;
+                    oldest_frame = hdr[1];
+                    if c_count > 0 {
+                        let c_off = self.readback_cleaner_cand_off as usize;
+                        let raw: &[[u32; 2]] =
+                            bytemuck::cast_slice(&bytes[c_off..c_off + c_count * 8]);
+                        cleaner_candidates.extend(raw.iter().map(|&[nid, f]| (nid, f)));
+                    }
+                }
+
+                OctreeReadbackData {
+                    requests,
+                    cleaner_candidates,
+                    oldest_frame,
+                    frame_id: slot.frame_id,
+                    cleaner_ran: slot.cleaner_ran,
+                }
+            };
+            slot.buffer.unmap();
+            slot.state.store(READBACK_FREE, Ordering::Release);
+            out.push(data);
+        }
+        out
+    }
+
+    /// Stage 4 contract: SSBO of 16-byte `GpuNode` records.
+    #[inline]
+    pub fn node_buffer(&self) -> &wgpu::Buffer {
+        &self.node_buffer
+    }
+
+    /// Stage 4 contract: dense `render_queue` (`candidate_sections`) SSBO of `u32` `mesh_id`s.
+    #[inline]
+    pub fn render_queue_buffer(&self) -> &wgpu::Buffer {
+        &self.render_queue_buffer
+    }
+
+    /// Stage 4 contract: atomic counters buffer `[render_count, request_count, 0, 0]`.
+    #[inline]
+    pub fn counters_buffer(&self) -> &wgpu::Buffer {
+        &self.counters_buffer
+    }
+
+    /// Stage 4 contract: `request_queue` SSBO of `[u32; 2]` `SectionKey` entries.
+    #[inline]
+    pub fn request_queue_buffer(&self) -> &wgpu::Buffer {
+        &self.request_queue_buffer
+    }
+
+    /// Stage 4 contract: per-node `last_render_frame` SSBO.
+    #[inline]
+    pub fn last_render_frame_buffer(&self) -> &wgpu::Buffer {
+        &self.last_render_frame_buffer
+    }
+
+    /// Stage 4 contract: `queue_meta` indirect dispatch buffer (`5 × 16 B`).
+    #[inline]
+    pub fn queue_meta_buffer(&self) -> &wgpu::Buffer {
+        &self.queue_meta_buffer
+    }
+
+    /// Number of top-level `L4` root nodes currently uploaded.
+    #[inline]
+    pub fn root_count(&self) -> u32 {
+        self.root_count
+    }
+
+    /// Resets root count and high-water marker without reallocating buffers.
+    pub fn clear(&mut self) {
+        self.root_count = 0;
+        self.high_water = 0;
+    }
+}
 
 /// Uniform parameters consumed by `voxel_lod_cull.wgsl`.
 #[repr(C)]
@@ -391,6 +1510,8 @@ pub struct VoxelLodRenderer {
     cull_group: wgpu::BindGroup,
     cull_group_uses_dummy_hiz: bool,
     draw_group: wgpu::BindGroup,
+
+    octree_gpu: VoxelLodOctreeGpu,
 
     multi_draw_indirect_count: bool,
 }
@@ -726,6 +1847,7 @@ impl VoxelLodRenderer {
             &draw_uniform_buffer,
             &biome_lut_buffer,
         );
+        let octree_gpu = VoxelLodOctreeGpu::new(device, &dummy_hiz_view);
 
         Self {
             cull_pipeline,
@@ -761,6 +1883,7 @@ impl VoxelLodRenderer {
             cull_group,
             cull_group_uses_dummy_hiz: true,
             draw_group,
+            octree_gpu,
             multi_draw_indirect_count,
         }
     }
@@ -870,6 +1993,60 @@ impl VoxelLodRenderer {
     #[inline]
     pub fn model_store(&self) -> &super::voxel_lod_models::VoxelLodModelStore {
         &self.model_store
+    }
+
+    /// Returns a reference to the GPU octree traversal & readback subsystem.
+    #[inline]
+    pub fn octree_gpu(&self) -> &VoxelLodOctreeGpu {
+        &self.octree_gpu
+    }
+
+    /// Uploads a minimal [`NodeUpdateBatch`] to the GPU `GpuNode` octree SSBO.
+    pub fn apply_octree_updates(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        batch: &NodeUpdateBatch,
+    ) {
+        self.octree_gpu
+            .apply_update_batch(device, encoder, queue, batch, &self.dummy_hiz_view);
+    }
+
+    /// Dispatches the 5-pass ping-pong compute octree traversal and schedules a
+    /// non-blocking staging readback for `request_queue` and optional LRU cleaner candidates.
+    pub fn dispatch_octree_traversal(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        uniforms: TraverseUniforms,
+        hiz_view: Option<&wgpu::TextureView>,
+        cleaner: Option<CleanerUniforms>,
+    ) {
+        self.octree_gpu.dispatch_traversal(
+            device,
+            encoder,
+            queue,
+            uniforms,
+            hiz_view,
+            &self.dummy_hiz_view,
+            cleaner,
+        );
+    }
+
+    /// Polls completed non-blocking octree readback slots (never waits on GPU).
+    pub fn poll_octree_readback(&mut self) -> Vec<OctreeReadbackData> {
+        self.octree_gpu.poll_readback()
+    }
+
+    /// Geometry quad arena usage `(used_bytes, capacity_bytes)` for `NodeCleaner`.
+    #[inline]
+    pub fn geometry_arena_usage_bytes(&self) -> (u64, u64) {
+        (
+            u64::from(self.quad_alloc.allocated()) * 8,
+            u64::from(self.quad_alloc.capacity()) * 8,
+        )
     }
 
     /// Returns `true` if no bricks are currently resident on the GPU.
@@ -1036,6 +2213,7 @@ impl VoxelLodRenderer {
 
     /// Clears all resident bricks and resets allocators (e.g. on world exit/dimension change).
     pub fn clear(&mut self, queue: &wgpu::Queue) {
+        self.octree_gpu.clear();
         if self.resident.is_empty() {
             return;
         }
@@ -1331,15 +2509,55 @@ mod tests {
     }
 
     #[test]
+    fn wgsl_traverse_shader_validates() {
+        validate_wgsl("voxel_lod_traverse.wgsl", TRAVERSE_WGSL);
+    }
+
+    #[test]
+    fn wgsl_cleaner_shader_validates() {
+        validate_wgsl("voxel_lod_cleaner.wgsl", CLEANER_WGSL);
+    }
+
+    #[test]
     fn gpu_struct_layout_parity() {
         assert_eq!(std::mem::size_of::<PackedQuad>(), 8);
         assert_eq!(std::mem::align_of::<PackedQuad>(), 8);
+        assert_eq!(std::mem::size_of::<GpuNode>(), 16);
+        assert_eq!(std::mem::align_of::<GpuNode>(), 16);
+        assert_eq!(std::mem::size_of::<TraverseUniforms>(), 240);
+        assert!(std::mem::size_of::<TraverseUniforms>() as u64 <= TRAVERSE_UNIFORM_STRIDE);
+        assert_eq!(std::mem::size_of::<CleanerUniforms>(), 32);
         assert_eq!(std::mem::size_of::<BrickGpuMeta>(), 96);
         assert_eq!(std::mem::align_of::<BrickGpuMeta>(), 4);
         assert_eq!(std::mem::size_of::<MaterialEntry>(), 32);
         assert_eq!(std::mem::size_of::<BiomeTintEntry>(), 16);
         assert_eq!(std::mem::size_of::<CullParams>(), 144);
         assert_eq!(std::mem::size_of::<VoxelLodDrawUniforms>(), 48);
+    }
+
+    #[test]
+    fn camera_split_stays_exact_at_world_border() {
+        let coords = [
+            [0.0, 64.0, 0.0],
+            [-0.25, -63.5, 31.75],
+            [29_999_999.125, 128.5, -29_999_999.875],
+        ];
+        for cam in coords {
+            let (sec, sub) = split_camera_position(cam);
+            for axis in 0..3 {
+                assert!(
+                    (0.0..32.0).contains(&sub[axis]),
+                    "cam_sub[{axis}]={} out of [0, 32)",
+                    sub[axis]
+                );
+                let recon = f64::from(sec[axis]) * 32.0 + f64::from(sub[axis]);
+                assert!(
+                    (recon - cam[axis]).abs() < 1e-3,
+                    "reconstruction error at axis {axis}: {recon} vs {}",
+                    cam[axis]
+                );
+            }
+        }
     }
 
     #[test]

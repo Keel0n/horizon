@@ -22,8 +22,9 @@ use horizon_client::gfx::voxel_lod::{
 use horizon_core::nbt::Tag;
 use horizon_core::position::ChunkPos;
 use horizon_voxel_lod::{
-    BrickKey, BrickMesh, ChunkSurfaceConfig, DenseSection, OpacityClass, PackedVoxel, SECTION_SIZE,
-    ShapeHint, VoxelLodStore, VoxelLodWorld,
+    BrickKey, BrickMesh, ChunkSurfaceConfig, DenseSection, MAX_LEVEL, MAX_NODE_CAPACITY,
+    NodeCleaner, NodeManager, NodeUpdateBatch, OpacityClass, PackedVoxel, SECTION_SIZE, ShapeHint,
+    VoxelLodStore, VoxelLodWorld,
 };
 use horizon_world::region::RegionFile;
 
@@ -123,6 +124,13 @@ enum WorkerCmd {
         chunk_z: i32,
     },
     ReemitAll,
+    OctreeRequests(Vec<BrickKey>),
+    CleanerCandidates {
+        candidates: Vec<(u32, u32)>,
+        frame_id: u32,
+        used_bytes: u64,
+        capacity_bytes: u64,
+    },
     Flush,
     Clear,
     Shutdown,
@@ -144,11 +152,18 @@ enum WorkerOut {
         epoch: u64,
         key: BrickKey,
     },
+    OctreeBatch {
+        epoch: u64,
+        batch: Box<NodeUpdateBatch>,
+    },
     Stats(WorkerTelemetry),
 }
 
 struct WorkerState {
     world: VoxelLodWorld,
+    node_manager: NodeManager,
+    node_cleaner: NodeCleaner,
+    next_octree_mesh_id: u32,
     lut: Option<Arc<MaterialLut>>,
     store_dir: Option<PathBuf>,
     ingested_chunks: HashSet<(i32, i32)>,
@@ -164,6 +179,9 @@ impl WorkerState {
     fn new() -> Self {
         Self {
             world: VoxelLodWorld::new(MAX_CACHED_BRICKS),
+            node_manager: NodeManager::new(MAX_NODE_CAPACITY),
+            node_cleaner: NodeCleaner::default(),
+            next_octree_mesh_id: 1,
             lut: None,
             store_dir: None,
             ingested_chunks: HashSet::new(),
@@ -234,6 +252,9 @@ impl WorkerState {
     fn clear(&mut self) {
         self.flush_store_logged("clear");
         self.world = VoxelLodWorld::new(MAX_CACHED_BRICKS);
+        self.node_manager.clear();
+        self.node_cleaner = NodeCleaner::default();
+        self.next_octree_mesh_id = 1;
         self.store_dir = None;
         self.ingested_chunks.clear();
         self.ingested_count = 0;
@@ -302,6 +323,12 @@ impl WorkerState {
             for key in dirty_keys {
                 if let Some(mesh) = self.world.mesh_brick(key) {
                     let child_mask = self.children_mask(key);
+                    self.node_manager.fulfill_request(key);
+                    if key.level == MAX_LEVEL && self.node_manager.node_id(key).is_none() {
+                        let mesh_id = self.next_octree_mesh_id;
+                        self.next_octree_mesh_id = self.next_octree_mesh_id.wrapping_add(1).max(1);
+                        let _ = self.node_manager.insert_root(key, mesh_id);
+                    }
                     self.pending_out.push_back(WorkerOut::Upsert {
                         epoch,
                         key,
@@ -309,6 +336,7 @@ impl WorkerState {
                         child_mask,
                     });
                 } else {
+                    self.node_manager.reject_request(key);
                     self.pending_out.push_back(WorkerOut::Remove { epoch, key });
                 }
                 if let Some(parent) = key.parent() {
@@ -319,6 +347,13 @@ impl WorkerState {
                         mask,
                     });
                 }
+            }
+            let batch = self.node_manager.take_update_batch();
+            if !batch.is_empty() {
+                self.pending_out.push_back(WorkerOut::OctreeBatch {
+                    epoch,
+                    batch: Box::new(batch),
+                });
             }
         }
 
@@ -646,7 +681,7 @@ fn decode_anvil_sections(root: &Tag, lut: &MaterialLut) -> Vec<(i32, DenseSectio
     out
 }
 
-fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd) -> bool {
+fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
     match cmd {
         WorkerCmd::OpenStore(dir) => state.open_store(dir),
         WorkerCmd::SetMaterialLut(lut) => state.lut = Some(lut),
@@ -668,6 +703,49 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd) -> bool {
             let count = state.world.requeue_all_meshes();
             if count > 0 {
                 log::info!("voxel-lod: re-queued {count} cached bricks after pack reload");
+            }
+        }
+        WorkerCmd::OctreeRequests(keys) => {
+            let accepted = state.node_manager.submit_gpu_requests(&keys);
+            for key in accepted {
+                if state.world.get_brick(key).is_none() {
+                    state.node_manager.reject_request(key);
+                }
+            }
+        }
+        WorkerCmd::CleanerCandidates {
+            candidates,
+            frame_id,
+            used_bytes,
+            capacity_bytes,
+        } => {
+            let avg_mesh_bytes = if state.node_manager.node_count() > 0 {
+                used_bytes / state.node_manager.node_count() as u64
+            } else {
+                0
+            };
+            let report = state.node_cleaner.process_candidates(
+                &mut state.node_manager,
+                &candidates,
+                frame_id,
+                used_bytes,
+                capacity_bytes,
+                |_| avg_mesh_bytes,
+            );
+            if report.collapsed_parents > 0 {
+                log::debug!(
+                    "voxel-lod: cleaner collapsed {} parent(s), freed {} child(ren), pressure={}",
+                    report.collapsed_parents,
+                    report.freed_children,
+                    report.pressure_active,
+                );
+                let batch = state.node_manager.take_update_batch();
+                if !batch.is_empty() {
+                    state.pending_out.push_back(WorkerOut::OctreeBatch {
+                        epoch,
+                        batch: Box::new(batch),
+                    });
+                }
             }
         }
         WorkerCmd::Flush => state.flush_store_logged("explicit"),
@@ -706,7 +784,8 @@ fn worker_main(
             match cmd_rx.try_recv() {
                 Ok(cmd) => {
                     queue_len.fetch_sub(1, Ordering::Relaxed);
-                    if handle_cmd(&mut state, cmd) {
+                    let current_gen = generation.load(Ordering::Acquire);
+                    if handle_cmd(&mut state, cmd, current_gen) {
                         shutting_down = true;
                         break;
                     }
@@ -773,7 +852,8 @@ fn worker_main(
         match cmd_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(cmd) => {
                 queue_len.fetch_sub(1, Ordering::Relaxed);
-                if handle_cmd(&mut state, cmd) {
+                let current_gen = generation.load(Ordering::Acquire);
+                if handle_cmd(&mut state, cmd, current_gen) {
                     state.flush_store_logged("shutdown");
                     break;
                 }
@@ -1360,6 +1440,22 @@ impl VoxelLodBridge {
             }
         }
 
+        // Poll non-blocking GPU octree readback ring and forward to the worker thread.
+        let (used_bytes, capacity_bytes) = renderer.voxel_lod_geometry_arena_usage_bytes();
+        for rb in renderer.poll_voxel_lod_octree_readback() {
+            if !rb.requests.is_empty() {
+                let _ = self.try_send_cmd(WorkerCmd::OctreeRequests(rb.requests));
+            }
+            if rb.cleaner_ran && !rb.cleaner_candidates.is_empty() {
+                let _ = self.try_send_cmd(WorkerCmd::CleanerCandidates {
+                    candidates: rb.cleaner_candidates,
+                    frame_id: rb.frame_id,
+                    used_bytes,
+                    capacity_bytes,
+                });
+            }
+        }
+
         // Drain ready GPU uploads within the strict 500 µs frame budget.
         let active_epoch = self.generation.load(Ordering::Acquire);
         let upload_start = Instant::now();
@@ -1383,6 +1479,11 @@ impl VoxelLodBridge {
                 Ok(WorkerOut::Remove { epoch, key }) => {
                     if epoch == active_epoch {
                         renderer.remove_voxel_lod_brick(key);
+                    }
+                }
+                Ok(WorkerOut::OctreeBatch { epoch, batch }) => {
+                    if epoch == active_epoch {
+                        renderer.apply_voxel_lod_octree_updates(&batch);
                     }
                 }
                 Ok(WorkerOut::Stats(t)) => {

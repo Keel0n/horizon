@@ -15434,6 +15434,38 @@ impl Renderer {
             .as_ref()
             .map_or(0, voxel_lod::VoxelLodRenderer::allocated_quads)
     }
+
+    /// Uploads a minimal [`horizon_voxel_lod::NodeUpdateBatch`] to the GPU `GpuNode` octree SSBO.
+    pub fn apply_voxel_lod_octree_updates(&mut self, batch: &horizon_voxel_lod::NodeUpdateBatch) {
+        if batch.is_empty() {
+            return;
+        }
+        self.ensure_voxel_lod();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("voxel_lod_octree_upload"),
+            });
+        if let Some(vlod) = self.voxel_lod.as_mut() {
+            vlod.apply_octree_updates(&self.device, &mut encoder, &self.queue, batch);
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    /// Polls completed non-blocking GPU octree readback slots (never waits on GPU).
+    pub fn poll_voxel_lod_octree_readback(&mut self) -> Vec<voxel_lod::OctreeReadbackData> {
+        self.voxel_lod
+            .as_mut()
+            .map_or_else(Vec::new, voxel_lod::VoxelLodRenderer::poll_octree_readback)
+    }
+
+    /// Returns `(used_bytes, capacity_bytes)` for the GPU voxel LOD geometry quad arena.
+    pub fn voxel_lod_geometry_arena_usage_bytes(&self) -> (u64, u64) {
+        self.voxel_lod.as_ref().map_or(
+            (0, 0),
+            voxel_lod::VoxelLodRenderer::geometry_arena_usage_bytes,
+        )
+    }
 }
 
 #[cfg(test)]
