@@ -72,6 +72,24 @@ fn merge_2x2x2(samples: &[PackedVoxel; 8]) -> PackedVoxel {
     let mut max_sky = 0u8;
     let mut max_block = 0u8;
 
+    // When the upper layer contains translucent voxels (e.g. surface water) and
+    // no opaque or non-cross cutout voxels, preserve the upper translucent surface
+    // instead of letting a submerged seabed in the lower layer override it.
+    let top_has_translucent = samples[4..].iter().any(|&v| {
+        !v.is_air()
+            && v.shape_hint() != ShapeHint::Cross
+            && matches!(v.opacity_class(), OpacityClass::Translucent)
+    });
+    let top_has_solid_or_cutout = samples[4..].iter().any(|&v| {
+        !v.is_air()
+            && v.shape_hint() != ShapeHint::Cross
+            && matches!(
+                v.opacity_class(),
+                OpacityClass::Opaque | OpacityClass::Transparent
+            )
+    });
+    let prefer_top_translucent = top_has_translucent && !top_has_solid_or_cutout;
+
     let mut non_air_count = 0usize;
     let mut best_weight = 0u32;
     let mut best_freq = 0u32;
@@ -98,6 +116,25 @@ fn merge_2x2x2(samples: &[PackedVoxel; 8]) -> PackedVoxel {
             continue;
         }
         non_air_count += 1;
+
+        if prefer_top_translucent {
+            if i < 4 || !matches!(opacity, OpacityClass::Translucent) {
+                continue;
+            }
+            let mut freq = 1u32;
+            for &other in &samples[i + 1..] {
+                if other.block_id() == v.block_id() && other.opacity_class() == opacity {
+                    freq += 1;
+                }
+            }
+            let better = freq > best_freq
+                || (freq == best_freq && (best_freq == 0 || v.block_id() < best_voxel.block_id()));
+            if better {
+                best_freq = freq;
+                best_voxel = v;
+            }
+            continue;
+        }
 
         let weight = opacity.mip_weight().max(1);
         let mut freq = 1u32;
@@ -130,14 +167,19 @@ fn merge_2x2x2(samples: &[PackedVoxel; 8]) -> PackedVoxel {
     }
 
     // Choose biome by mode among non-air voxels; tie-break by winning voxel's biome then lowest ID.
+    let biome_samples = if prefer_top_translucent {
+        &samples[4..]
+    } else {
+        &samples[..]
+    };
     let mut best_biome = best_voxel.biome_id();
     let mut best_biome_count = 0u32;
-    for &v in samples {
+    for &v in biome_samples {
         if v.is_air() || v.shape_hint() == ShapeHint::Cross {
             continue;
         }
         let b = v.biome_id();
-        let count = samples
+        let count = biome_samples
             .iter()
             .filter(|s| s.is_non_empty() && s.shape_hint() != ShapeHint::Cross && s.biome_id() == b)
             .count() as u32;
@@ -298,5 +340,69 @@ mod tests {
         let v2 = parent2.get(0, 0, 0);
         assert_eq!(v2.block_id(), 12);
         assert_eq!(v2.shape_hint(), ShapeHint::FullCube);
+    }
+
+    #[test]
+    fn merge_2x2x2_preserves_surface_water_over_opaque_seabed() {
+        let stone = PackedVoxel::new(1, 10, 0, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let water_a = PackedVoxel::new(
+            30,
+            12,
+            15,
+            0,
+            OpacityClass::Translucent,
+            ShapeHint::FullCube,
+        );
+        let water_b = PackedVoxel::new(
+            20,
+            12,
+            15,
+            0,
+            OpacityClass::Translucent,
+            ShapeHint::FullCube,
+        );
+        let kelp = PackedVoxel::new(55, 12, 15, 0, OpacityClass::Transparent, ShapeHint::Cross);
+
+        // Bottom half (0..4): submerged opaque seabed. Top half (4..8): surface water + cross kelp.
+        let samples = [stone, stone, stone, stone, water_a, water_a, water_b, kelp];
+        let merged = merge_2x2x2(&samples);
+        assert_eq!(merged.block_id(), 30);
+        assert_eq!(merged.opacity_class(), OpacityClass::Translucent);
+        assert_eq!(merged.shape_hint(), ShapeHint::FullCube);
+
+        // Frequency tie in top half breaks by lowest block_id.
+        let tie_samples = [
+            stone,
+            stone,
+            stone,
+            stone,
+            water_a,
+            water_b,
+            PackedVoxel::air_with_light(15, 0),
+            PackedVoxel::air_with_light(15, 0),
+        ];
+        let merged_tie = merge_2x2x2(&tie_samples);
+        assert_eq!(merged_tie.block_id(), 20);
+        assert_eq!(merged_tie.opacity_class(), OpacityClass::Translucent);
+    }
+
+    #[test]
+    fn merge_2x2x2_keeps_opaque_cliff_or_tree_in_top_half() {
+        let stone = PackedVoxel::new(40, 4, 0, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let leaves = PackedVoxel::new(50, 4, 10, 0, OpacityClass::Transparent, ShapeHint::FullCube);
+        let water = PackedVoxel::new(30, 2, 12, 0, OpacityClass::Translucent, ShapeHint::FullCube);
+        let air = PackedVoxel::air_with_light(15, 0);
+
+        // Opaque cliff in top half still overrides water via normal opacity weighting.
+        let cliff_samples = [water, water, water, water, stone, water, air, air];
+        let merged_cliff = merge_2x2x2(&cliff_samples);
+        assert_eq!(merged_cliff.block_id(), 40);
+        assert_eq!(merged_cliff.opacity_class(), OpacityClass::Opaque);
+
+        // Non-cross cutout foliage (tree canopy) in top half prevents surface-water override.
+        let tree_samples = [stone, stone, stone, stone, leaves, water, air, air];
+        let merged_tree = merge_2x2x2(&tree_samples);
+        assert_eq!(merged_tree.block_id(), 40);
+        assert_eq!(merged_tree.opacity_class(), OpacityClass::Opaque);
     }
 }
