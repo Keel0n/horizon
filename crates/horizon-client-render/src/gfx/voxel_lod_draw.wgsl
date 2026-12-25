@@ -14,6 +14,8 @@
 // Zero 64-bit integer usage.
 
 const FACE_EPS: f32 = 5e-5;
+// (1 - 1/sqrt(2)) / 2 so each diagonal cross quad has unit width 1.0 instead of sqrt(2).
+const CROSS_INSET: f32 = 0.1464466;
 const FACE_BIT_ALPHA_CUTOUT: u32 = 1u << 22u;
 const FACE_BIT_CUTOUT_IF_MERGED: u32 = 1u << 23u;
 const MODEL_FLAG_HAS_TINT: u32 = 1u << 0u;
@@ -114,8 +116,17 @@ fn cardinal_shade(face: u32) -> f32 {
         case 0u: { return 0.5; }      // -Y Down
         case 2u, 3u: { return 0.8; }  // -Z / +Z
         case 4u, 5u: { return 0.6; }  // -X / +X
-        default: { return 0.85; }     // Cross vegetation
+        default: { return 1.0; }      // Cross vegetation has no directional darkening in vanilla
     }
+}
+
+// Deterministic world-space XZ offset in [-0.25, +0.25] matching vanilla offsetType: XZ.
+fn cross_xz_offset(wx: i32, wz: i32) -> vec2<f32> {
+    var h = u32(wx) * 3129871u ^ (u32(wz) * 116129781u);
+    h = h * h * 42317861u + h * 11u;
+    let ox = (f32(h & 0xFu) / 15.0 - 0.5) * 0.5;
+    let oz = (f32((h >> 8u) & 0xFu) / 15.0 - 0.5) * 0.5;
+    return vec2<f32>(ox, oz);
 }
 
 fn pack_rgba8(rgb: vec3<f32>, a_byte: u32) -> u32 {
@@ -185,11 +196,13 @@ fn quad_corner_and_uv(
         case 5u: { // +X (normal +X, offset 1.0 - indent)
             p = vec3<f32>(origin.x + (1.0 - indent), origin.y + (v_span - v_coord), origin.z + (u_span - u_coord));
         }
-        case 6u: { // CrossA diagonal
-            p = vec3<f32>(origin.x + cu, origin.y + (1.0 - cv), origin.z + cu);
+        case 6u: { // CrossA diagonal (unit width = 1.0 centered at 0.5, 0.5)
+            let a = mix(CROSS_INSET, 1.0 - CROSS_INSET, cu);
+            p = vec3<f32>(origin.x + a, origin.y + (1.0 - cv), origin.z + a);
         }
-        default: { // CrossB diagonal
-            p = vec3<f32>(origin.x + cu, origin.y + (1.0 - cv), origin.z + (1.0 - cu));
+        default: { // CrossB diagonal (unit width = 1.0 centered at 0.5, 0.5)
+            let a = mix(CROSS_INSET, 1.0 - CROSS_INSET, cu);
+            p = vec3<f32>(origin.x + a, origin.y + (1.0 - cv), origin.z + (1.0 - a));
         }
     }
     return array<vec3<f32>, 2>(p, vec3<f32>(u_coord, v_coord, 0.0));
@@ -291,7 +304,15 @@ fn vs_main(
     let du = f32(len_m1 + 1u);
     let dv = f32(wid_m1 + 1u);
     let pos_uv = quad_corner_and_uv(vec3<f32>(qx, qy, qz), du, dv, face, corner_id, face_bounds, indent);
-    let world_rel = pos_uv[0] * scale_f + vec3<f32>(base_sec * 32);
+    var local_p = pos_uv[0] * scale_f;
+    if face >= 6u && lvl == 0u {
+        let wx = pos_lvl.x * 32 + i32((w0 >> 21u) & 0x1Fu);
+        let wz = pos_lvl.z * 32 + i32((w0 >> 11u) & 0x1Fu);
+        let off = cross_xz_offset(wx, wz);
+        local_p.x = local_p.x + off.x;
+        local_p.z = local_p.z + off.y;
+    }
+    let world_rel = local_p + vec3<f32>(base_sec * 32);
 
     var clip = u.view_proj * vec4<f32>(world_rel, 1.0);
     let biased_z = clip.z + u.render_params.w * clip.w;

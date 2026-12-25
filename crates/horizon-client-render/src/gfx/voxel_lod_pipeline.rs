@@ -996,7 +996,7 @@ impl VoxelLodNinePhase {
         let draw_solid_pipeline = make_draw("voxel_lod_stage4_solid", None, None, true);
         let draw_translucent_pipeline = make_draw(
             "voxel_lod_stage4_trans",
-            None,
+            Some(wgpu::Face::Back),
             Some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::SrcAlpha,

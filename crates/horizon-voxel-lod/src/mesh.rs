@@ -883,9 +883,9 @@ impl ModelMetaEntry {
         }
         if is_translucent {
             flags |= META_IS_TRANSLUCENT | META_CULLS_SAME;
-        } else if is_transparent && !is_cross {
-            flags |= META_CULLS_SAME;
         }
+        // Cutout foliage (is_transparent && !is_cross) does NOT set META_CULLS_SAME so
+        // internal leaf faces remain visible instead of turning tree canopies into hollow shells.
         if is_cross {
             flags |= META_DOUBLE_SIDED;
         }
@@ -1829,6 +1829,11 @@ fn mesh_brick_inner(
                                 continue;
                             }
                             let nb = sample_neighbor(brick, neighbors, face, x, y, z);
+                            // Suppress vertical/bottom fluid walls against unloaded neighbor bricks
+                            // so oceans do not break into "glass aquarium" boxes at streaming edges.
+                            if nb.is_none() && face != FaceDir::PosY {
+                                continue;
+                            }
                             if (fl_adj & (1u32 << x)) != 0
                                 && let Some(nv) = nb
                             {
@@ -2003,6 +2008,10 @@ fn mesh_brick_inner(
                                 continue;
                             }
                             let nb = sample_neighbor(brick, neighbors, face, x, y, z);
+                            // Suppress vertical fluid walls against unloaded neighbor bricks.
+                            if nb.is_none() {
+                                continue;
+                            }
                             if (fl_adj & (1u32 << x)) != 0
                                 && let Some(nv) = nb
                             {

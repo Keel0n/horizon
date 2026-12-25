@@ -80,8 +80,8 @@ const CMD_CHANNEL_CAP: usize = 128;
 const OUT_CHANNEL_CAP: usize = 256;
 
 /// Strict per-frame render-thread limits.
-const MAX_CHUNKS_ENQUEUED_PER_FRAME: usize = 2;
-const FRAME_BUDGET: Duration = Duration::from_micros(500);
+const MAX_CHUNKS_ENQUEUED_PER_FRAME: usize = 16;
+const FRAME_BUDGET: Duration = Duration::from_micros(1000);
 
 /// Worker processing batch sizes per loop tick.
 const WORKER_PYRAMID_REBUILDS_PER_TICK: usize = 16;
@@ -95,7 +95,7 @@ const STATS_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const STORE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Maximum Anvil region chunks decoded per worker tick before yielding.
-const ANVIL_CHUNKS_PER_TICK: usize = 4;
+const ANVIL_CHUNKS_PER_TICK: usize = 8;
 
 /// Compact per-block-state classification cached once when the material LUT builds.
 #[derive(Clone, Copy, Default)]
@@ -926,8 +926,14 @@ impl AnvilScanner {
                 }
                 let slot = cur.slot_idx;
                 cur.slot_idx += 1;
-                let lx = (slot & 31) as i32;
-                let lz = (slot >> 5) as i32;
+                // Iterate in 2x2 brick-grouped order so all 4 horizontal quadrants of each
+                // 32x32 L0 brick are ingested together without checkerboard gaps.
+                let brick_idx = slot >> 2;
+                let quad = slot & 3;
+                let bx = (brick_idx & 15) as i32;
+                let bz = (brick_idx >> 4) as i32;
+                let lx = (bx << 1) | ((quad & 1) as i32);
+                let lz = (bz << 1) | (((quad >> 1) & 1) as i32);
                 let cx = cur.rx * 32 + lx;
                 let cz = cur.rz * 32 + lz;
                 if already_ingested.contains(&(cx, cz)) {
@@ -1923,6 +1929,7 @@ impl VoxelLodBridge {
                 || name.contains("mushroom")
                 || name.contains("seagrass")
                 || name.contains("kelp")
+                || name.contains("cobweb")
                 || name == "minecraft:sea_pickle"
                 || name.contains("sugar_cane")
                 || name.contains("vine")
@@ -2246,18 +2253,36 @@ impl VoxelLodBridge {
                 }
             }
         }
-        // Enqueue up to MAX_CHUNKS_ENQUEUED_PER_FRAME newly loaded chunks via try_send.
+        // Enqueue up to MAX_CHUNKS_ENQUEUED_PER_FRAME newly loaded chunks via try_send,
+        // grouped by nearest 2x2 L0 brick so all 4 horizontal quadrants of a brick fill
+        // together without checkerboard holes.
         if self.queue_len.load(Ordering::Relaxed) < CMD_CHANNEL_CAP {
-            for (&(chunk_x, chunk_z), chunk) in &world.chunks {
+            let center_bx = center.0.div_euclid(2);
+            let center_bz = center.1.div_euclid(2);
+            let mut candidates: Vec<(i64, i32, i32, i32, i32)> = world
+                .chunks
+                .keys()
+                .filter(|pos| !self.ingested_chunks.contains(*pos))
+                .map(|&(cx, cz)| {
+                    let bx = cx.div_euclid(2);
+                    let bz = cz.div_euclid(2);
+                    let dx = (bx - center_bx) as i64;
+                    let dz = (bz - center_bz) as i64;
+                    (dx * dx + dz * dz, bx, bz, cx, cz)
+                })
+                .collect();
+            candidates.sort_unstable();
+
+            for (_, _, _, chunk_x, chunk_z) in candidates {
                 if enqueued >= MAX_CHUNKS_ENQUEUED_PER_FRAME
                     || frame_start.elapsed() >= FRAME_BUDGET
                     || self.queue_len.load(Ordering::Relaxed) >= CMD_CHANNEL_CAP
                 {
                     break;
                 }
-                if self.ingested_chunks.contains(&(chunk_x, chunk_z)) {
+                let Some(chunk) = world.chunks.get(&(chunk_x, chunk_z)) else {
                     continue;
-                }
+                };
                 let sections = extract_chunk_sections(chunk, bottom_section_y, &self.classes);
                 if self.try_send_cmd(WorkerCmd::IngestChunk {
                     chunk_x,

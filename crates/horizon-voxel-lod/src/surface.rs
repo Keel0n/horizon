@@ -519,15 +519,51 @@ where
             match col.kind {
                 ColumnKind::Empty => {}
                 ColumnKind::Lava => {
-                    // Keep ONLY the lava surface block; store nothing below.
+                    // Keep the lava surface block plus a 1-block solid bed and cliff skirt
+                    // underneath so lava lakes never expose void holes when adjacent columns drop.
+                    let gy = col.surface_y;
+                    let mut min_neighbor_y = gy;
+                    for (dx, dz) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                        let nx = x as isize + dx;
+                        let nz = z as isize + dz;
+                        if !(0..SECTION_SIZE as isize).contains(&nx)
+                            || !(0..SECTION_SIZE as isize).contains(&nz)
+                        {
+                            continue;
+                        }
+                        let n = columns[(nz as usize) << 4 | (nx as usize)];
+                        match n.kind {
+                            ColumnKind::Solid | ColumnKind::Water | ColumnKind::Lava => {
+                                min_neighbor_y = min_neighbor_y.min(n.surface_y);
+                            }
+                            ColumnKind::Empty => {}
+                        }
+                    }
+
+                    let mut bed_bottom = (gy - 1).min(min_neighbor_y - 1).max(min_y);
+                    let on_edge =
+                        x == 0 || x == SECTION_SIZE - 1 || z == 0 || z == SECTION_SIZE - 1;
+                    if on_edge && config.edge_skirt_depth > 0 {
+                        bed_bottom = bed_bottom.min((gy - config.edge_skirt_depth).max(min_y));
+                    }
+
                     set_out(
                         &mut out_sections,
                         &mut kept_non_air,
                         x,
-                        col.surface_y,
+                        gy,
                         z,
                         col.surface_voxel,
                     );
+                    for sy in bed_bottom..gy {
+                        let orig = grid.get(x, sy, z);
+                        let v = if orig.is_non_empty() && !is_water(orig) {
+                            orig
+                        } else {
+                            col.surface_voxel
+                        };
+                        set_out(&mut out_sections, &mut kept_non_air, x, sy, z, v);
+                    }
                 }
                 ColumnKind::Water => {
                     // Keep the full water column down to the seabed block, plus
@@ -1792,10 +1828,13 @@ mod tests {
         for z in 5..11 {
             for x in 5..11 {
                 assert_eq!(get_block(&out, x, 50, z).block_id(), ID_LAVA);
-                for y in 0..50 {
+                // 1-block backing bed at y=49 prevents void holes under lava pools,
+                // while everything deeper (y < 49) is stripped.
+                assert_eq!(get_block(&out, x, 49, z).block_id(), ID_LAVA);
+                for y in 0..49 {
                     assert!(
                         get_block(&out, x, y, z).is_air(),
-                        "voxel leaked below lava at ({x},{y},{z})"
+                        "voxel leaked deep below lava at ({x},{y},{z})"
                     );
                 }
             }

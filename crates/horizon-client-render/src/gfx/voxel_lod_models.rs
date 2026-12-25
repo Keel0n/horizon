@@ -380,6 +380,7 @@ fn is_cross_vegetation_block(name: &str) -> bool {
         || name.contains("mushroom")
         || name.contains("seagrass")
         || name.contains("kelp")
+        || name.contains("cobweb")
         || name.contains("sugar_cane")
         || name.contains("vine")
         || (name.contains("roots") && !name.contains("mangrove_roots"))
