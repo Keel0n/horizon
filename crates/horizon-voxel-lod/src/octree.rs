@@ -935,6 +935,83 @@ impl NodeManager {
         Some(child_ptr)
     }
 
+    /// Inserts or updates a single child under `parent_key` **without** freeing
+    /// existing siblings' nested subtrees (order-independent registration).
+    ///
+    /// If `child_key` already exists, its `mesh_id` is updated in place. Otherwise
+    /// allocates a contiguous block of `old_count + 1`, copies existing direct
+    /// children verbatim (updating grandchild parent backlinks and `key_to_node`),
+    /// appends the new leaf, frees only the old direct-child block, and updates
+    /// the parent pointer atomically.
+    pub fn upsert_child(
+        &mut self,
+        parent_key: BrickKey,
+        child_key: BrickKey,
+        mesh_id: u32,
+    ) -> Option<u32> {
+        let &parent_id = self.key_to_node.get(&parent_key)?;
+        if parent_key.level == 0 || child_key.parent() != Some(parent_key) || mesh_id == NULL_MESH {
+            return None;
+        }
+
+        // Fast path: child already exists — update mesh_id in place, keeping subtree intact.
+        if let Some(&cid) = self.key_to_node.get(&child_key) {
+            let old = self.nodes[cid as usize];
+            if old.mesh_id() != mesh_id {
+                self.nodes[cid as usize] = old.with_mesh_id(mesh_id);
+                self.mark_dirty(cid);
+            }
+            self.in_flight_requests.remove(&child_key);
+            return Some(cid);
+        }
+
+        let parent_node = self.nodes[parent_id as usize];
+        let existing_range = parent_node.child_range();
+        let old_count = existing_range.map_or(0, |(_, c)| c);
+        if usize::from(old_count) >= MAX_CHILDREN_PER_NODE {
+            return None;
+        }
+        let new_count = old_count + 1;
+        let new_ptr = self.arena.alloc(new_count)?;
+        self.ensure_storage_len(self.arena.high_water());
+
+        // Copy existing direct children verbatim while re-pointing grandchildren.
+        if let Some((old_ptr, cnt)) = existing_range {
+            for i in 0..u32::from(cnt) {
+                let old_cid = old_ptr + i;
+                let new_cid = new_ptr + i;
+                let child_node = self.nodes[old_cid as usize];
+                let ck = child_node.brick_key();
+                self.nodes[new_cid as usize] = child_node;
+                self.parents[new_cid as usize] = parent_id;
+                self.key_to_node.insert(ck, new_cid);
+                if let Some((g_ptr, g_cnt)) = child_node.child_range() {
+                    for g in 0..u32::from(g_cnt) {
+                        self.parents[(g_ptr + g) as usize] = new_cid;
+                    }
+                }
+                self.mark_dirty(new_cid);
+            }
+            // Free only the old direct-child block (descendants moved intact above).
+            self.arena.free(old_ptr, cnt);
+        }
+
+        let new_leaf_id = new_ptr + u32::from(old_count);
+        self.nodes[new_leaf_id as usize] = GpuNode::leaf(child_key, mesh_id, false);
+        self.parents[new_leaf_id as usize] = parent_id;
+        self.key_to_node.insert(child_key, new_leaf_id);
+        self.in_flight_requests.remove(&child_key);
+        self.mark_dirty(new_leaf_id);
+
+        self.nodes[parent_id as usize] = self.nodes[parent_id as usize]
+            .with_children(new_ptr, new_count)
+            .with_request_submitted(false);
+        self.in_flight_requests.remove(&parent_key);
+        self.pending_splits.remove(&parent_key);
+        self.mark_dirty(parent_id);
+        Some(new_leaf_id)
+    }
+
     /// Deduplicates GPU `request_queue` keys, respecting VRAM backpressure pause.
     ///
     /// Returns only newly accepted keys and marks `NODE_FLAG_REQUEST_SUBMITTED` in the mirror.

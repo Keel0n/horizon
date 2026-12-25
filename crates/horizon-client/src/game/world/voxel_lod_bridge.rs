@@ -64,6 +64,8 @@ struct BlockLodClass {
 /// Shared lookup tables sent to the background worker for live & Anvil ingestion.
 struct MaterialLut {
     name_to_class: HashMap<String, BlockLodClass>,
+    biome_name_to_id: HashMap<String, u16>,
+    default_biome_id: u16,
     water_mat_ids: HashSet<u16>,
     lava_mat_ids: HashSet<u16>,
     vegetation_mat_ids: HashSet<u16>,
@@ -267,39 +269,7 @@ impl WorkerState {
                 continue;
             }
 
-            let Some(pid) = self.node_manager.node_id(parent) else {
-                break;
-            };
-            let Some(pnode) = self.node_manager.node(pid) else {
-                break;
-            };
-            let can_replace = match pnode.child_range() {
-                None => true,
-                Some((ptr, count)) => (0..count).all(|i| {
-                    self.node_manager
-                        .node(ptr + u32::from(i))
-                        .is_some_and(|c| !c.has_children())
-                }),
-            };
-            if !can_replace {
-                break;
-            }
-            let Some(children_keys) = parent.children() else {
-                break;
-            };
-            let mut children: Vec<(BrickKey, u32)> = Vec::new();
-            for ck in children_keys {
-                if ck == child {
-                    children.push((ck, target_mesh));
-                } else if let Some(&cid) = self.mesh_ids.get(&ck) {
-                    children.push((ck, cid));
-                } else if self.node_manager.node_id(ck).is_some() {
-                    children.push((ck, EMPTY_MESH));
-                }
-            }
-            if !children.is_empty() {
-                let _ = self.node_manager.set_children(parent, &children);
-            }
+            let _ = self.node_manager.upsert_child(parent, child, target_mesh);
         }
     }
 
@@ -783,11 +753,40 @@ fn decode_anvil_sections(root: &Tag, lut: &MaterialLut) -> Vec<(i32, DenseSectio
             continue;
         }
 
-        let mut dense = DenseSection::empty();
+        // Resolve dominant section biome from `biomes.palette[0]`, falling back to plains
+        // (biome ID 0 is sorted alphabetically and can be badlands/desert).
+        let section_biome = match sec_tag
+            .get("biomes")
+            .and_then(|b| b.get("palette"))
+            .and_then(|p| match p {
+                Tag::List(list) => list.first(),
+                _ => None,
+            }) {
+            Some(Tag::String(name)) => {
+                let s = name.to_string_lossy();
+                lut.biome_name_to_id
+                    .get(&s)
+                    .copied()
+                    .unwrap_or(lut.default_biome_id)
+            }
+            _ => lut.default_biome_id,
+        }
+        .min(511);
+
+        // Initialize air voxels with open-sky light (15) so exposed faces in Anvil
+        // chunks sample daylight instead of uninitialized 0 sky light.
+        let mut dense = DenseSection::filled(PackedVoxel::air_with_light(15, 0));
         if palette.len() == 1 {
             let c = palette[0];
             let block_light = if c.is_lava { 15 } else { 0 };
-            let v = PackedVoxel::new(u32::from(c.mat_id), 0, 15, block_light, c.opacity, c.shape);
+            let v = PackedVoxel::new(
+                u32::from(c.mat_id),
+                section_biome,
+                15,
+                block_light,
+                c.opacity,
+                c.shape,
+            );
             dense = DenseSection::filled(v);
             out.push((i32::from(*sy), dense));
             continue;
@@ -821,7 +820,14 @@ fn decode_anvil_sections(root: &Tag, lut: &MaterialLut) -> Vec<(i32, DenseSectio
                 x,
                 y,
                 z,
-                PackedVoxel::new(u32::from(c.mat_id), 0, 15, block_light, c.opacity, c.shape),
+                PackedVoxel::new(
+                    u32::from(c.mat_id),
+                    section_biome,
+                    15,
+                    block_light,
+                    c.opacity,
+                    c.shape,
+                ),
             );
         }
         out.push((i32::from(*sy), dense));
@@ -1302,9 +1308,10 @@ impl VoxelLodBridge {
                         }
                         self.models_uploaded = true;
                         log::info!(
-                            "voxel-lod: uploaded {} deduplicated 6-face models (gen={})",
+                            "voxel-lod: uploaded {} deduplicated 6-face models (gen={}) biome_buf_len={}",
                             msg.catalog.bakery.model_count(),
                             renderer.voxel_lod_model_generation(),
+                            msg.catalog.bakery.biome_color_buffer().len(),
                         );
                     }
                     return;
@@ -1355,6 +1362,7 @@ impl VoxelLodBridge {
     pub(super) fn ensure_materials(
         &mut self,
         pack: &PackResources,
+        biomes: &horizon_client::biome::Biomes,
         renderer: &mut horizon_client::gfx::Renderer,
     ) {
         if self.materials_uploaded {
@@ -1551,8 +1559,16 @@ impl VoxelLodBridge {
         }
 
         renderer.set_voxel_lod_materials(&materials);
+        let mut biome_name_to_id = HashMap::new();
+        for id in 0..512u16 {
+            let info = biomes.get(id);
+            biome_name_to_id.entry(info.name.clone()).or_insert(id);
+        }
+        let default_biome_id = biomes.id("minecraft:plains").min(511);
         let lut = Arc::new(MaterialLut {
             name_to_class,
+            biome_name_to_id,
+            default_biome_id,
             water_mat_ids,
             lava_mat_ids,
             vegetation_mat_ids,
@@ -1611,7 +1627,7 @@ impl VoxelLodBridge {
         biomes: &horizon_client::biome::Biomes,
         renderer: &mut horizon_client::gfx::Renderer,
     ) {
-        self.ensure_materials(pack, renderer);
+        self.ensure_materials(pack, biomes, renderer);
         self.ensure_biome_lut(biomes, renderer);
         self.ensure_models(pack, biomes, renderer);
 
