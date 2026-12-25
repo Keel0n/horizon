@@ -412,54 +412,49 @@ where
                     );
                 }
                 ColumnKind::Water => {
-                    // Keep the full water column down to the single top seabed block.
+                    // Keep the full water column down to the seabed block, plus
+                    // cliff-wall skirt strata beneath the seabed so steep underwater
+                    // height steps and chunk edges never expose void slits.
                     for &(wy, wv) in &water_spans[idx] {
                         set_out(&mut out_sections, &mut kept_non_air, x, wy, z, wv);
                     }
                     if col.surface_voxel.is_non_empty() {
+                        let gy = col.surface_y;
+                        let skirt_bottom = compute_skirt_bottom(
+                            &columns,
+                            x,
+                            z,
+                            gy,
+                            min_y,
+                            config.edge_skirt_depth,
+                        );
                         set_out(
                             &mut out_sections,
                             &mut kept_non_air,
                             x,
-                            col.surface_y,
+                            gy,
                             z,
                             col.surface_voxel,
                         );
+                        for sy in skirt_bottom..gy {
+                            let orig = grid.get(x, sy, z);
+                            let v = if !col.inpainted
+                                && orig.is_opaque()
+                                && !is_water(orig)
+                                && !is_lava(orig)
+                            {
+                                orig
+                            } else {
+                                col.surface_voxel
+                            };
+                            set_out(&mut out_sections, &mut kept_non_air, x, sy, z, v);
+                        }
                     }
                 }
                 ColumnKind::Solid => {
                     let gy = col.surface_y;
-                    let mut min_neighbor_y = gy;
-                    for (dx, dz) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
-                        let nx = x as isize + dx;
-                        let nz = z as isize + dz;
-                        if !(0..SECTION_SIZE as isize).contains(&nx)
-                            || !(0..SECTION_SIZE as isize).contains(&nz)
-                        {
-                            continue;
-                        }
-                        let n = columns[(nz as usize) << 4 | (nx as usize)];
-                        match n.kind {
-                            ColumnKind::Solid | ColumnKind::Water | ColumnKind::Lava => {
-                                min_neighbor_y = min_neighbor_y.min(n.surface_y);
-                            }
-                            ColumnKind::Empty => {}
-                        }
-                    }
-
-                    let mut skirt_bottom = if min_neighbor_y < gy {
-                        (min_neighbor_y - 1).max(min_y)
-                    } else {
-                        gy
-                    };
-
-                    // Conservative skirt on chunk edges prevents cracks at chunk-seam cliffs.
-                    let on_edge =
-                        x == 0 || x == SECTION_SIZE - 1 || z == 0 || z == SECTION_SIZE - 1;
-                    if on_edge && config.edge_skirt_depth > 0 {
-                        let edge_bottom = (gy - config.edge_skirt_depth).max(min_y);
-                        skirt_bottom = skirt_bottom.min(edge_bottom);
-                    }
+                    let skirt_bottom =
+                        compute_skirt_bottom(&columns, x, z, gy, min_y, config.edge_skirt_depth);
 
                     // Keep top solid block (and skirt strata down to skirt_bottom).
                     set_out(
@@ -540,6 +535,47 @@ where
     let mut ordered: Vec<(i32, DenseSection)> = out_sections.into_iter().collect();
     ordered.sort_by_key(|(sy, _)| *sy);
     (ordered, stats)
+}
+
+/// Computes the lowest Y stratum to keep beneath a solid or seabed surface block
+/// so steep neighbor height drops and chunk-seam cliffs remain watertight.
+fn compute_skirt_bottom(
+    columns: &[SurfaceColumn; CHUNK_AREA],
+    x: usize,
+    z: usize,
+    gy: i32,
+    min_y: i32,
+    edge_skirt_depth: i32,
+) -> i32 {
+    let mut min_neighbor_y = gy;
+    for (dx, dz) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+        let nx = x as isize + dx;
+        let nz = z as isize + dz;
+        if !(0..SECTION_SIZE as isize).contains(&nx) || !(0..SECTION_SIZE as isize).contains(&nz) {
+            continue;
+        }
+        let n = columns[(nz as usize) << 4 | (nx as usize)];
+        match n.kind {
+            ColumnKind::Solid | ColumnKind::Water | ColumnKind::Lava => {
+                min_neighbor_y = min_neighbor_y.min(n.surface_y);
+            }
+            ColumnKind::Empty => {}
+        }
+    }
+
+    let mut skirt_bottom = if min_neighbor_y < gy {
+        (min_neighbor_y - 1).max(min_y)
+    } else {
+        gy
+    };
+
+    // Conservative skirt on chunk edges prevents cracks at chunk-seam cliffs.
+    let on_edge = x == 0 || x == SECTION_SIZE - 1 || z == 0 || z == SECTION_SIZE - 1;
+    if on_edge && edge_skirt_depth > 0 {
+        let edge_bottom = (gy - edge_skirt_depth).max(min_y);
+        skirt_bottom = skirt_bottom.min(edge_bottom);
+    }
+    skirt_bottom
 }
 
 /// Checks whether a solid surface block forms a thin roof (`1..=6` opaque blocks)
@@ -1234,9 +1270,10 @@ mod tests {
         }
 
         let input = to_vec(world);
+        let cfg = ChunkSurfaceConfig::default();
         let (out, stats) = extract_chunk_surface(
             &input,
-            ChunkSurfaceConfig::default(),
+            cfg,
             |v| v.block_id() == ID_WATER,
             |v| v.block_id() == ID_LAVA,
             |v| v.block_id() == ID_LOG,
@@ -1249,14 +1286,72 @@ mod tests {
                     assert_eq!(get_block(&out, x, y, z).block_id(), ID_WATER);
                 }
                 assert_eq!(get_block(&out, x, 45, z).block_id(), ID_SAND);
-                for y in 0..45 {
+                let on_edge = x == 0 || x == 15 || z == 0 || z == 15;
+                let skirt_bottom = if on_edge {
+                    45 - cfg.edge_skirt_depth
+                } else {
+                    45
+                };
+                for y in skirt_bottom..45 {
+                    assert!(
+                        get_block(&out, x, y, z).is_opaque(),
+                        "missing chunk-edge seabed skirt at ({x},{y},{z})"
+                    );
+                }
+                for y in 0..skirt_bottom {
                     assert!(
                         get_block(&out, x, y, z).is_air(),
-                        "below seabed kept at ({x},{y},{z})"
+                        "below seabed skirt kept at ({x},{y},{z})"
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn steep_river_seabed_keeps_watertight_vertical_skirt() {
+        let mut world = HashMap::new();
+        for z in 0..16 {
+            for x in 0..16 {
+                let bed_y = if x < 8 { 58 } else { 52 };
+                for y in 0..=bed_y {
+                    set_block(
+                        &mut world,
+                        x,
+                        y,
+                        z,
+                        if y == bed_y { sand() } else { stone() },
+                    );
+                }
+                for y in (bed_y + 1)..=62 {
+                    set_block(&mut world, x, y, z, water());
+                }
+            }
+        }
+
+        let input = to_vec(world);
+        let (out, _) = extract_chunk_surface(
+            &input,
+            ChunkSurfaceConfig::default(),
+            |v| v.block_id() == ID_WATER,
+            |v| v.block_id() == ID_LAVA,
+            |v| v.block_id() == ID_LOG,
+        );
+
+        // Interior drop column (x=7, z=8) must keep solid skirt strata down to y=51.
+        for y in 51..=58 {
+            assert!(
+                get_block(&out, 7, y, 8).is_opaque(),
+                "missing seabed drop skirt at (7,{y},8)"
+            );
+        }
+        assert!(
+            get_block(&out, 7, 50, 8).is_air(),
+            "unexpected block kept below seabed skirt"
+        );
+        // Flat interior column (x=4, z=8) keeps only seabed y=58.
+        assert_eq!(get_block(&out, 4, 58, 8).block_id(), ID_SAND);
+        assert!(get_block(&out, 4, 57, 8).is_air());
     }
 
     #[test]

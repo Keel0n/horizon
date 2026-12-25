@@ -12491,9 +12491,67 @@ impl Renderer {
                 drop(pass);
                 pass = plain_pass(&mut encoder);
             }
+            // Run deferred sky BEFORE voxel LOD compositing so opaque
+            // `sky_base_after_solid` (CompareFunction::Equal at z = 0.0) never
+            // overwrites translucent-only LOD pixels (such as water over a
+            // deep seabed gap or fading horizon water). Early-Z still skips
+            // every sky pixel occluded by near-world opaque terrain.
+            if defer_sky {
+                pass.stage(self.own_timing.as_mut(), "sky");
+                pass.set_bind_group(0, &self.group, &[]);
+                if frame.skybox {
+                    pass.set_pipeline(&self.sky_base_after_solid);
+                    pass.draw(0..3, 0..1);
+                    if frame.sky.sunrise_color[3] > 0.001
+                        && !frame.celestial_visibility.hide_sunrise
+                    {
+                        pass.set_pipeline(&self.sunrise_after_solid);
+                        pass.set_vertex_buffer(0, self.sunrise_buffer.slice(..));
+                        pass.draw(0..sunrise_fan::VERTICES as u32, 0..1);
+                    }
+                }
+                if celestial_vertices > 0 || frame.end_sky {
+                    pass.set_pipeline(&self.celestial_after_solid.added);
+                    pass.set_bind_group(0, &self.celestial_after_solid_group, &[]);
+                    pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    if frame.end_sky {
+                        self.end_sky.draw(&mut pass);
+                    }
+                    if celestial_vertices > 0 {
+                        let lifted = hdr_gain && self.hdr.as_ref().is_some_and(|h| h.lighting);
+                        let quads = &frame.celestial[..celestial_vertices];
+                        let bodies = celestial::bodies(
+                            quads,
+                            !frame.end_sky && frame.celestial_visibility.hide_sun,
+                            !frame.end_sky && frame.celestial_visibility.hide_moon,
+                        );
+                        pass.set_vertex_buffer(0, self.celestial_buffer.slice(..));
+                        self.celestial_after_solid
+                            .draw_bodies(&mut pass, lifted, bodies);
+                    }
+                    pass.set_bind_group(0, &self.group, &[]);
+                }
+                // The deferred route never runs with a pack's core stars (`should_defer_sky`).
+                if let Some((rotation, brightness)) = frame.stars
+                    && self.stars.draw_stage(
+                        &self.device,
+                        &mut pass,
+                        None,
+                        || native_pack::sky_turn(pack_tilt, frame.end_sky) * rotation,
+                        frame.sky.star_angle,
+                        brightness,
+                    )
+                {
+                    pass.set_bind_group(0, &self.group, &[]);
+                }
+                if frame.dark_disc {
+                    pass.set_pipeline(&self.dark_disc_after_solid);
+                    pass.draw(0..3, 0..1);
+                }
+            }
             // Stage 4 9-phase 3D voxel LOD pipeline: runs on resolved single-sampled
-            // opaque targets BEFORE deferred sky, translucent terrain, clouds, weather,
-            // particles, and entities.
+            // opaque targets + deferred sky, BEFORE translucent terrain, clouds,
+            // weather, particles, and entities.
             if self.voxel_lod_enabled
                 && !frame.title
                 && !pack_draws_terrain
@@ -12557,59 +12615,7 @@ impl Renderer {
                     );
                 }
                 pass = plain_pass(&mut encoder);
-            }
-            if defer_sky {
-                pass.stage(self.own_timing.as_mut(), "sky");
                 pass.set_bind_group(0, &self.group, &[]);
-                if frame.skybox {
-                    pass.set_pipeline(&self.sky_base_after_solid);
-                    pass.draw(0..3, 0..1);
-                    if frame.sky.sunrise_color[3] > 0.001
-                        && !frame.celestial_visibility.hide_sunrise
-                    {
-                        pass.set_pipeline(&self.sunrise_after_solid);
-                        pass.set_vertex_buffer(0, self.sunrise_buffer.slice(..));
-                        pass.draw(0..sunrise_fan::VERTICES as u32, 0..1);
-                    }
-                }
-                if celestial_vertices > 0 || frame.end_sky {
-                    pass.set_pipeline(&self.celestial_after_solid.added);
-                    pass.set_bind_group(0, &self.celestial_after_solid_group, &[]);
-                    pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    if frame.end_sky {
-                        self.end_sky.draw(&mut pass);
-                    }
-                    if celestial_vertices > 0 {
-                        let lifted = hdr_gain && self.hdr.as_ref().is_some_and(|h| h.lighting);
-                        let quads = &frame.celestial[..celestial_vertices];
-                        let bodies = celestial::bodies(
-                            quads,
-                            !frame.end_sky && frame.celestial_visibility.hide_sun,
-                            !frame.end_sky && frame.celestial_visibility.hide_moon,
-                        );
-                        pass.set_vertex_buffer(0, self.celestial_buffer.slice(..));
-                        self.celestial_after_solid
-                            .draw_bodies(&mut pass, lifted, bodies);
-                    }
-                    pass.set_bind_group(0, &self.group, &[]);
-                }
-                // The deferred route never runs with a pack's core stars (`should_defer_sky`).
-                if let Some((rotation, brightness)) = frame.stars
-                    && self.stars.draw_stage(
-                        &self.device,
-                        &mut pass,
-                        None,
-                        || native_pack::sky_turn(pack_tilt, frame.end_sky) * rotation,
-                        frame.sky.star_angle,
-                        brightness,
-                    )
-                {
-                    pass.set_bind_group(0, &self.group, &[]);
-                }
-                if frame.dark_disc {
-                    pass.set_pipeline(&self.dark_disc_after_solid);
-                    pass.draw(0..3, 0..1);
-                }
             }
             // RenderLevelStageEvent.AfterOpaqueBlocks: after solid and cutout terrain, before
             // entities.
