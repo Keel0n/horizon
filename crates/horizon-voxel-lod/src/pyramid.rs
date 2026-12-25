@@ -88,7 +88,7 @@ fn merge_2x2x2(samples: &[PackedVoxel; 8]) -> PackedVoxel {
         }
 
         let opacity = v.opacity_class();
-        if v.is_air() || matches!(opacity, OpacityClass::Air | OpacityClass::Transparent) {
+        if (v.is_air() && v.raw() != 0) || matches!(opacity, OpacityClass::Transparent) {
             light_sky_sum += sky as u32;
             light_block_sum += blk as u32;
             light_count += 1;

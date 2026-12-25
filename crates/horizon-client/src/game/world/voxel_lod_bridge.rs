@@ -50,7 +50,7 @@ const STATS_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const STORE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Maximum Anvil region chunks decoded per worker tick before yielding.
-const ANVIL_CHUNKS_PER_TICK: usize = 1;
+const ANVIL_CHUNKS_PER_TICK: usize = 4;
 
 /// Compact per-block-state classification cached once when the material LUT builds.
 #[derive(Clone, Copy, Default)]
@@ -64,6 +64,7 @@ struct BlockLodClass {
 /// Shared lookup tables sent to the background worker for live & Anvil ingestion.
 struct MaterialLut {
     name_to_class: HashMap<String, BlockLodClass>,
+    snowy_name_to_class: HashMap<String, BlockLodClass>,
     biome_name_to_id: HashMap<String, u16>,
     default_biome_id: u16,
     water_mat_ids: HashSet<u16>,
@@ -326,6 +327,15 @@ impl WorkerState {
                     self.pending_out.clear();
                 }
                 self.world = VoxelLodWorld::with_store(MAX_CACHED_BRICKS, store);
+                let preloaded = self
+                    .world
+                    .preload_from_store(self.center, MAX_CACHED_BRICKS);
+                if preloaded > 0 {
+                    log::info!(
+                        "voxel-lod: preloaded {preloaded} cached brick(s) from disk store around chunk {:?}",
+                        self.center
+                    );
+                }
                 self.store_dir = Some(dir);
                 self.last_flush = Instant::now();
                 self.anvil_scanner = AnvilScanner::discover(&world_dir, self.center);
@@ -613,7 +623,7 @@ impl AnvilScanner {
         files.sort_by_key(|(rx, rz, _)| {
             let dx = (*rx - crx) as i64;
             let dz = (*rz - crz) as i64;
-            dx * dx + dz * dz
+            (dx * dx + dz * dz, *rx, *rz)
         });
         let total = files.len() as u64;
         log::info!(
@@ -626,6 +636,21 @@ impl AnvilScanner {
             regions_done: 0,
             regions_total: total,
         })
+    }
+
+    fn recenter(&mut self, center_chunk: (i32, i32)) {
+        if self.pending_files.is_empty() {
+            return;
+        }
+        let crx = center_chunk.0.div_euclid(32);
+        let crz = center_chunk.1.div_euclid(32);
+        let mut files: Vec<_> = self.pending_files.drain(..).collect();
+        files.sort_by_key(|(rx, rz, _)| {
+            let dx = (*rx - crx) as i64;
+            let dz = (*rz - crz) as i64;
+            (dx * dx + dz * dz, *rx, *rz)
+        });
+        self.pending_files = files.into();
     }
 
     fn is_finished(&self) -> bool {
@@ -739,7 +764,18 @@ fn decode_anvil_sections(root: &Tag, lut: &MaterialLut) -> Vec<(i32, DenseSectio
                 {
                     Some(Tag::String(name)) => {
                         let s = name.to_string_lossy();
-                        lut.name_to_class.get(&s).copied().unwrap_or_default()
+                        let is_snowy = entry
+                            .get("Properties")
+                            .and_then(|p| p.get("snowy"))
+                            .is_some_and(|v| match v {
+                                Tag::String(sv) => sv.to_string_lossy() == "true",
+                                _ => false,
+                            });
+                        if is_snowy && let Some(&sc) = lut.snowy_name_to_class.get(&s) {
+                            sc
+                        } else {
+                            lut.name_to_class.get(&s).copied().unwrap_or_default()
+                        }
                     }
                     _ => BlockLodClass::default(),
                 },
@@ -769,7 +805,21 @@ fn decode_anvil_sections(root: &Tag, lut: &MaterialLut) -> Vec<(i32, DenseSectio
                     .copied()
                     .unwrap_or(lut.default_biome_id)
             }
-            _ => lut.default_biome_id,
+            Some(other) => match other
+                .get("Name")
+                .or_else(|| other.get("id"))
+                .or_else(|| other.get(""))
+            {
+                Some(Tag::String(name)) => {
+                    let s = name.to_string_lossy();
+                    lut.biome_name_to_id
+                        .get(&s)
+                        .copied()
+                        .unwrap_or(lut.default_biome_id)
+                }
+                _ => lut.default_biome_id,
+            },
+            None => lut.default_biome_id,
         }
         .min(511);
 
@@ -842,6 +892,9 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
         WorkerCmd::SetModelTable(table) => state.model_table = Some(table),
         WorkerCmd::SetCenter { chunk_x, chunk_z } => {
             state.center = (chunk_x, chunk_z);
+            if let Some(scanner) = state.anvil_scanner.as_mut() {
+                scanner.recenter(state.center);
+            }
         }
         WorkerCmd::IngestChunk {
             chunk_x,
@@ -1377,6 +1430,7 @@ impl VoxelLodBridge {
         let state_count = registry.len();
         let mut classes = vec![BlockLodClass::default(); state_count];
         let mut name_to_class: HashMap<String, BlockLodClass> = HashMap::new();
+        let mut snowy_name_to_class: HashMap<String, BlockLodClass> = HashMap::new();
         let mut water_mat_ids: HashSet<u16> = HashSet::new();
         let mut lava_mat_ids: HashSet<u16> = HashSet::new();
         let mut vegetation_mat_ids: HashSet<u16> = HashSet::new();
@@ -1555,7 +1609,18 @@ impl VoxelLodBridge {
                 is_lava,
             };
             classes[raw_id] = class;
-            name_to_class.entry(name.to_owned()).or_insert(class);
+            if state.properties.get("snowy").is_some_and(|v| v == "true") {
+                snowy_name_to_class.entry(name.to_owned()).or_insert(class);
+            } else if registry
+                .default_state(name)
+                .is_some_and(|def| def == state_id)
+            {
+                // Prefer the registry's default block state (e.g. grass_block[snowy=false])
+                // instead of the first enumerated state in registry order.
+                name_to_class.insert(name.to_owned(), class);
+            } else {
+                name_to_class.entry(name.to_owned()).or_insert(class);
+            }
         }
 
         renderer.set_voxel_lod_materials(&materials);
@@ -1567,6 +1632,7 @@ impl VoxelLodBridge {
         let default_biome_id = biomes.id("minecraft:plains").min(511);
         let lut = Arc::new(MaterialLut {
             name_to_class,
+            snowy_name_to_class,
             biome_name_to_id,
             default_biome_id,
             water_mat_ids,

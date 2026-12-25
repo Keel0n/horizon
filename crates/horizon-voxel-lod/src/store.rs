@@ -148,6 +148,68 @@ impl VoxelLodStore {
         Ok(())
     }
 
+    /// Enumerates all existing `L*/*.hvxl` region keys currently stored on disk.
+    pub fn list_region_keys(&self) -> Vec<RegionKey> {
+        let mut out = Vec::new();
+        let Ok(level_dirs) = fs::read_dir(&self.root) else {
+            return out;
+        };
+        for level in level_dirs.flatten() {
+            let lpath = level.path();
+            if !lpath.is_dir() {
+                continue;
+            }
+            let Some(level_num) = lpath
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|s| s.strip_prefix('L'))
+                .and_then(|s| s.parse::<u8>().ok())
+            else {
+                continue;
+            };
+            let Ok(entries) = fs::read_dir(&lpath) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("hvxl") {
+                    continue;
+                }
+                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let mut parts = stem.split('.');
+                if parts.next() != Some("r") {
+                    continue;
+                }
+                let (Some(rx_s), Some(rz_s), None) = (parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                let (Ok(rx), Ok(rz)) = (rx_s.parse::<i32>(), rz_s.parse::<i32>()) else {
+                    continue;
+                };
+                out.push(RegionKey::new(level_num, rx, rz));
+            }
+        }
+        out
+    }
+
+    /// Loads and decodes all valid bricks belonging to `region_key` from disk.
+    pub fn load_region_bricks(
+        &mut self,
+        region_key: RegionKey,
+    ) -> io::Result<Vec<(BrickKey, Brick32)>> {
+        let region = self.ensure_region_loaded(region_key)?;
+        let mut out = Vec::with_capacity(region.bricks.len());
+        for (&key, encoded) in &region.bricks {
+            if let Ok(brick) = Brick32::decode(encoded) {
+                out.push((key, brick));
+            }
+        }
+        Ok(out)
+    }
+
     /// Walks `<root>/L*/*.hvxl` and returns `(file_count, total_bytes)`.
     pub fn disk_stats(&self) -> (usize, u64) {
         let mut files = 0usize;

@@ -291,8 +291,15 @@ fn vs_main(
         vec2<f32>(0.5 / 16.0),
         vec2<f32>(15.5 / 16.0),
     );
+    let sky_ref = textureSampleLevel(
+        lightmap,
+        lightmap_sampler,
+        vec2<f32>(0.5 / 16.0, 15.5 / 16.0),
+        0.0,
+    ).rgb;
+    let ambient_floor = max(vec3<f32>(0.08), sky_ref * 0.30);
     let raw_light = select(
-        textureSampleLevel(lightmap, lightmap_sampler, light_uv, 0.0).rgb,
+        max(textureSampleLevel(lightmap, lightmap_sampler, light_uv, 0.0).rgb, ambient_floor),
         vec3<f32>(1.0),
         is_emissive,
     );
@@ -361,11 +368,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let tile = floor(in.uv);
-    if tile.x < -0.01 || tile.y < -0.01 || tile.x > max_u_tile + 0.01 || tile.y > max_v_tile + 0.01 {
-        discard;
-    }
-    let local_uv = clamp(fract(in.uv), vec2<f32>(0.5 / 16.0), vec2<f32>(15.5 / 16.0));
+    let u_clamped = clamp(in.uv.x, 0.0, max_u_tile + 0.999);
+    let v_clamped = clamp(in.uv.y, 0.0, max_v_tile + 0.999);
+    let local_uv = clamp(
+        fract(vec2<f32>(u_clamped, v_clamped)),
+        vec2<f32>(0.5 / 16.0),
+        vec2<f32>(15.5 / 16.0),
+    );
     let origin_layer = atlas_face_origin(model_id, face_idx);
     let tex_pos = origin_layer.xy + local_uv * tile_scale;
     let layer = i32(origin_layer.z);

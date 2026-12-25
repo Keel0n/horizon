@@ -109,6 +109,22 @@ impl<T> Resident<T> {
             .iter()
             .map(move |h| [h.x, min_y + h.low * 16, h.z, min_y + (h.high + 1) * 16])
     }
+    /// Per-section bounding boxes `[chunk_x, min_y_blocks, chunk_z, max_y_blocks]`
+    /// strictly for resident sections matching `pred`, avoiding empty air gaps
+    /// and unbuilt/border chunks in the voxel LOD resident shell mask.
+    pub fn drawn_section_boxes<'a>(
+        &'a self,
+        mut pred: impl FnMut(SectionKey, &T) -> bool + 'a,
+    ) -> impl Iterator<Item = [i32; 4]> + 'a {
+        let min_y = self.min_y;
+        self.items.iter().filter_map(move |&(key, ref val)| {
+            if !pred(key, val) {
+                return None;
+            }
+            let y0 = min_y + key.1 * 16;
+            Some([key.0, y0, key.2, y0 + 16])
+        })
+    }
     /// Heap bytes of its own lists and maps, not counting what a `T` points
     /// to (`horizon-ctl memory`). A hash map entry costs its pair and a
     /// control byte.

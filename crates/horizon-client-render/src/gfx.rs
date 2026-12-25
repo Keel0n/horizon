@@ -12490,9 +12490,31 @@ impl Renderer {
                 })
             {
                 drop(pass);
-                let resident_columns: Vec<[i32; 4]> = self.sections.column_boxes().collect();
-                let (fog_color, fog_params) = fog_uniform(frame);
+                let from = resident::camera_column(camera);
+                let rd_radius = (frame.distance / 16.0).round() as i32;
+                let resident_columns: Vec<[i32; 4]> = self
+                    .sections
+                    .drawn_section_boxes(|key, s| {
+                        s.solid > 0
+                            && !s.gpu_fading
+                            && crate::streaming::in_view_distance(from, rd_radius, key.0, key.2)
+                    })
+                    .collect();
+                let (mut fog_color, fog_params) = fog_uniform(frame);
                 let lod_dist = self.voxel_lod_distance_blocks.max(frame.distance);
+                let special_fog = frame.underwater || frame.sky_blocked || !frame.skybox;
+                let (fog_env, fog_enabled) = if special_fog {
+                    (
+                        [fog_params[0], fog_params[1]],
+                        frame.fog.is_some() || frame.underwater || frame.environment_fog.is_some(),
+                    )
+                } else {
+                    // In clear open air (including high-altitude aerial views like Y=762),
+                    // apply gentle atmospheric haze scaled to the LOD render distance instead
+                    // of the short near-world RD fog that obscures distant mountains.
+                    fog_color[3] = fog_color[3].min(0.55);
+                    ([lod_dist * 0.55, lod_dist * 1.35], true)
+                };
                 let primary_proj = views.primary().projection;
                 let primary_vp = view_proj;
                 if let Some(vlod) = self.voxel_lod.as_mut() {
@@ -12512,10 +12534,8 @@ impl Renderer {
                             lightmap_view: &self.lightmap_view,
                             lightmap_sampler: &self.lightmap_sampler,
                             fog_color,
-                            fog_env: [fog_params[0], fog_params[1]],
-                            fog_enabled: frame.fog.is_some()
-                                || frame.underwater
-                                || frame.environment_fog.is_some(),
+                            fog_env,
+                            fog_enabled,
                             lod_distance_blocks: lod_dist,
                             subdivision_px: 64.0,
                             request_queue_limit: 128,

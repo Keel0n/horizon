@@ -536,6 +536,61 @@ impl VoxelLodWorld {
         out
     }
 
+    /// Preloads existing cached bricks from the attached [`VoxelLodStore`]
+    /// nearest-first around `center_chunk`, queuing them for meshing without
+    /// marking them dirty on disk. Returns the number of bricks loaded.
+    pub fn preload_from_store(&mut self, center_chunk: (i32, i32), max_bricks: usize) -> usize {
+        let Some(store) = self.store.as_mut() else {
+            return 0;
+        };
+        let cap = max_bricks.min(self.max_cached_bricks);
+        if cap == 0 {
+            return 0;
+        }
+        let mut regions = store.list_region_keys();
+        if regions.is_empty() {
+            return 0;
+        }
+        let cx_blocks = center_chunk.0 * SECTION_SIZE as i32;
+        let cz_blocks = center_chunk.1 * SECTION_SIZE as i32;
+        // Load coarsest levels first (L4 -> L0) so distant silhouettes appear immediately,
+        // breaking ties by squared distance to the player's current chunk.
+        regions.sort_by_key(|r| {
+            let brick_span = (BRICK_SIZE as i32) << r.level;
+            let region_span = brick_span * crate::coords::REGION_SIDE;
+            let rcx = r.x * region_span + region_span / 2;
+            let rcz = r.z * region_span + region_span / 2;
+            let dx = (rcx - cx_blocks) as i64;
+            let dz = (rcz - cz_blocks) as i64;
+            (std::cmp::Reverse(r.level), dx * dx + dz * dz, r.x, r.z)
+        });
+
+        let mut loaded = 0usize;
+        for rk in regions {
+            if loaded >= cap {
+                break;
+            }
+            let Ok(bricks) = store.load_region_bricks(rk) else {
+                continue;
+            };
+            for (key, brick) in bricks {
+                if loaded >= cap {
+                    break;
+                }
+                if self.bricks.contains_key(&key) || brick.is_empty() {
+                    continue;
+                }
+                self.bricks.insert(key, brick);
+                self.access_order.push_back(key);
+                if self.dirty_mesh_set.insert(key) {
+                    self.dirty_mesh_queue.push_back(key);
+                }
+                loaded += 1;
+            }
+        }
+        loaded
+    }
+
     /// Re-queues all currently cached bricks for mesh emission without altering voxel data.
     pub fn requeue_all_meshes(&mut self) -> usize {
         let mut added = 0usize;
