@@ -1199,6 +1199,8 @@
   "EXCEEDS VRAM: Lower 3D Voxel LOD Distance or Render Distance.": "НЕТ VRAM: уменьшите дальность 3D LOD или прорисовки.",
   "HIGH VRAM": "МНОГО VRAM",
   "EXCEEDS VRAM!": "НЕТ VRAM!",
+  "Full-detail terrain range. 3D Voxel LOD drives the horizon.": "Дальность полной детализации. Горизонтом управляет 3D-воксель LOD.",
+  "Suppressed by 3D Voxel LOD (use 3D Voxel LOD Distance).": "Отключено при 3D-воксель LOD (используйте «Дальность 3D LOD»).",
   "LOD Disk Cache": "Дисковый кэш LOD",
   "Disk space per dimension for distant terrain, from the next world load.": "Место на диске на измерение для дальнего ландшафта (со следующей загрузки).",
   "horizon.extras.lod_zoom_detail": "Детализация LOD при зуме",

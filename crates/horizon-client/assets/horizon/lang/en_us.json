@@ -790,6 +790,8 @@
   "EXCEEDS VRAM: Lower 3D Voxel LOD Distance or Render Distance.": "EXCEEDS VRAM: Lower 3D Voxel LOD Distance or Render Distance.",
   "HIGH VRAM": "HIGH VRAM",
   "EXCEEDS VRAM!": "EXCEEDS VRAM!",
+  "Full-detail terrain range. 3D Voxel LOD drives the horizon.": "Full-detail terrain range. 3D Voxel LOD drives the horizon.",
+  "Suppressed by 3D Voxel LOD (use 3D Voxel LOD Distance).": "Suppressed by 3D Voxel LOD (use 3D Voxel LOD Distance).",
   "Screenshot Quality": "Screenshot Quality",
   "F2 screenshots at this many times the game's resolution. Higher takes longer.": "F2 screenshots at this many times the game's resolution. Higher takes longer.",
   "Frame Generation": "Frame Generation",

@@ -950,8 +950,9 @@ pub fn estimate_voxel_lod_vram_mib(voxel_lod_distance_chunks: u32, render_distan
             r_in = r_out;
         }
     }
-    // Scale 0.94 matches measured ~5 459 bricks at D=64; 1.25 accounts for interior parent nodes.
-    let resident_bricks = bricks * 0.94 * 1.25;
+    // Scale 0.94 matches measured ~5 459 bricks at D=64; 1.35 accounts for interior parent nodes
+    // and finer subdivision (`subdivision_px = 28.0`).
+    let resident_bricks = bricks * 0.94 * 1.35;
     let lod_mib = base_lod_mib + resident_bricks * (28.0 / 1024.0);
     (near_mib + lod_mib).round() as u64
 }
@@ -1058,6 +1059,12 @@ fn description(
             }
         }
         (Item::Horizon(H::Window), _) => Window::of(s).about(),
+        (Item::Vanilla(Opt::RenderDistance), _) if s.horizon.voxel_lod => {
+            "Full-detail terrain range. 3D Voxel LOD drives the horizon."
+        }
+        (Item::Horizon(H::LodDistance), _) if s.horizon.voxel_lod => {
+            "Suppressed by 3D Voxel LOD (use 3D Voxel LOD Distance)."
+        }
         (Item::Horizon(H::EntityCulling), _) => match s.horizon.entity_culling {
             EntityCullingMode::Off => "No entity occlusion culling.",
             EntityCullingMode::Synchronous => "CPU occlusion test runs this frame.",

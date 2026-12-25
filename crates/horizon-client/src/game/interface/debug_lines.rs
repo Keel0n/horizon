@@ -149,7 +149,28 @@ impl Game<'_> {
                 "looking_at_fluid_state" | "looking_at_fluid_tags" => {
                     self.debug_looking_at_fluid(d, path == "looking_at_fluid_state");
                 }
-                "memory" => self.memory_meter.borrow_mut().report(d),
+                "memory" => {
+                    self.memory_meter.borrow_mut().report(d);
+                    if self.settings.horizon.voxel_lod
+                        && let Some(r) = self.renderer.as_ref()
+                    {
+                        let used_gb = r.voxel_lod_vram_used_mib() as f64 / 1024.0;
+                        let fact = match horizon_client::gfx::detected_vram_mib() {
+                            Some(total_mib) if total_mib > 0 => {
+                                let total_gb = total_mib as f64 / 1024.0;
+                                Fact::default()
+                                    .value(format_args!("{used_gb:.2}"))
+                                    .text(" / ")
+                                    .value(format_args!("{total_gb:.1}"))
+                                    .text(" GB")
+                            }
+                            _ => Fact::default()
+                                .value(format_args!("{used_gb:.2}"))
+                                .text(" GB"),
+                        };
+                        d.fact(Group::Memory, "Voxel LOD VRAM", fact);
+                    }
+                }
                 "particle_render_stats" => d.fact(
                     Group::PerformanceImpactors,
                     "Particles",
