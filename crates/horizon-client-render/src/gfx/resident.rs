@@ -101,6 +101,14 @@ impl<T> Resident<T> {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
+    /// Column bounding boxes `[chunk_x, min_y_blocks, chunk_z, max_y_blocks]` for
+    /// all resident near-chunk columns (used by the voxel LOD resident shell mask).
+    pub fn column_boxes(&self) -> impl Iterator<Item = [i32; 4]> + '_ {
+        let min_y = self.min_y;
+        self.column_headers
+            .iter()
+            .map(move |h| [h.x, min_y + h.low * 16, h.z, min_y + (h.high + 1) * 16])
+    }
     /// Heap bytes of its own lists and maps, not counting what a `T` points
     /// to (`horizon-ctl memory`). A hash map entry costs its pair and a
     /// control byte.

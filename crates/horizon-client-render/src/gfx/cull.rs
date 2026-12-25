@@ -527,7 +527,9 @@ enum DownsampleStep {
 struct HizPyramid {
     depth_size: [u32; 2],
     depth_view: wgpu::TextureView,
+    #[allow(dead_code)]
     all_view: wgpu::TextureView,
+    #[allow(dead_code)]
     mip_count: u32,
     built: std::cell::Cell<bool>,
     level_views: Vec<wgpu::TextureView>,
@@ -1378,6 +1380,7 @@ impl Cull {
     }
     /// Read-only `R32Float` full-mip view and mip count for the Hi-Z pyramid,
     /// returning `None` until the pyramid has been allocated and downsampled at least once.
+    #[allow(dead_code)]
     pub fn hiz_view(&self) -> Option<(&wgpu::TextureView, u32)> {
         self.hiz
             .as_ref()

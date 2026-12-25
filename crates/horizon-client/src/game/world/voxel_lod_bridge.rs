@@ -22,9 +22,9 @@ use horizon_client::gfx::voxel_lod::{
 use horizon_core::nbt::Tag;
 use horizon_core::position::ChunkPos;
 use horizon_voxel_lod::{
-    BrickKey, BrickMesh, ChunkSurfaceConfig, DenseSection, MAX_LEVEL, MAX_NODE_CAPACITY,
-    NodeCleaner, NodeManager, NodeUpdateBatch, OpacityClass, PackedVoxel, SECTION_SIZE, ShapeHint,
-    VoxelLodStore, VoxelLodWorld,
+    BrickKey, BrickMesh, ChunkSurfaceConfig, DenseSection, EMPTY_MESH, MAX_LEVEL,
+    MAX_NODE_CAPACITY, ModelMetadataTable, NodeCleaner, NodeManager, NodeUpdateBatch, OpacityClass,
+    PackedVoxel, SECTION_SIZE, ShapeHint, VoxelLodStore, VoxelLodWorld,
 };
 use horizon_world::region::RegionFile;
 
@@ -110,6 +110,7 @@ struct WorkerTelemetry {
 enum WorkerCmd {
     OpenStore(PathBuf),
     SetMaterialLut(Arc<MaterialLut>),
+    SetModelTable(Arc<ModelMetadataTable>),
     SetCenter {
         chunk_x: i32,
         chunk_z: i32,
@@ -140,6 +141,7 @@ enum WorkerOut {
     Upsert {
         epoch: u64,
         key: BrickKey,
+        mesh_id: u32,
         mesh: Box<BrickMesh>,
         child_mask: u32,
     },
@@ -151,6 +153,7 @@ enum WorkerOut {
     Remove {
         epoch: u64,
         key: BrickKey,
+        mesh_id: Option<u32>,
     },
     OctreeBatch {
         epoch: u64,
@@ -163,8 +166,11 @@ struct WorkerState {
     world: VoxelLodWorld,
     node_manager: NodeManager,
     node_cleaner: NodeCleaner,
+    mesh_ids: HashMap<BrickKey, u32>,
+    mesh_id_free: Vec<u32>,
     next_octree_mesh_id: u32,
     lut: Option<Arc<MaterialLut>>,
+    model_table: Option<Arc<ModelMetadataTable>>,
     store_dir: Option<PathBuf>,
     ingested_chunks: HashSet<(i32, i32)>,
     ingested_count: u64,
@@ -181,8 +187,11 @@ impl WorkerState {
             world: VoxelLodWorld::new(MAX_CACHED_BRICKS),
             node_manager: NodeManager::new(MAX_NODE_CAPACITY),
             node_cleaner: NodeCleaner::default(),
-            next_octree_mesh_id: 1,
+            mesh_ids: HashMap::new(),
+            mesh_id_free: Vec::new(),
+            next_octree_mesh_id: 0,
             lut: None,
+            model_table: None,
             store_dir: None,
             ingested_chunks: HashSet::new(),
             ingested_count: 0,
@@ -191,6 +200,81 @@ impl WorkerState {
             last_stats_emit: Instant::now(),
             last_flush: Instant::now(),
             pending_out: VecDeque::new(),
+        }
+    }
+
+    fn alloc_mesh_id(&mut self, key: BrickKey) -> u32 {
+        if let Some(&existing) = self.mesh_ids.get(&key) {
+            return existing;
+        }
+        let id = self.mesh_id_free.pop().unwrap_or_else(|| {
+            let id = self.next_octree_mesh_id;
+            self.next_octree_mesh_id = self.next_octree_mesh_id.wrapping_add(1);
+            id
+        });
+        self.mesh_ids.insert(key, id);
+        id
+    }
+
+    fn free_mesh_id(&mut self, key: BrickKey) -> Option<u32> {
+        let id = self.mesh_ids.remove(&key)?;
+        self.mesh_id_free.push(id);
+        Some(id)
+    }
+
+    /// Synchronizes `key`'s `mesh_id` into `NodeManager` so `GpuNode::mesh_id`
+    /// matches `SectionMeta`'s slot on GPU without clobbering existing subtrees.
+    fn register_octree_mesh(&mut self, key: BrickKey, mesh_id: u32) {
+        if key.level == MAX_LEVEL {
+            if self.node_manager.node_id(key).is_none() {
+                let _ = self.node_manager.insert_root(key, mesh_id);
+            } else {
+                let _ = self.node_manager.set_node_mesh(key, mesh_id);
+            }
+            return;
+        }
+
+        // If this node already exists in the octree, update its mesh_id in place.
+        if self.node_manager.node_id(key).is_some() {
+            let _ = self.node_manager.set_node_mesh(key, mesh_id);
+            return;
+        }
+
+        // Ensure the enclosing L4 root exists so GPU traversal can reach descendants.
+        let mut root = key;
+        while let Some(p) = root.parent() {
+            root = p;
+        }
+        if root.level == MAX_LEVEL && self.node_manager.node_id(root).is_none() {
+            let root_mesh = self.mesh_ids.get(&root).copied().unwrap_or(EMPTY_MESH);
+            let _ = self.node_manager.insert_root(root, root_mesh);
+        }
+
+        // Attach to direct parent if present and none of its existing direct children
+        // hold nested subtrees that `set_children` would replace.
+        if let Some(parent) = key.parent()
+            && let Some(pid) = self.node_manager.node_id(parent)
+            && let Some(pnode) = self.node_manager.node(pid)
+        {
+            let can_replace = match pnode.child_range() {
+                None => true,
+                Some((ptr, count)) => (0..count).all(|i| {
+                    self.node_manager
+                        .node(ptr + u32::from(i))
+                        .is_some_and(|c| !c.has_children())
+                }),
+            };
+            if can_replace && let Some(children_keys) = parent.children() {
+                let mut children: Vec<(BrickKey, u32)> = Vec::new();
+                for ck in children_keys {
+                    if let Some(&cid) = self.mesh_ids.get(&ck) {
+                        children.push((ck, cid));
+                    }
+                }
+                if !children.is_empty() {
+                    let _ = self.node_manager.set_children(parent, &children);
+                }
+            }
         }
     }
 
@@ -254,7 +338,9 @@ impl WorkerState {
         self.world = VoxelLodWorld::new(MAX_CACHED_BRICKS);
         self.node_manager.clear();
         self.node_cleaner = NodeCleaner::default();
-        self.next_octree_mesh_id = 1;
+        self.mesh_ids.clear();
+        self.mesh_id_free.clear();
+        self.next_octree_mesh_id = 0;
         self.store_dir = None;
         self.ingested_chunks.clear();
         self.ingested_count = 0;
@@ -321,23 +407,46 @@ impl WorkerState {
         if !dirty_keys.is_empty() {
             did_work = true;
             for key in dirty_keys {
-                if let Some(mesh) = self.world.mesh_brick(key) {
+                let mesh_opt = match self.model_table.as_deref() {
+                    Some(models) => self.world.mesh_brick_with_models(key, models),
+                    None => self.world.mesh_brick(key),
+                };
+                if let Some(mesh) = mesh_opt {
                     let child_mask = self.children_mask(key);
                     self.node_manager.fulfill_request(key);
-                    if key.level == MAX_LEVEL && self.node_manager.node_id(key).is_none() {
-                        let mesh_id = self.next_octree_mesh_id;
-                        self.next_octree_mesh_id = self.next_octree_mesh_id.wrapping_add(1).max(1);
-                        let _ = self.node_manager.insert_root(key, mesh_id);
-                    }
-                    self.pending_out.push_back(WorkerOut::Upsert {
-                        epoch,
-                        key,
-                        mesh: Box::new(mesh),
-                        child_mask,
-                    });
+                    let mesh_id = if mesh.is_empty() {
+                        if let Some(old_id) = self.free_mesh_id(key) {
+                            self.pending_out.push_back(WorkerOut::Remove {
+                                epoch,
+                                key,
+                                mesh_id: Some(old_id),
+                            });
+                        }
+                        if self.node_manager.node_id(key).is_some() {
+                            let _ = self.node_manager.set_node_mesh(key, EMPTY_MESH);
+                        }
+                        EMPTY_MESH
+                    } else {
+                        let mesh_id = self.alloc_mesh_id(key);
+                        self.register_octree_mesh(key, mesh_id);
+                        self.pending_out.push_back(WorkerOut::Upsert {
+                            epoch,
+                            key,
+                            mesh_id,
+                            mesh: Box::new(mesh),
+                            child_mask,
+                        });
+                        mesh_id
+                    };
+                    let _ = mesh_id;
                 } else {
                     self.node_manager.reject_request(key);
-                    self.pending_out.push_back(WorkerOut::Remove { epoch, key });
+                    let mesh_id = self.free_mesh_id(key);
+                    self.pending_out.push_back(WorkerOut::Remove {
+                        epoch,
+                        key,
+                        mesh_id,
+                    });
                 }
                 if let Some(parent) = key.parent() {
                     let mask = self.children_mask(parent);
@@ -685,6 +794,7 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
     match cmd {
         WorkerCmd::OpenStore(dir) => state.open_store(dir),
         WorkerCmd::SetMaterialLut(lut) => state.lut = Some(lut),
+        WorkerCmd::SetModelTable(table) => state.model_table = Some(table),
         WorkerCmd::SetCenter { chunk_x, chunk_z } => {
             state.center = (chunk_x, chunk_z);
         }
@@ -1077,6 +1187,29 @@ impl VoxelLodBridge {
                     self.model_bake_in_flight = false;
                     if msg.reload_gen == self.model_reload_gen {
                         renderer.upload_voxel_lod_models(&msg.catalog.bakery);
+                        // Build mat_id -> model_id map so mesh_brick_with_models writes
+                        // resolved ModelBakery IDs directly into PackedQuad.
+                        let mut max_mat = 0usize;
+                        for c in &self.classes {
+                            max_mat = max_mat.max(c.mat_id as usize);
+                        }
+                        let mut mat_to_model = vec![horizon_voxel_lod::AIR_MODEL_ID; max_mat + 1];
+                        for (state_idx, c) in self.classes.iter().enumerate() {
+                            if c.mat_id == 0 {
+                                continue;
+                            }
+                            if let Some(&model_id) = msg.catalog.state_to_model.get(state_idx)
+                                && model_id != horizon_voxel_lod::AIR_MODEL_ID
+                                && mat_to_model[c.mat_id as usize]
+                                    == horizon_voxel_lod::AIR_MODEL_ID
+                            {
+                                mat_to_model[c.mat_id as usize] = model_id;
+                            }
+                        }
+                        let table = ModelMetadataTable::from_bakery(&msg.catalog.bakery)
+                            .with_block_map(mat_to_model);
+                        let _ = self.try_send_cmd(WorkerCmd::SetModelTable(Arc::new(table)));
+                        let _ = self.try_send_cmd(WorkerCmd::ReemitAll);
                         self.models_uploaded = true;
                         log::info!(
                             "voxel-lod: uploaded {} deduplicated 6-face models (gen={})",
@@ -1464,11 +1597,12 @@ impl VoxelLodBridge {
                 Ok(WorkerOut::Upsert {
                     epoch,
                     key,
+                    mesh_id,
                     mesh,
                     child_mask,
                 }) => {
                     if epoch == active_epoch {
-                        renderer.upsert_voxel_lod_brick(key, &mesh, child_mask);
+                        renderer.upsert_voxel_lod_brick_at(key, mesh_id, &mesh, child_mask);
                     }
                 }
                 Ok(WorkerOut::ChildMask { epoch, key, mask }) => {
@@ -1476,9 +1610,13 @@ impl VoxelLodBridge {
                         renderer.set_voxel_lod_children_mask(key, mask);
                     }
                 }
-                Ok(WorkerOut::Remove { epoch, key }) => {
+                Ok(WorkerOut::Remove {
+                    epoch,
+                    key,
+                    mesh_id,
+                }) => {
                     if epoch == active_epoch {
-                        renderer.remove_voxel_lod_brick(key);
+                        renderer.remove_voxel_lod_brick_at(key, mesh_id);
                     }
                 }
                 Ok(WorkerOut::OctreeBatch { epoch, batch }) => {

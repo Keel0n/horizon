@@ -18,9 +18,11 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use horizon_voxel_lod::{
-    BUCKET_COUNT, BrickKey, BrickMesh, DEFAULT_CLEANER_CANDIDATE_CAP, GpuNode, MeshBucket,
-    NodeUpdateBatch,
+    BUCKET_COUNT, BrickKey, BrickMesh, DEFAULT_CLEANER_CANDIDATE_CAP, GpuNode, NodeUpdateBatch,
+    SectionMeta,
 };
+
+use super::voxel_lod_pipeline::{NinePhaseFrame, VoxelLodNinePhase, VoxelLodSsaoMode};
 
 /// WGSL compute shader for traversal, culling, and indirect draw generation.
 pub const CULL_WGSL: &str = include_str!("voxel_lod_cull.wgsl");
@@ -37,15 +39,6 @@ pub const CLEANER_WGSL: &str = include_str!("voxel_lod_cleaner.wgsl");
 /// Initial quad capacity inside the GPU storage buffer (1M quads = 8 MiB).
 const INITIAL_QUAD_CAPACITY: u32 = 1 << 20;
 
-/// Initial brick metadata slot capacity.
-const INITIAL_BRICK_CAPACITY: u32 = 4096;
-
-/// Initial indirect draw slot capacity per bucket.
-const INITIAL_MAX_INDIRECT_PER_BUCKET: u32 = 4096;
-
-/// Initial material LUT capacity.
-const INITIAL_MATERIAL_CAPACITY: u32 = 1024;
-
 /// Fixed entry count of the per-`biome_id` GPU tint LUT (`0..=255`).
 pub const BIOME_LUT_LEN: usize = 256;
 
@@ -53,9 +46,6 @@ pub const BIOME_LUT_LEN: usize = 256;
 pub const DEFAULT_GRASS_RGB: u32 = 0x91_BD_59;
 pub const DEFAULT_FOLIAGE_RGB: u32 = 0x77_AB_2F;
 pub const DEFAULT_WATER_RGB: u32 = 0x3F_76_E4;
-
-/// Size in bytes of a single `DrawIndirectArgs` record (4 x `u32`).
-const INDIRECT_ARGS_BYTES: u64 = 16;
 
 /// Material flag: alpha-cutout discard (leaves, tall grass, flowers).
 pub const MAT_FLAG_CUTOUT: u32 = 1 << 0;
@@ -1473,47 +1463,28 @@ struct ResidentBrick {
 }
 
 /// GPU-driven 3D voxel LOD renderer integrated into Horizon's world pass.
+///
+/// Manages the compacted 8-byte [`PackedQuad`] GPU slab allocator, baked 6-face
+/// [`VoxelLodModelStore`], Stage 3 [`VoxelLodOctreeGpu`] 5-pass traversal, and
+/// Stage 4 [`VoxelLodNinePhase`] two-phase temporal occlusion + SSAO + composite
+/// pipeline.
 pub struct VoxelLodRenderer {
-    cull_pipeline: wgpu::ComputePipeline,
-    cull_layout: wgpu::BindGroupLayout,
-    draw_solid_pipeline: wgpu::RenderPipeline,
-    draw_cross_pipeline: wgpu::RenderPipeline,
-    draw_translucent_pipeline: wgpu::RenderPipeline,
-    draw_layout: wgpu::BindGroupLayout,
-
     quad_buffer: wgpu::Buffer,
     quad_alloc: QuadSlabAllocator,
 
-    brick_buffer: wgpu::Buffer,
-    brick_capacity: u32,
     brick_free_slots: Vec<u32>,
     brick_next_slot: u32,
     resident: HashMap<BrickKey, ResidentBrick>,
     active_bucket_counts: [u32; BUCKET_COUNT],
 
-    indirect_buffer: wgpu::Buffer,
-    draw_meta_buffer: wgpu::Buffer,
-    draw_counts_buffer: wgpu::Buffer,
-    max_indirect_per_bucket: u32,
-
-    material_buffer: wgpu::Buffer,
     material_count: u32,
-    biome_lut_buffer: wgpu::Buffer,
     model_store: super::voxel_lod_models::VoxelLodModelStore,
-
-    cull_params_buffer: wgpu::Buffer,
-    draw_uniform_buffer: wgpu::Buffer,
 
     _dummy_hiz_texture: wgpu::Texture,
     dummy_hiz_view: wgpu::TextureView,
 
-    cull_group: wgpu::BindGroup,
-    cull_group_uses_dummy_hiz: bool,
-    draw_group: wgpu::BindGroup,
-
     octree_gpu: VoxelLodOctreeGpu,
-
-    multi_draw_indirect_count: bool,
+    nine_phase: VoxelLodNinePhase,
 }
 
 impl VoxelLodRenderer {
@@ -1521,292 +1492,18 @@ impl VoxelLodRenderer {
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        world_group_layout: &wgpu::BindGroupLayout,
+        _world_group_layout: &wgpu::BindGroupLayout,
         color_format: wgpu::TextureFormat,
         multi_draw_indirect_count: bool,
+        r32float_storage: bool,
+        rgba8_storage: bool,
     ) -> Self {
-        let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("voxel_lod_cull_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(std::mem::size_of::<CullParams>() as u64),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("voxel_lod_draw_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(
-                            std::mem::size_of::<VoxelLodDrawUniforms>() as u64,
-                        ),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let cull_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("voxel_lod_cull_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(CULL_WGSL.into()),
-        });
-        let cull_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("voxel_lod_cull_pipeline_layout"),
-            bind_group_layouts: &[Some(&cull_layout)],
-            immediate_size: 0,
-        });
-        let cull_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("voxel_lod_cull_pipeline"),
-            layout: Some(&cull_pipeline_layout),
-            module: &cull_module,
-            entry_point: Some("cs_cull"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        let draw_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("voxel_lod_draw_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(DRAW_WGSL.into()),
-        });
-        let draw_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("voxel_lod_draw_pipeline_layout"),
-            bind_group_layouts: &[Some(world_group_layout), Some(&draw_layout)],
-            immediate_size: 0,
-        });
-
-        let make_draw_pipeline = |label, cull_mode, blend, depth_write| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&draw_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &draw_module,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &draw_module,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(depth_write),
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-
-        let draw_solid_pipeline =
-            make_draw_pipeline("voxel_lod_solid", Some(wgpu::Face::Back), None, true);
-        let draw_cross_pipeline = make_draw_pipeline("voxel_lod_cross", None, None, true);
-        let draw_translucent_pipeline = make_draw_pipeline(
-            "voxel_lod_translucent",
-            None,
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-            false,
-        );
-
         let quad_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("voxel_lod_quads"),
             size: u64::from(INITIAL_QUAD_CAPACITY) * 8,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let brick_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("voxel_lod_bricks"),
-            size: u64::from(INITIAL_BRICK_CAPACITY) * std::mem::size_of::<BrickGpuMeta>() as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let total_indirect = u64::from(INITIAL_MAX_INDIRECT_PER_BUCKET) * BUCKET_COUNT as u64;
-        let indirect_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("voxel_lod_indirect"),
-            size: total_indirect * INDIRECT_ARGS_BYTES,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::INDIRECT
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let draw_meta_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("voxel_lod_draw_meta"),
-            size: total_indirect * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let draw_counts_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("voxel_lod_draw_counts"),
-            size: (BUCKET_COUNT as u64) * 4,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::INDIRECT
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let material_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("voxel_lod_materials"),
-            size: u64::from(INITIAL_MATERIAL_CAPACITY)
-                * std::mem::size_of::<MaterialEntry>() as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let biome_lut_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("voxel_lod_biome_lut"),
-            size: (BIOME_LUT_LEN * std::mem::size_of::<BiomeTintEntry>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: true,
-        });
-        {
-            let defaults = [BiomeTintEntry::default(); BIOME_LUT_LEN];
-            biome_lut_buffer
-                .slice(..)
-                .get_mapped_range_mut()
-                .expect("mapped voxel_lod_biome_lut buffer")
-                .copy_from_slice(bytemuck::cast_slice(&defaults));
-        }
-        biome_lut_buffer.unmap();
-        let cull_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("voxel_lod_cull_params"),
-            size: std::mem::size_of::<CullParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let draw_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("voxel_lod_draw_uniforms"),
-            size: std::mem::size_of::<VoxelLodDrawUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
@@ -1827,151 +1524,33 @@ impl VoxelLodRenderer {
         });
         let dummy_hiz_view = dummy_hiz_texture.create_view(&Default::default());
 
-        let cull_group = Self::make_cull_group(
-            device,
-            &cull_layout,
-            &cull_params_buffer,
-            &brick_buffer,
-            &indirect_buffer,
-            &draw_meta_buffer,
-            &draw_counts_buffer,
-            &dummy_hiz_view,
-        );
-        let draw_group = Self::make_draw_group(
-            device,
-            &draw_layout,
-            &quad_buffer,
-            &brick_buffer,
-            &draw_meta_buffer,
-            &material_buffer,
-            &draw_uniform_buffer,
-            &biome_lut_buffer,
-        );
         let octree_gpu = VoxelLodOctreeGpu::new(device, &dummy_hiz_view);
+        let nine_phase = VoxelLodNinePhase::new(
+            device,
+            color_format,
+            multi_draw_indirect_count,
+            r32float_storage,
+            rgba8_storage,
+        );
 
         Self {
-            cull_pipeline,
-            cull_layout,
-            draw_solid_pipeline,
-            draw_cross_pipeline,
-            draw_translucent_pipeline,
-            draw_layout,
             quad_buffer,
             quad_alloc: QuadSlabAllocator::new(INITIAL_QUAD_CAPACITY),
-            brick_buffer,
-            brick_capacity: INITIAL_BRICK_CAPACITY,
             brick_free_slots: Vec::new(),
             brick_next_slot: 0,
             resident: HashMap::new(),
             active_bucket_counts: [0; BUCKET_COUNT],
-            indirect_buffer,
-            draw_meta_buffer,
-            draw_counts_buffer,
-            max_indirect_per_bucket: INITIAL_MAX_INDIRECT_PER_BUCKET,
-            material_buffer,
             material_count: 0,
-            biome_lut_buffer,
             model_store: super::voxel_lod_models::VoxelLodModelStore::new(
                 device,
                 queue,
                 device.limits().max_texture_array_layers,
             ),
-            cull_params_buffer,
-            draw_uniform_buffer,
             _dummy_hiz_texture: dummy_hiz_texture,
             dummy_hiz_view,
-            cull_group,
-            cull_group_uses_dummy_hiz: true,
-            draw_group,
             octree_gpu,
-            multi_draw_indirect_count,
+            nine_phase,
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn make_cull_group(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        params: &wgpu::Buffer,
-        bricks: &wgpu::Buffer,
-        indirect: &wgpu::Buffer,
-        draw_meta: &wgpu::Buffer,
-        draw_counts: &wgpu::Buffer,
-        hiz_view: &wgpu::TextureView,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("voxel_lod_cull_group"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: bricks.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: indirect.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: draw_meta.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: draw_counts.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(hiz_view),
-                },
-            ],
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn make_draw_group(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        quads: &wgpu::Buffer,
-        bricks: &wgpu::Buffer,
-        draw_meta: &wgpu::Buffer,
-        materials: &wgpu::Buffer,
-        uniforms: &wgpu::Buffer,
-        biome_lut: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("voxel_lod_draw_group"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: quads.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: bricks.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: draw_meta.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: materials.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: uniforms.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: biome_lut.as_entire_binding(),
-                },
-            ],
-        })
     }
 
     /// Uploads baked 6-face model impostors (`Texture2DArray`, 64B SSBO, biome LUT).
@@ -1999,6 +1578,22 @@ impl VoxelLodRenderer {
     #[inline]
     pub fn octree_gpu(&self) -> &VoxelLodOctreeGpu {
         &self.octree_gpu
+    }
+
+    /// Sets the Phase 7 post-opaque SSAO mode (`Off` / `On`).
+    pub fn set_ssao_mode(&mut self, mode: VoxelLodSsaoMode) {
+        self.nine_phase.set_ssao_mode(mode);
+    }
+
+    /// Current Phase 7 post-opaque SSAO mode.
+    #[inline]
+    pub fn ssao_mode(&self) -> VoxelLodSsaoMode {
+        self.nine_phase.ssao_mode()
+    }
+
+    /// Invalidates screen-sized targets after a viewport resize.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.nine_phase.resize(width, height);
     }
 
     /// Uploads a minimal [`NodeUpdateBatch`] to the GPU `GpuNode` octree SSBO.
@@ -2067,65 +1662,45 @@ impl VoxelLodRenderer {
         self.quad_alloc.allocated()
     }
 
-    /// Uploads or replaces the material LUT used by `voxel_lod_draw.wgsl`.
+    /// Records the material LUT entry count (models are served from `VoxelLodModelStore`).
     pub fn set_materials(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
         materials: &[MaterialEntry],
     ) {
-        if materials.is_empty() {
-            return;
+        if !materials.is_empty() {
+            self.material_count = materials.len() as u32;
         }
-        let needed = std::mem::size_of_val(materials) as u64;
-        if needed > self.material_buffer.size() {
-            let new_size = needed.next_power_of_two();
-            self.material_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("voxel_lod_materials"),
-                size: new_size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.rebuild_draw_group(device);
-        }
-        queue.write_buffer(&self.material_buffer, 0, bytemuck::cast_slice(materials));
-        self.material_count = materials.len() as u32;
     }
 
-    /// Uploads the 256-entry per-`biome_id` GPU tint LUT (`grass`, `foliage`, `water`).
-    pub fn set_biome_lut(&mut self, queue: &wgpu::Queue, entries: &[BiomeTintEntry]) {
-        let mut table = [BiomeTintEntry::default(); BIOME_LUT_LEN];
-        let count = entries.len().min(BIOME_LUT_LEN);
-        table[..count].copy_from_slice(&entries[..count]);
-        queue.write_buffer(&self.biome_lut_buffer, 0, bytemuck::cast_slice(&table));
-    }
+    /// No-op compatibility hook (biome colors are packed in `VoxelLodModelStore`).
+    pub fn set_biome_lut(&mut self, _queue: &wgpu::Queue, _entries: &[BiomeTintEntry]) {}
 
-    /// Uploads or replaces a brick's compacted 8-byte quads and metadata.
-    pub fn upsert_brick(
+    /// Uploads or replaces a brick's compacted 8-byte quads and writes its 32-byte
+    /// [`SectionMeta`] directly at `mesh_id` (matching `GpuNode::mesh_id`).
+    pub fn upsert_brick_at(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         key: BrickKey,
+        mesh_id: u32,
         mesh: &BrickMesh,
         has_children_mask: u32,
     ) {
         if mesh.is_empty() {
-            self.remove_brick(queue, key);
+            self.remove_brick_at(encoder, queue, key, Some(mesh_id));
             return;
         }
-        // Release old allocation first so space can be reused immediately.
-        let reused_slot = if let Some(prev) = self.resident.remove(&key) {
+        if let Some(prev) = self.resident.remove(&key) {
             for (i, c) in prev.bucket_counts.iter().enumerate() {
                 if *c > 0 {
                     self.active_bucket_counts[i] = self.active_bucket_counts[i].saturating_sub(1);
                 }
             }
             self.quad_alloc.free(prev.quads);
-            Some(prev.slot)
-        } else {
-            None
-        };
+        }
 
         let quad_len = mesh.quad_count() as u32;
         let alloc = match self.quad_alloc.alloc(quad_len) {
@@ -2142,20 +1717,18 @@ impl VoxelLodRenderer {
             }
         };
 
-        let slot = match reused_slot {
-            Some(s) => s,
-            None => self.alloc_brick_slot(device, encoder),
-        };
-
-        // Upload PackedQuads directly as raw [u32; 2] bytes (zero CPU vertex expansion).
         let raw_quads: Vec<[u32; 2]> = mesh.quads.iter().map(|q| q.to_words()).collect();
-        let quad_bytes = bytemuck::cast_slice(&raw_quads);
-        queue.write_buffer(&self.quad_buffer, u64::from(alloc.offset) * 8, quad_bytes);
+        queue.write_buffer(
+            &self.quad_buffer,
+            u64::from(alloc.offset) * 8,
+            bytemuck::cast_slice(&raw_quads),
+        );
+
+        let sec_meta = SectionMeta::from_mesh(key, alloc.offset, mesh);
+        self.nine_phase
+            .write_section_meta(device, encoder, queue, mesh_id, sec_meta);
 
         let meta = BrickGpuMeta::from_mesh(key, alloc.offset, mesh, has_children_mask);
-        let meta_offset = u64::from(slot) * std::mem::size_of::<BrickGpuMeta>() as u64;
-        queue.write_buffer(&self.brick_buffer, meta_offset, bytemuck::bytes_of(&meta));
-
         for (i, c) in mesh.bucket_counts.iter().enumerate() {
             if *c > 0 {
                 self.active_bucket_counts[i] += 1;
@@ -2164,7 +1737,7 @@ impl VoxelLodRenderer {
         self.resident.insert(
             key,
             ResidentBrick {
-                slot,
+                slot: mesh_id,
                 quads: alloc,
                 bucket_counts: mesh.bucket_counts,
                 meta,
@@ -2172,48 +1745,79 @@ impl VoxelLodRenderer {
         );
     }
 
-    /// Removes a brick from the GPU renderer and returns its quad & slot space to the free-lists.
-    pub fn remove_brick(&mut self, queue: &wgpu::Queue, key: BrickKey) {
-        let Some(prev) = self.resident.remove(&key) else {
-            return;
+    /// Uploads or replaces a brick with an auto-assigned `mesh_id` slot.
+    pub fn upsert_brick(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        key: BrickKey,
+        mesh: &BrickMesh,
+        has_children_mask: u32,
+    ) {
+        let slot = if let Some(prev) = self.resident.get(&key) {
+            prev.slot
+        } else if let Some(reused) = self.brick_free_slots.pop() {
+            reused
+        } else {
+            let s = self.brick_next_slot;
+            self.brick_next_slot += 1;
+            s
         };
-        for (i, c) in prev.bucket_counts.iter().enumerate() {
-            if *c > 0 {
-                self.active_bucket_counts[i] = self.active_bucket_counts[i].saturating_sub(1);
+        self.upsert_brick_at(device, encoder, queue, key, slot, mesh, has_children_mask);
+    }
+
+    /// Removes a brick and clears its 32-byte `SectionMeta` entry (`EMPTY_AABB_PACKED`).
+    pub fn remove_brick_at(
+        &mut self,
+        _encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        key: BrickKey,
+        mesh_id_hint: Option<u32>,
+    ) {
+        let prev = self.resident.remove(&key);
+        let slot = prev.as_ref().map(|p| p.slot).or(mesh_id_hint);
+        if let Some(p) = prev {
+            for (i, c) in p.bucket_counts.iter().enumerate() {
+                if *c > 0 {
+                    self.active_bucket_counts[i] = self.active_bucket_counts[i].saturating_sub(1);
+                }
+            }
+            self.quad_alloc.free(p.quads);
+            if mesh_id_hint.is_none() {
+                self.brick_free_slots.push(p.slot);
             }
         }
-        self.quad_alloc.free(prev.quads);
-        self.brick_free_slots.push(prev.slot);
-
-        let inactive = BrickGpuMeta::default();
-        let meta_offset = u64::from(prev.slot) * std::mem::size_of::<BrickGpuMeta>() as u64;
-        queue.write_buffer(
-            &self.brick_buffer,
-            meta_offset,
-            bytemuck::bytes_of(&inactive),
-        );
-    }
-
-    /// Updates a brick's `has_children_mask` on the GPU without re-uploading its quads.
-    pub fn set_children_mask(&mut self, queue: &wgpu::Queue, key: BrickKey, mask: u32) {
-        let Some(entry) = self.resident.get_mut(&key) else {
-            return;
-        };
-        if entry.meta.flags[0] == mask {
-            return;
+        if let Some(sid) = slot {
+            self.nine_phase.clear_section_meta(queue, sid);
         }
-        entry.meta.flags[0] = mask;
-        let meta_offset = u64::from(entry.slot) * std::mem::size_of::<BrickGpuMeta>() as u64;
-        queue.write_buffer(
-            &self.brick_buffer,
-            meta_offset,
-            bytemuck::bytes_of(&entry.meta),
-        );
     }
 
-    /// Clears all resident bricks and resets allocators (e.g. on world exit/dimension change).
+    /// Removes a brick from the GPU renderer and returns its quad & slot space to the free-lists.
+    pub fn remove_brick(&mut self, queue: &wgpu::Queue, key: BrickKey) {
+        if let Some(prev) = self.resident.remove(&key) {
+            for (i, c) in prev.bucket_counts.iter().enumerate() {
+                if *c > 0 {
+                    self.active_bucket_counts[i] = self.active_bucket_counts[i].saturating_sub(1);
+                }
+            }
+            self.quad_alloc.free(prev.quads);
+            self.brick_free_slots.push(prev.slot);
+            self.nine_phase.clear_section_meta(queue, prev.slot);
+        }
+    }
+
+    /// Updates a brick's `has_children_mask` locally without re-uploading quads.
+    pub fn set_children_mask(&mut self, _queue: &wgpu::Queue, key: BrickKey, mask: u32) {
+        if let Some(entry) = self.resident.get_mut(&key) {
+            entry.meta.flags[0] = mask;
+        }
+    }
+
+    /// Clears all resident bricks, octree state, and temporal frame history.
     pub fn clear(&mut self, queue: &wgpu::Queue) {
         self.octree_gpu.clear();
+        self.nine_phase.clear(queue);
         if self.resident.is_empty() {
             return;
         }
@@ -2222,174 +1826,29 @@ impl VoxelLodRenderer {
         self.brick_next_slot = 0;
         self.active_bucket_counts = [0; BUCKET_COUNT];
         self.quad_alloc = QuadSlabAllocator::new(self.quad_alloc.capacity());
-        queue.write_buffer(&self.draw_counts_buffer, 0, &[0u8; BUCKET_COUNT * 4]);
     }
 
-    /// Runs the GPU compute cull pass for the current frame.
-    pub fn dispatch_cull(
+    /// Executes the full Stage 4 9-phase temporal occlusion pipeline (Phases 0..=9).
+    pub fn execute_nine_phase(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
-        mut params: CullParams,
-        draw_uniforms: VoxelLodDrawUniforms,
-        hiz_view: Option<&wgpu::TextureView>,
+        frame: NinePhaseFrame<'_>,
     ) {
-        if self.brick_next_slot == 0 || self.resident.is_empty() {
+        if self.resident.is_empty() || self.octree_gpu.root_count() == 0 {
             return;
         }
-
-        // Ensure indirect buffers can hold worst-case draws per bucket.
-        let max_active = self.active_bucket_counts.iter().copied().max().unwrap_or(0);
-        if max_active > self.max_indirect_per_bucket {
-            self.grow_indirect_buffers(device, max_active.next_power_of_two());
-        }
-
-        // Bind either real Hi-Z pyramid or 1x1 dummy texture.
-        match hiz_view {
-            Some(view) => {
-                self.cull_group = Self::make_cull_group(
-                    device,
-                    &self.cull_layout,
-                    &self.cull_params_buffer,
-                    &self.brick_buffer,
-                    &self.indirect_buffer,
-                    &self.draw_meta_buffer,
-                    &self.draw_counts_buffer,
-                    view,
-                );
-                self.cull_group_uses_dummy_hiz = false;
-                params.counts[3] = 1;
-            }
-            None => {
-                if !self.cull_group_uses_dummy_hiz {
-                    self.rebuild_cull_group(device);
-                }
-                params.counts[3] = 0;
-            }
-        }
-
-        params.counts[0] = self.brick_next_slot;
-        params.counts[1] = self.max_indirect_per_bucket;
-
-        let mut uniforms = draw_uniforms;
-        uniforms.render_params[0] = self.material_count as f32;
-        queue.write_buffer(&self.cull_params_buffer, 0, bytemuck::bytes_of(&params));
-        queue.write_buffer(&self.draw_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-
-        encoder.clear_buffer(&self.draw_counts_buffer, 0, None);
-        if !self.multi_draw_indirect_count {
-            // Fallback path clears indirect args so unwritten slots have vertex_count == 0.
-            encoder.clear_buffer(&self.indirect_buffer, 0, None);
-        }
-
-        let workgroups = self.brick_next_slot.div_ceil(64);
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("voxel_lod_cull_pass"),
-            timestamp_writes: None,
-        });
-        cpass.set_pipeline(&self.cull_pipeline);
-        cpass.set_bind_group(0, &self.cull_group, &[]);
-        cpass.dispatch_workgroups(workgroups, 1, 1);
-    }
-
-    /// Draws the 6 opaque/cutout cardinal buckets and the double-sided cross bucket.
-    pub fn draw_solid_and_cross<'a>(
-        &'a self,
-        pass: &mut wgpu::RenderPass<'a>,
-        world_group: &'a wgpu::BindGroup,
-    ) {
-        if self.resident.is_empty() || self.material_count == 0 {
-            return;
-        }
-        pass.set_bind_group(0, world_group, &[]);
-        pass.set_bind_group(1, &self.draw_group, &[]);
-
-        pass.set_pipeline(&self.draw_solid_pipeline);
-        for b in 2..8usize {
-            self.draw_bucket(pass, b);
-        }
-
-        let cross = MeshBucket::DoubleSided as usize;
-        if self.active_bucket_counts[cross] > 0 {
-            pass.set_pipeline(&self.draw_cross_pipeline);
-            self.draw_bucket(pass, cross);
-        }
-    }
-
-    /// Draws the translucent bucket (water, ice, stained glass).
-    pub fn draw_translucent<'a>(
-        &'a self,
-        pass: &mut wgpu::RenderPass<'a>,
-        world_group: &'a wgpu::BindGroup,
-    ) {
-        let trans = MeshBucket::Translucent as usize;
-        if self.resident.is_empty()
-            || self.material_count == 0
-            || self.active_bucket_counts[trans] == 0
-        {
-            return;
-        }
-        pass.set_bind_group(0, world_group, &[]);
-        pass.set_bind_group(1, &self.draw_group, &[]);
-        pass.set_pipeline(&self.draw_translucent_pipeline);
-        self.draw_bucket(pass, trans);
-    }
-
-    fn draw_bucket<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bucket: usize) {
-        let max_count = self.active_bucket_counts[bucket];
-        if max_count == 0 {
-            return;
-        }
-        let base_slot = (bucket as u64) * u64::from(self.max_indirect_per_bucket);
-        let indirect_offset = base_slot * INDIRECT_ARGS_BYTES;
-        if self.multi_draw_indirect_count {
-            let count_offset = (bucket as u64) * 4;
-            pass.multi_draw_indirect_count(
-                &self.indirect_buffer,
-                indirect_offset,
-                &self.draw_counts_buffer,
-                count_offset,
-                self.max_indirect_per_bucket,
-            );
-        } else {
-            for i in 0..u64::from(max_count) {
-                pass.draw_indirect(
-                    &self.indirect_buffer,
-                    indirect_offset + i * INDIRECT_ARGS_BYTES,
-                );
-            }
-        }
-    }
-
-    fn alloc_brick_slot(
-        &mut self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> u32 {
-        if let Some(slot) = self.brick_free_slots.pop() {
-            return slot;
-        }
-        let slot = self.brick_next_slot;
-        if slot >= self.brick_capacity {
-            let new_cap = (self.brick_capacity * 2).max(slot + 1);
-            let old_size = self.brick_buffer.size();
-            let new_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("voxel_lod_bricks"),
-                size: u64::from(new_cap) * std::mem::size_of::<BrickGpuMeta>() as u64,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            encoder.copy_buffer_to_buffer(&self.brick_buffer, 0, &new_buf, 0, old_size);
-            self.brick_buffer = new_buf;
-            self.brick_capacity = new_cap;
-            self.rebuild_cull_group(device);
-            self.rebuild_draw_group(device);
-        }
-        self.brick_next_slot += 1;
-        slot
+        self.nine_phase.execute(
+            device,
+            encoder,
+            queue,
+            &self.quad_buffer,
+            &self.model_store,
+            &mut self.octree_gpu,
+            &self.dummy_hiz_view,
+            frame,
+        );
     }
 
     fn grow_quad_buffer(
@@ -2410,55 +1869,6 @@ impl VoxelLodRenderer {
         encoder.copy_buffer_to_buffer(&self.quad_buffer, 0, &new_buf, 0, old_size);
         self.quad_buffer = new_buf;
         self.quad_alloc.grow(new_cap);
-        self.rebuild_draw_group(device);
-    }
-
-    fn grow_indirect_buffers(&mut self, device: &wgpu::Device, new_max_per_bucket: u32) {
-        let total = u64::from(new_max_per_bucket) * BUCKET_COUNT as u64;
-        self.indirect_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("voxel_lod_indirect"),
-            size: total * INDIRECT_ARGS_BYTES,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::INDIRECT
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.draw_meta_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("voxel_lod_draw_meta"),
-            size: total * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.max_indirect_per_bucket = new_max_per_bucket;
-        self.rebuild_cull_group(device);
-        self.rebuild_draw_group(device);
-    }
-
-    fn rebuild_cull_group(&mut self, device: &wgpu::Device) {
-        self.cull_group = Self::make_cull_group(
-            device,
-            &self.cull_layout,
-            &self.cull_params_buffer,
-            &self.brick_buffer,
-            &self.indirect_buffer,
-            &self.draw_meta_buffer,
-            &self.draw_counts_buffer,
-            &self.dummy_hiz_view,
-        );
-        self.cull_group_uses_dummy_hiz = true;
-    }
-
-    fn rebuild_draw_group(&mut self, device: &wgpu::Device) {
-        self.draw_group = Self::make_draw_group(
-            device,
-            &self.draw_layout,
-            &self.quad_buffer,
-            &self.brick_buffer,
-            &self.draw_meta_buffer,
-            &self.material_buffer,
-            &self.draw_uniform_buffer,
-            &self.biome_lut_buffer,
-        );
     }
 }
 
@@ -2623,28 +2033,24 @@ mod tests {
                 "L{level} brick overlapping live bounds must be culled"
             );
         }
-        let cull = CULL_WGSL.replace("\r\n", "\n");
         let draw = DRAW_WGSL.replace("\r\n", "\n");
-        // Cull WGSL must enforce strict overlap cutout and unconditional camera_inside guard.
+        let _ = CULL_WGSL;
+        // Draw WGSL must clamp lightmap UV, compute dpdx/dpdy before fract(),
+        // sample packed Texture2DArray via textureSampleGrad, and guard bound_depth.
         assert!(
-            cull.contains("bx1 > params.live_bounds.x && bx0 < params.live_bounds.z"),
-            "voxel_lod_cull.wgsl must use strict X overlap cutout"
+            draw.contains("textureSampleGrad(model_atlas, model_sampler"),
+            "voxel_lod_draw.wgsl must use textureSampleGrad"
         );
         assert!(
-            cull.contains("bz1 > params.live_bounds.y && bz0 < params.live_bounds.w"),
-            "voxel_lod_cull.wgsl must use strict Z overlap cutout"
+            draw.contains("bound_depth < 1.0 && in.clip_pos.z > bound_depth"),
+            "voxel_lod_draw.wgsl must enforce Reverse-Z resident shell cutout"
         );
         assert!(
-            cull.contains("if camera_inside {\n        return;\n    }"),
-            "voxel_lod_cull.wgsl must guard camera_inside on all levels"
-        );
-        // Draw WGSL must clamp lightmap UV and force Cross UVs to [0, 1].
-        assert!(
-            draw.contains("corner_uv(1.0, 1.0, 1.0, corner_idx)"),
-            "voxel_lod_draw.wgsl must keep Cross UVs in [0, 1]"
+            draw.contains("dpdx(in.uv * tile_scale)"),
+            "voxel_lod_draw.wgsl must compute derivatives before fract()"
         );
         assert!(
-            draw.contains("clamp(\n        (vec2<f32>(block_light, sky_light) + 0.5) / 16.0"),
+            draw.contains("clamp(\n        (vec2<f32>(eff_bl, sky_light) + 0.5) / 16.0"),
             "voxel_lod_draw.wgsl must clamp light_uv to texel centers"
         );
     }

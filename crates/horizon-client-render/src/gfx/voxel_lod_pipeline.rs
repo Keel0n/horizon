@@ -1,0 +1,2169 @@
+//! 9-phase temporal occlusion renderer for 3D voxel LOD (spec §8.1).
+//!
+//! Frame phases (executed between opaque terrain resolve and deferred sky /
+//! translucent terrain in `gfx.rs`):
+//! - **Phase 0 (`BoundRenderer`):** renders back faces of resident near-chunk
+//!   column AABBs into `bound_depth_tex` (Reverse-Z clear `1.0`, `Less`, front
+//!   culled) and copies near-world opaque depth into `lod_depth_tex`.
+//! - **Phase 1 (Prev-frame opaque):** draws double-buffered `opaque_draws`
+//!   generated on the previous frame into `lod_color_tex` + `lod_depth_tex`.
+//! - **Phase 2 (Hi-Z pyramid):** builds conservative Reverse-Z `min`-reduction
+//!   `R32Float` pyramid (up to 7 mips) over combined near-world + Phase 1 depth
+//!   (compute path with automatic render-pass fallback if `R32Float` storage
+//!   textures are unavailable).
+//! - **Phase 3 (Octree traversal):** calls Stage 3's 5-pass ping-pong compute
+//!   traversal feeding Phase 2 Hi-Z → `render_queue` + `request_queue`.
+//! - **Phase 4 (Tight AABB visibility):** compute-tests each candidate section's
+//!   30-bit `SectionMeta.aabb_packed` (expanded by 1 voxel, near-plane guarded)
+//!   against Phase 2 Hi-Z; updates `visibility[sid] = frame_id | (prev << 31)`.
+//! - **Phase 5 (`cmdgen` + translucent sort):** directional bucket culling,
+//!   `opaque_draws` (next frame), `temporal_draws` (only `was_visible_prev == 0`),
+//!   1024-bin Manhattan distance histogram → workgroup exclusive reverse prefix
+//!   sum → back-to-front `translucent_draws` (splitting buckets `> 16_380` quads).
+//! - **Phase 6 (Temporal catch-up):** draws only `temporal_draws` (zero 1-frame
+//!   popping on rapid camera turns).
+//! - **Phase 7 (Post-opaque SSAO):** lightweight compute SSAO reading alpha-packed
+//!   `(face | lod<<3 | has_ao<<6 | drawn<<7)` + combined depth when enabled.
+//! - **Phase 8 (Translucent back-to-front):** draws sorted `translucent_draws`
+//!   with `SRC_ALPHA, ONE_MINUS_SRC_ALPHA` and `depth_write = false`.
+//! - **Phase 9 (Composite):** blends LOD into main scene `world_view` +
+//!   `world_depth` with `WorldLook` fog and smooth `90%..100%` distance fade.
+
+use std::num::NonZeroU64;
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use horizon_voxel_lod::{AtlasPacking, SectionMeta};
+
+use super::voxel_lod::{
+    CleanerUniforms, TraverseUniforms, VoxelLodOctreeGpu, extract_frustum_planes,
+    split_camera_position,
+};
+use super::voxel_lod_models::VoxelLodModelStore;
+
+/// WGSL shader for Phase 0 resident near-chunk shell (`BoundRenderer`).
+pub const BOUND_WGSL: &str = include_str!("voxel_lod_bound.wgsl");
+
+/// WGSL compute shader for Phase 2 Reverse-Z Hi-Z pyramid construction.
+pub const HIZ_WGSL: &str = include_str!("voxel_lod_hiz.wgsl");
+
+/// WGSL render-pass fallback for Phase 2 Hi-Z when `R32Float` storage is absent.
+pub const HIZ_FALLBACK_WGSL: &str = include_str!("voxel_lod_hiz_fallback.wgsl");
+
+/// WGSL compute shader for Phase 4 visibility + Phase 5 cmdgen/prefix-sum/translucent sort.
+pub const CMDGEN_WGSL: &str = include_str!("voxel_lod_cmdgen.wgsl");
+
+/// WGSL compute shader for Phase 7 post-opaque SSAO.
+pub const SSAO_WGSL: &str = include_str!("voxel_lod_ssao.wgsl");
+
+/// WGSL vertex/fragment shader for Phases 1, 6, and 8 (vertex-pulled quads).
+pub const DRAW_WGSL: &str = include_str!("voxel_lod_draw.wgsl");
+
+/// WGSL fullscreen shader for Phase 9 composite + fog + `90%..100%` distance fade.
+pub const COMPOSITE_WGSL: &str = include_str!("voxel_lod_composite.wgsl");
+
+/// Maximum quads per indexed draw command (`16_380 * 4 = 65_520 <= u16::MAX`).
+pub const MAX_QUADS_PER_CMD: u32 = 16_380;
+
+/// Maximum mip levels built in the Phase 2 Hi-Z pyramid (spec §8.1).
+pub const HIZ_MAX_MIPS: u32 = 7;
+
+/// Number of Manhattan distance bins used for back-to-front translucent sorting.
+pub const TRANSLUCENT_HIST_BINS: u32 = 1024;
+
+/// Size in bytes of a single WebGPU `DrawIndexedIndirectArgs` struct (5 x `u32`).
+const DRAW_INDEXED_INDIRECT_BYTES: u64 = 20;
+
+/// Default maximum indexed indirect commands per buffer (opaque, temporal, translucent).
+const MAX_DRAW_CMDS: u32 = 65_536;
+
+/// Default maximum translucent section items queued before scattering.
+const MAX_TRANSLUCENT_ITEMS: u32 = 32_768;
+
+/// Render-queue capacity matching `VoxelLodOctreeGpu::render_queue_buffer()`.
+const RENDER_QUEUE_CAPACITY: u32 = 131_072;
+
+/// Toggle for Phase 7 post-opaque SSAO.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VoxelLodSsaoMode {
+    Off,
+    #[default]
+    On,
+}
+
+/// Exact Reverse-Z `BoundRenderer` discard predicate (unit-tested).
+///
+/// `bound_depth_tex` is cleared to `1.0` and rendered with `CompareFunction::Less`
+/// over the **back faces** of resident near-chunk columns, so:
+/// - `bound_depth == 1.0`: no resident chunk covers this pixel -> keep LOD.
+/// - `bound_depth < 1.0`: farthest resident back-face along ray in Reverse-Z.
+///   Any LOD fragment with `frag_z > bound_depth` lies inside or in front of the
+///   resident shell -> discard; any distant LOD with `frag_z <= bound_depth` lies
+///   behind the resident shell -> keep.
+#[inline]
+pub const fn bound_discards_lod(frag_z: f32, bound_depth: f32) -> bool {
+    bound_depth < 1.0 && frag_z > bound_depth
+}
+
+/// Builds the shared static `u16` index buffer (`0, 1, 2, 2, 1, 3` per quad) for
+/// up to `quad_count <= MAX_QUADS_PER_CMD` quads (spec §8.3).
+pub fn build_static_quad_indices(quad_count: u32) -> Vec<u16> {
+    let n = quad_count.min(MAX_QUADS_PER_CMD);
+    let mut indices = Vec::with_capacity(n as usize * 6);
+    for q in 0..n {
+        let base = (q * 4) as u16;
+        indices.push(base);
+        indices.push(base + 1);
+        indices.push(base + 2);
+        indices.push(base + 2);
+        indices.push(base + 1);
+        indices.push(base + 3);
+    }
+    indices
+}
+
+/// Returns the clamped number of Hi-Z mip levels (`1..=HIZ_MAX_MIPS`) for `width x height`.
+#[inline]
+pub fn hiz_mip_count(width: u32, height: u32) -> u32 {
+    let max_dim = width.max(height).max(1);
+    (u32::BITS - max_dim.leading_zeros()).clamp(1, HIZ_MAX_MIPS)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct BoundUniforms {
+    pub view_proj: [[f32; 4]; 4],
+    pub cam_sec: [i32; 4],
+    pub cam_sub: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct CmdGenUniforms {
+    pub view_proj: [[f32; 4]; 4],
+    pub cam_sec: [i32; 4],
+    pub cam_sub: [f32; 4],
+    pub viewport: [f32; 4],
+    pub frame_params: [u32; 4],
+    pub caps: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct DrawStageUniforms {
+    pub view_proj: [[f32; 4]; 4],
+    pub cam_sec_bias: [i32; 4],
+    pub atlas_params: [f32; 4],
+    pub render_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct SsaoUniforms {
+    pub inv_proj: [[f32; 4]; 4],
+    pub proj: [[f32; 4]; 4],
+    pub params: [f32; 4],
+    pub tuning: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct CompositeUniforms {
+    pub inv_proj: [[f32; 4]; 4],
+    pub fog_color: [f32; 4],
+    pub fog_params: [f32; 4],
+    pub misc: [f32; 4],
+}
+
+/// Per-frame parameters passed into [`VoxelLodNinePhase::execute`].
+pub struct NinePhaseFrame<'a> {
+    /// Camera-relative Reverse-Z view-projection matrix (matches Horizon's world pass).
+    pub view_proj: Mat4,
+    /// Projection matrix used to reconstruct view-space depth in SSAO and Composite.
+    pub proj: Mat4,
+    /// Exact double-precision world camera position.
+    pub cam_world: [f64; 3],
+    /// Resident near-chunk column boxes `[chunk_x, min_y_blocks, chunk_z, max_y_blocks]`.
+    pub resident_columns: &'a [[i32; 4]],
+    /// Resolved single-sampled near-world opaque depth buffer (`Depth32Float`).
+    pub near_depth_view: &'a wgpu::TextureView,
+    pub near_depth_texture: &'a wgpu::Texture,
+    /// Main scene single-sampled color target (composited in Phase 9).
+    pub scene_color_view: &'a wgpu::TextureView,
+    /// Main scene single-sampled depth target (written with `GreaterEqual` in Phase 9).
+    pub scene_depth_view: &'a wgpu::TextureView,
+    /// Horizon lightmap texture view and sampler.
+    pub lightmap_view: &'a wgpu::TextureView,
+    pub lightmap_sampler: &'a wgpu::Sampler,
+    /// Fog color `[r, g, b, strength]` and `[env_start, env_end]` from `fog_uniform(frame)`.
+    pub fog_color: [f32; 4],
+    pub fog_env: [f32; 2],
+    pub fog_enabled: bool,
+    /// Maximum LOD render distance in blocks (drives circular cull + `90%..100%` fade).
+    pub lod_distance_blocks: f32,
+    /// Screen-space subdivision pixel threshold for Stage 3 traversal.
+    pub subdivision_px: f32,
+    /// Backpressure request-queue limit for Stage 3 traversal.
+    pub request_queue_limit: u32,
+    /// Optional LRU cleaner scan parameters for Stage 3 traversal.
+    pub cleaner: Option<CleanerUniforms>,
+}
+
+struct ScreenTargets {
+    width: u32,
+    height: u32,
+    _bound_depth_tex: wgpu::Texture,
+    bound_depth_view: wgpu::TextureView,
+    _lod_color_tex: wgpu::Texture,
+    lod_color_view: wgpu::TextureView,
+    _lod_ssao_tex: wgpu::Texture,
+    lod_ssao_view: wgpu::TextureView,
+    lod_depth_tex: wgpu::Texture,
+    lod_depth_view: wgpu::TextureView,
+    _hiz_tex: wgpu::Texture,
+    hiz_full_view: wgpu::TextureView,
+    hiz_mip_views: Vec<wgpu::TextureView>,
+    hiz_mips: u32,
+}
+
+impl ScreenTargets {
+    fn new(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        r32float_storage: bool,
+        rgba8_storage: bool,
+    ) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+
+        let bound_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("voxel_lod_bound_depth"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let bound_depth_view = bound_depth_tex.create_view(&Default::default());
+
+        let lod_color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("voxel_lod_color"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let lod_color_view = lod_color_tex.create_view(&Default::default());
+
+        let mut ssao_usage =
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        if rgba8_storage {
+            ssao_usage |= wgpu::TextureUsages::STORAGE_BINDING;
+        }
+        let lod_ssao_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("voxel_lod_ssao_color"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: ssao_usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let lod_ssao_view = lod_ssao_tex.create_view(&Default::default());
+
+        let lod_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("voxel_lod_depth"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let lod_depth_view = lod_depth_tex.create_view(&Default::default());
+
+        let hiz_mips = hiz_mip_count(width, height);
+        let mut hiz_usage = wgpu::TextureUsages::TEXTURE_BINDING;
+        if r32float_storage {
+            hiz_usage |= wgpu::TextureUsages::STORAGE_BINDING;
+        } else {
+            hiz_usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+        }
+        let hiz_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("voxel_lod_hiz"),
+            size,
+            mip_level_count: hiz_mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: hiz_usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let hiz_full_view = hiz_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("voxel_lod_hiz_full"),
+            base_mip_level: 0,
+            mip_level_count: Some(hiz_mips),
+            ..Default::default()
+        });
+        let hiz_mip_views = (0..hiz_mips)
+            .map(|mip| {
+                hiz_tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some(&format!("voxel_lod_hiz_mip_{mip}")),
+                    base_mip_level: mip,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+
+        Self {
+            width,
+            height,
+            _bound_depth_tex: bound_depth_tex,
+            bound_depth_view,
+            _lod_color_tex: lod_color_tex,
+            lod_color_view,
+            _lod_ssao_tex: lod_ssao_tex,
+            lod_ssao_view,
+            lod_depth_tex,
+            lod_depth_view,
+            _hiz_tex: hiz_tex,
+            hiz_full_view,
+            hiz_mip_views,
+            hiz_mips,
+        }
+    }
+}
+
+/// Self-contained 9-phase temporal occlusion + SSAO + composite pipeline.
+pub struct VoxelLodNinePhase {
+    // Phase 0: Resident shell (BoundRenderer)
+    bound_pipeline: wgpu::RenderPipeline,
+    bound_layout: wgpu::BindGroupLayout,
+    bound_uniform_buf: wgpu::Buffer,
+    bound_columns_buf: wgpu::Buffer,
+    bound_columns_cap: u32,
+    bound_group: wgpu::BindGroup,
+
+    // Phase 2: Hi-Z pyramid (compute or render-pass fallback)
+    hiz_seed_pipeline: Option<wgpu::ComputePipeline>,
+    hiz_seed_layout: Option<wgpu::BindGroupLayout>,
+    hiz_reduce_pipeline: Option<wgpu::ComputePipeline>,
+    hiz_reduce_layout: Option<wgpu::BindGroupLayout>,
+    hiz_fb_seed_pipeline: Option<wgpu::RenderPipeline>,
+    hiz_fb_seed_layout: Option<wgpu::BindGroupLayout>,
+    hiz_fb_reduce_pipeline: Option<wgpu::RenderPipeline>,
+    hiz_fb_reduce_layout: Option<wgpu::BindGroupLayout>,
+
+    // Phases 4 & 5: Tight AABB visibility + cmdgen + translucent prefix-sum sort
+    vis_pipeline: wgpu::ComputePipeline,
+    cmdgen_pipeline: wgpu::ComputePipeline,
+    prefix_pipeline: wgpu::ComputePipeline,
+    trans_pipeline: wgpu::ComputePipeline,
+    cmdgen_layout: wgpu::BindGroupLayout,
+    cmdgen_uniform_buf: wgpu::Buffer,
+    section_meta_buf: wgpu::Buffer,
+    section_meta_cap: u32,
+    visibility_buf: wgpu::Buffer,
+    visible_sections_buf: wgpu::Buffer,
+    cmd_counters_buf: wgpu::Buffer,
+    opaque_draws_buf: [wgpu::Buffer; 2],
+    opaque_meta_buf: [wgpu::Buffer; 2],
+    opaque_count_buf: [wgpu::Buffer; 2],
+    temporal_draws_buf: wgpu::Buffer,
+    temporal_meta_buf: wgpu::Buffer,
+    hist_buf: wgpu::Buffer,
+    translucent_items_buf: wgpu::Buffer,
+    translucent_draws_buf: wgpu::Buffer,
+    translucent_meta_buf: wgpu::Buffer,
+
+    // Phases 1, 6, 8: Shared static u16 index buffer + vertex-pulled quad pipelines
+    static_index_buf: wgpu::Buffer,
+    draw_solid_pipeline: wgpu::RenderPipeline,
+    draw_translucent_pipeline: wgpu::RenderPipeline,
+    draw_layout: wgpu::BindGroupLayout,
+    draw_uniform_buf: wgpu::Buffer,
+    model_sampler: wgpu::Sampler,
+
+    // Phase 7: Post-opaque SSAO
+    ssao_pipeline: Option<wgpu::ComputePipeline>,
+    ssao_layout: Option<wgpu::BindGroupLayout>,
+    ssao_uniform_buf: wgpu::Buffer,
+
+    // Phase 9: Composite
+    composite_pipeline: wgpu::RenderPipeline,
+    composite_layout: wgpu::BindGroupLayout,
+    composite_uniform_buf: wgpu::Buffer,
+
+    // Screen-sized targets
+    targets: Option<ScreenTargets>,
+
+    // State & capability flags
+    frame_id: u32,
+    prev_frame_id: u32,
+    write_parity: usize,
+    prev_opaque_valid: bool,
+    multi_draw_indirect_count: bool,
+    r32float_storage: bool,
+    rgba8_storage: bool,
+    ssao_mode: VoxelLodSsaoMode,
+}
+
+impl VoxelLodNinePhase {
+    pub fn new(
+        device: &wgpu::Device,
+        scene_color_format: wgpu::TextureFormat,
+        multi_draw_indirect_count: bool,
+        r32float_storage: bool,
+        rgba8_storage: bool,
+    ) -> Self {
+        // Phase 0: BoundRenderer
+        let bound_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("voxel_lod_bound_layout"),
+            entries: &[
+                uniform_entry(
+                    0,
+                    wgpu::ShaderStages::VERTEX,
+                    size_of_u64::<BoundUniforms>(),
+                ),
+                storage_ro_entry(1, wgpu::ShaderStages::VERTEX),
+            ],
+        });
+        let bound_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("voxel_lod_bound_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(BOUND_WGSL.into()),
+        });
+        let bound_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("voxel_lod_bound_pl"),
+            bind_group_layouts: &[Some(&bound_layout)],
+            immediate_size: 0,
+        });
+        let bound_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("voxel_lod_bound_pipeline"),
+            layout: Some(&bound_pl),
+            vertex: wgpu::VertexState {
+                module: &bound_mod,
+                entry_point: Some("vs_bound"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                // Keep ONLY back faces of resident near-chunk columns!
+                cull_mode: Some(wgpu::Face::Front),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                // Cleared to 1.0: keep smallest positive back-face z (farthest boundary).
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let bound_uniform_buf = uniform_buffer(
+            device,
+            "voxel_lod_bound_uniforms",
+            size_of_u64::<BoundUniforms>(),
+        );
+        let bound_columns_cap = 4096u32;
+        let bound_columns_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_bound_columns"),
+            size: u64::from(bound_columns_cap) * 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bound_group = make_bound_group(
+            device,
+            &bound_layout,
+            &bound_uniform_buf,
+            &bound_columns_buf,
+        );
+
+        // Phase 2: Hi-Z compute OR render-pass fallback
+        let (
+            hiz_seed_pipeline,
+            hiz_seed_layout,
+            hiz_reduce_pipeline,
+            hiz_reduce_layout,
+            hiz_fb_seed_pipeline,
+            hiz_fb_seed_layout,
+            hiz_fb_reduce_pipeline,
+            hiz_fb_reduce_layout,
+        ) = if r32float_storage {
+            let hiz_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("voxel_lod_hiz_wgsl"),
+                source: wgpu::ShaderSource::Wgsl(HIZ_WGSL.into()),
+            });
+            let seed_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("voxel_lod_hiz_seed_layout"),
+                entries: &[
+                    depth_tex_entry(0, wgpu::ShaderStages::COMPUTE),
+                    depth_tex_entry(1, wgpu::ShaderStages::COMPUTE),
+                    storage_tex_w_entry(2, wgpu::TextureFormat::R32Float),
+                ],
+            });
+            let reduce_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("voxel_lod_hiz_reduce_layout"),
+                entries: &[
+                    float_tex_entry(3, wgpu::ShaderStages::COMPUTE),
+                    storage_tex_w_entry(4, wgpu::TextureFormat::R32Float),
+                ],
+            });
+            let seed_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("voxel_lod_hiz_seed_pl"),
+                bind_group_layouts: &[Some(&seed_layout)],
+                immediate_size: 0,
+            });
+            let reduce_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("voxel_lod_hiz_reduce_pl"),
+                bind_group_layouts: &[Some(&reduce_layout)],
+                immediate_size: 0,
+            });
+            let seed_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("voxel_lod_hiz_seed"),
+                layout: Some(&seed_pl),
+                module: &hiz_mod,
+                entry_point: Some("cs_hiz_seed"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            let reduce_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("voxel_lod_hiz_reduce"),
+                layout: Some(&reduce_pl),
+                module: &hiz_mod,
+                entry_point: Some("cs_hiz_reduce"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            (
+                Some(seed_pipe),
+                Some(seed_layout),
+                Some(reduce_pipe),
+                Some(reduce_layout),
+                None,
+                None,
+                None,
+                None,
+            )
+        } else {
+            let fb_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("voxel_lod_hiz_fb_wgsl"),
+                source: wgpu::ShaderSource::Wgsl(HIZ_FALLBACK_WGSL.into()),
+            });
+            let seed_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("voxel_lod_hiz_fb_seed_layout"),
+                entries: &[
+                    depth_tex_entry(0, wgpu::ShaderStages::FRAGMENT),
+                    depth_tex_entry(1, wgpu::ShaderStages::FRAGMENT),
+                ],
+            });
+            let reduce_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("voxel_lod_hiz_fb_reduce_layout"),
+                entries: &[float_tex_entry(2, wgpu::ShaderStages::FRAGMENT)],
+            });
+            let seed_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("voxel_lod_hiz_fb_seed_pl"),
+                bind_group_layouts: &[Some(&seed_layout)],
+                immediate_size: 0,
+            });
+            let reduce_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("voxel_lod_hiz_fb_reduce_pl"),
+                bind_group_layouts: &[Some(&reduce_layout)],
+                immediate_size: 0,
+            });
+            let make_fb = |label, pl, entry| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(pl),
+                    vertex: wgpu::VertexState {
+                        module: &fb_mod,
+                        entry_point: Some("vs_fullscreen"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &fb_mod,
+                        entry_point: Some(entry),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::R32Float,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            let seed_pipe = make_fb("voxel_lod_hiz_fb_seed", &seed_pl, "fs_hiz_seed");
+            let reduce_pipe = make_fb("voxel_lod_hiz_fb_reduce", &reduce_pl, "fs_hiz_reduce");
+            (
+                None,
+                None,
+                None,
+                None,
+                Some(seed_pipe),
+                Some(seed_layout),
+                Some(reduce_pipe),
+                Some(reduce_layout),
+            )
+        };
+
+        // Phases 4 & 5: Visibility + CmdGen + PrefixSum + Translucent scatter
+        let cmdgen_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("voxel_lod_cmdgen_layout"),
+            entries: &[
+                uniform_entry(
+                    0,
+                    wgpu::ShaderStages::COMPUTE,
+                    size_of_u64::<CmdGenUniforms>(),
+                ),
+                storage_ro_entry(1, wgpu::ShaderStages::COMPUTE), // sections
+                storage_ro_entry(2, wgpu::ShaderStages::COMPUTE), // render_queue
+                storage_ro_entry(3, wgpu::ShaderStages::COMPUTE), // traverse_counters
+                storage_rw_entry(4, wgpu::ShaderStages::COMPUTE), // visibility
+                storage_rw_entry(5, wgpu::ShaderStages::COMPUTE), // visible_sections
+                storage_rw_entry(6, wgpu::ShaderStages::COMPUTE), // cmd_counters
+                storage_rw_entry(7, wgpu::ShaderStages::COMPUTE), // opaque_draws
+                storage_rw_entry(8, wgpu::ShaderStages::COMPUTE), // opaque_draw_meta
+                storage_rw_entry(9, wgpu::ShaderStages::COMPUTE), // temporal_draws
+                storage_rw_entry(10, wgpu::ShaderStages::COMPUTE), // temporal_draw_meta
+                storage_rw_entry(11, wgpu::ShaderStages::COMPUTE), // hist
+                storage_rw_entry(12, wgpu::ShaderStages::COMPUTE), // translucent_items
+                storage_rw_entry(13, wgpu::ShaderStages::COMPUTE), // translucent_draws
+                storage_rw_entry(14, wgpu::ShaderStages::COMPUTE), // translucent_draw_meta
+                float_tex_entry(15, wgpu::ShaderStages::COMPUTE), // hiz_tex
+            ],
+        });
+        let cmdgen_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("voxel_lod_cmdgen_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(CMDGEN_WGSL.into()),
+        });
+        let cmdgen_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("voxel_lod_cmdgen_pl"),
+            bind_group_layouts: &[Some(&cmdgen_layout)],
+            immediate_size: 0,
+        });
+        let make_cs = |label, entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&cmdgen_pl),
+                module: &cmdgen_mod,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let vis_pipeline = make_cs("voxel_lod_vis_test", "cs_visibility_test");
+        let cmdgen_pipeline = make_cs("voxel_lod_cmdgen", "cs_cmdgen");
+        let prefix_pipeline = make_cs("voxel_lod_prefix_sum", "cs_prefix_sum");
+        let trans_pipeline = make_cs("voxel_lod_build_translucents", "cs_build_translucents");
+
+        let cmdgen_uniform_buf = uniform_buffer(
+            device,
+            "voxel_lod_cmdgen_uniforms",
+            size_of_u64::<CmdGenUniforms>(),
+        );
+        let section_meta_cap = 16_384u32;
+        let section_meta_buf = storage_buf(
+            device,
+            "voxel_lod_section_meta",
+            u64::from(section_meta_cap) * std::mem::size_of::<SectionMeta>() as u64,
+        );
+        let visibility_buf = storage_buf(
+            device,
+            "voxel_lod_visibility",
+            u64::from(section_meta_cap) * 4,
+        );
+        let visible_sections_buf = storage_buf(
+            device,
+            "voxel_lod_visible_sections",
+            u64::from(section_meta_cap) * 4,
+        );
+        let cmd_counters_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_cmd_counters"),
+            size: 32,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let draw_buf_bytes = u64::from(MAX_DRAW_CMDS) * DRAW_INDEXED_INDIRECT_BYTES;
+        let draw_meta_bytes = u64::from(MAX_DRAW_CMDS) * 16;
+        let make_indirect_buf = |label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: draw_buf_bytes,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::INDIRECT
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let make_count_buf = |label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: 16,
+                usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let opaque_draws_buf = [
+            make_indirect_buf("voxel_lod_opaque_draws_0"),
+            make_indirect_buf("voxel_lod_opaque_draws_1"),
+        ];
+        let opaque_meta_buf = [
+            storage_buf(device, "voxel_lod_opaque_meta_0", draw_meta_bytes),
+            storage_buf(device, "voxel_lod_opaque_meta_1", draw_meta_bytes),
+        ];
+        let opaque_count_buf = [
+            make_count_buf("voxel_lod_opaque_count_0"),
+            make_count_buf("voxel_lod_opaque_count_1"),
+        ];
+        let temporal_draws_buf = make_indirect_buf("voxel_lod_temporal_draws");
+        let temporal_meta_buf = storage_buf(device, "voxel_lod_temporal_meta", draw_meta_bytes);
+        let hist_buf = storage_buf(
+            device,
+            "voxel_lod_trans_hist",
+            u64::from(TRANSLUCENT_HIST_BINS) * 4,
+        );
+        let translucent_items_buf = storage_buf(
+            device,
+            "voxel_lod_trans_items",
+            u64::from(MAX_TRANSLUCENT_ITEMS) * 8,
+        );
+        let translucent_draws_buf = make_indirect_buf("voxel_lod_trans_draws");
+        let translucent_meta_buf = storage_buf(device, "voxel_lod_trans_meta", draw_meta_bytes);
+
+        // Shared static u16 index buffer (0,1,2, 2,1,3).
+        let idx_data = build_static_quad_indices(MAX_QUADS_PER_CMD);
+        let static_index_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_static_indices"),
+            size: std::mem::size_of_val(idx_data.as_slice()) as u64,
+            usage: wgpu::BufferUsages::INDEX,
+            mapped_at_creation: true,
+        });
+        static_index_buf
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("mapped static indices")
+            .copy_from_slice(bytemuck::cast_slice(&idx_data));
+        static_index_buf.unmap();
+
+        // Phases 1, 6, 8: Vertex-pulled draw pipelines
+        let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("voxel_lod_stage4_draw_layout"),
+            entries: &[
+                uniform_entry(
+                    0,
+                    wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    size_of_u64::<DrawStageUniforms>(),
+                ),
+                storage_ro_entry(1, wgpu::ShaderStages::VERTEX), // quads
+                storage_ro_entry(2, wgpu::ShaderStages::VERTEX), // sections
+                storage_ro_entry(3, wgpu::ShaderStages::VERTEX), // draw_meta
+                storage_ro_entry(4, wgpu::ShaderStages::VERTEX), // models
+                storage_ro_entry(5, wgpu::ShaderStages::VERTEX), // biome_colors
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                depth_tex_entry(8, wgpu::ShaderStages::FRAGMENT), // bound_depth_tex
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let draw_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("voxel_lod_stage4_draw_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(DRAW_WGSL.into()),
+        });
+        let draw_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("voxel_lod_stage4_draw_pl"),
+            bind_group_layouts: &[Some(&draw_layout)],
+            immediate_size: 0,
+        });
+        let make_draw = |label, cull_mode, blend, depth_write| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&draw_pl),
+                vertex: wgpu::VertexState {
+                    module: &draw_mod,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &draw_mod,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(depth_write),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let draw_solid_pipeline =
+            make_draw("voxel_lod_stage4_solid", Some(wgpu::Face::Back), None, true);
+        let draw_translucent_pipeline = make_draw(
+            "voxel_lod_stage4_trans",
+            None,
+            Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            }),
+            false,
+        );
+        let draw_uniform_buf = uniform_buffer(
+            device,
+            "voxel_lod_stage4_draw_uniforms",
+            size_of_u64::<DrawStageUniforms>(),
+        );
+        let model_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("voxel_lod_model_sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
+        // Phase 7: Post-opaque SSAO
+        let (ssao_pipeline, ssao_layout) = if rgba8_storage {
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("voxel_lod_ssao_layout"),
+                entries: &[
+                    uniform_entry(
+                        0,
+                        wgpu::ShaderStages::COMPUTE,
+                        size_of_u64::<SsaoUniforms>(),
+                    ),
+                    float_tex_entry(1, wgpu::ShaderStages::COMPUTE),
+                    depth_tex_entry(2, wgpu::ShaderStages::COMPUTE),
+                    storage_tex_w_entry(3, wgpu::TextureFormat::Rgba8Unorm),
+                ],
+            });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("voxel_lod_ssao_wgsl"),
+                source: wgpu::ShaderSource::Wgsl(SSAO_WGSL.into()),
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("voxel_lod_ssao_pl"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("voxel_lod_ssao_pipeline"),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some("cs_ssao"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            (Some(pipe), Some(layout))
+        } else {
+            (None, None)
+        };
+        let ssao_uniform_buf = uniform_buffer(
+            device,
+            "voxel_lod_ssao_uniforms",
+            size_of_u64::<SsaoUniforms>(),
+        );
+
+        // Phase 9: Composite into main scene color + depth
+        let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("voxel_lod_composite_layout"),
+            entries: &[
+                uniform_entry(
+                    0,
+                    wgpu::ShaderStages::FRAGMENT,
+                    size_of_u64::<CompositeUniforms>(),
+                ),
+                float_tex_entry(1, wgpu::ShaderStages::FRAGMENT),
+                depth_tex_entry(2, wgpu::ShaderStages::FRAGMENT),
+                depth_tex_entry(3, wgpu::ShaderStages::FRAGMENT),
+            ],
+        });
+        let comp_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("voxel_lod_composite_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(COMPOSITE_WGSL.into()),
+        });
+        let comp_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("voxel_lod_composite_pl"),
+            bind_group_layouts: &[Some(&composite_layout)],
+            immediate_size: 0,
+        });
+        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("voxel_lod_composite_pipeline"),
+            layout: Some(&comp_pl),
+            vertex: wgpu::VertexState {
+                module: &comp_mod,
+                entry_point: Some("vs_composite"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &comp_mod,
+                entry_point: Some("fs_composite"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: scene_color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let composite_uniform_buf = uniform_buffer(
+            device,
+            "voxel_lod_composite_uniforms",
+            size_of_u64::<CompositeUniforms>(),
+        );
+
+        Self {
+            bound_pipeline,
+            bound_layout,
+            bound_uniform_buf,
+            bound_columns_buf,
+            bound_columns_cap,
+            bound_group,
+            hiz_seed_pipeline,
+            hiz_seed_layout,
+            hiz_reduce_pipeline,
+            hiz_reduce_layout,
+            hiz_fb_seed_pipeline,
+            hiz_fb_seed_layout,
+            hiz_fb_reduce_pipeline,
+            hiz_fb_reduce_layout,
+            vis_pipeline,
+            cmdgen_pipeline,
+            prefix_pipeline,
+            trans_pipeline,
+            cmdgen_layout,
+            cmdgen_uniform_buf,
+            section_meta_buf,
+            section_meta_cap,
+            visibility_buf,
+            visible_sections_buf,
+            cmd_counters_buf,
+            opaque_draws_buf,
+            opaque_meta_buf,
+            opaque_count_buf,
+            temporal_draws_buf,
+            temporal_meta_buf,
+            hist_buf,
+            translucent_items_buf,
+            translucent_draws_buf,
+            translucent_meta_buf,
+            static_index_buf,
+            draw_solid_pipeline,
+            draw_translucent_pipeline,
+            draw_layout,
+            draw_uniform_buf,
+            model_sampler,
+            ssao_pipeline,
+            ssao_layout,
+            ssao_uniform_buf,
+            composite_pipeline,
+            composite_layout,
+            composite_uniform_buf,
+            targets: None,
+            frame_id: 1,
+            prev_frame_id: 0,
+            write_parity: 0,
+            prev_opaque_valid: false,
+            multi_draw_indirect_count,
+            r32float_storage,
+            rgba8_storage,
+            ssao_mode: VoxelLodSsaoMode::On,
+        }
+    }
+
+    pub fn set_ssao_mode(&mut self, mode: VoxelLodSsaoMode) {
+        self.ssao_mode = mode;
+    }
+
+    pub fn ssao_mode(&self) -> VoxelLodSsaoMode {
+        self.ssao_mode
+    }
+
+    /// Writes a single 32-byte [`SectionMeta`] record at `mesh_id` and resets its visibility slot.
+    pub fn write_section_meta(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        mesh_id: u32,
+        meta: SectionMeta,
+    ) {
+        if mesh_id >= self.section_meta_cap {
+            let new_cap = (mesh_id + 1).next_power_of_two();
+            let old_meta_bytes = self.section_meta_buf.size();
+            let new_meta = storage_buf(
+                device,
+                "voxel_lod_section_meta",
+                u64::from(new_cap) * std::mem::size_of::<SectionMeta>() as u64,
+            );
+            encoder.copy_buffer_to_buffer(&self.section_meta_buf, 0, &new_meta, 0, old_meta_bytes);
+            self.section_meta_buf = new_meta;
+
+            let old_vis_bytes = self.visibility_buf.size();
+            let new_vis = storage_buf(device, "voxel_lod_visibility", u64::from(new_cap) * 4);
+            encoder.copy_buffer_to_buffer(&self.visibility_buf, 0, &new_vis, 0, old_vis_bytes);
+            self.visibility_buf = new_vis;
+
+            self.visible_sections_buf =
+                storage_buf(device, "voxel_lod_visible_sections", u64::from(new_cap) * 4);
+            self.section_meta_cap = new_cap;
+        }
+        let off = u64::from(mesh_id) * std::mem::size_of::<SectionMeta>() as u64;
+        queue.write_buffer(&self.section_meta_buf, off, bytemuck::bytes_of(&meta));
+        queue.write_buffer(&self.visibility_buf, u64::from(mesh_id) * 4, &[0u8; 4]);
+    }
+
+    /// Marks `mesh_id`'s [`SectionMeta`] as empty (`EMPTY_AABB_PACKED`) so Phase 4 skips it.
+    pub fn clear_section_meta(&mut self, queue: &wgpu::Queue, mesh_id: u32) {
+        if mesh_id >= self.section_meta_cap {
+            return;
+        }
+        let empty = SectionMeta::default();
+        let off = u64::from(mesh_id) * std::mem::size_of::<SectionMeta>() as u64;
+        queue.write_buffer(&self.section_meta_buf, off, bytemuck::bytes_of(&empty));
+        queue.write_buffer(&self.visibility_buf, u64::from(mesh_id) * 4, &[0u8; 4]);
+    }
+
+    /// Invalidates screen-sized targets so they are recreated cleanly at the new size.
+    pub fn resize(&mut self, _width: u32, _height: u32) {
+        self.targets = None;
+        self.prev_opaque_valid = false;
+    }
+
+    /// Resets frame history and visibility state (e.g. world exit / dimension change).
+    pub fn clear(&mut self, queue: &wgpu::Queue) {
+        self.prev_opaque_valid = false;
+        self.prev_frame_id = 0;
+        self.write_parity = 0;
+        queue.write_buffer(&self.opaque_count_buf[0], 0, &[0u8; 16]);
+        queue.write_buffer(&self.opaque_count_buf[1], 0, &[0u8; 16]);
+    }
+
+    /// Executes all 9 phases into `frame.scene_color_view` + `frame.scene_depth_view`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        quad_buffer: &wgpu::Buffer,
+        model_store: &VoxelLodModelStore,
+        octree_gpu: &mut VoxelLodOctreeGpu,
+        dummy_hiz_view: &wgpu::TextureView,
+        frame: NinePhaseFrame<'_>,
+    ) {
+        // Safely skip when no octree roots or baked models are uploaded yet.
+        if octree_gpu.root_count() == 0 || model_store.model_count() <= 1 {
+            return;
+        }
+        let w = frame.near_depth_texture.width();
+        let h = frame.near_depth_texture.height();
+        if w == 0 || h == 0 {
+            return;
+        }
+
+        // Ensure screen-sized render targets match current depth dimensions.
+        let needs_alloc = self
+            .targets
+            .as_ref()
+            .is_none_or(|t| t.width != w || t.height != h);
+        if needs_alloc {
+            self.targets = Some(ScreenTargets::new(
+                device,
+                w,
+                h,
+                self.r32float_storage,
+                self.rgba8_storage,
+            ));
+            self.prev_opaque_valid = false;
+        }
+        let targets = self.targets.as_ref().expect("targets initialized");
+
+        let (cam_sec, cam_sub) = split_camera_position(frame.cam_world);
+        let view_proj_sec = frame.view_proj * Mat4::from_translation(-Vec3::from(cam_sub));
+        let inv_proj = frame.proj.inverse();
+        let frame_id = self.frame_id;
+        let prev_frame_id = self.prev_frame_id;
+        let write_idx = self.write_parity;
+        let read_idx = write_idx ^ 1;
+
+        // ---------------------------------------------------------------------
+        // Phase 0: BoundRenderer (resident shell back faces) + copy near depth.
+        // ---------------------------------------------------------------------
+        if !frame.resident_columns.is_empty() {
+            let needed = frame.resident_columns.len() as u32;
+            if needed > self.bound_columns_cap {
+                let new_cap = needed.next_power_of_two();
+                self.bound_columns_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("voxel_lod_bound_columns"),
+                    size: u64::from(new_cap) * 16,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.bound_columns_cap = new_cap;
+                self.bound_group = make_bound_group(
+                    device,
+                    &self.bound_layout,
+                    &self.bound_uniform_buf,
+                    &self.bound_columns_buf,
+                );
+            }
+            let bu = BoundUniforms {
+                view_proj: view_proj_sec.to_cols_array_2d(),
+                cam_sec: [cam_sec[0], cam_sec[1], cam_sec[2], 0],
+                cam_sub: [cam_sub[0], cam_sub[1], cam_sub[2], 0.0],
+            };
+            queue.write_buffer(&self.bound_uniform_buf, 0, bytemuck::bytes_of(&bu));
+            queue.write_buffer(
+                &self.bound_columns_buf,
+                0,
+                bytemuck::cast_slice(frame.resident_columns),
+            );
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("voxel_lod_phase0_bound"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.bound_depth_view,
+                    // Clear to 1.0 so Less keeps smallest positive back-face depth.
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if !frame.resident_columns.is_empty() {
+                pass.set_pipeline(&self.bound_pipeline);
+                pass.set_bind_group(0, &self.bound_group, &[]);
+                pass.draw(0..36, 0..frame.resident_columns.len() as u32);
+            }
+        }
+        // Seed LOD depth with near-world opaque depth so Phase 1/6 reject occluded LOD.
+        encoder.copy_texture_to_texture(
+            frame.near_depth_texture.as_image_copy(),
+            targets.lod_depth_tex.as_image_copy(),
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        // Prepare shared draw uniforms for Phases 1, 6, and 8.
+        let packing = model_store.packing();
+        let (atlas_w, atlas_h) = packing.layer_size(0);
+        let draw_u = DrawStageUniforms {
+            view_proj: view_proj_sec.to_cols_array_2d(),
+            cam_sec_bias: [cam_sec[0], cam_sec[1], cam_sec[2], 0],
+            atlas_params: [
+                if matches!(packing, AtlasPacking::Grid8x4) {
+                    1.0
+                } else {
+                    0.0
+                },
+                model_store.model_count() as f32,
+                1.0 / atlas_w.max(1) as f32,
+                1.0 / atlas_h.max(1) as f32,
+            ],
+            render_params: [
+                16.0 / atlas_w.max(1) as f32,
+                16.0 / atlas_h.max(1) as f32,
+                0.1,
+                2e-6,
+            ],
+        };
+        queue.write_buffer(&self.draw_uniform_buf, 0, bytemuck::bytes_of(&draw_u));
+
+        // ---------------------------------------------------------------------
+        // Phase 1: Draw previous frame's opaque_draws into LOD color + depth.
+        // ---------------------------------------------------------------------
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("voxel_lod_phase1_prev_opaque"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.lod_color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.lod_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if self.prev_opaque_valid {
+                let dg = self.make_draw_group(
+                    device,
+                    quad_buffer,
+                    &self.opaque_meta_buf[read_idx],
+                    model_store,
+                    &targets.bound_depth_view,
+                    frame.lightmap_view,
+                    frame.lightmap_sampler,
+                );
+                pass.set_pipeline(&self.draw_solid_pipeline);
+                pass.set_bind_group(0, &dg, &[]);
+                pass.set_index_buffer(self.static_index_buf.slice(..), wgpu::IndexFormat::Uint16);
+                self.issue_indirect(
+                    &mut pass,
+                    &self.opaque_draws_buf[read_idx],
+                    &self.opaque_count_buf[read_idx],
+                    0,
+                    MAX_DRAW_CMDS,
+                );
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Phase 2: Build Reverse-Z min-reduction Hi-Z pyramid (near + Phase 1).
+        // ---------------------------------------------------------------------
+        self.build_hiz(device, encoder, frame.near_depth_view, targets);
+
+        // ---------------------------------------------------------------------
+        // Phase 3: 5-pass ping-pong octree traversal feeding Phase 2 Hi-Z.
+        // ---------------------------------------------------------------------
+        let vp_cols = frame.view_proj.to_cols_array_2d();
+        let min_sss = (frame.subdivision_px.max(1.0).powi(2)) / (w as f32 * h as f32).max(1.0);
+        let trav_u = TraverseUniforms {
+            view_proj: vp_cols,
+            frustum_planes: extract_frustum_planes(vp_cols),
+            cam_sec: [cam_sec[0], cam_sec[1], cam_sec[2], 0],
+            cam_sub: [
+                cam_sub[0],
+                cam_sub[1],
+                cam_sub[2],
+                frame.lod_distance_blocks,
+            ],
+            viewport: [w as f32, h as f32, min_sss, targets.hiz_mips as f32],
+            frame_params: [
+                frame_id,
+                0,
+                frame.request_queue_limit,
+                RENDER_QUEUE_CAPACITY,
+            ],
+            misc_params: [0; 4],
+        };
+        octree_gpu.dispatch_traversal(
+            device,
+            encoder,
+            queue,
+            trav_u,
+            Some(&targets.hiz_full_view),
+            dummy_hiz_view,
+            frame.cleaner,
+        );
+
+        // ---------------------------------------------------------------------
+        // Phase 4 + Phase 5: Tight AABB visibility test, cmdgen, prefix-sum,
+        // and back-to-front translucent scatter.
+        // ---------------------------------------------------------------------
+        let cmd_u = CmdGenUniforms {
+            view_proj: vp_cols,
+            cam_sec: [cam_sec[0], cam_sec[1], cam_sec[2], 1],
+            cam_sub: [
+                cam_sub[0],
+                cam_sub[1],
+                cam_sub[2],
+                frame.lod_distance_blocks * 1.75,
+            ],
+            viewport: [w as f32, h as f32, targets.hiz_mips as f32, 0.0],
+            frame_params: [
+                frame_id,
+                prev_frame_id,
+                self.section_meta_cap,
+                MAX_DRAW_CMDS,
+            ],
+            caps: [
+                MAX_TRANSLUCENT_ITEMS,
+                MAX_DRAW_CMDS,
+                RENDER_QUEUE_CAPACITY,
+                0,
+            ],
+        };
+        queue.write_buffer(&self.cmdgen_uniform_buf, 0, bytemuck::bytes_of(&cmd_u));
+
+        encoder.clear_buffer(&self.cmd_counters_buf, 0, None);
+        encoder.clear_buffer(&self.hist_buf, 0, None);
+        if !self.multi_draw_indirect_count {
+            // Ensure inactive slots have instance_count == 0 when count draws are absent.
+            encoder.clear_buffer(&self.opaque_draws_buf[write_idx], 0, None);
+            encoder.clear_buffer(&self.temporal_draws_buf, 0, None);
+            encoder.clear_buffer(&self.translucent_draws_buf, 0, None);
+        }
+
+        let cmd_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("voxel_lod_cmdgen_group"),
+            layout: &self.cmdgen_layout,
+            entries: &[
+                buf_entry(0, &self.cmdgen_uniform_buf),
+                buf_entry(1, &self.section_meta_buf),
+                buf_entry(2, octree_gpu.render_queue_buffer()),
+                buf_entry(3, octree_gpu.counters_buffer()),
+                buf_entry(4, &self.visibility_buf),
+                buf_entry(5, &self.visible_sections_buf),
+                buf_entry(6, &self.cmd_counters_buf),
+                buf_entry(7, &self.opaque_draws_buf[write_idx]),
+                buf_entry(8, &self.opaque_meta_buf[write_idx]),
+                buf_entry(9, &self.temporal_draws_buf),
+                buf_entry(10, &self.temporal_meta_buf),
+                buf_entry(11, &self.hist_buf),
+                buf_entry(12, &self.translucent_items_buf),
+                buf_entry(13, &self.translucent_draws_buf),
+                buf_entry(14, &self.translucent_meta_buf),
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: wgpu::BindingResource::TextureView(&targets.hiz_full_view),
+                },
+            ],
+        });
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("voxel_lod_phase4_5_cmdgen"),
+                timestamp_writes: None,
+            });
+            // Phase 4: Tight 30-bit AABB Hi-Z visibility test.
+            cpass.set_pipeline(&self.vis_pipeline);
+            cpass.set_bind_group(0, &cmd_group, &[]);
+            cpass.dispatch_workgroups(RENDER_QUEUE_CAPACITY.div_ceil(64), 1, 1);
+
+            // Phase 5a: Emit opaque_draws[write_idx], temporal_draws, histogram.
+            cpass.set_pipeline(&self.cmdgen_pipeline);
+            cpass.dispatch_workgroups(self.section_meta_cap.div_ceil(64), 1, 1);
+
+            // Phase 5b: Exclusive reverse prefix sum over 1024 bins.
+            cpass.set_pipeline(&self.prefix_pipeline);
+            cpass.dispatch_workgroups(1, 1, 1);
+
+            // Phase 5c: Back-to-front translucent draw scatter.
+            cpass.set_pipeline(&self.trans_pipeline);
+            cpass.dispatch_workgroups(MAX_TRANSLUCENT_ITEMS.div_ceil(64), 1, 1);
+        }
+        // Snapshot current frame's opaque_count (offset 4 in CmdGenCounters) for next frame Phase 1.
+        encoder.copy_buffer_to_buffer(
+            &self.cmd_counters_buf,
+            4,
+            &self.opaque_count_buf[write_idx],
+            0,
+            4,
+        );
+
+        // ---------------------------------------------------------------------
+        // Phase 6: Temporal catch-up opaque pass (only was_visible_prev == 0).
+        // ---------------------------------------------------------------------
+        {
+            let dg = self.make_draw_group(
+                device,
+                quad_buffer,
+                &self.temporal_meta_buf,
+                model_store,
+                &targets.bound_depth_view,
+                frame.lightmap_view,
+                frame.lightmap_sampler,
+            );
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("voxel_lod_phase6_temporal"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.lod_color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.lod_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.draw_solid_pipeline);
+            pass.set_bind_group(0, &dg, &[]);
+            pass.set_index_buffer(self.static_index_buf.slice(..), wgpu::IndexFormat::Uint16);
+            self.issue_indirect(
+                &mut pass,
+                &self.temporal_draws_buf,
+                &self.cmd_counters_buf,
+                8,
+                MAX_DRAW_CMDS,
+            );
+        }
+
+        // ---------------------------------------------------------------------
+        // Phase 7: Post-opaque SSAO (optional, lightweight compute).
+        // ---------------------------------------------------------------------
+        let active_color_view = if self.ssao_mode == VoxelLodSsaoMode::On
+            && let (Some(pipe), Some(layout)) = (&self.ssao_pipeline, &self.ssao_layout)
+        {
+            let su = SsaoUniforms {
+                inv_proj: inv_proj.to_cols_array_2d(),
+                proj: frame.proj.to_cols_array_2d(),
+                params: [w as f32, h as f32, 0.55, 1.0],
+                tuning: [1.5, 0.08, 0.0, 0.0],
+            };
+            queue.write_buffer(&self.ssao_uniform_buf, 0, bytemuck::bytes_of(&su));
+            let sg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("voxel_lod_ssao_group"),
+                layout,
+                entries: &[
+                    buf_entry(0, &self.ssao_uniform_buf),
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&targets.lod_color_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&targets.lod_depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&targets.lod_ssao_view),
+                    },
+                ],
+            });
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("voxel_lod_phase7_ssao"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(pipe);
+            cpass.set_bind_group(0, &sg, &[]);
+            cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            &targets.lod_ssao_view
+        } else {
+            &targets.lod_color_view
+        };
+
+        // ---------------------------------------------------------------------
+        // Phase 8: Translucent back-to-front pass (depth_write = false).
+        // ---------------------------------------------------------------------
+        {
+            let dg = self.make_draw_group(
+                device,
+                quad_buffer,
+                &self.translucent_meta_buf,
+                model_store,
+                &targets.bound_depth_view,
+                frame.lightmap_view,
+                frame.lightmap_sampler,
+            );
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("voxel_lod_phase8_translucent"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: active_color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.lod_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.draw_translucent_pipeline);
+            pass.set_bind_group(0, &dg, &[]);
+            pass.set_index_buffer(self.static_index_buf.slice(..), wgpu::IndexFormat::Uint16);
+            self.issue_indirect(
+                &mut pass,
+                &self.translucent_draws_buf,
+                &self.cmd_counters_buf,
+                16,
+                MAX_DRAW_CMDS,
+            );
+        }
+
+        // ---------------------------------------------------------------------
+        // Phase 9: Composite into main scene color + depth (fog + 90%..100% fade).
+        // ---------------------------------------------------------------------
+        {
+            let fade_start = frame.lod_distance_blocks * 0.9;
+            let fade_end = frame.lod_distance_blocks.max(fade_start + 1.0);
+            let cu = CompositeUniforms {
+                inv_proj: inv_proj.to_cols_array_2d(),
+                fog_color: frame.fog_color,
+                fog_params: [frame.fog_env[0], frame.fog_env[1], fade_start, fade_end],
+                misc: [
+                    f32::from(u8::from(frame.fog_enabled)),
+                    w as f32,
+                    h as f32,
+                    0.0,
+                ],
+            };
+            queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&cu));
+            let cg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("voxel_lod_composite_group"),
+                layout: &self.composite_layout,
+                entries: &[
+                    buf_entry(0, &self.composite_uniform_buf),
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(active_color_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&targets.lod_depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&targets.bound_depth_view),
+                    },
+                ],
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("voxel_lod_phase9_composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: frame.scene_color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: frame.scene_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.composite_pipeline);
+            pass.set_bind_group(0, &cg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // Advance double-buffered temporal state (keep frame_id strictly in 1..=0x7FFF_FFFF).
+        self.prev_opaque_valid = true;
+        self.prev_frame_id = frame_id;
+        self.frame_id = (frame_id & 0x7FFF_FFFF) + 1;
+        if self.frame_id == 0 || self.frame_id > 0x7FFF_FFFF {
+            self.frame_id = 1;
+        }
+        self.write_parity ^= 1;
+    }
+
+    fn build_hiz(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        near_depth_view: &wgpu::TextureView,
+        targets: &ScreenTargets,
+    ) {
+        if let (Some(seed_pipe), Some(seed_layout), Some(reduce_pipe), Some(reduce_layout)) = (
+            &self.hiz_seed_pipeline,
+            &self.hiz_seed_layout,
+            &self.hiz_reduce_pipeline,
+            &self.hiz_reduce_layout,
+        ) {
+            let sg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("voxel_lod_hiz_seed_group"),
+                layout: seed_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(near_depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&targets.lod_depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&targets.hiz_mip_views[0]),
+                    },
+                ],
+            });
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("voxel_lod_hiz_seed_pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(seed_pipe);
+                cpass.set_bind_group(0, &sg, &[]);
+                cpass.dispatch_workgroups(targets.width.div_ceil(8), targets.height.div_ceil(8), 1);
+            }
+            let mut mw = targets.width;
+            let mut mh = targets.height;
+            for mip in 1..targets.hiz_mips {
+                mw = (mw >> 1).max(1);
+                mh = (mh >> 1).max(1);
+                let rg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("voxel_lod_hiz_reduce_group"),
+                    layout: reduce_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(
+                                &targets.hiz_mip_views[mip as usize - 1],
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(
+                                &targets.hiz_mip_views[mip as usize],
+                            ),
+                        },
+                    ],
+                });
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("voxel_lod_hiz_reduce_pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(reduce_pipe);
+                cpass.set_bind_group(0, &rg, &[]);
+                cpass.dispatch_workgroups(mw.div_ceil(8), mh.div_ceil(8), 1);
+            }
+        } else if let (Some(seed_pipe), Some(seed_layout), Some(reduce_pipe), Some(reduce_layout)) = (
+            &self.hiz_fb_seed_pipeline,
+            &self.hiz_fb_seed_layout,
+            &self.hiz_fb_reduce_pipeline,
+            &self.hiz_fb_reduce_layout,
+        ) {
+            let sg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("voxel_lod_hiz_fb_seed_group"),
+                layout: seed_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(near_depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&targets.lod_depth_view),
+                    },
+                ],
+            });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("voxel_lod_hiz_fb_seed_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.hiz_mip_views[0],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(seed_pipe);
+                pass.set_bind_group(0, &sg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            for mip in 1..targets.hiz_mips {
+                let rg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("voxel_lod_hiz_fb_reduce_group"),
+                    layout: reduce_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(
+                            &targets.hiz_mip_views[mip as usize - 1],
+                        ),
+                    }],
+                });
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("voxel_lod_hiz_fb_reduce_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.hiz_mip_views[mip as usize],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(reduce_pipe);
+                pass.set_bind_group(0, &rg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_draw_group(
+        &self,
+        device: &wgpu::Device,
+        quad_buffer: &wgpu::Buffer,
+        draw_meta_buf: &wgpu::Buffer,
+        model_store: &VoxelLodModelStore,
+        bound_depth_view: &wgpu::TextureView,
+        lightmap_view: &wgpu::TextureView,
+        lightmap_sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("voxel_lod_stage4_draw_group"),
+            layout: &self.draw_layout,
+            entries: &[
+                buf_entry(0, &self.draw_uniform_buf),
+                buf_entry(1, quad_buffer),
+                buf_entry(2, &self.section_meta_buf),
+                buf_entry(3, draw_meta_buf),
+                buf_entry(4, model_store.model_buffer()),
+                buf_entry(5, model_store.biome_color_buffer()),
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(model_store.atlas_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(&self.model_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(bound_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(lightmap_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::Sampler(lightmap_sampler),
+                },
+            ],
+        })
+    }
+
+    fn issue_indirect<'a>(
+        &self,
+        pass: &mut wgpu::RenderPass<'a>,
+        indirect_buf: &'a wgpu::Buffer,
+        count_buf: &'a wgpu::Buffer,
+        count_offset: u64,
+        max_count: u32,
+    ) {
+        if self.multi_draw_indirect_count {
+            pass.multi_draw_indexed_indirect_count(
+                indirect_buf,
+                0,
+                count_buf,
+                count_offset,
+                max_count,
+            );
+        } else {
+            // Portable fallback: inactive commands are cleared (instance_count = 0).
+            let safe_cap = max_count.min(2048);
+            for i in 0..u64::from(safe_cap) {
+                pass.draw_indexed_indirect(indirect_buf, i * DRAW_INDEXED_INDIRECT_BYTES);
+            }
+        }
+    }
+}
+
+#[inline]
+const fn size_of_u64<T>() -> u64 {
+    std::mem::size_of::<T>() as u64
+}
+
+fn uniform_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn storage_buf(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })
+}
+
+fn buf_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: buffer.as_entire_binding(),
+    }
+}
+
+fn uniform_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    min_bytes: u64,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: NonZeroU64::new(min_bytes),
+        },
+        count: None,
+    }
+}
+
+fn storage_ro_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn storage_rw_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: false },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn depth_tex_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Depth,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn float_tex_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn storage_tex_w_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }
+}
+
+fn make_bound_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniforms: &wgpu::Buffer,
+    columns: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("voxel_lod_bound_group"),
+        layout,
+        entries: &[buf_entry(0, uniforms), buf_entry(1, columns)],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_voxel_lod::GpuBlockModel;
+
+    fn validate_wgsl(name: &str, source: &str) {
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|e| panic!("{name} failed to parse: {}", e.emit_to_string(source)));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        let info = validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name} failed validation: {e:?}"));
+
+        // Enforce zero 64-bit integer usage across all backends.
+        for (_, ty) in module.types.iter() {
+            if let naga::TypeInner::Scalar(s) | naga::TypeInner::Vector { scalar: s, .. } = ty.inner
+            {
+                assert!(
+                    !(matches!(s.kind, naga::ScalarKind::Sint | naga::ScalarKind::Uint)
+                        && s.width == 8),
+                    "{name} must not use 64-bit integers"
+                );
+            }
+        }
+
+        // Cross-check SPIR-V emission via naga.
+        let mut spv = Vec::new();
+        naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None)
+            .map(|w| spv = w)
+            .unwrap_or_else(|e| panic!("{name} failed SPIR-V emission: {e:?}"));
+        assert!(!spv.is_empty(), "{name} emitted empty SPIR-V");
+    }
+
+    #[test]
+    fn all_stage4_wgsl_shaders_validate() {
+        validate_wgsl("voxel_lod_bound.wgsl", BOUND_WGSL);
+        validate_wgsl("voxel_lod_hiz.wgsl", HIZ_WGSL);
+        validate_wgsl("voxel_lod_hiz_fallback.wgsl", HIZ_FALLBACK_WGSL);
+        validate_wgsl("voxel_lod_cmdgen.wgsl", CMDGEN_WGSL);
+        validate_wgsl("voxel_lod_ssao.wgsl", SSAO_WGSL);
+        validate_wgsl("voxel_lod_draw.wgsl", DRAW_WGSL);
+        validate_wgsl("voxel_lod_composite.wgsl", COMPOSITE_WGSL);
+    }
+
+    #[test]
+    fn stage4_struct_sizes_match_wgsl() {
+        assert_eq!(std::mem::size_of::<SectionMeta>(), 32);
+        assert_eq!(std::mem::size_of::<GpuBlockModel>(), 64);
+        assert_eq!(std::mem::size_of::<BoundUniforms>(), 96);
+        assert_eq!(std::mem::size_of::<CmdGenUniforms>(), 144);
+        assert_eq!(std::mem::size_of::<DrawStageUniforms>(), 112);
+        assert_eq!(std::mem::size_of::<SsaoUniforms>(), 160);
+        assert_eq!(std::mem::size_of::<CompositeUniforms>(), 112);
+    }
+
+    #[test]
+    fn static_quad_index_pattern_matches_spec() {
+        let indices = build_static_quad_indices(3);
+        assert_eq!(
+            indices,
+            vec![0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7, 8, 9, 10, 10, 9, 11]
+        );
+        let max_indices = build_static_quad_indices(MAX_QUADS_PER_CMD);
+        assert_eq!(max_indices.len(), MAX_QUADS_PER_CMD as usize * 6);
+        assert_eq!(
+            *max_indices.last().unwrap(),
+            (MAX_QUADS_PER_CMD * 4 - 1) as u16
+        );
+    }
+
+    #[test]
+    fn reverse_z_bound_cutout_keeps_distant_mountain_and_discards_overlap() {
+        // Two stacked resident chunks along a camera ray:
+        // Chunk A covers [0.5, 1.0], Chunk B covers [0.2, 0.5].
+        // BoundRenderer clears to 1.0 and uses CompareFunction::Less -> stores min back-face = 0.2.
+        let chunk_a_back = 0.5_f32;
+        let chunk_b_back = 0.2_f32;
+        let bound_depth = 1.0_f32.min(chunk_a_back).min(chunk_b_back);
+        assert!((bound_depth - 0.2).abs() < 1e-6);
+
+        // Distant mountain behind air-filled Chunk B (Reverse-Z z=0.08 < 0.2) MUST survive!
+        assert!(!bound_discards_lod(0.08, bound_depth));
+        // Distant mountain right at the shell boundary (z=0.2) MUST survive!
+        assert!(!bound_discards_lod(0.2, bound_depth));
+        // Overlapping LOD voxel inside air-filled Chunk B (z=0.35 > 0.2) MUST be discarded!
+        assert!(bound_discards_lod(0.35, bound_depth));
+        // Overlapping LOD voxel inside Chunk A (z=0.75 > 0.2) MUST be discarded!
+        assert!(bound_discards_lod(0.75, bound_depth));
+        // Uncovered sky pixel (clear value 1.0) MUST never discard LOD!
+        assert!(!bound_discards_lod(0.5, 1.0));
+        assert!(!bound_discards_lod(0.01, 1.0));
+    }
+
+    #[test]
+    fn quad_face_normals_are_outward_ccw() {
+        let corner = |face: u32, cid: u32| -> [f32; 3] {
+            let cu = ((cid >> 1) & 1) as f32;
+            let cv = (cid & 1) as f32;
+            match face {
+                0 => [cu, 0.0, 1.0 - cv],       // -Y
+                1 => [cu, 1.0, cv],             // +Y
+                2 => [1.0 - cu, 1.0 - cv, 0.0], // -Z
+                3 => [cu, 1.0 - cv, 1.0],       // +Z
+                4 => [0.0, 1.0 - cv, cu],       // -X
+                _ => [1.0, 1.0 - cv, 1.0 - cu], // +X
+            }
+        };
+        let expected = [
+            [0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ];
+        for (face, exp) in expected.iter().enumerate() {
+            let p0 = corner(face as u32, 0);
+            let p1 = corner(face as u32, 1);
+            let p2 = corner(face as u32, 2);
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let n = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let dot = n[0] * exp[0] + n[1] * exp[1] + n[2] * exp[2];
+            assert!(
+                dot > 0.99,
+                "face {face} winding is inverted: normal={n:?}, expected={exp:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hiz_mip_count_clamps_to_seven() {
+        assert_eq!(hiz_mip_count(1, 1), 1);
+        assert_eq!(hiz_mip_count(1920, 1080), 7);
+        assert_eq!(hiz_mip_count(64, 64), 7);
+        assert_eq!(hiz_mip_count(16, 8), 5);
+    }
+}

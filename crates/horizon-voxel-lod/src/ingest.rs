@@ -6,7 +6,9 @@ use std::io;
 
 use crate::brick::Brick32;
 use crate::coords::{BRICK_SIZE, BrickKey, LEVEL_COUNT, MAX_LEVEL};
-use crate::mesh::{BrickMesh, BrickNeighbors, mesh_brick};
+use crate::mesh::{
+    BrickMesh, BrickNeighbors, ModelMetadataTable, mesh_brick, mesh_brick_with_models,
+};
 use crate::pyramid::downsample_2x2x2;
 use crate::store::VoxelLodStore;
 use crate::surface::{
@@ -488,6 +490,37 @@ impl VoxelLodWorld {
                 .get(&BrickKey::new(key.level, key.x, key.y, key.z - 1)),
         };
         Some(mesh_brick(brick, neighbors))
+    }
+
+    /// Looks up `key` and its 6 face-adjacent neighbors and runs the greedy mesher
+    /// using baked Stage 1 [`ModelMetadataTable`] metadata.
+    pub fn mesh_brick_with_models(
+        &self,
+        key: BrickKey,
+        models: &ModelMetadataTable,
+    ) -> Option<BrickMesh> {
+        let brick = self.bricks.get(&key)?;
+        let neighbors = BrickNeighbors {
+            pos_x: self
+                .bricks
+                .get(&BrickKey::new(key.level, key.x + 1, key.y, key.z)),
+            neg_x: self
+                .bricks
+                .get(&BrickKey::new(key.level, key.x - 1, key.y, key.z)),
+            pos_y: self
+                .bricks
+                .get(&BrickKey::new(key.level, key.x, key.y + 1, key.z)),
+            neg_y: self
+                .bricks
+                .get(&BrickKey::new(key.level, key.x, key.y - 1, key.z)),
+            pos_z: self
+                .bricks
+                .get(&BrickKey::new(key.level, key.x, key.y, key.z + 1)),
+            neg_z: self
+                .bricks
+                .get(&BrickKey::new(key.level, key.x, key.y, key.z - 1)),
+        };
+        Some(mesh_brick_with_models(brick, neighbors, models))
     }
 
     /// Drains up to `max_count` dirty brick keys queued for meshing / GPU upload.

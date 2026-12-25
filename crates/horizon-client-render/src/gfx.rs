@@ -841,6 +841,7 @@ mod lod;
 mod looks;
 pub mod voxel_lod;
 pub mod voxel_lod_models;
+pub mod voxel_lod_pipeline;
 #[cfg(any(test, feature = "test-support"))]
 pub use looks::PartLooks;
 mod mod_celestial;
@@ -2499,6 +2500,7 @@ pub struct Renderer {
     voxel_lod: Option<voxel_lod::VoxelLodRenderer>,
     voxel_lod_enabled: bool,
     voxel_lod_live_bounds: Option<[f32; 4]>,
+    voxel_lod_distance_blocks: f32,
     detail_columns: FxHashMap<(i32, i32), SectionMask>,
     /// Bumped whenever a column becomes or stops being complete.
     detail_revision: u64,
@@ -6167,6 +6169,7 @@ impl Renderer {
             voxel_lod: None,
             voxel_lod_enabled: true,
             voxel_lod_live_bounds: None,
+            voxel_lod_distance_blocks: 4096.0,
             detail_columns: Default::default(),
             detail_revision: 0,
             upload_retries: UploadRetries::default(),
@@ -6842,6 +6845,9 @@ impl Renderer {
         }
         if let Some(pipeline) = &mut self.external {
             pipeline.resize([width, height]);
+        }
+        if let Some(vlod) = &mut self.voxel_lod {
+            vlod.resize(width, height);
         }
     }
     /// Whether sections are drawn as one index list per frame (`flat`).
@@ -11706,54 +11712,6 @@ impl Renderer {
             if let Some(quads) = &mut self.quad_cull {
                 quads.end_frame(quads_culled);
             }
-            if self.voxel_lod_enabled
-                && !frame.title
-                && let Some(vlod) = self.voxel_lod.as_mut()
-                && !vlod.is_empty()
-            {
-                let d_tex = world_depth.texture();
-                let w = d_tex.width().max(1) as f32;
-                let h = d_tex.height().max(1) as f32;
-                let (live_bounds, cutout_flag) = match self.voxel_lod_live_bounds {
-                    Some(b) => (b, 1u32),
-                    None => ([0.0; 4], 0u32),
-                };
-                let (hiz_view, hiz_mips) = match self.cull.as_ref().and_then(cull::Cull::hiz_view) {
-                    Some((view, mips)) => (Some(view), mips as f32),
-                    None => (None, 0.0),
-                };
-                let cull_params = voxel_lod::CullParams {
-                    view_proj: view_proj.to_cols_array_2d(),
-                    cam_pos: [camera.x as f32, camera.y as f32, camera.z as f32, 0.0],
-                    viewport: [w, h, 1.0 / w, 1.0 / h],
-                    counts: [0, 0, cutout_flag, 0],
-                    live_bounds,
-                    lod_params: [1.35, hiz_mips, 0.0, 0.0],
-                };
-                let tex_size = self
-                    .sprite_textures
-                    .first()
-                    .map_or(16, wgpu::Texture::width)
-                    .max(1) as f32;
-                let draw_uniforms = voxel_lod::VoxelLodDrawUniforms {
-                    cam_pos: [camera.x as f32, camera.y as f32, camera.z as f32, 2e-6],
-                    sprite_params: [
-                        self.sprite_split as f32,
-                        self.sprite_arrays as f32,
-                        tex_size,
-                        tex_size.log2(),
-                    ],
-                    render_params: [0.0, f32::from(u8::from(frame.fog.is_some())), 0.5, 0.0],
-                };
-                vlod.dispatch_cull(
-                    &self.device,
-                    &mut encoder,
-                    &self.queue,
-                    cull_params,
-                    draw_uniforms,
-                    hiz_view,
-                );
-            }
             let world_pixels = pixel_count(world_depth);
             let first_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Horizon world"),
@@ -12507,22 +12465,62 @@ impl Renderer {
                 pass.set_bind_group(0, &self.group, &[]);
                 n.draw_displaced(&mut pass, m);
             }
-            // GPU-driven 3D voxel LOD solid & cross-vegetation pass.
-            if self.voxel_lod_enabled
-                && !frame.title
-                && !pack_draws_terrain
-                && let Some(vlod) = self.voxel_lod.as_ref()
-            {
-                vlod.draw_solid_and_cross(&mut pass, &self.group);
-                pass.set_bind_group(0, &self.group, &[]);
-                pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-            }
             if let Some(msaa) = msaa {
                 drop(pass);
                 msaa.resolve(&mut encoder, world_view, world_depth, surface);
                 pass = plain_pass(&mut encoder);
             } else if surface.is_some() {
                 drop(pass);
+                pass = plain_pass(&mut encoder);
+            }
+            // Stage 4 9-phase 3D voxel LOD pipeline: runs on resolved single-sampled
+            // opaque targets BEFORE deferred sky, translucent terrain, clouds, weather,
+            // particles, and entities.
+            if self.voxel_lod_enabled
+                && !frame.title
+                && !pack_draws_terrain
+                && world_depth
+                    .texture()
+                    .usage()
+                    .contains(wgpu::TextureUsages::COPY_SRC)
+                && self.voxel_lod.as_ref().is_some_and(|v| {
+                    !v.is_empty()
+                        && v.octree_gpu().root_count() > 0
+                        && v.model_store().model_count() > 1
+                })
+            {
+                drop(pass);
+                let resident_columns: Vec<[i32; 4]> = self.sections.column_boxes().collect();
+                let (fog_color, fog_params) = fog_uniform(frame);
+                let lod_dist = self.voxel_lod_distance_blocks.max(frame.distance);
+                let primary_proj = views.primary().projection;
+                let primary_vp = view_proj;
+                if let Some(vlod) = self.voxel_lod.as_mut() {
+                    vlod.execute_nine_phase(
+                        &self.device,
+                        &mut encoder,
+                        &self.queue,
+                        voxel_lod_pipeline::NinePhaseFrame {
+                            view_proj: primary_vp,
+                            proj: primary_proj,
+                            cam_world: [camera.x, camera.y, camera.z],
+                            resident_columns: &resident_columns,
+                            near_depth_view: world_depth,
+                            near_depth_texture: world_depth.texture(),
+                            scene_color_view: world_view,
+                            scene_depth_view: world_depth,
+                            lightmap_view: &self.lightmap_view,
+                            lightmap_sampler: &self.lightmap_sampler,
+                            fog_color,
+                            fog_env: [fog_params[0], fog_params[1]],
+                            fog_enabled: frame.fog.is_some() || fog_color[3] > 0.0,
+                            lod_distance_blocks: lod_dist,
+                            subdivision_px: 64.0,
+                            request_queue_limit: 128,
+                            cleaner: None,
+                        },
+                    );
+                }
                 pass = plain_pass(&mut encoder);
             }
             if defer_sky {
@@ -13129,16 +13127,6 @@ impl Renderer {
                     );
                     pass.split(self.own_timing.as_mut(), "after translucent");
                 }
-            }
-            // GPU-driven 3D voxel LOD translucent pass (water, ice, glass).
-            if self.voxel_lod_enabled
-                && !frame.title
-                && !pack_draws_terrain
-                && let Some(vlod) = self.voxel_lod.as_ref()
-            {
-                vlod.draw_translucent(&mut pass, &self.group);
-                pass.set_bind_group(0, &self.group, &[]);
-                pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             }
             // What follows draws into the world's colour alone.
             if translucent_surface.is_some() {
@@ -15307,12 +15295,37 @@ impl Renderer {
         self.voxel_lod_live_bounds = bounds;
     }
 
+    /// Sets the maximum 3D voxel LOD horizon distance in blocks (`>= 256.0`).
+    pub fn set_voxel_lod_distance(&mut self, blocks: f32) {
+        self.voxel_lod_distance_blocks = blocks.max(256.0);
+    }
+
+    /// Enables or disables Phase 7 post-opaque SSAO for the 3D voxel LOD renderer.
+    pub fn set_voxel_lod_ssao_mode(&mut self, mode: voxel_lod_pipeline::VoxelLodSsaoMode) {
+        self.ensure_voxel_lod();
+        if let Some(vlod) = self.voxel_lod.as_mut() {
+            vlod.set_ssao_mode(mode);
+        }
+    }
+
     fn ensure_voxel_lod(&mut self) -> &mut voxel_lod::VoxelLodRenderer {
         if self.voxel_lod.is_none() {
             let multi_draw_indirect_count = self
                 .device
                 .features()
                 .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+            let r32f = self
+                .adapter
+                .get_texture_format_features(wgpu::TextureFormat::R32Float);
+            let r32float_storage = r32f.allowed_usages.contains(
+                wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            );
+            let rgba8 = self
+                .adapter
+                .get_texture_format_features(wgpu::TextureFormat::Rgba8Unorm);
+            let rgba8_storage = rgba8.allowed_usages.contains(
+                wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            );
             let format = self.output.frame.format;
             self.voxel_lod = Some(voxel_lod::VoxelLodRenderer::new(
                 &self.device,
@@ -15320,6 +15333,8 @@ impl Renderer {
                 &self.terrain_layout,
                 format,
                 multi_draw_indirect_count,
+                r32float_storage,
+                rgba8_storage,
             ));
         }
         self.voxel_lod.as_mut().expect("voxel_lod initialized")
@@ -15372,6 +15387,52 @@ impl Renderer {
         self.voxel_lod
             .as_ref()
             .map_or(0, |v| v.model_store().generation())
+    }
+
+    /// Uploads or replaces a meshed 3D voxel LOD brick at an explicit `mesh_id`
+    /// matching `GpuNode::mesh_id` in the octree SSBO.
+    pub fn upsert_voxel_lod_brick_at(
+        &mut self,
+        key: horizon_voxel_lod::BrickKey,
+        mesh_id: u32,
+        mesh: &horizon_voxel_lod::BrickMesh,
+        has_children_mask: u32,
+    ) {
+        self.ensure_voxel_lod();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("voxel_lod_upload"),
+            });
+        if let Some(vlod) = self.voxel_lod.as_mut() {
+            vlod.upsert_brick_at(
+                &self.device,
+                &mut encoder,
+                &self.queue,
+                key,
+                mesh_id,
+                mesh,
+                has_children_mask,
+            );
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    /// Removes a 3D voxel LOD brick and clears its `SectionMeta` slot at `mesh_id`.
+    pub fn remove_voxel_lod_brick_at(
+        &mut self,
+        key: horizon_voxel_lod::BrickKey,
+        mesh_id: Option<u32>,
+    ) {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("voxel_lod_remove"),
+            });
+        if let Some(vlod) = self.voxel_lod.as_mut() {
+            vlod.remove_brick_at(&mut encoder, &self.queue, key, mesh_id);
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
     }
 
     /// Uploads or replaces a meshed 3D voxel LOD brick on the GPU.

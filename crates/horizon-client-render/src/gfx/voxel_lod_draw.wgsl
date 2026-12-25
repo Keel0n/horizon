@@ -1,100 +1,105 @@
-// 3D voxel LOD vertex and fragment shader.
+// Stage 4 vertex-pulled 3D voxel LOD shader (Spec §8.2 & §8.3).
 //
-// Decodes compact 8-byte `vec2<u32>` quads directly in the vertex shader (exact
-// mirror of `DecodedQuad::corners()` in `horizon-voxel-lod/src/mesh.rs`).
-// Reuses Horizon's existing `sprites` texture arrays and `lightmap` with
-// explicit-level software anisotropic wrapped sampling for crisp grazing terrain.
+// - Zero vertex buffers; shared static u16 index buffer (0, 1, 2, 2, 1, 3).
+// - Camera-relative integer section math: sub-millimeter precision at ±30M blocks.
+// - Decodes 8-byte PackedQuad + 64-byte GpuBlockModel + face_data[face]:
+//   tight face_bounds (eps = 5e-5), indent_64 plane offset, cardinal shade,
+//   lightmap sampling, flat biome_color_buffer LUT tint, and SSAO meta in alpha.
+// - Fragment shader splits tile = floor(uv) / local_uv = fract(uv), computes
+//   dx/dy BEFORE fract, samples packed Texture2DArray (PerModel or Grid8x4) via
+//   `textureSampleGrad`, enforces Reverse-Z Resident Shell Cutout via
+//   `bound_depth_tex`, performs mip-0 alpha cutout, and supports full (2) and
+//   partial (1, LSB mip-0 alpha) biome tinting.
 //
-// Zero SHADER_INT64 usage.
+// Zero 64-bit integer usage.
 
-struct Globals {
+const FACE_EPS: f32 = 5e-5;
+const FACE_BIT_ALPHA_CUTOUT: u32 = 1u << 22u;
+const FACE_BIT_CUTOUT_IF_MERGED: u32 = 1u << 23u;
+const MODEL_FLAG_HAS_TINT: u32 = 1u << 0u;
+const MODEL_FLAG_USES_BIOME_LUT: u32 = 1u << 1u;
+const MODEL_FLAG_IS_TRANSLUCENT: u32 = 1u << 2u;
+const MODEL_FLAG_SHADED_AND_AO: u32 = 1u << 3u;
+
+struct SectionMeta {
+    pos_lo: u32,
+    pos_hi: u32,
+    quad_start: u32,
+    aabb_packed: u32,
+    counts: array<u32, 4>,
+}
+
+// Exact 64-byte GpuBlockModel mirroring horizon-voxel-lod/src/model_bakery.rs.
+struct GpuBlockModel {
+    face_data: array<u32, 6>,
+    flags: u32,
+    tint_or_lut_base: u32,
+    custom_material_id: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+    pad3: u32,
+    pad4: u32,
+    pad5: u32,
+    pad6: u32,
+}
+
+struct DrawUniforms {
+    // Camera-relative Reverse-Z view-projection matrix (pre-translated by -cam_sub).
     view_proj: mat4x4<f32>,
-    fog_color: vec4<f32>,
-    // x: env start, y: env end, z: render-distance start, w: render-distance end
-    fog: vec4<f32>,
-}
-
-struct BrickGpuMeta {
-    origin_level: vec4<i32>,
-    flags: vec4<u32>,
-    quad_offsets_lo: vec4<u32>,
-    quad_offsets_hi: vec4<u32>,
-    quad_counts_lo: vec4<u32>,
-    quad_counts_hi: vec4<u32>,
-}
-
-struct MaterialEntry {
-    // Packed face sprite layers:
-    // .x = PosX | (NegX << 16)
-    // .y = PosY | (NegY << 16)
-    // .z = PosZ | (NegZ << 16)
-    // .w = flags (bit0=cutout, bit1=translucent, bit2=tint_grass, bit3=tint_foliage, bit4=tint_water, bit5=emissive)
-    faces_flags: vec4<u32>,
-    // Base linear/sRGB tint multiplier (rgb in 0..1, a = base alpha)
-    tint: vec4<f32>,
-}
-
-struct VoxelLodDrawUniforms {
-    // xyz: camera world position, w: depth_bias (small negative reversed-Z bias to avoid z-fighting)
-    cam_pos: vec4<f32>,
-    // x: sprite_split, y: sprite_arrays, z: tex_size (e.g. 16.0), w: log2(tex_size)
-    sprite_params: vec4<f32>,
-    // x: material_count, y: fog_enabled (1/0), z: cutout_alpha_ref, w: unused
+    // xyz: integer L0 section coord floor(cam_world / 32), w: reversed-Z depth bias.
+    cam_sec_bias: vec4<i32>,
+    // x: packing_mode (0 = PerModel 48x32, 1 = Grid8x4 384x128),
+    // y: model_count, z: inv_atlas_w, w: inv_atlas_h.
+    atlas_params: vec4<f32>,
+    // x: tile_u (16/w), y: tile_v (16/h), z: cutout_alpha_ref (0.1), w: depth_bias_f32.
     render_params: vec4<f32>,
 }
 
-@group(0) @binding(0) var<uniform> globals: Globals;
-@group(0) @binding(1) var sprites: texture_2d_array<f32>;
-@group(0) @binding(2) var sprite_sampler: sampler;
-@group(0) @binding(3) var lightmap: texture_2d<f32>;
-@group(0) @binding(4) var lightmap_sampler: sampler;
-@group(0) @binding(5) var sprites_1: texture_2d_array<f32>;
-@group(0) @binding(6) var sprites_2: texture_2d_array<f32>;
-@group(0) @binding(7) var sprites_3: texture_2d_array<f32>;
-@group(0) @binding(8) var sprites_4: texture_2d_array<f32>;
-@group(0) @binding(9) var sprites_5: texture_2d_array<f32>;
-@group(0) @binding(10) var sprites_6: texture_2d_array<f32>;
-@group(0) @binding(11) var sprites_7: texture_2d_array<f32>;
-
-@group(1) @binding(0) var<storage, read> quads: array<vec2<u32>>;
-@group(1) @binding(1) var<storage, read> bricks: array<BrickGpuMeta>;
-@group(1) @binding(2) var<storage, read> draw_meta: array<vec4<u32>>;
-@group(1) @binding(3) var<storage, read> materials: array<MaterialEntry>;
-@group(1) @binding(4) var<uniform> lod_uniforms: VoxelLodDrawUniforms;
-// Per-biome_id (0..=255) packed RGB tints: .x = grass, .y = foliage, .z = water, .w = unused.
-@group(1) @binding(5) var<storage, read> biome_lut: array<vec4<u32>>;
+@group(0) @binding(0) var<uniform> u: DrawUniforms;
+@group(0) @binding(1) var<storage, read> quads: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> sections: array<SectionMeta>;
+@group(0) @binding(3) var<storage, read> draw_meta: array<vec4<u32>>;
+@group(0) @binding(4) var<storage, read> models: array<GpuBlockModel>;
+@group(0) @binding(5) var<storage, read> biome_colors: array<u32>;
+@group(0) @binding(6) var model_atlas: texture_2d_array<f32>;
+@group(0) @binding(7) var model_sampler: sampler;
+@group(0) @binding(8) var bound_depth_tex: texture_depth_2d;
+@group(0) @binding(9) var lightmap: texture_2d<f32>;
+@group(0) @binding(10) var lightmap_sampler: sampler;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) tiled_uv: vec2<f32>,
-    @location(1) @interpolate(flat) layer: u32,
-    @location(2) @interpolate(flat) light_uv: vec2<f32>,
-    @location(3) @interpolate(flat) face_shade: f32,
-    @location(4) @interpolate(flat) flags: u32,
-    @location(5) tint: vec4<f32>,
-    @location(6) view_dist: f32,
-    @location(7) @interpolate(flat) ao: f32,
+    @location(0) uv: vec2<f32>,
+    // .x = packed flags (cutout | tint_state<<1 | face<<3 | len_m1<<6 | wid_m1<<10 | translucent<<14 | emissive<<15 | has_ao<<16 | lvl<<17)
+    // .y = model_id
+    // .z = packed light_rgb (24b) | ssao_meta (8b)
+    // .w = packed tint_rgb (24b) | 0xFF (8b)
+    @location(1) @interpolate(flat) inter_data: vec4<u32>,
 }
 
-fn unpack_rgb(packed: u32) -> vec3<f32> {
-    let r = f32((packed >> 16u) & 0xFFu) / 255.0;
-    let g = f32((packed >> 8u) & 0xFFu) / 255.0;
-    let b = f32(packed & 0xFFu) / 255.0;
-    return vec3<f32>(r, g, b);
+fn sign_extend_24(v: u32) -> i32 {
+    return (bitcast<i32>(v) << 8u) >> 8u;
 }
 
-fn sprite_layer_for_face(mat: MaterialEntry, face: u32) -> u32 {
-    // FaceDir order (spec §6.3 / ModelFace): 0=-Y, 1=+Y, 2=-Z, 3=+Z, 4=-X, 5=+X.
-    // MaterialEntry stores .x = PosX | (NegX<<16), .y = PosY | (NegY<<16), .z = PosZ | (NegZ<<16).
-    switch face {
-        case 0u: { return (mat.faces_flags.y >> 16u) & 0xFFFFu; } // -Y
-        case 1u: { return mat.faces_flags.y & 0xFFFFu; }         // +Y
-        case 2u: { return (mat.faces_flags.z >> 16u) & 0xFFFFu; } // -Z
-        case 3u: { return mat.faces_flags.z & 0xFFFFu; }         // +Z
-        case 4u: { return (mat.faces_flags.x >> 16u) & 0xFFFFu; } // -X
-        case 5u: { return mat.faces_flags.x & 0xFFFFu; }         // +X
-        default: { return mat.faces_flags.y & 0xFFFFu; }         // Cross uses top/side sprite
-    }
+fn sign_extend_8(v: u32) -> i32 {
+    return (bitcast<i32>(v) << 24u) >> 24u;
+}
+
+fn unpack_section_pos(w0: u32, w1: u32) -> vec4<i32> {
+    let x_raw = (w0 >> 4u) & 0x00FFFFFFu;
+    let z_lo = (w0 >> 28u) & 0x0Fu;
+    let z_hi = w1 & 0x000FFFFFu;
+    let z_raw = z_lo | (z_hi << 4u);
+    let y_raw = (w1 >> 20u) & 0xFFu;
+    let lvl = i32((w1 >> 28u) & 0x0Fu);
+    return vec4<i32>(sign_extend_24(x_raw), sign_extend_8(y_raw), sign_extend_24(z_raw), lvl);
+}
+
+fn extract_indent(face_data: u32) -> f32 {
+    let enc = (face_data >> 16u) & 0x3Fu;
+    let steps = select(enc, 64u, enc >= 63u);
+    return f32(steps) / 64.0;
 }
 
 fn cardinal_shade(face: u32) -> f32 {
@@ -107,136 +112,103 @@ fn cardinal_shade(face: u32) -> f32 {
     }
 }
 
-fn corner_pos(x: f32, y: f32, z: f32, du: f32, dv: f32, face: u32, corner: u32) -> vec3<f32> {
-    // Exact mirror of DecodedQuad::corners() in horizon-voxel-lod/src/mesh.rs (outward CCW).
+fn pack_rgba8(rgb: vec3<f32>, a_byte: u32) -> u32 {
+    let r = u32(round(clamp(rgb.r, 0.0, 1.0) * 255.0));
+    let g = u32(round(clamp(rgb.g, 0.0, 1.0) * 255.0));
+    let b = u32(round(clamp(rgb.b, 0.0, 1.0) * 255.0));
+    return r | (g << 8u) | (b << 16u) | ((a_byte & 0xFFu) << 24u);
+}
+
+fn unpack_rgba8(packed: u32) -> vec3<f32> {
+    let r = f32(packed & 0xFFu) / 255.0;
+    let g = f32((packed >> 8u) & 0xFFu) / 255.0;
+    let b = f32((packed >> 16u) & 0xFFu) / 255.0;
+    return vec3<f32>(r, g, b);
+}
+
+fn unpack_rgb_be(packed: u32) -> vec3<f32> {
+    let r = f32((packed >> 16u) & 0xFFu) / 255.0;
+    let g = f32((packed >> 8u) & 0xFFu) / 255.0;
+    let b = f32(packed & 0xFFu) / 255.0;
+    return vec3<f32>(r, g, b);
+}
+
+// Computes corner position (in voxel units inside the section) and tiled UV.
+// Uses face_bounds [min_u, max_u, min_v, max_v] expanded by FACE_EPS and
+// indent_64 plane offset (+indent for neg faces, 1.0 - indent for pos faces).
+fn quad_corner_and_uv(
+    origin: vec3<f32>,
+    du: f32,
+    dv: f32,
+    face: u32,
+    corner_id: u32,
+    bounds: vec4<f32>,
+    indent: f32,
+) -> array<vec3<f32>, 2> {
+    // 2D corner selectors matching static index buffer (0,1,2, 2,1,3) for outward CCW:
+    // 0=(0,0), 1=(0,1), 2=(1,0), 3=(1,1).
+    let cu = f32((corner_id >> 1u) & 1u);
+    let cv = f32(corner_id & 1u);
+
+    let min_u = max(bounds.x - FACE_EPS, 0.0);
+    let max_u = min(bounds.y + FACE_EPS, 1.0);
+    let min_v = max(bounds.z - FACE_EPS, 0.0);
+    let max_v = min(bounds.w + FACE_EPS, 1.0);
+    let u_span = select(du, 1.0, face >= 6u);
+    let v_span = select(dv, 1.0, face >= 6u);
+    let u_coord = mix(min_u, max_u + (u_span - 1.0), cu);
+    let v_coord = mix(min_v, max_v + (v_span - 1.0), cv);
+
+    var p = origin;
     switch face {
-        case 0u: { // -Y
-            switch corner {
-                case 0u: { return vec3<f32>(x, y, z + dv); }
-                case 1u: { return vec3<f32>(x, y, z); }
-                case 2u: { return vec3<f32>(x + du, y, z); }
-                default: { return vec3<f32>(x + du, y, z + dv); }
-            }
+        case 0u: { // -Y (normal -Y, offset +indent)
+            p = vec3<f32>(origin.x + u_coord, origin.y + indent, origin.z + (v_span - v_coord));
         }
-        case 1u: { // +Y
-            switch corner {
-                case 0u: { return vec3<f32>(x, y + 1.0, z); }
-                case 1u: { return vec3<f32>(x, y + 1.0, z + dv); }
-                case 2u: { return vec3<f32>(x + du, y + 1.0, z + dv); }
-                default: { return vec3<f32>(x + du, y + 1.0, z); }
-            }
+        case 1u: { // +Y (normal +Y, offset 1.0 - indent)
+            p = vec3<f32>(origin.x + u_coord, origin.y + (1.0 - indent), origin.z + v_coord);
         }
-        case 2u: { // -Z
-            switch corner {
-                case 0u: { return vec3<f32>(x + du, y, z); }
-                case 1u: { return vec3<f32>(x, y, z); }
-                case 2u: { return vec3<f32>(x, y + dv, z); }
-                default: { return vec3<f32>(x + du, y + dv, z); }
-            }
+        case 2u: { // -Z (normal -Z, offset +indent)
+            p = vec3<f32>(origin.x + (u_span - u_coord), origin.y + (v_span - v_coord), origin.z + indent);
         }
-        case 3u: { // +Z
-            switch corner {
-                case 0u: { return vec3<f32>(x, y, z + 1.0); }
-                case 1u: { return vec3<f32>(x + du, y, z + 1.0); }
-                case 2u: { return vec3<f32>(x + du, y + dv, z + 1.0); }
-                default: { return vec3<f32>(x, y + dv, z + 1.0); }
-            }
+        case 3u: { // +Z (normal +Z, offset 1.0 - indent)
+            p = vec3<f32>(origin.x + u_coord, origin.y + (v_span - v_coord), origin.z + (1.0 - indent));
         }
-        case 4u: { // -X
-            switch corner {
-                case 0u: { return vec3<f32>(x, y, z); }
-                case 1u: { return vec3<f32>(x, y, z + du); }
-                case 2u: { return vec3<f32>(x, y + dv, z + du); }
-                default: { return vec3<f32>(x, y + dv, z); }
-            }
+        case 4u: { // -X (normal -X, offset +indent)
+            p = vec3<f32>(origin.x + indent, origin.y + (v_span - v_coord), origin.z + u_coord);
         }
-        case 5u: { // +X
-            switch corner {
-                case 0u: { return vec3<f32>(x + 1.0, y, z + du); }
-                case 1u: { return vec3<f32>(x + 1.0, y, z); }
-                case 2u: { return vec3<f32>(x + 1.0, y + dv, z); }
-                default: { return vec3<f32>(x + 1.0, y + dv, z + du); }
-            }
+        case 5u: { // +X (normal +X, offset 1.0 - indent)
+            p = vec3<f32>(origin.x + (1.0 - indent), origin.y + (v_span - v_coord), origin.z + (u_span - u_coord));
         }
-        case 6u: { // CrossA
-            switch corner {
-                case 0u: { return vec3<f32>(x, y, z); }
-                case 1u: { return vec3<f32>(x + 1.0, y, z + 1.0); }
-                case 2u: { return vec3<f32>(x + 1.0, y + 1.0, z + 1.0); }
-                default: { return vec3<f32>(x, y + 1.0, z); }
-            }
+        case 6u: { // CrossA diagonal
+            p = vec3<f32>(origin.x + cu, origin.y + (1.0 - cv), origin.z + cu);
         }
-        default: { // CrossB
-            switch corner {
-                case 0u: { return vec3<f32>(x, y, z + 1.0); }
-                case 1u: { return vec3<f32>(x + 1.0, y, z); }
-                case 2u: { return vec3<f32>(x + 1.0, y + 1.0, z); }
-                default: { return vec3<f32>(x, y + 1.0, z + 1.0); }
-            }
+        default: { // CrossB diagonal
+            p = vec3<f32>(origin.x + cu, origin.y + (1.0 - cv), origin.z + (1.0 - cu));
         }
     }
+    return array<vec3<f32>, 2>(p, vec3<f32>(u_coord, v_coord, 0.0));
 }
 
-fn corner_uv(du: f32, dv: f32, scale: f32, corner: u32) -> vec2<f32> {
-    let u = du * scale;
-    let v = dv * scale;
-    switch corner {
-        case 0u: { return vec2<f32>(0.0, v); }
-        case 1u: { return vec2<f32>(u, v); }
-        case 2u: { return vec2<f32>(u, 0.0); }
-        default: { return vec2<f32>(0.0, 0.0); }
+// Resolves (model_id, face) into (array_layer, uv_origin_in_layer) matching
+// AtlasPacking::face_uv_rect in horizon-voxel-lod/src/model_bakery.rs.
+fn atlas_face_origin(model_id: u32, face: u32) -> vec3<f32> {
+    let f = min(face, 5u);
+    let cx = f32(f % 3u);
+    let cy = f32(f / 3u);
+    let is_grid = u.atlas_params.x > 0.5;
+    if is_grid {
+        let layer = f32(model_id >> 5u);
+        let slot = model_id & 31u;
+        let col = f32(slot & 7u);
+        let row = f32(slot >> 3u);
+        let ox = (col * 48.0 + cx * 16.0) * u.atlas_params.z;
+        let oy = (row * 32.0 + cy * 16.0) * u.atlas_params.w;
+        return vec3<f32>(ox, oy, layer);
+    } else {
+        let ox = (cx * 16.0) * u.atlas_params.z;
+        let oy = (cy * 16.0) * u.atlas_params.w;
+        return vec3<f32>(ox, oy, f32(model_id));
     }
-}
-
-fn sprite_level(uv: vec2<f32>, layer: u32, lod: f32) -> vec4<f32> {
-    let split = max(u32(lod_uniforms.sprite_params.x), 1u);
-    let arrays = max(u32(lod_uniforms.sprite_params.y), 1u);
-    let l = i32(layer % split);
-    if arrays == 1u {
-        return textureSampleLevel(sprites, sprite_sampler, uv, l, lod);
-    }
-    switch layer / split {
-        case 0u: { return textureSampleLevel(sprites, sprite_sampler, uv, l, lod); }
-        case 1u: { return textureSampleLevel(sprites_1, sprite_sampler, uv, l, lod); }
-        case 2u: { return textureSampleLevel(sprites_2, sprite_sampler, uv, l, lod); }
-        case 3u: { return textureSampleLevel(sprites_3, sprite_sampler, uv, l, lod); }
-        case 4u: { return textureSampleLevel(sprites_4, sprite_sampler, uv, l, lod); }
-        case 5u: { return textureSampleLevel(sprites_5, sprite_sampler, uv, l, lod); }
-        case 6u: { return textureSampleLevel(sprites_6, sprite_sampler, uv, l, lod); }
-        default: { return textureSampleLevel(sprites_7, sprite_sampler, uv, l, lod); }
-    }
-}
-
-// Software anisotropic wrapped sampling using explicit minor-axis mip level
-// so tiled greedy quads stay sharp at grazing angles without clamped-sampler streaks.
-const MAX_ANISO: f32 = 8.0;
-
-fn sample_wrapped_aniso(tiled_uv: vec2<f32>, layer: u32) -> vec4<f32> {
-    let dx = dpdx(tiled_uv);
-    let dy = dpdy(tiled_uv);
-    let len_x = dot(dx, dx);
-    let len_y = dot(dy, dy);
-    let major = select(dy, dx, len_x >= len_y);
-    let minor_sq = max(min(len_x, len_y), 1e-18);
-    let major_sq = max(max(len_x, len_y), 1e-18);
-    let ratio = min(sqrt(major_sq / minor_sq), MAX_ANISO);
-    let lod = max(0.0, 0.5 * log2(minor_sq) + lod_uniforms.sprite_params.w);
-
-    if ratio <= 1.25 {
-        return sprite_level(fract(tiled_uv), layer, lod);
-    }
-
-    let taps = clamp(i32(ceil(ratio)), 2, 8);
-    let inv_taps = 1.0 / f32(taps);
-    var acc = vec4<f32>(0.0);
-    for (var i = 0; i < 8; i = i + 1) {
-        if i >= taps {
-            break;
-        }
-        let t = (f32(i) + 0.5) * inv_taps - 0.5;
-        acc = acc + sprite_level(fract(tiled_uv + major * t), layer, lod);
-    }
-    return acc * inv_taps;
 }
 
 @vertex
@@ -245,120 +217,189 @@ fn vs_main(
     @builtin(instance_index) instance_index: u32,
 ) -> VsOut {
     let dmeta = draw_meta[instance_index];
-    let brick_idx = dmeta.x;
-    let quad_offset = dmeta.y;
-    let level = dmeta.w;
+    let sid = dmeta.x;
+    let quad_base = dmeta.y;
 
-    let local_quad = vertex_index / 6u;
-    let tri_corner = vertex_index % 6u;
-    var corner_idx = 0u;
-    switch tri_corner {
-        case 0u, 5u: { corner_idx = 0u; }
-        case 1u: { corner_idx = 1u; }
-        case 2u, 3u: { corner_idx = 2u; }
-        default: { corner_idx = 3u; }
-    }
+    // Shared static u16 index buffer (0,1,2, 2,1,3): 4 vertices per quad.
+    let local_quad = vertex_index >> 2u;
+    let corner_id = vertex_index & 3u;
+    let raw_quad = quads[quad_base + local_quad];
+    let w0 = raw_quad.x;
+    let w1 = raw_quad.y;
 
-    let packed = quads[quad_offset + local_quad];
-    let w0 = packed.x;
-    let w1 = packed.y;
-
-    // Exact spec §6.3 unpack (mirrors decode_quad() in horizon-voxel-lod/src/mesh.rs).
+    // Unpack 8-byte PackedQuad (spec §6.3).
     let face = w0 & 0x07u;
-    let du = f32(((w0 >> 3u) & 0x0Fu) + 1u);
-    let dv = f32(((w0 >> 7u) & 0x0Fu) + 1u);
-    let z = f32((w0 >> 11u) & 0x1Fu);
-    let y = f32((w0 >> 16u) & 0x1Fu);
-    let x = f32((w0 >> 21u) & 0x1Fu);
-    let block_id = ((w0 >> 26u) & 0x3Fu) | ((w1 & 0x3FFu) << 6u);
-    let biome_id = ((w1 >> 14u) & 0x1FFu) & 0xFFu;
+    let len_m1 = (w0 >> 3u) & 0x0Fu;
+    let wid_m1 = (w0 >> 7u) & 0x0Fu;
+    let qz = f32((w0 >> 11u) & 0x1Fu);
+    let qy = f32((w0 >> 16u) & 0x1Fu);
+    let qx = f32((w0 >> 21u) & 0x1Fu);
+    let raw_model_id = ((w0 >> 26u) & 0x3Fu) | ((w1 & 0x3FFu) << 6u);
+    let biome_id = (w1 >> 14u) & 0x1FFu;
     let sky_light = f32((w1 >> 23u) & 0x0Fu);
     let block_light = f32((w1 >> 27u) & 0x0Fu);
-    let ao_level = 0u;
 
-    let brick = bricks[brick_idx];
-    let scale = f32(1u << min(level, 4u));
-    let local_pos = corner_pos(x, y, z, du, dv, face, corner_idx) * scale;
-    let world_origin = vec3<f32>(
-        f32(brick.origin_level.x),
-        f32(brick.origin_level.y),
-        f32(brick.origin_level.z),
-    );
-    let rel_pos = (world_origin + local_pos) - lod_uniforms.cam_pos.xyz;
+    let model_cap = max(u32(u.atlas_params.y), 1u);
+    let model_id = min(raw_model_id, model_cap - 1u);
+    let model = models[model_id];
+    let face_idx = select(face, 2u, face >= 6u);
+    let face_data = model.face_data[face_idx];
 
-    let mat_count = u32(lod_uniforms.render_params.x);
-    let mat_idx = min(block_id, select(0u, mat_count - 1u, mat_count > 0u));
-    let mat = materials[mat_idx];
-    let flags = mat.faces_flags.w;
-    let bt = biome_lut[biome_id];
-    var tint = mat.tint;
-    if (flags & 4u) != 0u {
-        tint = vec4<f32>(tint.rgb * unpack_rgb(bt.x), tint.a);
-    } else if (flags & 8u) != 0u {
-        tint = vec4<f32>(tint.rgb * unpack_rgb(bt.y), tint.a);
-    } else if (flags & 16u) != 0u {
-        tint = vec4<f32>(tint.rgb * unpack_rgb(bt.z), tint.a);
-    }
+    let is_merged = len_m1 > 0u || wid_m1 > 0u;
+    let cutout_flag = (face_data & FACE_BIT_ALPHA_CUTOUT) != 0u
+        || (is_merged && (face_data & FACE_BIT_CUTOUT_IF_MERGED) != 0u)
+        || face >= 6u;
+    let tint_state = (face_data >> 24u) & 0x03u;
+    let is_translucent = (model.flags & MODEL_FLAG_IS_TRANSLUCENT) != 0u;
+    let has_ao = (model.flags & MODEL_FLAG_SHADED_AND_AO) != 0u;
+    let emission = f32((model.flags >> 8u) & 0x0Fu);
+    let is_emissive = emission >= 14.0;
 
-    var out: VsOut;
-    var clip = globals.view_proj * vec4<f32>(rel_pos, 1.0);
-    clip.z = clip.z + lod_uniforms.cam_pos.w * clip.w;
-    out.clip_pos = clip;
-    // Crossed vegetation quads (face >= 6) must always sample the full sprite once in [0, 1].
-    let is_cross = face >= 6u;
-    out.tiled_uv = select(
-        corner_uv(du, dv, scale, corner_idx),
-        corner_uv(1.0, 1.0, 1.0, corner_idx),
-        is_cross,
-    );
-    out.layer = sprite_layer_for_face(mat, face);
-    // Lightmap UV maps 0..15 -> clamped texel centers in 16x16 lightmap (matches terrain.wgsl).
-    out.light_uv = clamp(
-        (vec2<f32>(block_light, sky_light) + 0.5) / 16.0,
+    // Extract face bounds in [0..1] (inclusive 4-bit endpoints in 1/16 steps).
+    let min_u = f32(face_data & 0x0Fu) / 16.0;
+    let max_u = f32(((face_data >> 4u) & 0x0Fu) + 1u) / 16.0;
+    let min_v = f32((face_data >> 8u) & 0x0Fu) / 16.0;
+    let max_v = f32(((face_data >> 12u) & 0x0Fu) + 1u) / 16.0;
+    let full_bounds = vec4<f32>(0.0, 1.0, 0.0, 1.0);
+    let face_bounds = select(vec4<f32>(min_u, max_u, min_v, max_v), full_bounds, face >= 6u);
+    let indent = select(extract_indent(face_data), 0.0, face >= 6u);
+
+    // Camera-relative integer section math (spec §8.2).
+    let sec = sections[sid];
+    let pos_lvl = unpack_section_pos(sec.pos_lo, sec.pos_hi);
+    let lvl = u32(clamp(pos_lvl.w, 0, 4));
+    let scale_i = 1 << lvl;
+    let scale_f = f32(scale_i);
+    let base_sec = vec3<i32>(
+        pos_lvl.x * scale_i,
+        pos_lvl.y * scale_i,
+        pos_lvl.z * scale_i,
+    ) - u.cam_sec_bias.xyz;
+
+    let du = f32(len_m1 + 1u);
+    let dv = f32(wid_m1 + 1u);
+    let pos_uv = quad_corner_and_uv(vec3<f32>(qx, qy, qz), du, dv, face, corner_id, face_bounds, indent);
+    let world_rel = pos_uv[0] * scale_f + vec3<f32>(base_sec * 32);
+
+    var clip = u.view_proj * vec4<f32>(world_rel, 1.0);
+    clip.z = clip.z + u.render_params.w * clip.w;
+
+    // Precompute lightmap sample * cardinal directional shade.
+    let eff_bl = max(block_light, emission);
+    let light_uv = clamp(
+        (vec2<f32>(eff_bl, sky_light) + 0.5) / 16.0,
         vec2<f32>(0.5 / 16.0),
         vec2<f32>(15.5 / 16.0),
     );
-    out.face_shade = cardinal_shade(face);
-    out.flags = select(flags, flags | 1u, is_cross);
-    out.tint = tint;
-    out.view_dist = length(rel_pos);
-    // 2-bit quantized AO: 0 -> 1.00, 1 -> 0.88, 2 -> 0.76, 3 -> 0.64.
-    out.ao = 1.0 - f32(ao_level) * 0.12;
+    let raw_light = select(
+        textureSampleLevel(lightmap, lightmap_sampler, light_uv, 0.0).rgb,
+        vec3<f32>(1.0),
+        is_emissive,
+    );
+    let lit_rgb = raw_light * cardinal_shade(face);
+
+    // Resolve biome or constant tint color.
+    var tint_rgb = vec3<f32>(1.0);
+    if (model.flags & MODEL_FLAG_USES_BIOME_LUT) != 0u {
+        let lut_len = arrayLength(&biome_colors);
+        let lut_idx = min(model.tint_or_lut_base + biome_id, max(lut_len, 1u) - 1u);
+        tint_rgb = unpack_rgba8(biome_colors[lut_idx]);
+    } else if (model.flags & MODEL_FLAG_HAS_TINT) != 0u {
+        tint_rgb = unpack_rgb_be(model.tint_or_lut_base);
+    }
+
+    // SSAO metadata packed into opaque alpha: face:3 | lod:3 | has_ao:1 | drawn:1 (0x80).
+    let ssao_meta = (face_idx & 7u) | ((lvl & 7u) << 3u) | (select(0u, 1u, has_ao && !is_emissive) << 6u) | 0x80u;
+    let flags_packed = select(0u, 1u, cutout_flag)
+        | (tint_state << 1u)
+        | (face_idx << 3u)
+        | (len_m1 << 6u)
+        | (wid_m1 << 10u)
+        | (select(0u, 1u, is_translucent) << 14u)
+        | (select(0u, 1u, is_emissive) << 15u)
+        | (select(0u, 1u, has_ao) << 16u)
+        | (lvl << 17u);
+
+    var out: VsOut;
+    out.clip_pos = clip;
+    out.uv = pos_uv[1].xy;
+    out.inter_data = vec4<u32>(
+        flags_packed,
+        model_id,
+        pack_rgba8(lit_rgb, ssao_meta),
+        pack_rgba8(tint_rgb, 255u),
+    );
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let texel = sample_wrapped_aniso(in.tiled_uv, in.layer);
+    let flags = in.inter_data.x;
+    let use_discard = (flags & 1u) != 0u;
+    let tint_state = (flags >> 1u) & 0x03u;
+    let face_idx = (flags >> 3u) & 0x07u;
+    let max_u_tile = f32((flags >> 6u) & 0x0Fu);
+    let max_v_tile = f32((flags >> 10u) & 0x0Fu);
+    let is_translucent = ((flags >> 14u) & 1u) != 0u;
+    let model_id = in.inter_data.y;
 
-    let is_cutout = (in.flags & 1u) != 0u;
-    let is_translucent = (in.flags & 2u) != 0u;
-    let is_emissive = (in.flags & 32u) != 0u;
+    // 1. Derivatives MUST be computed BEFORE any discard or fract() for strict
+    // WGSL uniformity and artifact-free mipmaps.
+    let tile_scale = u.render_params.xy;
+    let dx = dpdx(in.uv * tile_scale);
+    let dy = dpdy(in.uv * tile_scale);
 
-    if is_cutout && texel.a < lod_uniforms.render_params.z {
+    // 2. Resident Shell Cutout (Reverse-Z): bound_depth < 1.0 means pixel is
+    // covered by a loaded near chunk whose farthest back-face is bound_depth.
+    // Any LOD fragment strictly in front of/inside that shell is discarded.
+    let px = vec2<i32>(in.clip_pos.xy);
+    let b_dim = vec2<i32>(textureDimensions(bound_depth_tex, 0));
+    if px.x >= 0 && px.y >= 0 && px.x < b_dim.x && px.y < b_dim.y {
+        let bound_depth = textureLoad(bound_depth_tex, px, 0);
+        if bound_depth < 1.0 && in.clip_pos.z > bound_depth {
+            discard;
+        }
+    }
+
+    let tile = floor(in.uv);
+    if tile.x < -0.01 || tile.y < -0.01 || tile.x > max_u_tile + 0.01 || tile.y > max_v_tile + 0.01 {
         discard;
     }
+    let local_uv = clamp(fract(in.uv), vec2<f32>(0.5 / 16.0), vec2<f32>(15.5 / 16.0));
+    let origin_layer = atlas_face_origin(model_id, face_idx);
+    let tex_pos = origin_layer.xy + local_uv * tile_scale;
+    let layer = i32(origin_layer.z);
 
-    let light = select(
-        textureSampleLevel(lightmap, lightmap_sampler, in.light_uv, 0.0).rgb,
-        vec3<f32>(1.0),
-        is_emissive,
-    );
+    // 3. Sample baked impostor Texture2DArray with explicit gradients.
+    var texel = textureSampleGrad(model_atlas, model_sampler, tex_pos, layer, dx, dy);
 
-    var rgb = texel.rgb * in.tint.rgb * light * in.face_shade * in.ao;
-    var alpha = select(1.0, texel.a * in.tint.a, is_translucent);
-
-    // Apply horizon fog matching the world pass.
-    if lod_uniforms.render_params.y > 0.5 {
-        let env_start = globals.fog.x;
-        let env_end = globals.fog.y;
-        let rd_start = globals.fog.z;
-        let rd_end = globals.fog.w;
-        let env_f = clamp((in.view_dist - env_start) / max(env_end - env_start, 1e-3), 0.0, 1.0);
-        let rd_f = clamp((in.view_dist - rd_start) / max(rd_end - rd_start, 1e-3), 0.0, 1.0);
-        let fog_f = max(env_f, rd_f) * globals.fog_color.a;
-        rgb = mix(rgb, globals.fog_color.rgb, fog_f);
+    // 4. Mip-0 alpha cutout & partial-tint LSB check (prevents vanishing foliage).
+    var mip0_alpha = texel.a;
+    if use_discard || tint_state == 1u {
+        mip0_alpha = textureSampleLevel(model_atlas, model_sampler, tex_pos, layer, 0.0).a;
+        if use_discard && mip0_alpha <= u.render_params.z {
+            discard;
+        }
     }
 
-    return vec4<f32>(rgb, alpha);
+    // 5. Biome/constant tinting: state 2 = full, state 1 = LSB alpha bit on mip 0.
+    let tint_rgb = unpack_rgba8(in.inter_data.w);
+    if tint_state == 2u {
+        texel = vec4<f32>(texel.rgb * tint_rgb, texel.a);
+    } else if tint_state == 1u {
+        if (u32(round(mip0_alpha * 255.0)) & 1u) == 1u {
+            texel = vec4<f32>(texel.rgb * tint_rgb, texel.a);
+        }
+    }
+
+    let light_packed = in.inter_data.z;
+    let light_rgb = unpack_rgba8(light_packed);
+    let ssao_meta = (light_packed >> 24u) & 0xFFu;
+    let lit_rgb = texel.rgb * light_rgb;
+
+    if is_translucent {
+        return vec4<f32>(lit_rgb, max(texel.a, 0.05));
+    }
+    // Opaque pass writes SSAO metadata into alpha for Phase 7 compute SSAO.
+    return vec4<f32>(lit_rgb, f32(ssao_meta) / 255.0);
 }
