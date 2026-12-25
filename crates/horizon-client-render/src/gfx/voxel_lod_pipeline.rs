@@ -1660,11 +1660,11 @@ impl VoxelLodNinePhase {
         }
 
         // ---------------------------------------------------------------------
-        // Phase 9: Composite into main scene color + depth (fog + 90%..100% fade).
+        // Phase 9: Composite into main scene color + depth (fog + 85%..98% fade).
         // ---------------------------------------------------------------------
         {
-            let fade_start = frame.lod_distance_blocks * 0.9;
-            let fade_end = frame.lod_distance_blocks.max(fade_start + 1.0);
+            let fade_start = frame.lod_distance_blocks * 0.85;
+            let fade_end = (frame.lod_distance_blocks * 0.98).max(fade_start + 1.0);
             let inv_view_proj = frame.view_proj.inverse();
             let cu = CompositeUniforms {
                 inv_view_proj: inv_view_proj.to_cols_array_2d(),

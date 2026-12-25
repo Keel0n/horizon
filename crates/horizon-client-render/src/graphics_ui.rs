@@ -1276,7 +1276,7 @@ impl H {
             H::VoxelLod => labelled("3D Voxel LOD", on_off(g.voxel_lod)),
             H::VoxelLodDistance => Text::option_name_value(
                 Text::literal(lang::get("3D Voxel LOD Distance")),
-                Text::literal(format!("{} chunks", g.voxel_lod_distance)),
+                Text::literal(lang::tr("%s chunks", &[&g.voxel_lod_distance])),
             ),
             H::VoxelLodPregen => labelled("3D Voxel LOD Pregen", on_off(g.voxel_lod_pregen)),
             H::VoxelLodVram => {

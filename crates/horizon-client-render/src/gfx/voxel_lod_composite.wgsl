@@ -2,7 +2,7 @@
 //
 // Blends the finished LOD buffer (Phase 7 SSAO opaque + Phase 8 back-to-front
 // translucent) into the main scene color target with Horizon `WorldLook` /
-// environment fog and a smooth 90%..100% distance fade at the far edge of the
+// environment fog and a smooth 85%..98% distance fade at the far edge of the
 // LOD render distance, writing Reverse-Z `lod_depth` with `GreaterEqual` so
 // near-world opaque terrain always wins while sky pixels receive LOD depth
 // before deferred sky, translucent terrain, clouds, weather, and entities.
@@ -50,7 +50,9 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
 
     let in_resident_shell = bound_d < 1.0 && d > bound_d;
     let has_opaque = d > 0.0 && !in_resident_shell && opaque_c.a >= 0.49;
-    let has_trans = trans_c.a > 0.001 && !in_resident_shell;
+    // Require valid opaque depth (`d > 0.0`) so translucent slivers at the far
+    // horizon never bypass distance fade and float as a jagged rim in the sky.
+    let has_trans = d > 0.0 && trans_c.a > 0.001 && !in_resident_shell;
 
     if !has_opaque && !has_trans {
         discard;
@@ -77,17 +79,19 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
         }
     }
 
-    let fog_f = max(env_f, 1.0 - fade) * u.fog_color.a;
+    // Keep aerial haze strictly unchanged inside 0..85% (where fade == 1.0),
+    // and smoothly blend 100% into horizon fog across the outer 85%..98% rim.
+    let fog_f = max(env_f * u.fog_color.a, 1.0 - fade);
 
     // Premultiplied-alpha composition: output (rgb * alpha, alpha).
     var acc_rgb = vec3<f32>(0.0);
     var acc_a = 0.0;
-    if has_opaque && fade > 0.002 {
+    if has_opaque && fade > 0.004 {
         let op_rgb = select(opaque_c.rgb, mix(opaque_c.rgb, u.fog_color.rgb, fog_f), u.misc.x > 0.5);
         acc_rgb = op_rgb * fade;
         acc_a = fade;
     }
-    if has_trans {
+    if has_trans && fade > 0.004 {
         let t_a = clamp(trans_c.a, 0.0, 1.0);
         let t_straight = trans_c.rgb / max(t_a, 1e-4);
         let t_rgb = select(t_straight, mix(t_straight, u.fog_color.rgb, fog_f), u.misc.x > 0.5 && d > 0.0);
@@ -96,7 +100,7 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
         acc_a = src_a + acc_a * (1.0 - src_a);
     }
 
-    if acc_a <= 0.002 {
+    if acc_a <= 0.004 {
         discard;
     }
 

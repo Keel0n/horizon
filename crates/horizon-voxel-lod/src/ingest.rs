@@ -176,6 +176,12 @@ impl VoxelLodWorld {
         self.pregen_bricks.contains(&key)
     }
 
+    /// Iterates over all brick keys already populated or merged by pregeneration.
+    #[inline]
+    pub fn pregen_keys(&self) -> impl Iterator<Item = BrickKey> + '_ {
+        self.pregen_bricks.iter().copied()
+    }
+
     /// Returns `true` if `key` exists either in memory or in the attached disk store.
     pub fn has_brick_or_stored(&mut self, key: BrickKey) -> bool {
         if self.bricks.contains_key(&key) {
@@ -186,21 +192,93 @@ impl VoxelLodWorld {
             .is_some_and(|s| s.contains_brick(key).unwrap_or(false))
     }
 
-    /// Inserts a coarse seed-sampled pregeneration brick **only** if `key` is
-    /// absent from both memory and the backing disk store.
+    /// Fills **only** empty (`AIR`) columns of an existing coarse (`level >= 2`)
+    /// brick from `pregen`, strictly preserving every non-empty real voxel.
     ///
-    /// Never overwrites real `L0`/`.mca`/live-chunk bricks or previously cached
-    /// bricks, and does **not** mark ancestors dirty so direct `L3`/`L2`
-    /// pregeneration never clobbers an existing `L4` root.
-    pub fn insert_pregen_brick_if_absent(&mut self, key: BrickKey, mut brick: Brick32) -> bool {
-        if self.has_brick_or_stored(key) || brick.is_empty() {
+    /// Returns `true` if at least one voxel was filled and the brick was queued
+    /// for re-meshing.
+    pub fn merge_pregen_into_empty(&mut self, key: BrickKey, pregen: Brick32) -> bool {
+        if key.level < 2 || pregen.is_empty() {
             return false;
         }
-        brick.compact();
-        let _ = self.insert_cached(key, brick, true);
-        self.pregen_bricks.insert(key);
-        self.enqueue_mesh_dirty(key);
+        if !self.bricks.contains_key(&key) {
+            let loaded = self
+                .store
+                .as_mut()
+                .and_then(|s| s.get_brick(key).ok().flatten());
+            let Some(existing) = loaded else {
+                return false;
+            };
+            let _ = self.insert_cached(key, existing, false);
+        }
+        let Some(existing) = self.bricks.get_mut(&key) else {
+            return false;
+        };
+        let mut any_filled = false;
+        for z in 0..BRICK_SIZE {
+            for x in 0..BRICK_SIZE {
+                let col_has_real = (0..BRICK_SIZE).any(|y| existing.get(x, y, z).is_non_empty());
+                if col_has_real {
+                    continue;
+                }
+                for y in 0..BRICK_SIZE {
+                    let v = pregen.get(x, y, z);
+                    if v.is_non_empty() {
+                        existing.set(x, y, z, v);
+                        any_filled = true;
+                    }
+                }
+            }
+        }
+        if any_filled {
+            existing.compact();
+            self.pregen_bricks.insert(key);
+            self.dirty_store.insert(key);
+            self.touch_access(key);
+            self.enqueue_mesh_dirty(key);
+            self.enqueue_neighbors_mesh_dirty(key);
+            true
+        } else {
+            self.pregen_bricks.insert(key);
+            false
+        }
+    }
 
+    /// Inserts a coarse seed-sampled pregeneration brick if `key` is absent from
+    /// memory and disk, or for `level >= 2` merges it into **empty (`AIR`)
+    /// columns only** of an existing partial real brick so unvisited octants
+    /// never leave sky cutouts.
+    ///
+    /// Never overwrites real `L0`/`.mca`/live-chunk voxels and does **not** mark
+    /// ancestors dirty so direct `L3`/`L2` pregeneration never clobbers an
+    /// existing `L4` root.
+    pub fn insert_pregen_brick_if_absent(&mut self, key: BrickKey, mut brick: Brick32) -> bool {
+        if brick.is_empty() || self.pregen_bricks.contains(&key) {
+            return false;
+        }
+        if !self.bricks.contains_key(&key) {
+            let stored = self
+                .store
+                .as_mut()
+                .and_then(|s| s.get_brick(key).ok().flatten());
+            if let Some(existing) = stored {
+                let _ = self.insert_cached(key, existing, false);
+            } else {
+                brick.compact();
+                let _ = self.insert_cached(key, brick, true);
+                self.pregen_bricks.insert(key);
+                self.enqueue_mesh_dirty(key);
+                self.enqueue_neighbors_mesh_dirty(key);
+                return true;
+            }
+        }
+        if key.level >= 2 {
+            return self.merge_pregen_into_empty(key, brick);
+        }
+        false
+    }
+
+    fn enqueue_neighbors_mesh_dirty(&mut self, key: BrickKey) {
         let neighbors = [
             BrickKey::new(key.level, key.x - 1, key.y, key.z),
             BrickKey::new(key.level, key.x + 1, key.y, key.z),
@@ -214,7 +292,6 @@ impl VoxelLodWorld {
                 self.enqueue_mesh_dirty(n);
             }
         }
-        true
     }
 
     /// Applies [`extract_surface_shell`] to `section`, records compression stats,
@@ -923,5 +1000,46 @@ mod tests {
         // Underground octant (0, 1, 0) must be cleared to air.
         let b = world.get_brick(k_under).expect("brick tracked");
         assert!(b.is_empty(), "stale underground octant was not cleared");
+    }
+
+    #[test]
+    fn partial_real_l4_brick_merges_pregen_into_empty_columns_only() {
+        let mut world = VoxelLodWorld::new(256);
+        let real_grass = PackedVoxel::new(2, 1, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let pregen_stone = PackedVoxel::new(1, 3, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+
+        // Ingest a single real L0 section and build up to a partial L4 brick.
+        let mut sec = DenseSection::empty();
+        for z in 0..SECTION_SIZE {
+            for x in 0..SECTION_SIZE {
+                sec.set(x, 4, z, real_grass);
+            }
+        }
+        world.ingest_section(0, 0, 0, &sec);
+        world.rebuild_dirty(16);
+
+        let k4 = BrickKey::new(4, 0, 0, 0);
+        let before = world.get_brick(k4).expect("partial L4 exists");
+        assert_eq!(before.get(0, 0, 0), real_grass);
+        assert!(before.get(20, 4, 20).is_air());
+        assert!(!world.is_pregen_brick(k4));
+
+        // Build a full pregen L4 brick with different material everywhere.
+        let mut pregen = Brick32::empty();
+        for z in 0..BRICK_SIZE {
+            for x in 0..BRICK_SIZE {
+                pregen.set(x, 4, z, pregen_stone);
+            }
+        }
+
+        assert!(world.insert_pregen_brick_if_absent(k4, pregen));
+        assert!(world.is_pregen_brick(k4));
+
+        let after = world.get_brick(k4).expect("merged L4 exists");
+        // Real column (0, 0) must be strictly preserved (no pregen voxel added at y=4).
+        assert_eq!(after.get(0, 0, 0), real_grass);
+        assert!(after.get(0, 4, 0).is_air());
+        // Previously empty column (20, 20) must now be filled from pregen.
+        assert_eq!(after.get(20, 4, 20), pregen_stone);
     }
 }

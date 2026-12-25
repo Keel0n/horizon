@@ -277,7 +277,7 @@ impl WorkerState {
             return;
         }
         let cfg = super::voxel_lod_pregen::PregenConfig::from_distance(self.config.distance_chunks);
-        let skip_keys: HashSet<BrickKey> = self.world.cached_keys().collect();
+        let skip_keys: HashSet<BrickKey> = self.world.pregen_keys().collect();
         if let Some(pool) = self.pregen_pool.as_mut() {
             pool.recenter_or_resize(self.center, cfg, &skip_keys);
             return;
