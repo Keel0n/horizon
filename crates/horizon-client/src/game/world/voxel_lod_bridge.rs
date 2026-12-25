@@ -537,7 +537,10 @@ impl WorkerState {
             chunk_x,
             chunk_z,
             sections,
-            ChunkSurfaceConfig::default(),
+            ChunkSurfaceConfig {
+                inpaint_caves: false,
+                ..ChunkSurfaceConfig::default()
+            },
             is_water,
             is_lava,
             is_vegetation,
@@ -987,9 +990,15 @@ fn decode_anvil_sections(root: &Tag, lut: &MaterialLut) -> Vec<(i32, DenseSectio
         }
         .min(511);
 
-        // Initialize air voxels with open-sky light (15) so exposed faces in Anvil
-        // chunks sample daylight instead of uninitialized 0 sky light.
-        let mut dense = DenseSection::filled(PackedVoxel::air_with_light(15, 0));
+        // Decode real per-voxel SkyLight when present so open sunlit caves/ravines
+        // keep their shells while dark enclosed underground caves remain stripped.
+        // Fall back to `PackedVoxel::AIR` (sky 0) when SkyLight is missing so buried
+        // pockets are not mistaken for sunlit air; solid blocks still receive sky 15.
+        let sky_light_bytes = match sec_tag.get("SkyLight") {
+            Some(Tag::ByteArray(b)) if b.len() >= 2048 => Some(b.as_slice()),
+            _ => None,
+        };
+        let mut dense = DenseSection::empty();
         if palette.len() == 1 {
             let c = palette[0];
             let block_light = if c.is_lava { 15 } else { 0 };
@@ -1023,12 +1032,23 @@ fn decode_anvil_sections(root: &Tag, lut: &MaterialLut) -> Vec<(i32, DenseSectio
             };
             let pal_idx = ((raw_long as u64 >> bit_off) & mask) as usize;
             let c = palette.get(pal_idx).copied().unwrap_or_default();
-            if c.mat_id == 0 || c.opacity == OpacityClass::Air {
-                continue;
-            }
             let x = idx & 15;
             let z = (idx >> 4) & 15;
             let y = idx >> 8;
+            if c.mat_id == 0 || c.opacity == OpacityClass::Air {
+                if let Some(bytes) = sky_light_bytes {
+                    let raw_b = bytes[idx >> 1];
+                    let sky = if (idx & 1) == 0 {
+                        raw_b & 0x0F
+                    } else {
+                        raw_b >> 4
+                    };
+                    if sky > 0 {
+                        dense.set(x, y, z, PackedVoxel::air_with_light(sky, 0));
+                    }
+                }
+                continue;
+            }
             let block_light = if c.is_lava { 15 } else { 0 };
             dense.set(
                 x,

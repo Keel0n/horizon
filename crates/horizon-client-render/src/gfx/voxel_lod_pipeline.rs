@@ -977,7 +977,13 @@ impl VoxelLodNinePhase {
                     depth_write_enabled: Some(depth_write),
                     depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: Default::default(),
-                    bias: Default::default(),
+                    // Reverse-Z (GreaterEqual): negative bias pushes LOD fragments
+                    // strictly behind coplanar/sloped near-world faces at any slope.
+                    bias: wgpu::DepthBiasState {
+                        constant: -2,
+                        slope_scale: -2.0,
+                        clamp: 0.0,
+                    },
                 }),
                 multisample: Default::default(),
                 multiview_mask: None,

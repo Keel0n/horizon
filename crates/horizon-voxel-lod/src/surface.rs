@@ -467,6 +467,13 @@ where
                         );
                         for sy in skirt_bottom..gy {
                             let orig = grid.get(x, sy, z);
+                            if !col.inpainted
+                                && orig.is_air()
+                                && (orig.sky_light() > 0
+                                    || (!config.inpaint_caves && orig.raw() != 0))
+                            {
+                                continue;
+                            }
                             let v = if !col.inpainted
                                 && orig.is_opaque()
                                 && !is_water(orig)
@@ -496,6 +503,12 @@ where
                     );
                     for sy in skirt_bottom..gy {
                         let orig = grid.get(x, sy, z);
+                        if !col.inpainted
+                            && orig.is_air()
+                            && (orig.sky_light() > 0 || (!config.inpaint_caves && orig.raw() != 0))
+                        {
+                            continue;
+                        }
                         let v = if !col.inpainted
                             && orig.is_opaque()
                             && !is_water(orig)
@@ -506,6 +519,41 @@ where
                             skirt_voxel(col.surface_voxel)
                         };
                         set_out(&mut out_sections, &mut kept_non_air, x, sy, z, v);
+                    }
+                }
+            }
+        }
+    }
+
+    // Preserve real 3D sunlit/open cave & ravine shells beneath overhangs:
+    // keep any non-air voxel below `col.surface_y` (including adjacent water/lava)
+    // when at least one of its 6 in-chunk neighbors is air with `sky_light > 0`.
+    // Deep enclosed underground caves (`sky_light == 0`) remain 100% stripped.
+    let max_y = grid.max_y();
+    let is_sunlit_air = |v: PackedVoxel| v.is_air() && v.sky_light() > 0;
+    for (sy, sec) in sections {
+        let base_y = *sy * SECTION_SIZE as i32;
+        for ly in 0..SECTION_SIZE {
+            let y = base_y + ly as i32;
+            for z in 0..SECTION_SIZE {
+                for x in 0..SECTION_SIZE {
+                    let idx = (z << 4) | x;
+                    let col = columns[idx];
+                    if col.kind == ColumnKind::Empty || col.inpainted || y >= col.surface_y {
+                        continue;
+                    }
+                    let v = sec.get(x, ly, z);
+                    if v.is_air() {
+                        continue;
+                    }
+                    let exposed = (y < max_y && is_sunlit_air(grid.get(x, y + 1, z)))
+                        || (y > min_y && is_sunlit_air(grid.get(x, y - 1, z)))
+                        || (x > 0 && is_sunlit_air(grid.get(x - 1, y, z)))
+                        || (x + 1 < SECTION_SIZE && is_sunlit_air(grid.get(x + 1, y, z)))
+                        || (z > 0 && is_sunlit_air(grid.get(x, y, z - 1)))
+                        || (z + 1 < SECTION_SIZE && is_sunlit_air(grid.get(x, y, z + 1)));
+                    if exposed {
+                        set_out(&mut out_sections, &mut kept_non_air, x, y, z, v);
                     }
                 }
             }
@@ -1719,6 +1767,120 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn open_ravine_and_overhang_keep_floor_and_walls_without_dirt_seal() {
+        let mut world = HashMap::new();
+        let dirt =
+            || PackedVoxel::new(ID_DIRT, 0, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let sky_air = || PackedVoxel::air_with_light(12, 0);
+
+        for z in 0..SECTION_SIZE {
+            for x in 0..SECTION_SIZE {
+                // Solid base below the ravine floor.
+                for y in 40..=50 {
+                    set_block(&mut world, x, y, z, stone());
+                }
+                if (4..=11).contains(&x) {
+                    // Open sunlit ravine floor at y = 50, sunlit air up to y = 65.
+                    for y in 51..=65 {
+                        set_block(&mut world, x, y, z, sky_air());
+                    }
+                    // Overhang arch / roof spanning x = 4..=7 at y = 66..=68.
+                    if x <= 7 {
+                        for y in 66..=67 {
+                            set_block(&mut world, x, y, z, stone());
+                        }
+                        set_block(&mut world, x, 68, z, grass());
+                        set_block(&mut world, x, 69, z, sky_air());
+                    }
+                } else {
+                    // Ravine side walls rising to y = 68.
+                    for y in 51..=67 {
+                        set_block(&mut world, x, y, z, stone());
+                    }
+                    set_block(&mut world, x, 68, z, grass());
+                    set_block(&mut world, x, 69, z, sky_air());
+                }
+            }
+        }
+
+        let input = to_vec(world);
+        let cfg = ChunkSurfaceConfig {
+            inpaint_caves: false,
+            ..ChunkSurfaceConfig::default()
+        };
+        let (out, stats) = extract_chunk_surface_with_skirt(
+            &input,
+            cfg,
+            |v| v.block_id() == ID_WATER,
+            |v| v.block_id() == ID_LAVA,
+            |v| v.block_id() == ID_LOG,
+            |v| if v.block_id() == ID_GRASS { dirt() } else { v },
+        );
+
+        assert_eq!(stats.cave_openings_inpainted, 0);
+        // Overhang roof top and sunlit ravine floor beneath it must both be kept.
+        assert_eq!(get_block(&out, 6, 68, 8).block_id(), ID_GRASS);
+        assert_eq!(get_block(&out, 6, 50, 8).block_id(), ID_STONE);
+        // Overhang underside (y = 66) exposed to sky_air at y = 65 must be kept.
+        assert_eq!(get_block(&out, 6, 66, 8).block_id(), ID_STONE);
+        // Ravine walls facing sunlit air must be kept.
+        assert_eq!(get_block(&out, 3, 55, 8).block_id(), ID_STONE);
+        assert_eq!(get_block(&out, 12, 55, 8).block_id(), ID_STONE);
+        // Mouth under the overhang (x = 7, y = 55) must remain open air, NOT dirt curtain.
+        assert!(
+            get_block(&out, 7, 55, 8).is_air(),
+            "cave mouth under overhang must stay open, got {:?}",
+            get_block(&out, 7, 55, 8)
+        );
+        // Deep buried stone (y = 45) far from sunlit air must remain stripped.
+        assert!(get_block(&out, 6, 45, 8).is_air());
+    }
+
+    #[test]
+    fn deep_dark_underground_cave_still_stripped() {
+        let mut world = HashMap::new();
+        let dark_air = || PackedVoxel::air_with_light(0, 0);
+        for z in 0..SECTION_SIZE {
+            for x in 0..SECTION_SIZE {
+                for y in 0..=64 {
+                    set_block(&mut world, x, y, z, if y == 64 { grass() } else { stone() });
+                }
+                set_block(&mut world, x, 65, z, PackedVoxel::air_with_light(15, 0));
+            }
+        }
+        // Carve a completely enclosed dark cave room at y = 10..=18, x/z = 4..=11.
+        for z in 4..=11 {
+            for x in 4..=11 {
+                for y in 10..=18 {
+                    set_block(&mut world, x, y, z, dark_air());
+                }
+            }
+        }
+
+        let input = to_vec(world);
+        let cfg = ChunkSurfaceConfig {
+            inpaint_caves: false,
+            ..ChunkSurfaceConfig::default()
+        };
+        let (out, stats) = extract_chunk_surface(
+            &input,
+            cfg,
+            |v| v.block_id() == ID_WATER,
+            |v| v.block_id() == ID_LAVA,
+            |v| v.block_id() == ID_LOG,
+        );
+
+        assert_eq!(stats.cave_openings_inpainted, 0);
+        // Surface stays intact.
+        assert_eq!(get_block(&out, 8, 64, 8).block_id(), ID_GRASS);
+        // All walls/floor/ceiling around the dark underground cave must stay stripped.
+        assert!(get_block(&out, 8, 9, 8).is_air());
+        assert!(get_block(&out, 8, 19, 8).is_air());
+        assert!(get_block(&out, 3, 14, 8).is_air());
+        assert!(get_block(&out, 12, 14, 8).is_air());
     }
 
     #[test]
