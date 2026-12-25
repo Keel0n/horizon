@@ -333,6 +333,10 @@ pub(super) fn build_bricks_from_columns(
                 // Seal brick boundaries down to sea level so adjacent ocean/valley
                 // bricks never expose sky under a cliff face.
                 min_nbr_g = min_nbr_g.min(sea_vy);
+            } else if is_edge && c.water_top_y.is_some() {
+                // Seal steep underwater seabed drops across brick borders so
+                // grazing views of distant oceans never glint with sky cracks.
+                min_nbr_g = min_nbr_g.min(top_g - 2);
             }
             // Clamp skirt floor to avoid deep negative-Y bloat on extreme spikes.
             let floor_g = min_nbr_g.max(sea_vy - 4).max(-4);

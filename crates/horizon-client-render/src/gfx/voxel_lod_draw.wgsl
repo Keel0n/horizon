@@ -20,6 +20,7 @@ const MODEL_FLAG_HAS_TINT: u32 = 1u << 0u;
 const MODEL_FLAG_USES_BIOME_LUT: u32 = 1u << 1u;
 const MODEL_FLAG_IS_TRANSLUCENT: u32 = 1u << 2u;
 const MODEL_FLAG_SHADED_AND_AO: u32 = 1u << 3u;
+const MODEL_FLAG_IS_FLUID: u32 = 1u << 4u;
 
 struct SectionMeta {
     pos_lo: u32,
@@ -256,18 +257,10 @@ fn vs_main(
         || face >= 6u;
     let tint_state = (face_data >> 24u) & 0x03u;
     let is_translucent = (model.flags & MODEL_FLAG_IS_TRANSLUCENT) != 0u;
+    let is_fluid = (model.flags & MODEL_FLAG_IS_FLUID) != 0u;
     let has_ao = (model.flags & MODEL_FLAG_SHADED_AND_AO) != 0u;
     let emission = f32((model.flags >> 8u) & 0x0Fu);
     let is_emissive = emission >= 14.0;
-
-    // Extract face bounds in [0..1] (inclusive 4-bit endpoints in 1/16 steps).
-    let min_u = f32(face_data & 0x0Fu) / 16.0;
-    let max_u = f32(((face_data >> 4u) & 0x0Fu) + 1u) / 16.0;
-    let min_v = f32((face_data >> 8u) & 0x0Fu) / 16.0;
-    let max_v = f32(((face_data >> 12u) & 0x0Fu) + 1u) / 16.0;
-    let full_bounds = vec4<f32>(0.0, 1.0, 0.0, 1.0);
-    let face_bounds = select(vec4<f32>(min_u, max_u, min_v, max_v), full_bounds, face >= 6u);
-    let indent = select(extract_indent(face_data), 0.0, face >= 6u);
 
     // Camera-relative integer section math (spec §8.2).
     let sec = sections[sid];
@@ -280,6 +273,20 @@ fn vs_main(
         pos_lvl.y * scale_i,
         pos_lvl.z * scale_i,
     ) - u.cam_sec_bias.xyz;
+
+    // Extract face bounds in [0..1] (inclusive 4-bit endpoints in 1/16 steps).
+    // For coarse fluids (L1..L4), keep side walls full-height and scale the
+    // 2/16 surface indent into world units (indent / scale_f) so ocean tops
+    // stay coplanar instead of stair-stepping 0.5..2.0 blocks across LOD seams.
+    let min_u = f32(face_data & 0x0Fu) / 16.0;
+    let max_u = f32(((face_data >> 4u) & 0x0Fu) + 1u) / 16.0;
+    let min_v = f32((face_data >> 8u) & 0x0Fu) / 16.0;
+    let max_v = f32(((face_data >> 12u) & 0x0Fu) + 1u) / 16.0;
+    let full_bounds = vec4<f32>(0.0, 1.0, 0.0, 1.0);
+    let use_full_bounds = face >= 6u || (is_fluid && lvl > 0u);
+    let face_bounds = select(vec4<f32>(min_u, max_u, min_v, max_v), full_bounds, use_full_bounds);
+    let raw_indent = select(extract_indent(face_data), 0.0, face >= 6u);
+    let indent = select(raw_indent, raw_indent / scale_f, is_fluid && lvl > 0u);
 
     let du = f32(len_m1 + 1u);
     let dv = f32(wid_m1 + 1u);

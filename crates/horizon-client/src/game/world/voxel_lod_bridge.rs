@@ -1813,6 +1813,7 @@ impl VoxelLodBridge {
                 || name.contains("mushroom")
                 || name.contains("seagrass")
                 || name.contains("kelp")
+                || name == "minecraft:sea_pickle"
                 || name.contains("sugar_cane")
                 || name.contains("vine")
                 || (name.contains("roots") && !name.contains("mangrove_roots"))

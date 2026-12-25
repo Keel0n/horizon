@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 
 use crate::ingest::{DenseSection, SECTION_SIZE, SectionInput};
-use crate::voxel::PackedVoxel;
+use crate::voxel::{PackedVoxel, ShapeHint};
 
 const CHUNK_AREA: usize = SECTION_SIZE * SECTION_SIZE;
 const MAX_CAVE_RAY: usize = 5;
@@ -83,7 +83,7 @@ impl Default for ChunkSurfaceConfig {
         Self {
             cave_drop_threshold: 5,
             cave_dark_sky_light: 8,
-            edge_skirt_depth: 3,
+            edge_skirt_depth: 6,
             max_cave_component_area: 80,
             inpaint_caves: true,
         }
@@ -305,9 +305,17 @@ where
                         continue;
                     }
 
-                    // Underwater transparent plants (seagrass, kelp) inside water volume.
+                    // Replace submerged aquatic cross-plants (seagrass, kelp, sea_pickle)
+                    // with the enclosing water voxel so oceans stay clean and watertight
+                    // without dark underwater stick silhouettes.
                     if in_water && !v.is_opaque() {
-                        water_spans[idx].push((y, v));
+                        if v.shape_hint() == ShapeHint::Cross {
+                            if let Some(&(_, wv)) = water_spans[idx].first() {
+                                water_spans[idx].push((y, wv));
+                            }
+                        } else {
+                            water_spans[idx].push((y, v));
+                        }
                         last_air_raw = None;
                         continue;
                     }
@@ -1306,6 +1314,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn submerged_cross_plants_replaced_with_water_while_surface_flowers_kept() {
+        let mut world = HashMap::new();
+        for z in 0..16 {
+            for x in 0..16 {
+                set_block(&mut world, x, 45, z, sand());
+                for y in 46..=62 {
+                    set_block(&mut world, x, y, z, water());
+                }
+            }
+        }
+        // Submerged kelp/seagrass (cross plant inside water volume).
+        set_block(&mut world, 4, 46, 4, flower());
+        set_block(&mut world, 4, 47, 4, flower());
+        // Above-water flower on a tiny dry island column.
+        set_block(&mut world, 10, 64, 10, grass());
+        set_block(&mut world, 10, 65, 10, flower());
+
+        let input = to_vec(world);
+        let (out, _) = extract_chunk_surface(
+            &input,
+            ChunkSurfaceConfig::default(),
+            |v| v.block_id() == ID_WATER,
+            |v| v.block_id() == ID_LAVA,
+            |v| v.block_id() == ID_LOG,
+        );
+
+        assert_eq!(get_block(&out, 4, 46, 4).block_id(), ID_WATER);
+        assert_eq!(get_block(&out, 4, 47, 4).block_id(), ID_WATER);
+        assert_eq!(get_block(&out, 10, 65, 10).block_id(), flower().block_id());
     }
 
     #[test]

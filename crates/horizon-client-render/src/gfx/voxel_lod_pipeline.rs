@@ -125,11 +125,17 @@ pub fn build_static_quad_indices(quad_count: u32) -> Vec<u16> {
 /// Packs rendered near-world chunk columns `(cx, cz)` into a compact 2D
 /// 1-bit-per-chunk bitmask for exact fragment cutout in `voxel_lod_draw.wgsl`.
 ///
+/// Erodes the mask inward by 1 chunk: a bit `(cx, cz)` is set only when
+/// `(cx, cz)` AND all 4 cardinal neighbors `(cx±1, cz)`, `(cx, cz±1)` are
+/// present in `columns`. This prevents outer boundary chunks (e.g. at `RD = 2`)
+/// from carving sky-void chasms behind foreground cliffs, trees, and sand.
+///
 /// Returns `([min_cx, min_cz, width, height], words)` where bit
-/// `lz * width + lx` is `1` iff chunk `(min_cx + lx, min_cz + lz)` is present.
-/// Returns `([0, 0, 0, 0], vec![0])` when `columns` is empty.
+/// `lz * width + lx` is `1` iff chunk `(min_cx + lx, min_cz + lz)` is an
+/// interior column. Returns `([0, 0, 0, 0], vec![0])` when empty or when no
+/// interior columns survive erosion.
 pub fn build_chunk_mask(columns: impl IntoIterator<Item = (i32, i32)>) -> ([i32; 4], Vec<u32>) {
-    let mut cols: Vec<(i32, i32)> = columns.into_iter().collect();
+    let cols: Vec<(i32, i32)> = columns.into_iter().collect();
     if cols.is_empty() {
         return ([0, 0, 0, 0], vec![0]);
     }
@@ -152,12 +158,29 @@ pub fn build_chunk_mask(columns: impl IntoIterator<Item = (i32, i32)>) -> ([i32;
     let width = width_i64 as usize;
     let height = height_i64 as usize;
     let word_count = (width * height).div_ceil(32);
-    let mut words = vec![0u32; word_count.max(1)];
-    for (cx, cz) in cols.drain(..) {
+    let mut raw = vec![false; width * height];
+    for (cx, cz) in cols {
         let lx = (i64::from(cx) - i64::from(min_cx)) as usize;
         let lz = (i64::from(cz) - i64::from(min_cz)) as usize;
-        let bit_idx = lz * width + lx;
-        words[bit_idx >> 5] |= 1u32 << (bit_idx & 31);
+        raw[lz * width + lx] = true;
+    }
+    let mut words = vec![0u32; word_count.max(1)];
+    let mut any_interior = false;
+    if width >= 3 && height >= 3 {
+        for lz in 1..(height - 1) {
+            let row = lz * width;
+            for lx in 1..(width - 1) {
+                let idx = row + lx;
+                if raw[idx] && raw[idx - 1] && raw[idx + 1] && raw[idx - width] && raw[idx + width]
+                {
+                    words[idx >> 5] |= 1u32 << (idx & 31);
+                    any_interior = true;
+                }
+            }
+        }
+    }
+    if !any_interior {
+        return ([0, 0, 0, 0], vec![0]);
     }
     ([min_cx, min_cz, width as i32, height as i32], words)
 }
@@ -2374,9 +2397,23 @@ mod tests {
         assert_eq!(bounds, [0, 0, 0, 0]);
         assert_eq!(words, vec![0]);
 
-        let present = [(-5, -3), (-5, 0), (0, 0), (3, -2), (3, 1)];
+        // Isolated sparse columns have no interior cells after 1-chunk erosion.
+        let sparse = [(-5, -3), (-5, 0), (0, 0), (3, -2), (3, 1)];
+        let (bounds, words) = build_chunk_mask(sparse.iter().copied());
+        assert_eq!(bounds, [0, 0, 0, 0]);
+        assert_eq!(words, vec![0]);
+    }
+
+    #[test]
+    fn chunk_mask_erodes_outer_boundary_by_one_chunk() {
+        let mut present = Vec::new();
+        for cz in -2..=2 {
+            for cx in -2..=2 {
+                present.push((cx, cz));
+            }
+        }
         let (bounds, words) = build_chunk_mask(present.iter().copied());
-        assert_eq!(bounds, [-5, -3, 9, 5]);
+        assert_eq!(bounds, [-2, -2, 5, 5]);
         let is_set = |cx: i32, cz: i32| -> bool {
             let lx = cx - bounds[0];
             let lz = cz - bounds[1];
@@ -2386,13 +2423,22 @@ mod tests {
             let bit = (lz * bounds[2] + lx) as usize;
             (words[bit >> 5] & (1u32 << (bit & 31))) != 0
         };
-        for &(cx, cz) in &present {
-            assert!(is_set(cx, cz), "expected ({cx},{cz}) to be set");
+        for cz in -2..=2 {
+            for cx in -2..=2 {
+                let interior = (-1..=1).contains(&cx) && (-1..=1).contains(&cz);
+                assert_eq!(
+                    is_set(cx, cz),
+                    interior,
+                    "unexpected mask bit for ({cx},{cz}) in 5x5 block"
+                );
+            }
         }
-        assert!(!is_set(-4, -3));
-        assert!(!is_set(0, -1));
-        assert!(!is_set(-6, 0));
-        assert!(!is_set(4, 0));
+
+        // Cross/plus shape: only center has all 4 cardinal neighbors.
+        let plus = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)];
+        let (bounds, words) = build_chunk_mask(plus.iter().copied());
+        assert_eq!(bounds, [-1, -1, 3, 3]);
+        assert_eq!(words, vec![1u32 << 4]);
     }
 
     #[test]
