@@ -312,7 +312,12 @@ fn vs_main(
         vec2<f32>(0.5 / 16.0, 15.5 / 16.0),
         0.0,
     ).rgb;
-    let ambient_floor = max(vec3<f32>(0.10), sky_ref * 0.42);
+    let is_dark_cave = sky_light < 0.5 && eff_bl < 0.5;
+    let ambient_floor = select(
+        max(vec3<f32>(0.10), sky_ref * 0.42),
+        vec3<f32>(0.03),
+        is_dark_cave,
+    );
     let raw_light = select(
         max(textureSampleLevel(lightmap, lightmap_sampler, light_uv, 0.0).rgb, ambient_floor),
         vec3<f32>(1.0),

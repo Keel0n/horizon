@@ -560,6 +560,92 @@ where
         }
     }
 
+    // Watertight dark boundary cap for real chunks (`!config.inpaint_caves`):
+    // every real loaded-section air cell strictly below `col.surface_y` with
+    // `sky_light == 0` that shares a 6-connected face with in-chunk sunlit air
+    // (`sky_light > 0`) becomes a dark opaque cap voxel (`sky_light = 0`,
+    // `block_light = 0`). Every 6-connected path from sunlit cave air into
+    // stripped dark cave air terminates on solid dark stone with zero magic
+    // depth constants, while deeper dark cave cells stay stripped and
+    // above-surface air is never modified.
+    if !config.inpaint_caves {
+        let mut dark_caps: Vec<(usize, i32, usize, PackedVoxel)> = Vec::new();
+        for (sy, sec) in sections {
+            let base_y = *sy * SECTION_SIZE as i32;
+            for ly in 0..SECTION_SIZE {
+                let y = base_y + ly as i32;
+                for z in 0..SECTION_SIZE {
+                    for x in 0..SECTION_SIZE {
+                        let idx = (z << 4) | x;
+                        let col = columns[idx];
+                        if col.kind == ColumnKind::Empty || col.inpainted || y >= col.surface_y {
+                            continue;
+                        }
+                        let v = sec.get(x, ly, z);
+                        if !v.is_air() || v.sky_light() > 0 {
+                            continue;
+                        }
+                        let borders_sunlit = (y < max_y && is_sunlit_air(grid.get(x, y + 1, z)))
+                            || (y > min_y && is_sunlit_air(grid.get(x, y - 1, z)))
+                            || (x > 0 && is_sunlit_air(grid.get(x - 1, y, z)))
+                            || (x + 1 < SECTION_SIZE && is_sunlit_air(grid.get(x + 1, y, z)))
+                            || (z > 0 && is_sunlit_air(grid.get(x, y, z - 1)))
+                            || (z + 1 < SECTION_SIZE && is_sunlit_air(grid.get(x, y, z + 1)));
+                        if !borders_sunlit {
+                            continue;
+                        }
+
+                        let mut mat = [
+                            (y < max_y).then(|| grid.get(x, y + 1, z)),
+                            (y > min_y).then(|| grid.get(x, y - 1, z)),
+                            (x > 0).then(|| grid.get(x - 1, y, z)),
+                            (x + 1 < SECTION_SIZE).then(|| grid.get(x + 1, y, z)),
+                            (z > 0).then(|| grid.get(x, y, z - 1)),
+                            (z + 1 < SECTION_SIZE).then(|| grid.get(x, y, z + 1)),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .find(|n| {
+                            n.is_opaque() && !is_water(*n) && !is_lava(*n) && !is_vegetation(*n)
+                        });
+
+                        // Mid-air mouth cell not touching a wall: borrow from the
+                        // nearest opaque stratum overhead (the overhang roof rock)
+                        // before falling back to the column's skirt material.
+                        if mat.is_none() {
+                            for ry in (y + 1)..col.surface_y {
+                                let rv = grid.get(x, ry, z);
+                                if rv.is_opaque()
+                                    && !is_water(rv)
+                                    && !is_lava(rv)
+                                    && !is_vegetation(rv)
+                                {
+                                    mat = Some(rv);
+                                    break;
+                                }
+                            }
+                        }
+
+                        let fallback = skirt_voxel(col.surface_voxel);
+                        let chosen = mat.unwrap_or(fallback);
+                        if chosen.is_air() {
+                            continue;
+                        }
+                        let cap = chosen
+                            .with_sky_light(0)
+                            .with_block_light(0)
+                            .with_opacity_class(crate::voxel::OpacityClass::Opaque)
+                            .with_shape_hint(ShapeHint::FullCube);
+                        dark_caps.push((x, y, z, cap));
+                    }
+                }
+            }
+        }
+        for (x, y, z, cap) in dark_caps {
+            set_out(&mut out_sections, &mut kept_non_air, x, y, z, cap);
+        }
+    }
+
     // Preserve baked air light immediately adjacent to kept non-air voxels when
     // the input chunk carries explicit light data (live chunks).
     if has_explicit_air_light {
@@ -1881,6 +1967,103 @@ mod tests {
         assert!(get_block(&out, 8, 19, 8).is_air());
         assert!(get_block(&out, 3, 14, 8).is_air());
         assert!(get_block(&out, 12, 14, 8).is_air());
+    }
+
+    #[test]
+    fn dark_boundary_cap_seals_sunlit_to_dark_cave_transition_watertight() {
+        let mut world = HashMap::new();
+        let sky_air = || PackedVoxel::air_with_light(6, 0);
+        // Include both explicit dark air and raw() == 0 dark air inside loaded sections.
+        let explicit_dark_air = || PackedVoxel::air_with_light(0, 1);
+
+        // Build a solid hillside from y = 32..=64 with a horizontal tunnel at y = 40..=44,
+        // z = 6..=9 running from x = 0..=15.
+        // x = 0..=6: sunlit tunnel air (sky_light = 6).
+        // x = 7: transition dark air (sky_light = 0, raw() == 0 on y=42, explicit dark elsewhere).
+        // x = 8..=15: deeper dark cave air (sky_light = 0).
+        // Also leave a missing unloaded section at sy = 1 (y = 16..=31) to ensure missing
+        // sections are never capped.
+        for z in 0..SECTION_SIZE {
+            for x in 0..SECTION_SIZE {
+                for y in 32..=64 {
+                    set_block(&mut world, x, y, z, if y == 64 { grass() } else { stone() });
+                }
+                set_block(&mut world, x, 65, z, PackedVoxel::air_with_light(15, 0));
+            }
+        }
+        for z in 6..=9 {
+            for y in 40..=44 {
+                for x in 0..=6 {
+                    set_block(&mut world, x, y, z, sky_air());
+                }
+                let dark = if y == 42 {
+                    PackedVoxel::AIR
+                } else {
+                    explicit_dark_air()
+                };
+                set_block(&mut world, 7, y, z, dark);
+                for x in 8..=15 {
+                    set_block(&mut world, x, y, z, PackedVoxel::AIR);
+                }
+            }
+        }
+
+        // Also verify above-surface air directly beside sunlit air is never capped.
+        set_block(&mut world, 2, 65, 2, PackedVoxel::AIR);
+
+        // Verify a missing section below (sy = 1, y = 16..=31) touching sunlit air at y = 32
+        // does NOT receive dark cap voxels because grid.section(1) is None.
+        set_block(&mut world, 1, 32, 1, sky_air());
+
+        let input = to_vec(world);
+        let cfg = ChunkSurfaceConfig {
+            inpaint_caves: false,
+            ..ChunkSurfaceConfig::default()
+        };
+        let (out, stats) = extract_chunk_surface_with_skirt(
+            &input,
+            cfg,
+            |v| v.block_id() == ID_WATER,
+            |v| v.block_id() == ID_LAVA,
+            |v| v.block_id() == ID_LOG,
+            |v| if v.block_id() == ID_GRASS { dirt() } else { v },
+        );
+
+        assert_eq!(stats.cave_openings_inpainted, 0);
+        // Sunlit tunnel interior remains open air, and sunlit walls around it stay kept.
+        for z in 6..=9 {
+            for y in 40..=44 {
+                assert!(
+                    get_block(&out, 5, y, z).is_air(),
+                    "sunlit cave air was wrongly capped at (5,{y},{z})"
+                );
+                // Every x = 7 dark boundary cell (including raw() == 0 at y = 42) must be
+                // sealed by a dark opaque stone cap with sky_light == 0 and block_light == 0.
+                let cap = get_block(&out, 7, y, z);
+                assert!(
+                    cap.is_opaque(),
+                    "missing dark boundary cap at (7,{y},{z}), got {cap:?}"
+                );
+                assert_eq!(cap.block_id(), ID_STONE, "cap should borrow cave stone");
+                assert_eq!(cap.sky_light(), 0);
+                assert_eq!(cap.block_light(), 0);
+                assert_eq!(cap.shape_hint(), ShapeHint::FullCube);
+                // Deeper dark cave cells remain stripped AIR.
+                for x in 8..=15 {
+                    assert!(
+                        get_block(&out, x, y, z).is_air(),
+                        "deep dark cave cell was wrongly capped at ({x},{y},{z})"
+                    );
+                }
+            }
+            // Sunlit tunnel floor/ceiling remain intact.
+            assert_eq!(get_block(&out, 5, 39, z).block_id(), ID_STONE);
+            assert_eq!(get_block(&out, 5, 45, z).block_id(), ID_STONE);
+        }
+        // Above-surface air untouched.
+        assert!(get_block(&out, 2, 65, 2).is_air());
+        // Missing unloaded section (sy = 1, y = 31) untouched.
+        assert!(get_block(&out, 1, 31, 1).is_air());
     }
 
     #[test]
