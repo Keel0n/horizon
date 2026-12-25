@@ -12614,8 +12614,8 @@ impl Renderer {
                             fog_env,
                             fog_enabled,
                             lod_distance_blocks: lod_dist,
-                            subdivision_px: 64.0,
-                            request_queue_limit: 128,
+                            subdivision_px: 28.0,
+                            request_queue_limit: 512,
                             cleaner: None,
                         },
                     );

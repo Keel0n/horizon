@@ -78,16 +78,83 @@ pub(super) struct PregenStats {
     pub(super) radius_chunks: u32,
 }
 
+/// Lightweight palette of leaf block classes used for deterministic distant
+/// biome canopy hints at `L2`/`L3`/`L4`.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CanopyPalette {
+    pub(super) oak: BlockLodClass,
+    pub(super) dark_oak: BlockLodClass,
+    pub(super) birch: BlockLodClass,
+    pub(super) spruce: BlockLodClass,
+    pub(super) jungle: BlockLodClass,
+    pub(super) cherry: BlockLodClass,
+    pub(super) acacia: BlockLodClass,
+    pub(super) mangrove: BlockLodClass,
+    pub(super) azalea: BlockLodClass,
+    pub(super) pale_oak: BlockLodClass,
+}
+
 /// Read-only lookup tables shared across pregen worker threads.
 pub(super) struct PregenContext {
     pub(super) terrain: Arc<horizon_client::vanillagen::VanillaTerrain>,
     pub(super) state_to_class: Arc<Vec<BlockLodClass>>,
     pub(super) biome_map: Arc<Vec<u16>>,
+    pub(super) biome_id_to_name: Arc<Vec<String>>,
+    pub(super) canopy: CanopyPalette,
     pub(super) default_biome_id: u16,
     pub(super) water_mat_ids: Arc<HashSet<u16>>,
     pub(super) stone_class: BlockLodClass,
     pub(super) default_water_class: BlockLodClass,
     pub(super) sea_level: i32,
+}
+
+/// Deterministic fast 2D integer hash (zero allocation, identical across threads).
+#[inline]
+fn world_hash(wx: i32, wz: i32) -> u32 {
+    let mut h = (wx as u32).wrapping_mul(0x9E37_79B1) ^ (wz as u32).wrapping_mul(0x85EB_CA77);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^= h >> 16;
+    h
+}
+
+/// Returns `(leaf_class, density_pct, max_extra_height_blocks)` for biomes that
+/// visibly read as forested/canopied from high altitude and long range.
+#[inline]
+fn biome_canopy_spec(
+    biome_name: &str,
+    canopy: &CanopyPalette,
+) -> Option<(BlockLodClass, u32, i32)> {
+    let short = biome_name.strip_prefix("minecraft:").unwrap_or(biome_name);
+    let (cls, density, max_h) = match short {
+        "cherry_grove" => (canopy.cherry, 58, 9),
+        "dark_forest" => (canopy.dark_oak, 82, 10),
+        "pale_garden" => (canopy.pale_oak, 78, 10),
+        // Dappled bamboo-jungle accent (never thick opaque cubic bamboo poles).
+        "bamboo_jungle" => (canopy.jungle, 46, 11),
+        "jungle" => (canopy.jungle, 78, 13),
+        "sparse_jungle" => (canopy.jungle, 40, 10),
+        "birch_forest" | "old_growth_birch_forest" => (canopy.birch, 62, 8),
+        "taiga" | "snowy_taiga" | "old_growth_pine_taiga" | "old_growth_spruce_taiga" => {
+            (canopy.spruce, 68, 11)
+        }
+        "forest" | "flower_forest" => (canopy.oak, 64, 8),
+        "grove" => (canopy.spruce, 56, 9),
+        "meadow" => (canopy.oak, 14, 6),
+        "savanna" | "savanna_plateau" | "windswept_savanna" => (canopy.acacia, 32, 6),
+        "swamp" => (canopy.oak, 42, 7),
+        "mangrove_swamp" => (canopy.mangrove, 62, 8),
+        "wooded_badlands" => (canopy.oak, 34, 6),
+        "lush_caves" => (canopy.azalea, 30, 5),
+        _ => return None,
+    };
+    if cls.mat_id == 0 {
+        None
+    } else {
+        Some((cls, density, max_h))
+    }
 }
 
 /// One generated batch of bricks for a single tile (or `2x2` sibling group).
@@ -163,6 +230,9 @@ pub(super) struct ColumnCell {
     pub(super) skirt_voxel: PackedVoxel,
     pub(super) water_top_y: Option<i32>,
     pub(super) water_voxel: PackedVoxel,
+    /// Optional deterministic canopy crown hint (`level <= 4`, dry land only).
+    pub(super) canopy_voxel: PackedVoxel,
+    pub(super) canopy_extra_h: i32,
     pub(super) present: bool,
 }
 
@@ -174,6 +244,8 @@ impl Default for ColumnCell {
             skirt_voxel: PackedVoxel::AIR,
             water_top_y: None,
             water_voxel: PackedVoxel::AIR,
+            canopy_voxel: PackedVoxel::AIR,
+            canopy_extra_h: 0,
             present: false,
         }
     }
@@ -276,6 +348,24 @@ pub(super) fn build_bricks_from_columns(
                 for vy in (top_g + 1)..=w_vy {
                     set_world_vy(lx, vy, lz, c.water_voxel);
                 }
+            } else if c.canopy_voxel.is_non_empty() && c.canopy_extra_h > 0 {
+                // Deterministic biome canopy crown hint on dry land only (never over water).
+                // At L2/L3 this gives organic dappled crowns with varied heights; at L4 it
+                // adds subtle forest tint variation without inflating flat slabs.
+                let extra_voxels = if level <= 3 {
+                    ((c.canopy_extra_h + scale - 1) / scale).clamp(1, 2)
+                } else {
+                    1
+                };
+                if level <= 3 {
+                    for dv in 1..=extra_voxels {
+                        set_world_vy(lx, top_g + dv, lz, c.canopy_voxel);
+                    }
+                } else {
+                    // At L4 (16-block cells), replace only the top surface voxel so distant
+                    // forests keep their biome canopy color without raising hills by 16 blocks.
+                    set_world_vy(lx, top_g, lz, c.canopy_voxel);
+                }
             }
         }
     }
@@ -314,12 +404,15 @@ pub(super) fn generate_surface_bricks(
     ) else {
         return Vec::new();
     };
-    let cells = lod_columns_to_cells(&columns, ctx);
+    let cells = lod_columns_to_cells(&columns, min_x, min_z, scale, ctx);
     build_bricks_from_columns(level, bx, bz, ctx.sea_level, &cells)
 }
 
 fn lod_columns_to_cells(
     columns: &[LodColumn],
+    min_x: i32,
+    min_z: i32,
+    scale: i32,
     ctx: &PregenContext,
 ) -> Box<[ColumnCell; BRICK_SIZE * BRICK_SIZE]> {
     let mut cells = Box::new([ColumnCell::default(); BRICK_SIZE * BRICK_SIZE]);
@@ -327,6 +420,10 @@ fn lod_columns_to_cells(
         let Some(surf) = surf_opt else {
             continue;
         };
+        let lx = (i % BRICK_SIZE) as i32;
+        let lz = (i / BRICK_SIZE) as i32;
+        let wx = min_x + lx * scale + scale / 2;
+        let wz = min_z + lz * scale + scale / 2;
         let state_idx = surf.state.0 as usize;
         let mut class = ctx
             .state_to_class
@@ -385,12 +482,45 @@ fn lod_columns_to_cells(
             }
             _ => (None, PackedVoxel::AIR),
         };
+        let (canopy_voxel, canopy_extra_h) = if water_top_y.is_none() {
+            let bname = ctx
+                .biome_id_to_name
+                .get(biome as usize)
+                .map_or("", String::as_str);
+            if let Some((leaf_cls, density_pct, max_h)) = biome_canopy_spec(bname, &ctx.canopy) {
+                let h = world_hash(wx.div_euclid(scale.max(1)), wz.div_euclid(scale.max(1)));
+                if (h % 100) < density_pct {
+                    let min_h = (max_h / 2).max(2);
+                    let span = (max_h - min_h + 1).max(1) as u32;
+                    let crown_h = min_h + ((h >> 8) % span) as i32;
+                    (
+                        PackedVoxel::new(
+                            u32::from(leaf_cls.mat_id),
+                            biome,
+                            15,
+                            0,
+                            leaf_cls.opacity,
+                            ShapeHint::FullCube,
+                        ),
+                        crown_h,
+                    )
+                } else {
+                    (PackedVoxel::AIR, 0)
+                }
+            } else {
+                (PackedVoxel::AIR, 0)
+            }
+        } else {
+            (PackedVoxel::AIR, 0)
+        };
         cells[i] = ColumnCell {
             ground_top_y: surf.height,
             ground_voxel,
             skirt_voxel,
             water_top_y,
             water_voxel,
+            canopy_voxel,
+            canopy_extra_h,
             present: true,
         };
     }
@@ -399,6 +529,7 @@ fn lod_columns_to_cells(
 
 struct SharedTaskQueue {
     tasks: VecDeque<PregenTask>,
+    priority_seen: HashSet<(u8, i32, i32)>,
     generation: u64,
     stopped: bool,
 }
@@ -441,6 +572,7 @@ impl PregenPool {
         let shared = Arc::new(PoolShared {
             queue: Mutex::new(SharedTaskQueue {
                 tasks: initial_tasks,
+                priority_seen: HashSet::new(),
                 generation: initial_gen,
                 stopped: false,
             }),
@@ -507,9 +639,71 @@ impl PregenPool {
         let new_tasks = build_task_queue(self.generation, center_chunk, config, skip_keys);
         if let Ok(mut q) = self.shared.queue.lock() {
             q.generation = self.generation;
+            q.priority_seen.clear();
             q.tasks = new_tasks;
             self.shared.cv.notify_all();
         }
+    }
+
+    /// Prioritizes on-demand `2x2` child sibling refinement (`L4 -> L3`, `L3 -> L2`)
+    /// requested by GPU octree traversal (e.g. high-altitude views or spyglass zoom).
+    pub(super) fn request_refinement(
+        &self,
+        parent_keys: &[BrickKey],
+        skip_keys: &HashSet<BrickKey>,
+    ) -> usize {
+        const MAX_PRIORITY_PER_CALL: usize = 32;
+        if parent_keys.is_empty() {
+            return 0;
+        }
+        let Ok(mut q) = self.shared.queue.lock() else {
+            return 0;
+        };
+        if q.stopped || self.shared.cancel.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut pushed = 0usize;
+        for &parent in parent_keys {
+            if pushed >= MAX_PRIORITY_PER_CALL {
+                break;
+            }
+            if !(parent.level == 4 || parent.level == 3) {
+                continue;
+            }
+            let child_level = parent.level - 1;
+            let key = (child_level, parent.x, parent.z);
+            if !q.priority_seen.insert(key) {
+                continue;
+            }
+            let mut all_present = true;
+            for oz in 0..2 {
+                for ox in 0..2 {
+                    if !skip_keys.contains(&BrickKey::new(
+                        child_level,
+                        parent.x * 2 + ox,
+                        0,
+                        parent.z * 2 + oz,
+                    )) {
+                        all_present = false;
+                    }
+                }
+            }
+            if all_present {
+                continue;
+            }
+            let generation = q.generation;
+            q.tasks.push_front(PregenTask {
+                generation,
+                level: child_level,
+                x: parent.x,
+                z: parent.z,
+            });
+            pushed += 1;
+        }
+        if pushed > 0 {
+            self.shared.cv.notify_all();
+        }
+        pushed
     }
 
     /// Non-blockingly drains up to `max_batches` completed brick batches.
@@ -808,6 +1002,8 @@ mod tests {
                         skirt_voxel: stone,
                         water_top_y: None,
                         water_voxel: PackedVoxel::AIR,
+                        canopy_voxel: PackedVoxel::AIR,
+                        canopy_extra_h: 0,
                         present: true,
                     };
                 } else {
@@ -818,6 +1014,8 @@ mod tests {
                         skirt_voxel: stone,
                         water_top_y: Some(63),
                         water_voxel: water,
+                        canopy_voxel: PackedVoxel::AIR,
+                        canopy_extra_h: 0,
                         present: true,
                     };
                 }
@@ -919,6 +1117,7 @@ mod tests {
         let shared = PoolShared {
             queue: Mutex::new(SharedTaskQueue {
                 tasks: VecDeque::new(),
+                priority_seen: HashSet::new(),
                 generation: 1,
                 stopped: false,
             }),
@@ -936,5 +1135,71 @@ mod tests {
         }
         assert!(shared.cancel.load(Ordering::Acquire));
         assert!(shared.queue.lock().unwrap().stopped);
+    }
+
+    #[test]
+    fn biome_canopy_hints_are_deterministic_and_keep_water_untouched() {
+        let leaf = BlockLodClass {
+            mat_id: 42,
+            opacity: OpacityClass::Transparent,
+            shape: ShapeHint::FullCube,
+            is_lava: false,
+        };
+        let canopy = CanopyPalette {
+            oak: leaf,
+            dark_oak: leaf,
+            birch: leaf,
+            spruce: leaf,
+            jungle: leaf,
+            cherry: leaf,
+            acacia: leaf,
+            mangrove: leaf,
+            azalea: leaf,
+            pale_oak: leaf,
+        };
+
+        assert!(biome_canopy_spec("minecraft:cherry_grove", &canopy).is_some());
+        assert!(biome_canopy_spec("minecraft:bamboo_jungle", &canopy).is_some());
+        assert!(biome_canopy_spec("minecraft:desert", &canopy).is_none());
+        assert!(biome_canopy_spec("minecraft:ocean", &canopy).is_none());
+
+        // Determinism check for world_hash.
+        assert_eq!(world_hash(123, -456), world_hash(123, -456));
+        assert_ne!(world_hash(123, -456), world_hash(124, -456));
+
+        // Verify L2 canopy builds above dry land only and never over water.
+        let grass = test_grass();
+        let stone = test_stone();
+        let water = test_water();
+        let leaf_voxel =
+            PackedVoxel::new(42, 7, 15, 0, OpacityClass::Transparent, ShapeHint::FullCube);
+        let mut cells = [ColumnCell::default(); BRICK_SIZE * BRICK_SIZE];
+        cells[0] = ColumnCell {
+            ground_top_y: 68,
+            ground_voxel: grass,
+            skirt_voxel: stone,
+            water_top_y: None,
+            water_voxel: PackedVoxel::AIR,
+            canopy_voxel: leaf_voxel,
+            canopy_extra_h: 8,
+            present: true,
+        };
+        cells[1] = ColumnCell {
+            ground_top_y: 58,
+            ground_voxel: stone,
+            skirt_voxel: stone,
+            water_top_y: Some(63),
+            water_voxel: water,
+            canopy_voxel: leaf_voxel,
+            canopy_extra_h: 8,
+            present: true,
+        };
+        let bricks = build_bricks_from_columns(2, 0, 0, 63, &cells);
+        let (_, brick) = &bricks[0];
+        let g_vy = (68i32 - 1).div_euclid(4) as usize;
+        assert_eq!(brick.get(0, g_vy + 1, 0).block_id(), 42);
+        let w_vy = (63i32 - 1).div_euclid(4) as usize;
+        assert_eq!(brick.get(1, w_vy, 0).block_id(), 3);
+        assert!(brick.get(1, w_vy + 1, 0).is_air());
     }
 }

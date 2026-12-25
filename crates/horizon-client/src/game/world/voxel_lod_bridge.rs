@@ -114,6 +114,8 @@ struct MaterialLut {
     stone_class: BlockLodClass,
     default_water_class: BlockLodClass,
     biome_name_to_id: HashMap<String, u16>,
+    biome_id_to_name: Arc<Vec<String>>,
+    canopy: super::voxel_lod_pregen::CanopyPalette,
     default_biome_id: u16,
     water_mat_ids: Arc<HashSet<u16>>,
     lava_mat_ids: HashSet<u16>,
@@ -291,6 +293,8 @@ impl WorkerState {
         let ctx = Arc::new(super::voxel_lod_pregen::PregenContext {
             sea_level: terrain.sea_level(),
             biome_map: Arc::new(terrain.biome_map().to_vec()),
+            biome_id_to_name: Arc::clone(&lut.biome_id_to_name),
+            canopy: lut.canopy,
             terrain,
             state_to_class: Arc::clone(&lut.state_to_class),
             default_biome_id: lut.default_biome_id,
@@ -1099,19 +1103,36 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
         }
         WorkerCmd::OctreeRequests(keys) => {
             let accepted = state.node_manager.submit_gpu_requests(&keys);
+            let mut missing_parents = Vec::new();
             for key in accepted {
                 if state.world.get_brick(key).is_none() {
+                    if key.level == 4 || key.level == 3 {
+                        missing_parents.push(key);
+                    }
                     state.node_manager.reject_request(key);
                 } else {
-                    // Ensure existing children are registered if already meshed.
+                    // Ensure existing children are registered if already meshed,
+                    // and prioritize on-demand L3/L2 pregen when any child is absent.
+                    let mut all_children_present = true;
                     if let Some(children) = key.children() {
                         for ck in children {
                             if let Some(&cid) = state.mesh_ids.get(&ck) {
                                 state.register_octree_mesh(ck, cid);
+                            } else if state.world.get_brick(ck).is_none() {
+                                all_children_present = false;
                             }
                         }
                     }
+                    if !all_children_present && (key.level == 4 || key.level == 3) {
+                        missing_parents.push(key);
+                    }
                 }
+            }
+            if !missing_parents.is_empty()
+                && let Some(pool) = state.pregen_pool.as_ref()
+            {
+                let skip_keys: HashSet<BrickKey> = state.world.pregen_keys().collect();
+                pool.request_refinement(&missing_parents, &skip_keys);
             }
             let batch = state.node_manager.take_update_batch();
             if !batch.is_empty() {
@@ -1772,6 +1793,7 @@ impl VoxelLodBridge {
             let is_glass = name.contains("glass") || name.contains("ice");
             let is_leaves = name.contains("leaves");
             let is_cross = (name.contains("grass") && !name.contains("grass_block"))
+                || name == "minecraft:bamboo"
                 || name.contains("dead_bush")
                 || name.contains("bush")
                 || (name.contains("azalea") && !name.contains("leaves"))
@@ -1904,11 +1926,30 @@ impl VoxelLodBridge {
 
         renderer.set_voxel_lod_materials(&materials);
         let mut biome_name_to_id = HashMap::new();
+        let mut biome_id_to_name = vec![String::new(); 512];
         for id in 0..512u16 {
             let info = biomes.get(id);
             biome_name_to_id.entry(info.name.clone()).or_insert(id);
+            biome_id_to_name[id as usize] = info.name.clone();
         }
         let default_biome_id = biomes.id("minecraft:plains").min(511);
+        let lookup_leaf = |key: &str, fallback: BlockLodClass| {
+            name_to_class.get(key).copied().unwrap_or(fallback)
+        };
+        let oak_leaf = lookup_leaf("minecraft:oak_leaves", BlockLodClass::default());
+        let dark_oak_leaf = lookup_leaf("minecraft:dark_oak_leaves", oak_leaf);
+        let canopy = super::voxel_lod_pregen::CanopyPalette {
+            oak: oak_leaf,
+            dark_oak: dark_oak_leaf,
+            birch: lookup_leaf("minecraft:birch_leaves", oak_leaf),
+            spruce: lookup_leaf("minecraft:spruce_leaves", oak_leaf),
+            jungle: lookup_leaf("minecraft:jungle_leaves", oak_leaf),
+            cherry: lookup_leaf("minecraft:cherry_leaves", oak_leaf),
+            acacia: lookup_leaf("minecraft:acacia_leaves", oak_leaf),
+            mangrove: lookup_leaf("minecraft:mangrove_leaves", oak_leaf),
+            azalea: lookup_leaf("minecraft:azalea_leaves", oak_leaf),
+            pale_oak: lookup_leaf("minecraft:pale_oak_leaves", dark_oak_leaf),
+        };
         let stone_class = name_to_class
             .get("minecraft:stone")
             .copied()
@@ -1938,6 +1979,8 @@ impl VoxelLodBridge {
             stone_class,
             default_water_class,
             biome_name_to_id,
+            biome_id_to_name: Arc::new(biome_id_to_name),
+            canopy,
             default_biome_id,
             water_mat_ids: Arc::new(water_mat_ids),
             lava_mat_ids,

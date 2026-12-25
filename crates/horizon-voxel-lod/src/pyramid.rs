@@ -90,6 +90,48 @@ fn merge_2x2x2(samples: &[PackedVoxel; 8]) -> PackedVoxel {
     });
     let prefer_top_translucent = top_has_translucent && !top_has_solid_or_cutout;
 
+    // Preserve organic tree canopies:
+    // 1. If the upper layer contains >= 2 non-cross transparent foliage voxels and
+    //    no opaque/translucent blocks, keep the canopy top instead of letting buried
+    //    ground/log voxels below turn forests into bare dirt at L1+.
+    // 2. If a 2x2x2 cell contains only air and a single stray transparent leaf voxel
+    //    (with no opaque/translucent neighbors), drop it to air so outer crown tips
+    //    keep organic silhouettes instead of inflating into flat slabs.
+    let top_has_opaque_or_translucent = samples[4..].iter().any(|&v| {
+        !v.is_air()
+            && v.shape_hint() != ShapeHint::Cross
+            && matches!(
+                v.opacity_class(),
+                OpacityClass::Opaque | OpacityClass::Translucent
+            )
+    });
+    let top_leaf_count = samples[4..]
+        .iter()
+        .filter(|&&v| {
+            !v.is_air()
+                && v.shape_hint() != ShapeHint::Cross
+                && matches!(v.opacity_class(), OpacityClass::Transparent)
+        })
+        .count();
+    let any_opaque_or_translucent = samples.iter().any(|&v| {
+        !v.is_air()
+            && v.shape_hint() != ShapeHint::Cross
+            && matches!(
+                v.opacity_class(),
+                OpacityClass::Opaque | OpacityClass::Translucent
+            )
+    });
+    let total_leaf_count = samples
+        .iter()
+        .filter(|&&v| {
+            !v.is_air()
+                && v.shape_hint() != ShapeHint::Cross
+                && matches!(v.opacity_class(), OpacityClass::Transparent)
+        })
+        .count();
+    let prefer_top_foliage = !top_has_opaque_or_translucent && top_leaf_count >= 2;
+    let drop_lone_leaf_tip = !any_opaque_or_translucent && total_leaf_count == 1;
+
     let mut non_air_count = 0usize;
     let mut best_weight = 0u32;
     let mut best_freq = 0u32;
@@ -136,6 +178,25 @@ fn merge_2x2x2(samples: &[PackedVoxel; 8]) -> PackedVoxel {
             continue;
         }
 
+        if prefer_top_foliage {
+            if i < 4 || !matches!(opacity, OpacityClass::Transparent) {
+                continue;
+            }
+            let mut freq = 1u32;
+            for &other in &samples[i + 1..] {
+                if other.block_id() == v.block_id() && other.opacity_class() == opacity {
+                    freq += 1;
+                }
+            }
+            let better = freq > best_freq
+                || (freq == best_freq && (best_freq == 0 || v.block_id() < best_voxel.block_id()));
+            if better {
+                best_freq = freq;
+                best_voxel = v;
+            }
+            continue;
+        }
+
         let weight = opacity.mip_weight().max(1);
         let mut freq = 1u32;
         for &other in &samples[i + 1..] {
@@ -162,12 +223,12 @@ fn merge_2x2x2(samples: &[PackedVoxel; 8]) -> PackedVoxel {
         _ => (max_sky, max_block),
     };
 
-    if non_air_count == 0 {
+    if non_air_count == 0 || drop_lone_leaf_tip {
         return PackedVoxel::air_with_light(sky_out, block_out);
     }
 
     // Choose biome by mode among non-air voxels; tie-break by winning voxel's biome then lowest ID.
-    let biome_samples = if prefer_top_translucent {
+    let biome_samples = if prefer_top_translucent || prefer_top_foliage {
         &samples[4..]
     } else {
         &samples[..]
@@ -404,5 +465,27 @@ mod tests {
         let merged_tree = merge_2x2x2(&tree_samples);
         assert_eq!(merged_tree.block_id(), 40);
         assert_eq!(merged_tree.opacity_class(), OpacityClass::Opaque);
+    }
+
+    #[test]
+    fn merge_2x2x2_preserves_dense_canopy_and_drops_lone_leaf_tip() {
+        let grass = PackedVoxel::new(10, 4, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let cherry = PackedVoxel::new(50, 7, 15, 0, OpacityClass::Transparent, ShapeHint::FullCube);
+        let air = PackedVoxel::air_with_light(15, 0);
+
+        // Dense canopy (>= 2 leaves) in top half beats buried ground below so forests
+        // stay pink/green instead of turning into bare dirt at L1+.
+        let canopy_samples = [grass, grass, grass, grass, cherry, cherry, air, air];
+        let merged_canopy = merge_2x2x2(&canopy_samples);
+        assert_eq!(merged_canopy.block_id(), 50);
+        assert_eq!(merged_canopy.biome_id(), 7);
+        assert_eq!(merged_canopy.opacity_class(), OpacityClass::Transparent);
+
+        // A single lone protruding leaf twig in pure air drops back to air so crown
+        // silhouettes stay organic instead of inflating into flat slabs.
+        let twig_samples = [air, air, air, air, cherry, air, air, air];
+        let merged_twig = merge_2x2x2(&twig_samples);
+        assert!(merged_twig.is_air());
+        assert_eq!(merged_twig.sky_light(), 15);
     }
 }

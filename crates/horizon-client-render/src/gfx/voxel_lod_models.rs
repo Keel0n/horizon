@@ -364,6 +364,7 @@ pub fn biome_rgb_table_from_biomes(biomes: &Biomes) -> Vec<[u32; 4]> {
 #[inline]
 fn is_cross_vegetation_block(name: &str) -> bool {
     (name.contains("grass") && !name.contains("grass_block"))
+        || name == "minecraft:bamboo"
         || name.contains("dead_bush")
         || name.contains("bush")
         || (name.contains("azalea") && !name.contains("leaves"))
