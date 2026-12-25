@@ -673,7 +673,7 @@ impl Game<'_> {
         self.recipe_ui.reset_screen();
         self.refresh_remote_language();
         self.audio.reload_with(&self.pack.source, sounds);
-        self.clear_lod();
+        self.clear_lod_for_pack_reload();
         // A pack that may replace leaf models falls back to `Off` before the
         // reload marks every section dirty.
         self.streaming.leaf_culling = self.effective_leaf_culling();

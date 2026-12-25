@@ -122,6 +122,7 @@ enum WorkerCmd {
         chunk_x: i32,
         chunk_z: i32,
     },
+    ReemitAll,
     Flush,
     Clear,
     Shutdown,
@@ -663,6 +664,12 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd) -> bool {
             // Allow re-ingestion if the chunk is later reloaded.
             state.ingested_chunks.remove(&(chunk_x, chunk_z));
         }
+        WorkerCmd::ReemitAll => {
+            let count = state.world.requeue_all_meshes();
+            if count > 0 {
+                log::info!("voxel-lod: re-queued {count} cached bricks after pack reload");
+            }
+        }
         WorkerCmd::Flush => state.flush_store_logged("explicit"),
         WorkerCmd::Clear => state.clear(),
         WorkerCmd::Shutdown => return true,
@@ -780,6 +787,11 @@ fn worker_main(
     }
 }
 
+struct BakedModelsMsg {
+    reload_gen: u64,
+    catalog: horizon_client::gfx::voxel_lod_models::BakedModelCatalog,
+}
+
 /// Non-blocking render-thread handle to the `horizon-voxel-lod` background worker.
 pub(super) struct VoxelLodBridge {
     cmd_tx: Option<SyncSender<WorkerCmd>>,
@@ -793,6 +805,10 @@ pub(super) struct VoxelLodBridge {
     classes: Vec<BlockLodClass>,
     materials_uploaded: bool,
     biome_lut_uploaded: bool,
+    models_uploaded: bool,
+    model_bake_in_flight: bool,
+    model_reload_gen: u64,
+    bake_rx: Option<Receiver<BakedModelsMsg>>,
     store_dir: Option<PathBuf>,
     last_center: Option<(i32, i32)>,
     telemetry: WorkerTelemetry,
@@ -863,6 +879,10 @@ impl VoxelLodBridge {
             classes: Vec::new(),
             materials_uploaded: false,
             biome_lut_uploaded: false,
+            models_uploaded: false,
+            model_bake_in_flight: false,
+            model_reload_gen: 0,
+            bake_rx: None,
             store_dir: None,
             last_center: None,
             telemetry: WorkerTelemetry::default(),
@@ -926,6 +946,10 @@ impl VoxelLodBridge {
         let _ = self.try_send_cmd(WorkerCmd::Clear);
         self.ingested_chunks.clear();
         self.biome_lut_uploaded = false;
+        self.models_uploaded = false;
+        self.model_bake_in_flight = false;
+        self.model_reload_gen = self.model_reload_gen.wrapping_add(1);
+        self.bake_rx = None;
         self.store_dir = None;
         self.last_center = None;
         self.telemetry = WorkerTelemetry::default();
@@ -933,6 +957,93 @@ impl VoxelLodBridge {
         while self.out_rx.try_recv().is_ok() {}
         if let Some(r) = renderer {
             r.clear_voxel_lod();
+        }
+    }
+
+    /// Invalidates baked models and material LUTs on resource-pack reload
+    /// **without** clearing voxel world storage or ingested chunk tracking.
+    pub(super) fn invalidate_models(
+        &mut self,
+        renderer: Option<&mut horizon_client::gfx::Renderer>,
+    ) {
+        self.materials_uploaded = false;
+        self.biome_lut_uploaded = false;
+        self.models_uploaded = false;
+        self.model_bake_in_flight = false;
+        self.model_reload_gen = self.model_reload_gen.wrapping_add(1);
+        self.bake_rx = None;
+        if let Some(r) = renderer {
+            r.invalidate_voxel_lod_models();
+        }
+        // Pack reload installs a fresh Renderer, so re-emit cached brick meshes
+        // from the preserved VoxelLodWorld without touching disk storage.
+        let _ = self.try_send_cmd(WorkerCmd::ReemitAll);
+    }
+
+    /// Kicks off non-blocking background baking of 6-face model impostors from
+    /// CPU-resident pack resources and uploads the result once ready.
+    pub(super) fn ensure_models(
+        &mut self,
+        pack: &PackResources,
+        biomes: &horizon_client::biome::Biomes,
+        renderer: &mut horizon_client::gfx::Renderer,
+    ) {
+        if self.models_uploaded {
+            return;
+        }
+        if let Some(rx) = self.bake_rx.take() {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    self.model_bake_in_flight = false;
+                    if msg.reload_gen == self.model_reload_gen {
+                        renderer.upload_voxel_lod_models(&msg.catalog.bakery);
+                        self.models_uploaded = true;
+                        log::info!(
+                            "voxel-lod: uploaded {} deduplicated 6-face models (gen={})",
+                            msg.catalog.bakery.model_count(),
+                            renderer.voxel_lod_model_generation(),
+                        );
+                    }
+                    return;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.bake_rx = Some(rx);
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.model_bake_in_flight = false;
+                }
+            }
+        }
+        if self.model_bake_in_flight {
+            return;
+        }
+        let reload_gen = self.model_reload_gen;
+        let registry = pack.assets.registry;
+        let render = Arc::clone(&pack.render);
+        let tables = Arc::clone(&pack.context.tables);
+        let biome_table =
+            horizon_client::gfx::voxel_lod_models::biome_rgb_table_from_biomes(biomes);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let spawned = thread::Builder::new()
+            .name("voxel-lod-bake".into())
+            .spawn(move || {
+                let catalog = horizon_client::gfx::voxel_lod_models::bake_models_from_render_assets(
+                    registry,
+                    &render,
+                    &tables,
+                    &biome_table,
+                );
+                let _ = tx.send(BakedModelsMsg {
+                    reload_gen,
+                    catalog,
+                });
+            });
+        if spawned.is_ok() {
+            self.bake_rx = Some(rx);
+            self.model_bake_in_flight = true;
+        } else {
+            log::warn!("voxel-lod: failed to spawn background model-bake thread");
         }
     }
 
@@ -1196,6 +1307,7 @@ impl VoxelLodBridge {
     ) {
         self.ensure_materials(pack, renderer);
         self.ensure_biome_lut(biomes, renderer);
+        self.ensure_models(pack, biomes, renderer);
 
         let frame_start = Instant::now();
 
@@ -1399,4 +1511,37 @@ fn extract_chunk_sections(
     }
     out.reverse();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalidate_models_preserves_world_and_bumps_reload_gen() {
+        let mut bridge = VoxelLodBridge::new();
+        bridge.ingested_chunks.insert((3, -5));
+        bridge.store_dir = Some(PathBuf::from("saves/test/horizon_voxel_lod"));
+        bridge.materials_uploaded = true;
+        bridge.biome_lut_uploaded = true;
+        bridge.models_uploaded = true;
+        bridge.model_bake_in_flight = true;
+        let gen_before = bridge.model_reload_gen;
+        let world_gen_before = bridge.generation.load(Ordering::Acquire);
+
+        bridge.invalidate_models(None);
+
+        assert!(!bridge.materials_uploaded);
+        assert!(!bridge.biome_lut_uploaded);
+        assert!(!bridge.models_uploaded);
+        assert!(!bridge.model_bake_in_flight);
+        assert_eq!(bridge.model_reload_gen, gen_before + 1);
+        // World epoch and chunk/store tracking must stay untouched.
+        assert_eq!(bridge.generation.load(Ordering::Acquire), world_gen_before);
+        assert!(bridge.ingested_chunks.contains(&(3, -5)));
+        assert_eq!(
+            bridge.store_dir.as_deref(),
+            Some(Path::new("saves/test/horizon_voxel_lod"))
+        );
+    }
 }

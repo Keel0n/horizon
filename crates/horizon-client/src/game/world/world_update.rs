@@ -170,6 +170,14 @@ impl Game<'_> {
         }
     }
     pub(super) fn clear_lod(&mut self) {
+        self.clear_lod_inner(false);
+    }
+    /// Clears legacy column LODs on resource-pack reload while keeping the 3D
+    /// voxel world storage intact and invalidating only its baked model store.
+    pub(super) fn clear_lod_for_pack_reload(&mut self) {
+        self.clear_lod_inner(true);
+    }
+    fn clear_lod_inner(&mut self, preserve_voxel_world: bool) {
         let had_lod = self.lod.is_some();
         // The samplers waiting on the server stop first: dropping the far
         // terrain joins them.
@@ -188,7 +196,12 @@ impl Game<'_> {
         if let Some(renderer) = &mut self.renderer {
             renderer.clear_lods();
         }
-        self.voxel_lod_bridge.clear(self.renderer.as_mut());
+        if preserve_voxel_world {
+            self.voxel_lod_bridge
+                .invalidate_models(self.renderer.as_mut());
+        } else {
+            self.voxel_lod_bridge.clear(self.renderer.as_mut());
+        }
         if had_lod && let Some(server) = &self.integrated {
             server.post(|g| {
                 g.save.clear_lod_caches();

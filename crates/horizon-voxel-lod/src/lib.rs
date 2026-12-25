@@ -11,6 +11,7 @@ pub mod brick;
 pub mod coords;
 pub mod ingest;
 pub mod mesh;
+pub mod model_bakery;
 pub mod pyramid;
 pub mod store;
 pub mod surface;
@@ -25,6 +26,19 @@ pub use ingest::{DenseSection, SECTION_SIZE, SECTION_VOLUME, SectionInput, Voxel
 pub use mesh::{
     BUCKET_COUNT, BrickMesh, BrickNeighbors, DecodedQuad, FaceDir, MAX_QUAD_SPAN, MeshBucket,
     PackedQuad, decode_quad, mesh_brick,
+};
+pub use model_bakery::{
+    AIR_MODEL_ID, AtlasPacking, BakedFaceMips, BakedImpostorModel, BiomeTintChannel,
+    FACE_BIT_ALPHA_CUTOUT, FACE_BIT_CAN_BE_OCCLUDED, FACE_BIT_CUTOUT_IF_MERGED, FACE_BIT_EXISTS,
+    FACE_BIT_OCCLUDES, FACE_BIT_SELF_LIGHT, FaceMetadata, GRID_LAYER_HEIGHT, GRID_LAYER_WIDTH,
+    GRID_MODELS_PER_LAYER, GRID_MODELS_X, GRID_MODELS_Y, GpuBlockModel, MAX_MODEL_COUNT,
+    MODEL_FACE_COUNT, MODEL_FACE_PIXELS, MODEL_FLAG_CULLS_SAME, MODEL_FLAG_DOUBLE_SIDED,
+    MODEL_FLAG_FLUID_MODEL_SHIFT, MODEL_FLAG_FULL_OCCLUDING, MODEL_FLAG_HAS_TINT,
+    MODEL_FLAG_IS_FLUID, MODEL_FLAG_IS_TRANSLUCENT, MODEL_FLAG_LIGHT_SHIFT,
+    MODEL_FLAG_SHADED_AND_AO, MODEL_FLAG_USES_BIOME_LUT, MODEL_MIP_COUNT, MODEL_TEX_SIZE,
+    MODEL_TILE_HEIGHT, MODEL_TILE_WIDTH, ModelBakeInput, ModelBakery, ModelFace, ModelQuadInput,
+    QuadLayer, QuadTint, SpriteSource, TINT_STATE_FULL, TINT_STATE_NONE, TINT_STATE_PARTIAL,
+    VecSpriteSource, decode_indent_64, solidify_face,
 };
 pub use pyramid::downsample_2x2x2;
 pub use store::VoxelLodStore;

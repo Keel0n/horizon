@@ -503,6 +503,18 @@ impl VoxelLodWorld {
         out
     }
 
+    /// Re-queues all currently cached bricks for mesh emission without altering voxel data.
+    pub fn requeue_all_meshes(&mut self) -> usize {
+        let mut added = 0usize;
+        for &key in self.bricks.keys() {
+            if self.dirty_mesh_set.insert(key) {
+                self.dirty_mesh_queue.push_back(key);
+                added += 1;
+            }
+        }
+        added
+    }
+
     /// Persists all dirty bricks to the attached [`VoxelLodStore`] and flushes to disk.
     pub fn flush_store(&mut self) -> io::Result<()> {
         let Some(store) = self.store.as_mut() else {

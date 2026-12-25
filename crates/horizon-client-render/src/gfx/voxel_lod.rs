@@ -380,6 +380,7 @@ pub struct VoxelLodRenderer {
     material_buffer: wgpu::Buffer,
     material_count: u32,
     biome_lut_buffer: wgpu::Buffer,
+    model_store: super::voxel_lod_models::VoxelLodModelStore,
 
     cull_params_buffer: wgpu::Buffer,
     draw_uniform_buffer: wgpu::Buffer,
@@ -398,6 +399,7 @@ impl VoxelLodRenderer {
     /// Creates pipelines and initial GPU buffers for the 3D voxel LOD renderer.
     pub fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         world_group_layout: &wgpu::BindGroupLayout,
         color_format: wgpu::TextureFormat,
         multi_draw_indirect_count: bool,
@@ -747,6 +749,11 @@ impl VoxelLodRenderer {
             material_buffer,
             material_count: 0,
             biome_lut_buffer,
+            model_store: super::voxel_lod_models::VoxelLodModelStore::new(
+                device,
+                queue,
+                device.limits().max_texture_array_layers,
+            ),
             cull_params_buffer,
             draw_uniform_buffer,
             _dummy_hiz_texture: dummy_hiz_texture,
@@ -842,6 +849,27 @@ impl VoxelLodRenderer {
                 },
             ],
         })
+    }
+
+    /// Uploads baked 6-face model impostors (`Texture2DArray`, 64B SSBO, biome LUT).
+    pub fn upload_models(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bakery: &horizon_voxel_lod::ModelBakery,
+    ) {
+        self.model_store.upload_from_bakery(device, queue, bakery);
+    }
+
+    /// Invalidates baked models (e.g. resource-pack reload) without clearing bricks.
+    pub fn invalidate_models(&mut self) {
+        self.model_store.invalidate();
+    }
+
+    /// Returns a reference to the GPU [`super::voxel_lod_models::VoxelLodModelStore`].
+    #[inline]
+    pub fn model_store(&self) -> &super::voxel_lod_models::VoxelLodModelStore {
+        &self.model_store
     }
 
     /// Returns `true` if no bricks are currently resident on the GPU.

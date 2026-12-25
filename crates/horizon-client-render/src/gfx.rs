@@ -840,6 +840,7 @@ use frame_policy::{frame_configuration, hand_depth_store, horizon_tone_curve, ov
 mod lod;
 mod looks;
 pub mod voxel_lod;
+pub mod voxel_lod_models;
 #[cfg(any(test, feature = "test-support"))]
 pub use looks::PartLooks;
 mod mod_celestial;
@@ -15306,11 +15307,7 @@ impl Renderer {
         self.voxel_lod_live_bounds = bounds;
     }
 
-    /// Uploads the block material LUT used by the 3D voxel LOD shaders.
-    pub fn set_voxel_lod_materials(&mut self, materials: &[voxel_lod::MaterialEntry]) {
-        if materials.is_empty() {
-            return;
-        }
+    fn ensure_voxel_lod(&mut self) -> &mut voxel_lod::VoxelLodRenderer {
         if self.voxel_lod.is_none() {
             let multi_draw_indirect_count = self
                 .device
@@ -15319,11 +15316,21 @@ impl Renderer {
             let format = self.output.frame.format;
             self.voxel_lod = Some(voxel_lod::VoxelLodRenderer::new(
                 &self.device,
+                &self.queue,
                 &self.terrain_layout,
                 format,
                 multi_draw_indirect_count,
             ));
         }
+        self.voxel_lod.as_mut().expect("voxel_lod initialized")
+    }
+
+    /// Uploads the block material LUT used by the 3D voxel LOD shaders.
+    pub fn set_voxel_lod_materials(&mut self, materials: &[voxel_lod::MaterialEntry]) {
+        if materials.is_empty() {
+            return;
+        }
+        self.ensure_voxel_lod();
         if let Some(vlod) = self.voxel_lod.as_mut() {
             vlod.set_materials(&self.device, &self.queue, materials);
         }
@@ -15331,22 +15338,40 @@ impl Renderer {
 
     /// Uploads the 256-entry per-`biome_id` GPU tint LUT used by the 3D voxel LOD shader.
     pub fn set_voxel_lod_biome_lut(&mut self, entries: &[voxel_lod::BiomeTintEntry]) {
-        if self.voxel_lod.is_none() {
-            let multi_draw_indirect_count = self
-                .device
-                .features()
-                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
-            let format = self.output.frame.format;
-            self.voxel_lod = Some(voxel_lod::VoxelLodRenderer::new(
-                &self.device,
-                &self.terrain_layout,
-                format,
-                multi_draw_indirect_count,
-            ));
-        }
+        self.ensure_voxel_lod();
         if let Some(vlod) = self.voxel_lod.as_mut() {
             vlod.set_biome_lut(&self.queue, entries);
         }
+    }
+
+    /// Uploads baked 6-face voxel LOD model impostors (`Texture2DArray`, 64B SSBO, biome LUT).
+    pub fn upload_voxel_lod_models(&mut self, bakery: &horizon_voxel_lod::ModelBakery) {
+        self.ensure_voxel_lod();
+        if let Some(vlod) = self.voxel_lod.as_mut() {
+            vlod.upload_models(&self.device, &self.queue, bakery);
+        }
+    }
+
+    /// Invalidates baked voxel LOD models (e.g. on resource-pack reload) without
+    /// clearing resident voxel bricks or world storage.
+    pub fn invalidate_voxel_lod_models(&mut self) {
+        if let Some(vlod) = self.voxel_lod.as_mut() {
+            vlod.invalidate_models();
+        }
+    }
+
+    /// Returns the number of unique baked 6-face models in the GPU `ModelStore`.
+    pub fn voxel_lod_model_count(&self) -> u32 {
+        self.voxel_lod
+            .as_ref()
+            .map_or(0, |v| v.model_store().model_count())
+    }
+
+    /// Returns the generation counter of the GPU `ModelStore`.
+    pub fn voxel_lod_model_generation(&self) -> u64 {
+        self.voxel_lod
+            .as_ref()
+            .map_or(0, |v| v.model_store().generation())
     }
 
     /// Uploads or replaces a meshed 3D voxel LOD brick on the GPU.
@@ -15356,19 +15381,7 @@ impl Renderer {
         mesh: &horizon_voxel_lod::BrickMesh,
         has_children_mask: u32,
     ) {
-        if self.voxel_lod.is_none() {
-            let multi_draw_indirect_count = self
-                .device
-                .features()
-                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
-            let format = self.output.frame.format;
-            self.voxel_lod = Some(voxel_lod::VoxelLodRenderer::new(
-                &self.device,
-                &self.terrain_layout,
-                format,
-                multi_draw_indirect_count,
-            ));
-        }
+        self.ensure_voxel_lod();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
