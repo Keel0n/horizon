@@ -203,6 +203,7 @@ pub struct VoxelLodOctreeGpu {
     queue_capacity: u32,
     queue_meta_buffer: wgpu::Buffer,
     queue_meta_init_buffer: wgpu::Buffer,
+    indirect_dispatch_buffer: wgpu::Buffer,
 
     render_queue_buffer: wgpu::Buffer,
     request_queue_buffer: wgpu::Buffer,
@@ -473,7 +474,7 @@ impl VoxelLodOctreeGpu {
             label: Some("voxel_lod_queue_meta"),
             size: (OCTREE_QUEUE_META_SLOTS as u64) * 16,
             usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -492,6 +493,12 @@ impl VoxelLodOctreeGpu {
                 .copy_from_slice(bytemuck::cast_slice(&init));
         }
         queue_meta_init_buffer.unmap();
+        let indirect_dispatch_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("voxel_lod_indirect_dispatch"),
+            size: 16,
+            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let render_queue_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("voxel_lod_render_queue"),
@@ -645,6 +652,7 @@ impl VoxelLodOctreeGpu {
             queue_capacity: OCTREE_INITIAL_QUEUE_CAPACITY,
             queue_meta_buffer,
             queue_meta_init_buffer,
+            indirect_dispatch_buffer,
             render_queue_buffer,
             request_queue_buffer,
             counters_buffer,
@@ -974,28 +982,42 @@ impl VoxelLodOctreeGpu {
         encoder.clear_buffer(&self.counters_buffer, 0, None);
 
         {
+            // Pass 0 (L4): roots -> queue_b.
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("voxel_lod_traverse_pass_0"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.traverse_pipeline);
+            cpass.set_bind_group(0, &self.group_pass0, &[0]);
+            cpass.dispatch_workgroups(self.root_count.div_ceil(64), 1, 1);
+        }
+
+        // Passes 1..=4 (L3 -> L0): indirect ping-pong between queue_a and queue_b.
+        // Copy the previous pass's QueueMeta into a dedicated INDIRECT-only buffer so
+        // `queue_meta_buffer` is never bound as both STORAGE_READ_WRITE and INDIRECT
+        // inside the same compute dispatch scope.
+        for pass in 1..OCTREE_QUEUE_META_SLOTS {
+            let indirect_off = ((pass - 1) as u64) * 16;
+            encoder.copy_buffer_to_buffer(
+                &self.queue_meta_buffer,
+                indirect_off,
+                &self.indirect_dispatch_buffer,
+                0,
+                16,
+            );
+            let dyn_off = (pass as u32) * TRAVERSE_UNIFORM_STRIDE as u32;
+            let group = if (pass & 1) == 1 {
+                &self.group_b_to_a
+            } else {
+                &self.group_a_to_b
+            };
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("voxel_lod_traverse_pass"),
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.traverse_pipeline);
-
-            // Pass 0 (L4): roots -> queue_b.
-            cpass.set_bind_group(0, &self.group_pass0, &[0]);
-            cpass.dispatch_workgroups(self.root_count.div_ceil(64), 1, 1);
-
-            // Passes 1..=4 (L3 -> L0): indirect ping-pong between queue_a and queue_b.
-            for pass in 1..OCTREE_QUEUE_META_SLOTS {
-                let dyn_off = (pass as u32) * TRAVERSE_UNIFORM_STRIDE as u32;
-                let group = if (pass & 1) == 1 {
-                    &self.group_b_to_a
-                } else {
-                    &self.group_a_to_b
-                };
-                let indirect_off = ((pass - 1) as u64) * 16;
-                cpass.set_bind_group(0, group, &[dyn_off]);
-                cpass.dispatch_workgroups_indirect(&self.queue_meta_buffer, indirect_off);
-            }
+            cpass.set_bind_group(0, group, &[dyn_off]);
+            cpass.dispatch_workgroups_indirect(&self.indirect_dispatch_buffer, 0);
         }
 
         let cleaner_ran = if let Some(cu) = cleaner {
