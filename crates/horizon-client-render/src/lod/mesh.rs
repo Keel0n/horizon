@@ -603,9 +603,10 @@ fn apply_ao<L: Look>(mut material: Material<L>, ao: f32, separate_ao: bool) -> M
         } else {
             crate::fast_round::round_f32_to_u32(ao * 255.0).min(255)
         };
+        let is_fluid = material.is_fluid();
         for paint in material.faces.iter_mut().flatten() {
             paint.color = (paint.color & 0x00ff_ffff) | (a << 24);
-            if !material.is_fluid() {
+            if !is_fluid {
                 paint.look = paint.look.with_ao(ao);
             }
         }

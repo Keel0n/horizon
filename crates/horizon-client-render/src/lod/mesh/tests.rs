@@ -1188,7 +1188,7 @@ fn emissive_lod_faces_skip_ao_in_vertex_colors() {
         )
     };
     let centre_top = |mesh: &SectionMesh| {
-        mesh.solid.as_chunks::<4>().0.iter().find(|quad| {
+        mesh.solid.as_chunks::<4>().0.iter().find(move |quad| {
             normal(quad).y > 0.0
                 && quad.iter().all(|vertex| (vertex.pos[1] - 4.0).abs() < 0.01)
                 && {
