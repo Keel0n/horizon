@@ -1251,6 +1251,9 @@ impl Game<'_> {
             streaming.shader_pack_lighting = lighting;
             streaming.shader_pack = shader_pack;
             streaming.separate_ao = separate_ao;
+            if let Some(lod) = &mut self.lod {
+                lod.set_separate_ao(separate_ao);
+            }
             streaming.block_layers = layers;
             if flags_changed {
                 self.all_sections_changed();

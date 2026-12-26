@@ -211,6 +211,9 @@ impl Game<'_> {
         self.streaming.opaque_ice = self.settings.horizon.opaque_ice;
         self.streaming.leaf_culling = leaf_culling;
         self.streaming.distant_detail.from = self.settings.horizon.simple_distant_chunks;
+        if let Some(lod) = &mut self.lod {
+            lod.set_smooth_lighting(self.streaming.smooth_lighting);
+        }
         if greedy_meshing != prev_greedy {
             horizon_client_render::mesher::set_greedy_meshing(greedy_meshing);
         }
