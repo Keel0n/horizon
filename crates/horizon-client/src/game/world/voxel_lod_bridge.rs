@@ -44,7 +44,7 @@ pub(super) fn compute_dynamic_brick_budget(
     detected_vram_mib: Option<u64>,
 ) -> usize {
     let d = f64::from(voxel_lod_distance_chunks.max(64));
-    let desired = (6_000.0 + d * 10.0 + (d / 64.0).powi(2) * 14.0).round() as usize;
+    let desired = (16_000.0 + d * 24.0 + (d / 64.0).powi(2) * 32.0).round() as usize;
 
     // Allocate up to 35% of detected dedicated VRAM at ~32 KiB/brick
     // (measured ~21.4 KiB quads + metadata/octree/slab headroom).
@@ -536,6 +536,7 @@ impl WorkerState {
                     self.pending_out.clear();
                 }
                 self.world = VoxelLodWorld::with_store(self.config.max_cached_bricks, store);
+                self.world.set_center_chunk(self.center);
                 let preloaded = self
                     .world
                     .preload_from_store(self.center, self.config.max_cached_bricks);
@@ -567,6 +568,7 @@ impl WorkerState {
         self.pregen_terrain = None;
         self.flush_store_logged("clear");
         self.world = VoxelLodWorld::new(self.config.max_cached_bricks);
+        self.world.set_center_chunk(self.center);
         self.node_manager.clear();
         self.node_cleaner = NodeCleaner::default();
         self.mesh_ids.clear();
@@ -705,10 +707,25 @@ impl WorkerState {
         if !dirty_keys.is_empty() {
             did_work = true;
             for key in dirty_keys {
-                let mesh_opt = match self.model_table.as_deref() {
+                let mut mesh_opt = match self.model_table.as_deref() {
                     Some(models) => self.world.mesh_brick_with_models(key, models),
                     None => self.world.mesh_brick(key),
                 };
+                // Never delete a GPU brick merely because it was evicted from the
+                // bounded CPU RAM cache: hydrate from disk store first if present.
+                if mesh_opt.is_none()
+                    && self
+                        .world
+                        .get_or_load_brick(key)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    mesh_opt = match self.model_table.as_deref() {
+                        Some(models) => self.world.mesh_brick_with_models(key, models),
+                        None => self.world.mesh_brick(key),
+                    };
+                }
                 if let Some(mesh) = mesh_opt {
                     let child_mask = self.children_mask(key);
                     self.node_manager.fulfill_request(key);
@@ -1240,6 +1257,7 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
         }
         WorkerCmd::SetCenter { chunk_x, chunk_z } => {
             state.center = (chunk_x, chunk_z);
+            state.world.set_center_chunk(state.center);
             if let Some(scanner) = state.anvil_scanner.as_mut() {
                 scanner.recenter(state.center);
             }
@@ -1289,17 +1307,31 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
             let accepted = state.node_manager.submit_gpu_requests(&keys);
             state.req_accepted = state.req_accepted.saturating_add(accepted.len() as u64);
             let mut missing_parents = Vec::new();
-            // Avoid infinite L0/L1 eviction churn when the CPU brick cache is nearly full:
-            // keep coarse L4/L3/L2 always eligible, and gate L1->L0 refinement below 85% cap.
-            let allow_l0_refinement =
+            // Avoid infinite L0/L1 eviction churn when the CPU brick cache is nearly full,
+            // while ALWAYS allowing L1->L0 refinement within 32 chunks of the player so
+            // low-RD borders (e.g. RD = 2) never stay stuck on coarse L1/L2 blocks.
+            let allow_l0_global =
                 state.world.cached_brick_count() * 100 < state.config.max_cached_bricks * 85;
+            let cx_b = i64::from(state.center.0) * SECTION_SIZE as i64;
+            let cz_b = i64::from(state.center.1) * SECTION_SIZE as i64;
+            let near_radius_sq = (32 * SECTION_SIZE as i64).pow(2);
             for key in accepted {
-                let min_parent_level = if allow_l0_refinement { 1 } else { 2 };
-                if state.world.get_brick(key).is_none() {
-                    if (min_parent_level..=MAX_LEVEL).contains(&key.level) {
+                let aabb = key.world_aabb();
+                let px = cx_b.clamp(aabb.min[0], aabb.max[0]);
+                let pz = cz_b.clamp(aabb.min[2], aabb.max[2]);
+                let near_player = (px - cx_b).pow(2) + (pz - cz_b).pow(2) <= near_radius_sq;
+                let min_parent_level = if allow_l0_global || near_player { 1 } else { 2 };
+
+                let present = state.world.get_brick(key).is_some()
+                    || state.mesh_ids.contains_key(&key)
+                    || state.world.has_brick_or_stored(key);
+                if !present {
+                    // Underground/empty nodes (e.g. L4(x, -1, z)) have no surface brick:
+                    // keep `request_submitted` set instead of calling `reject_request` so
+                    // `traverse.wgsl` stops re-requesting the same node every frame.
+                    if (min_parent_level..=MAX_LEVEL).contains(&key.level) && key.y >= 0 {
                         missing_parents.push(key);
                     }
-                    state.node_manager.reject_request(key);
                 } else {
                     // Ensure existing children are registered if already meshed,
                     // and prioritize on-demand L3/L2/L1/L0 pregen whenever any of the 4
@@ -1319,7 +1351,9 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
                             }
                         }
                     }
-                    if quad_mask != 0x0F && (min_parent_level..=MAX_LEVEL).contains(&key.level) {
+                    if quad_mask == 0x0F {
+                        state.node_manager.fulfill_request(key);
+                    } else if (min_parent_level..=MAX_LEVEL).contains(&key.level) {
                         missing_parents.push(key);
                     }
                 }
@@ -1339,8 +1373,6 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
                     if state.req_log_count <= 20 || state.req_log_count.is_multiple_of(50) {
                         let first = missing_parents[0];
                         let aabb = first.world_aabb();
-                        let cx_b = i64::from(state.center.0) * SECTION_SIZE as i64;
-                        let cz_b = i64::from(state.center.1) * SECTION_SIZE as i64;
                         let mx = (aabb.min[0] + aabb.max[0]) / 2;
                         let mz = (aabb.min[2] + aabb.max[2]) / 2;
                         let dist = (((mx - cx_b).pow(2) + (mz - cz_b).pow(2)) as f64)
@@ -1356,7 +1388,7 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
                             dist,
                             state.world.cached_brick_count(),
                             state.config.max_cached_bricks,
-                            allow_l0_refinement,
+                            allow_l0_global,
                         );
                     }
                 }
@@ -2765,7 +2797,7 @@ mod tests {
         let default_dist = compute_dynamic_brick_budget(1024, Some(12_288));
         let mid_dist = compute_dynamic_brick_budget(2048, Some(12_288));
         let high_dist = compute_dynamic_brick_budget(4096, Some(12_288));
-        assert_eq!(low_dist, MIN_DYNAMIC_BRICKS);
+        assert!(low_dist >= MIN_DYNAMIC_BRICKS);
         assert!(default_dist > low_dist);
         assert!(mid_dist > default_dist);
         assert_eq!(high_dist, MAX_DYNAMIC_BRICKS);

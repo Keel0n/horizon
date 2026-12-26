@@ -2570,6 +2570,14 @@ impl TileKey {
             .max(camera[1] - z - self.size())
             .max(0)
     }
+    /// Squared distance from `camera` to the farthest corner of this tile.
+    fn farthest_reach(self, camera: [i32; 2]) -> i64 {
+        let [x, _, z] = self.origin();
+        let s = self.size();
+        let dx = i64::from((camera[0] - x).abs().max((camera[0] - (x + s)).abs()));
+        let dz = i64::from((camera[1] - z).abs().max((camera[1] - (z + s)).abs()));
+        dx * dx + dz * dz
+    }
 }
 #[derive(Default)]
 struct Plan {
@@ -2601,6 +2609,7 @@ struct PlanVisit<'a> {
     camera: [i32; 2],
     detail: i32,
     range: i32,
+    inner_exclude_sq: i64,
     previous: &'a Plan,
     reduced: bool,
     nodes: FxHashSet<TileKey>,
@@ -2613,6 +2622,7 @@ impl Plan {
     }
     /// `reduced`: Reduced far detail (`graphics::FarDetail`), each level from
     /// half the distance.
+    #[cfg(test)]
     fn with_previous(
         camera: [i32; 2],
         detail: i32,
@@ -2622,7 +2632,23 @@ impl Plan {
         reduced: bool,
         aim: Option<(ZoomAim, i32)>,
     ) -> Self {
+        Self::with_previous_and_inner(
+            camera, detail, distance, 0, previous, elevation, reduced, aim,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn with_previous_and_inner(
+        camera: [i32; 2],
+        detail: i32,
+        distance: u32,
+        inner_exclude_chunks: u32,
+        previous: &Self,
+        elevation: i32,
+        reduced: bool,
+        aim: Option<(ZoomAim, i32)>,
+    ) -> Self {
         let range = distance.min(MAX_CHUNKS) as i32 * 16;
+        let inner_blocks = i64::from(inner_exclude_chunks.min(MAX_CHUNKS) as i32) * 16;
         let mut level = 0;
         while (16 << level) < range {
             level += 1;
@@ -2640,6 +2666,7 @@ impl Plan {
             camera,
             detail,
             range,
+            inner_exclude_sq: inner_blocks * inner_blocks,
             previous,
             reduced,
             nodes: FxHashSet::default(),
@@ -2660,6 +2687,12 @@ impl Plan {
         // The range is a circle, as the renderer's: a tile leaves it, and
         // fades out (gfx/lod.rs), as the player moves.
         if key.reach(state.camera) > i64::from(state.range) * i64::from(state.range) {
+            return;
+        }
+        // When 3D Voxel LOD covers the inner ring, skip 2.5D tiles completely
+        // enclosed inside that ring so they neither waste CPU/VRAM nor occlude
+        // 3D Voxel LODs in the opaque depth buffer.
+        if state.inner_exclude_sq > 0 && key.farthest_reach(state.camera) < state.inner_exclude_sq {
             return;
         }
         if state.nodes.insert(key) {
@@ -3332,6 +3365,9 @@ pub struct Lod {
     reselect: bool,
     area: Option<([i32; 2], i32, u32, i32, bool, Option<(ZoomAim, i32)>)>,
     plan: Plan,
+    /// Inner radius (in chunks) already covered by 3D Voxel LOD (`set_inner_exclude_chunks`).
+    inner_exclude_chunks: u32,
+    planned_inner_exclude: u32,
     /// Reduced far detail (`set_reduced_detail`).
     reduced_detail: bool,
     pending: FxHashSet<TileKey>,
@@ -3770,6 +3806,8 @@ impl Lod {
             context: lod_context,
             reselect: true,
             area: None,
+            inner_exclude_chunks: 0,
+            planned_inner_exclude: 0,
             reduced_detail: false,
             plan: Plan::default(),
             pending: FxHashSet::default(),
@@ -4877,6 +4915,12 @@ impl Lod {
         self.detail_request_pending = true;
         self.shared.wake.notify_all();
     }
+    /// Sets the inner chunk radius already covered by 3D Voxel LOD so 2.5D
+    /// tiles strictly inside that radius are skipped.
+    pub fn set_inner_exclude_chunks(&mut self, chunks: u32) {
+        self.inner_exclude_chunks = chunks;
+    }
+
     /// `aim` asks the tiles a zoomed view magnifies for finer detail
     /// ([`ZoomAim`]); `None` plans exactly as before.
     pub fn update(
@@ -4911,9 +4955,10 @@ impl Lod {
         self.kept
             .set_scale(horizon_threads::memory_budget::pressure().scale());
         self.trim_saved(horizon_threads::memory_budget::scaled(MAX_SAVED, MIN_SAVED));
-        if self.area != Some(area) {
+        if self.area != Some(area) || self.planned_inner_exclude != self.inner_exclude_chunks {
             crate::spans::time("lod_plan", || {
                 self.area = Some(area);
+                self.planned_inner_exclude = self.inner_exclude_chunks;
                 self.replan(camera, detail, distance, elevation, aim);
             });
         } else if self.kept.due() {
@@ -4948,10 +4993,11 @@ impl Lod {
         elevation: i32,
         aim: Option<(ZoomAim, i32)>,
     ) {
-        let plan = Plan::with_previous(
+        let plan = Plan::with_previous_and_inner(
             camera,
             detail,
             distance,
+            self.inner_exclude_chunks,
             &self.plan,
             elevation,
             self.reduced_detail,

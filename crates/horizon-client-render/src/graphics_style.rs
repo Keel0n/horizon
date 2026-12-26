@@ -432,6 +432,75 @@ pub fn slider(
         ring(batch, atlas, [at - 3.0, line - 4.0, 6.0, 10.0], accent());
     }
 }
+
+/// A 3-zone dual-thumb slider (`Real | 3D | 2.5D`): draws three colored track segments
+/// (`0..first`, `first..second`, `second..1`) with endcaps, two draggable handles, and
+/// the compact readout at the right end of `rect`.
+#[allow(clippy::too_many_arguments)]
+pub fn dual_slider(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    track: [f32; 4],
+    value_area: [f32; 4],
+    value: &Text,
+    (first, second): (f32, f32),
+    (hover, live): (bool, bool),
+) {
+    let [vx, vy, vw, vh] = value_area;
+    let ty = vy + ((vh - 8.0) / 2.0).floor();
+    let color = match (live, hover) {
+        (false, _) => muted(),
+        (true, true) => WHITE,
+        (true, false) => soft(),
+    };
+    let shown = atlas.font.width_text(&value.resolved());
+    if shown <= vw {
+        batch.text_styled(atlas, value, vx + vw - shown, ty, color, true);
+    } else {
+        scrolling_label(batch, atlas, value, [vx, ty, vw], (vy, vh), color);
+    }
+
+    let [tx, t_y, tw, th] = track;
+    let line = t_y + (th / 2.0).floor() - 2.0;
+    let start = tx + SLIDER_END;
+    let span = (tw - 2.0 * SLIDER_END).max(1.0);
+    let end = start + span;
+    let p1 = first.clamp(0.0, 1.0);
+    let p2 = second.clamp(p1, 1.0);
+    let x1 = (start + p1 * span).round();
+    let x2 = (start + p2 * span).round();
+
+    // Base well + 3 distinct colored zone bars:
+    // Zone 1 (Real): emerald green, Zone 2 (3D LOD): sky cyan, Zone 3 (2.5D LOD): soft violet.
+    let (c_real, c_3d, c_25d) = if live {
+        (0xFF34D399, 0xFF38BDF8, 0xFFA78BFA)
+    } else {
+        (muted(), muted(), muted())
+    };
+    fill(batch, atlas, [start, line, span, 4.0], track_fill());
+    if x1 > start {
+        fill(batch, atlas, [start, line, x1 - start, 4.0], c_real);
+    }
+    if x2 > x1 {
+        fill(batch, atlas, [x1, line, x2 - x1, 4.0], c_3d);
+    }
+    if end > x2 {
+        fill(batch, atlas, [x2, line, end - x2, 4.0], c_25d);
+    }
+    // Endcaps at 0 and max (matching the 3-zone bar design).
+    let cap_color = if live { 0xFFEF4444 } else { muted() };
+    fill(batch, atlas, [start - 1.0, line - 2.0, 2.0, 8.0], cap_color);
+    fill(batch, atlas, [end - 1.0, line - 2.0, 2.0, 8.0], cap_color);
+
+    // Two draggable handles separating Real | 3D | 2.5D.
+    let handle = if live { handle_fill() } else { muted() };
+    for hx in [x1, x2] {
+        fill(batch, atlas, [hx - 2.0, line - 3.0, 4.0, 10.0], handle);
+        if hover && live {
+            ring(batch, atlas, [hx - 3.0, line - 4.0, 6.0, 12.0], accent());
+        }
+    }
+}
 /// How wide a choice of a row's segments is with `label` in it.
 pub fn segment_w(atlas: &HudAtlas, label: &str) -> f32 {
     atlas.font.width(label) + 2.0 * SEGMENT_PAD

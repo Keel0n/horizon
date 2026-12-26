@@ -84,6 +84,7 @@ pub struct VoxelLodWorld {
     bricks: HashMap<BrickKey, Brick32>,
     access_order: VecDeque<BrickKey>,
     max_cached_bricks: usize,
+    center_chunk: (i32, i32),
     store: Option<VoxelLodStore>,
     dirty_store: HashSet<BrickKey>,
     dirty_pyramid: [HashSet<BrickKey>; LEVEL_COUNT],
@@ -100,6 +101,7 @@ impl VoxelLodWorld {
             bricks: HashMap::new(),
             access_order: VecDeque::new(),
             max_cached_bricks: max_cached_bricks.max(1),
+            center_chunk: (0, 0),
             store: None,
             dirty_store: HashSet::new(),
             dirty_pyramid: Default::default(),
@@ -133,6 +135,13 @@ impl VoxelLodWorld {
     #[inline]
     pub fn set_max_cached_bricks(&mut self, max_cached_bricks: usize) {
         self.max_cached_bricks = max_cached_bricks.max(1);
+    }
+
+    /// Updates the player's current chunk so eviction prefers distant bricks
+    /// instead of evicting newly-pregenerated near-player `L0`/`L1` bricks.
+    #[inline]
+    pub fn set_center_chunk(&mut self, center_chunk: (i32, i32)) {
+        self.center_chunk = center_chunk;
     }
 
     /// Returns the number of bricks queued for greedy meshing / GPU upload.
@@ -1044,8 +1053,47 @@ impl VoxelLodWorld {
     }
 
     fn evict_if_needed(&mut self) -> io::Result<()> {
+        let cx_blocks =
+            i64::from(self.center_chunk.0) * SECTION_SIZE as i64 + (SECTION_SIZE as i64 / 2);
+        let cz_blocks =
+            i64::from(self.center_chunk.1) * SECTION_SIZE as i64 + (SECTION_SIZE as i64 / 2);
+        let brick_dist_sq = |key: BrickKey| -> i64 {
+            let aabb = key.world_aabb();
+            let px = cx_blocks.clamp(aabb.min[0], aabb.max[0]);
+            let pz = cz_blocks.clamp(aabb.min[2], aabb.max[2]);
+            let dx = px - cx_blocks;
+            let dz = pz - cz_blocks;
+            dx * dx + dz * dz
+        };
+
         while self.bricks.len() > self.max_cached_bricks {
-            let Some(victim) = self.access_order.pop_front() else {
+            // Sample up to 24 oldest entries, skipping bricks currently queued for
+            // meshing, and evict the farthest non-root candidate so near-player
+            // L0/L1 bricks generated first by inside-out pregen are protected.
+            let sample = self.access_order.len().min(24);
+            if sample == 0 {
+                break;
+            }
+            let mut best_pos: Option<usize> = None;
+            let mut best_score: (bool, bool, i64) = (false, false, -1);
+            for idx in 0..sample {
+                let k = self.access_order[idx];
+                if !self.bricks.contains_key(&k) {
+                    best_pos = Some(idx);
+                    break;
+                }
+                let not_dirty_mesh = !self.dirty_mesh_set.contains(&k);
+                let not_root = k.level < MAX_LEVEL;
+                let score = (not_dirty_mesh, not_root, brick_dist_sq(k));
+                if best_pos.is_none() || score > best_score {
+                    best_score = score;
+                    best_pos = Some(idx);
+                }
+            }
+            let Some(pos) = best_pos else {
+                break;
+            };
+            let Some(victim) = self.access_order.remove(pos) else {
                 break;
             };
             let Some(brick) = self.bricks.remove(&victim) else {

@@ -79,9 +79,14 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
         }
     }
 
-    // Keep aerial haze strictly unchanged inside 0..85% (where fade == 1.0),
-    // and smoothly blend 100% into horizon fog across the outer 85%..98% rim.
-    let fog_f = max(env_f * u.fog_color.a, 1.0 - fade);
+    // Keep aerial haze strictly unchanged inside 0..85% (where fade == 1.0).
+    // When 2.5D LODs extend beyond 3D Voxel LOD (`u.misc.w > 0.5`), crossfade
+    // purely by alpha onto the 2.5D terrain behind without injecting a sky-fog seam.
+    let fog_f = select(
+        max(env_f * u.fog_color.a, 1.0 - fade),
+        env_f * u.fog_color.a,
+        u.misc.w > 0.5,
+    );
 
     // Premultiplied-alpha composition: output (rgb * alpha, alpha).
     var acc_rgb = vec3<f32>(0.0);

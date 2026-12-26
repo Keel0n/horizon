@@ -175,6 +175,26 @@ impl Columns {
         };
         x >= tx && x < tx + tw + end
     }
+    /// A dual-thumb 3-zone slider's track `(x, w)` and right-hand readout `(vx, vw)`:
+    /// wider than a regular slider so all 3 zones and both handles are comfortable to drag.
+    pub(crate) fn dual_slider(&self) -> ((f32, f32), (f32, f32)) {
+        let right = self.list_x + self.list_w - style::INSET;
+        let value_w = 88.0_f32.min(self.list_w * 0.28);
+        let vx = right - value_w;
+        let tx = self.list_x + style::INSET + 70.0;
+        let tw = (vx - style::SLIDER_VALUE_GAP - tx).max(48.0);
+        ((tx, tw), (vx, value_w))
+    }
+    /// Position `[0..=1]` along a dual-thumb slider's track for pointer `x`.
+    pub(crate) fn dual_slider_at(&self, x: f32) -> f32 {
+        let ((tx, tw), _) = self.dual_slider();
+        ((x - tx - style::SLIDER_END) / (tw - 2.0 * style::SLIDER_END).max(1.0)).clamp(0.0, 1.0)
+    }
+    /// Whether `x` is on a dual-thumb slider's track.
+    fn on_dual_slider(&self, x: f32) -> bool {
+        let ((tx, tw), _) = self.dual_slider();
+        x >= tx - 4.0 && x <= tx + tw + 4.0
+    }
     /// A row's whole width at `y`.
     pub(crate) fn row(&self, y: f32) -> [f32; 4] {
         [self.list_x, y, self.list_w, style::ROW]
@@ -515,6 +535,7 @@ pub(crate) struct RowView<'a> {
     pub(crate) value: Option<&'a str>,
     pub(crate) switch: Option<bool>,
     pub(crate) slider: Option<f32>,
+    pub(crate) dual_slider: Option<(f32, f32)>,
     /// Can be used now.
     pub(crate) live: bool,
     pub(crate) hover: bool,
@@ -544,6 +565,7 @@ pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32
         value,
         switch,
         slider,
+        dual_slider,
         live,
         hover,
         focused,
@@ -570,18 +592,25 @@ pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32
         style::lit(batch, atlas, lit);
     }
     // AbstractSliderButton.handleCursor: a dragged slider resizes, buttons point.
-    if slider.is_some() {
+    if slider.is_some() || dual_slider.is_some() {
         crate::widgets::slider_cursor(hover, live, held);
     } else {
         crate::widgets::widget_cursor(hover, live);
     }
     // The control socket's widget tree, the narrator and a controller's focus.
-    let kind = match slider {
-        Some(value) => crate::widgets::Kind::Slider {
+    let kind = match (slider, dual_slider) {
+        (Some(value), _) => crate::widgets::Kind::Slider {
             value,
             track: [sx + style::SLIDER_END, sw - 2.0 * style::SLIDER_END],
         },
-        None => crate::widgets::Kind::Button,
+        (None, Some((first, _))) => {
+            let ((dtx, dtw), _) = cols.dual_slider();
+            crate::widgets::Kind::Slider {
+                value: first,
+                track: [dtx + style::SLIDER_END, dtw - 2.0 * style::SLIDER_END],
+            }
+        }
+        (None, None) => crate::widgets::Kind::Button,
     };
     crate::widgets::record_with_id(agent_id, label, target, live, kind);
     crate::widgets::narratable(|| {
@@ -606,9 +635,24 @@ pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32
     let lit = live && (hover || held);
     let left = rect[0] + style::INSET;
     // An action (Calibrate...) is a button across the row, as vanilla's lists have them.
-    if switch.is_none() && slider.is_none() && value.is_none() {
+    if switch.is_none() && slider.is_none() && dual_slider.is_none() && value.is_none() {
         let wide = [left, control[1], right - left, style::CONTROL_H];
         style::button(batch, atlas, wide, &Text::literal(name), (lit, live, false));
+    } else if let Some((first, second)) = dual_slider {
+        let ((dtx, dtw), (dvx, dvw)) = cols.dual_slider();
+        let value_text = Text::literal(value.unwrap_or_default());
+        style::dual_slider(
+            batch,
+            atlas,
+            [dtx, control[1], dtw, style::CONTROL_H],
+            [dvx, control[1], dvw, style::CONTROL_H],
+            &value_text,
+            (first, second),
+            (lit, live),
+        );
+        let room = (dtx - 6.0 - left).max(12.0);
+        let shown = Text::literal(style::fit(atlas, name, room));
+        batch.text_styled(atlas, &shown, left, ty, color, true);
     } else {
         let value = value.unwrap_or_default();
         // A warning tag takes its room from the name, before the control.
@@ -1271,6 +1315,13 @@ pub(crate) enum Value {
         steps: Option<u32>,
         text: String,
     },
+    /// A 3-zone dual-thumb slider (`0..first`, `first..second`, `second..1`):
+    /// dragging near handle 0 adjusts `first`, dragging near handle 1 adjusts `second`.
+    DualSlider {
+        first: f32,
+        second: f32,
+        text: String,
+    },
     /// A binding: a press makes the host wait for a key or a controller button
     /// ([`Output::Bind`]), and the row shows what it is bound to now ([`Binding`]).
     Binding(Binding),
@@ -1528,7 +1579,10 @@ impl<R> Row<R> {
             } else {
                 lang::get_or("Off", "Off")
             }),
-            Value::Choice(text) | Value::Slider { text, .. } | Value::Read(text) => {
+            Value::Choice(text)
+            | Value::Slider { text, .. }
+            | Value::DualSlider { text, .. }
+            | Value::Read(text) => {
                 Some(text.clone())
             }
             Value::Binding(binding) => Some(binding.text()),
@@ -1632,6 +1686,8 @@ pub(crate) trait Screen {
     }
     /// A slider row moved to `position`.
     fn slide(&mut self, _s: &mut Settings, _row: Self::Row, _position: f32) {}
+    /// A dual-thumb slider row moved handle `thumb` (`0` = left, `1` = right) to `position`.
+    fn slide_dual(&mut self, _s: &mut Settings, _row: Self::Row, _thumb: u8, _position: f32) {}
     /// A slider let go of, or stepped by a key: what its change does now that it is done (a
     /// Horizon shader pack saves its options once a drag, not on every move).
     fn slider_released(&mut self) -> Vec<Output> {
@@ -1867,6 +1923,8 @@ pub(crate) struct Shell<S: Screen> {
     pub(crate) screen: S,
     scroll: ui::Scroll,
     dragging: Option<S::Row>,
+    /// Active handle for a dragged `Value::DualSlider` (`Some(0)` or `Some(1)`).
+    dragging_thumb: Option<u8>,
     focus: Option<Target<S::Page, S::Row>>,
     /// The focus came from this screen's keys, so it shows. A click only leaves it for the next
     /// key to go on from: a controller presses with a click and moves its own focus, which would
@@ -1917,6 +1975,7 @@ impl<S: Screen + Default> Default for Shell<S> {
             screen: S::default(),
             scroll: ui::Scroll::default(),
             dragging: None,
+            dragging_thumb: None,
             focus: None,
             keyed: false,
             can_change_value: false,
@@ -2405,7 +2464,26 @@ impl<S: Screen> Shell<S> {
                     return Vec::new();
                 };
                 self.dragging = Some(row.id);
+                self.dragging_thumb = None;
                 self.screen.slide(s, row.id, position);
+                self.did(&[DRAGGED]);
+                vec![DRAGGED]
+            }
+            Value::DualSlider { first, second, .. } => {
+                self.can_change_value = true;
+                let Some(position) = track else {
+                    return Vec::new();
+                };
+                let thumb = if (position - first).abs() < (position - second).abs()
+                    || ((position - first).abs() == (position - second).abs() && position <= first)
+                {
+                    0
+                } else {
+                    1
+                };
+                self.dragging = Some(row.id);
+                self.dragging_thumb = Some(thumb);
+                self.screen.slide_dual(s, row.id, thumb, position);
                 self.did(&[DRAGGED]);
                 vec![DRAGGED]
             }
@@ -2607,6 +2685,10 @@ impl<S: Screen> Shell<S> {
             },
             slider: match row.value {
                 Value::Slider { position, .. } => Some(position),
+                _ => None,
+            },
+            dual_slider: match row.value {
+                Value::DualSlider { first, second, .. } => Some((first, second)),
                 _ => None,
             },
             live: row.live,
@@ -2887,7 +2969,11 @@ impl<S: Screen + Default> Hosted for Shell<S> {
                 return Vec::new();
             }
             if let Some(row) = self.dragging {
-                self.screen.slide(s, row, cols.slider_at(x));
+                if let Some(thumb) = self.dragging_thumb {
+                    self.screen.slide_dual(s, row, thumb, cols.dual_slider_at(x));
+                } else {
+                    self.screen.slide(s, row, cols.slider_at(x));
+                }
                 self.did(&[DRAGGED]);
                 return vec![DRAGGED];
             }
@@ -2966,7 +3052,11 @@ impl<S: Screen + Default> Hosted for Shell<S> {
             return outputs;
         }
         // A press on the track sets the value there; on the name, only focuses.
-        let track = cols.on_slider(x).then(|| cols.slider_at(x));
+        let track = if matches!(row.value, Value::DualSlider { .. }) {
+            cols.on_dual_slider(x).then(|| cols.dual_slider_at(x))
+        } else {
+            cols.on_slider(x).then(|| cols.slider_at(x))
+        };
         self.activate(s, row, shift, track, self.clicks_step)
     }
     fn opened_focus(&self) -> Option<[f32; 4]> {
@@ -2980,6 +3070,7 @@ impl<S: Screen + Default> Hosted for Shell<S> {
     }
     fn release(&mut self) -> Option<Vec<Output>> {
         self.scroll.release();
+        self.dragging_thumb = None;
         self.dragging.take()?;
         Some(self.screen.slider_released())
     }

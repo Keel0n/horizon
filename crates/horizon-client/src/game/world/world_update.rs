@@ -1040,6 +1040,12 @@ impl Game<'_> {
             }
             if let (Some(lod), Some(player)) = (&mut self.lod, &self.player) {
                 let lod_distance = far_distance.min(horizon_client::lod::MAX_CHUNKS);
+                let inner_exclude = if self.settings.horizon.voxel_lod {
+                    (self.settings.horizon.voxel_lod_distance * 92) / 100
+                } else {
+                    0
+                };
+                lod.set_inner_exclude_chunks(inner_exclude);
                 lod.set_near_loading(self.streaming.terrain_loading());
                 lod.set_reduced_detail(far_reduced);
                 // The covered columns change only with the complete ones and

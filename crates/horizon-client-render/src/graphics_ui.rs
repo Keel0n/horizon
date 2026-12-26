@@ -113,6 +113,8 @@ pub enum H {
     Preset,
     /// Vanilla's Fullscreen and Exclusive Fullscreen as one choice ([`Window`]).
     Window,
+    /// Unified 3-zone dual-thumb distance slider (Real | 3D Voxel LOD | 2.5D LOD).
+    DistanceZones,
     LodDistance,
     FarDetail,
     LodDiskCache,
@@ -276,15 +278,40 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                 (
                     "Distance",
                     vec![
+                        h(
+                            H::DistanceZones,
+                            Medium,
+                            "Drag handles for Real chunks and 3D LOD; 2.5D LOD extends beyond.",
+                        ),
                         v(
                             Opt::RenderDistance,
                             High,
-                            "Full-detail terrain range. LOD Distance can extend local worlds farther.",
+                            "Full-detail terrain range. 3D and 2.5D LODs extend local worlds farther.",
                         ),
                         h(
                             H::LodDistance,
                             Medium,
-                            "Coarse distant terrain in local worlds.",
+                            "2.5D distant terrain beyond 3D Voxel LOD (up to 65k+ chunks).",
+                        ),
+                        h(
+                            H::VoxelLod,
+                            Low,
+                            "GPU-driven 3D voxel bricks for distant real terrain.",
+                        ),
+                        h(
+                            H::VoxelLodDistance,
+                            Medium,
+                            "Maximum draw and cache radius for 3D voxel bricks.",
+                        ),
+                        h(
+                            H::VoxelLodPregen,
+                            Low,
+                            "Pre-generate distant surface terrain in the background.",
+                        ),
+                        h(
+                            H::VoxelLodVram,
+                            None,
+                            "Estimated video memory used by terrain and 3D voxel LOD.",
                         ),
                         v(
                             Opt::SimulationDistance,
@@ -552,26 +579,6 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             H::SimpleDistantMobs,
                             Medium,
                             "Far mobs animate less. Far mobs and players show no armor or held items.",
-                        ),
-                        h(
-                            H::VoxelLod,
-                            Low,
-                            "GPU-driven 3D voxel bricks for distant real terrain.",
-                        ),
-                        h(
-                            H::VoxelLodDistance,
-                            Medium,
-                            "Maximum draw and cache radius for 3D voxel bricks.",
-                        ),
-                        h(
-                            H::VoxelLodPregen,
-                            Low,
-                            "Pre-generate distant surface terrain in the background.",
-                        ),
-                        h(
-                            H::VoxelLodVram,
-                            None,
-                            "Estimated video memory used by terrain and 3D voxel LOD.",
                         ),
                         e(crate::extras::Item::LodZoomDetail, Low),
                         h(
@@ -1059,11 +1066,14 @@ fn description(
             }
         }
         (Item::Horizon(H::Window), _) => Window::of(s).about(),
+        (Item::Horizon(H::DistanceZones), _) => {
+            "Green: Real chunks (0..RD). Blue: 3D Voxel LOD. Violet: 2.5D distant LOD."
+        }
         (Item::Vanilla(Opt::RenderDistance), _) if s.horizon.voxel_lod => {
-            "Full-detail terrain range. 3D Voxel LOD drives the horizon."
+            "Full-detail terrain range. 3D Voxel LOD and 2.5D LOD extend the horizon."
         }
         (Item::Horizon(H::LodDistance), _) if s.horizon.voxel_lod => {
-            "Suppressed by 3D Voxel LOD (use 3D Voxel LOD Distance)."
+            "2.5D distant terrain beyond 3D Voxel LOD (active when greater than 3D LOD distance)."
         }
         (Item::Horizon(H::EntityCulling), _) => match s.horizon.entity_culling {
             EntityCullingMode::Off => "No entity occlusion culling.",
@@ -1222,6 +1232,24 @@ impl H {
         match self {
             H::Preset => labelled("Preset", g.preset.label()),
             H::Window => labelled("Window", Window::of(s).label()),
+            H::DistanceZones => {
+                let rd = s.render_distance.max(2) as u32;
+                let d3 = if g.voxel_lod { g.voxel_lod_distance } else { 0 };
+                let d25 = if g.lod_distance > d3 { g.lod_distance } else { 0 };
+                let fmt = |v: u32| -> String {
+                    if v == 0 {
+                        "Off".to_string()
+                    } else if v >= 1000 {
+                        format!("{}k", v / 1000)
+                    } else {
+                        v.to_string()
+                    }
+                };
+                Text::option_name_value(
+                    Text::literal(lang::get("LOD Zones")),
+                    Text::literal(format!("{} | {} | {}", fmt(rd), fmt(d3), fmt(d25))),
+                )
+            }
             H::LodDistance => match g.lod_distance {
                 0 => labelled("LOD Distance", "Off"),
                 n => labelled("LOD Distance", lang::tr("%s chunks", &[&n])),
@@ -1868,7 +1896,7 @@ impl Item {
     fn has_default(self) -> bool {
         !matches!(
             self,
-            Item::Horizon(H::Preset | H::HdrCalibrate | H::ShaderPacks | H::VoxelLodVram)
+            Item::Horizon(H::Preset | H::HdrCalibrate | H::ShaderPacks | H::VoxelLodVram | H::DistanceZones)
                 | Item::Vanilla(Opt::ExclusiveMode)
                 | Item::Benchmark(_)
         )
@@ -2000,6 +2028,7 @@ impl Item {
                         | H::TranslucentBatching
                         | H::SimpleDistantDecorations
                         | H::SimpleDistantMobs
+                        | H::DistanceZones
                         | H::VoxelLodDistance
                         | H::VoxelLodPregen
                         | H::VoxelLodVram
@@ -2115,9 +2144,60 @@ fn row(setting: Setting, s: &Settings, out: &EffectiveOutput) -> Row<Item> {
     }
     row
 }
+/// Maps `(render_distance, voxel_lod, voxel_lod_distance)` onto the two handle
+/// positions `(first, second)` in `[0.0, 1.0]` of the unified 3-zone distance bar:
+/// - `0.00..=0.45`: Real full-detail chunks (`2..=64`)
+/// - `first..=0.85`: 3D Voxel LOD (`Off` at `first`, or `VOXEL_LOD_DISTANCE_STEPS` `64..=1024`)
+/// - `second..=1.00`: 2.5D distant LOD (`lod_distance`, up to `65k+` chunks)
+fn distance_zone_positions(s: &Settings) -> (f32, f32) {
+    let rd = s.render_distance.clamp(2, 64) as f32;
+    let first = ((rd - 2.0) / 62.0) * 0.45;
+    let second = if !s.horizon.voxel_lod {
+        first
+    } else {
+        let idx = voxel_lod_distance_index(s.horizon.voxel_lod_distance);
+        let frac = (idx + 1) as f32 / VOXEL_LOD_DISTANCE_STEPS.len() as f32;
+        first + frac * (0.85 - first)
+    };
+    (first.clamp(0.0, 0.45), second.clamp(first, 0.85))
+}
+
+/// Applies a drag on thumb `0` (Real/3D boundary) or thumb `1` (3D/2.5D boundary)
+/// of [`H::DistanceZones`] back into `Settings`.
+fn apply_distance_zone_thumb(s: &mut Settings, thumb: u8, position: f32) {
+    let pos = position.clamp(0.0, 1.0);
+    if thumb == 0 {
+        let p = pos.clamp(0.0, 0.45);
+        s.render_distance = (2.0 + (p / 0.45) * 62.0).round() as i32;
+    } else {
+        let (first, _) = distance_zone_positions(s);
+        if pos <= first + 0.02 {
+            s.horizon.voxel_lod = false;
+        } else {
+            s.horizon.voxel_lod = true;
+            let span = (0.85 - first).max(0.05);
+            let frac = ((pos - first) / span).clamp(0.0, 1.0);
+            let max_idx = VOXEL_LOD_DISTANCE_STEPS.len() - 1;
+            let idx = (frac * max_idx as f32).round() as usize;
+            s.horizon.voxel_lod_distance = VOXEL_LOD_DISTANCE_STEPS[idx.min(max_idx)];
+        }
+    }
+}
+
 /// `item`'s name and its value, as its control shows it.
 fn value(item: Item, s: &Settings, out: &EffectiveOutput) -> (String, Value) {
     let (name, value) = parts(item, s, out);
+    if item == Item::Horizon(H::DistanceZones) {
+        let (first, second) = distance_zone_positions(s);
+        return (
+            name,
+            Value::DualSlider {
+                first,
+                second,
+                text: value.unwrap_or_default(),
+            },
+        );
+    }
     if item == Item::Horizon(H::VoxelLodVram) {
         return (name, Value::Read(value.unwrap_or_default()));
     }
@@ -2367,6 +2447,11 @@ impl Screen for GraphicsScreen {
     }
     fn slide(&mut self, s: &mut Settings, item: Item, position: f32) {
         item.set_slider(s, position, &self.output);
+    }
+    fn slide_dual(&mut self, s: &mut Settings, item: Item, thumb: u8, position: f32) {
+        if item == Item::Horizon(H::DistanceZones) {
+            apply_distance_zone_thumb(s, thumb, position);
+        }
     }
     /// With the "Scroll wheel changes settings" extra, the wheel steps a value between `<` `>`
     /// (up goes back); a slider and a tick box leave it to scroll the list.
@@ -4160,28 +4245,57 @@ mod tests {
 
     #[test]
     fn voxel_lod_controls_sit_next_to_toggle_in_distant_terrain() {
-        let distant = rows()
+        let distance = rows()
             .into_iter()
-            .find(|(page, _)| *page == Page::Performance)
+            .find(|(page, _)| *page == Page::General)
             .and_then(|(_, groups)| {
                 groups
                     .into_iter()
-                    .find(|(name, _)| *name == "Distant terrain")
+                    .find(|(name, _)| *name == "Distance")
                     .map(|(_, items)| items)
             })
-            .expect("Distant terrain group");
-        let idx = distant
+            .expect("Distance group");
+        assert_eq!(distance[0].item, Item::Horizon(H::DistanceZones));
+        let idx = distance
             .iter()
             .position(|s| s.item == Item::Horizon(H::VoxelLod))
             .unwrap();
-        assert_eq!(distant[idx + 1].item, Item::Horizon(H::VoxelLodDistance));
-        assert_eq!(distant[idx + 2].item, Item::Horizon(H::VoxelLodPregen));
-        assert_eq!(distant[idx + 3].item, Item::Horizon(H::VoxelLodVram));
+        assert_eq!(distance[idx + 1].item, Item::Horizon(H::VoxelLodDistance));
+        assert_eq!(distance[idx + 2].item, Item::Horizon(H::VoxelLodPregen));
+        assert_eq!(distance[idx + 3].item, Item::Horizon(H::VoxelLodVram));
         assert_eq!(
             graphics_key_item("voxelLodDistance"),
             Some(H::VoxelLodDistance)
         );
         assert_eq!(graphics_key_item("voxelLodPregen"), Some(H::VoxelLodPregen));
+    }
+
+    #[test]
+    fn distance_zones_dual_slider_adjusts_real_and_3d_lod() {
+        let mut s = Settings::default();
+        s.render_distance = 16;
+        s.horizon.voxel_lod = true;
+        s.horizon.voxel_lod_distance = 128;
+        s.horizon.lod_distance = 65536;
+
+        let (p1, p2) = distance_zone_positions(&s);
+        assert!(p1 > 0.0 && p1 < p2 && p2 < 0.85);
+
+        // Dragging thumb 0 to left edge sets render_distance = 2.
+        apply_distance_zone_thumb(&mut s, 0, 0.0);
+        assert_eq!(s.render_distance, 2);
+
+        // Dragging thumb 1 onto thumb 0 disables 3D Voxel LOD.
+        apply_distance_zone_thumb(&mut s, 1, 0.0);
+        assert!(!s.horizon.voxel_lod);
+
+        // Dragging thumb 1 to 0.85 re-enables 3D Voxel LOD at max distance (1024).
+        apply_distance_zone_thumb(&mut s, 1, 0.85);
+        assert!(s.horizon.voxel_lod);
+        assert_eq!(
+            s.horizon.voxel_lod_distance,
+            *VOXEL_LOD_DISTANCE_STEPS.last().unwrap()
+        );
     }
 }
 

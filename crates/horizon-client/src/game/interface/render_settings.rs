@@ -259,18 +259,18 @@ impl Game<'_> {
 
     /// LOD Distance and Far Detail Reduced as the player chose them, the
     /// distance no farther than a server sampling far terrain for us allows.
-    /// When 3D Voxel LOD is enabled, legacy 2D column LOD is automatically
-    /// suppressed (keeping the user's saved `lod_distance` intact on disk).
+    /// When 3D Voxel LOD is enabled, 2.5D column LOD remains active beyond the
+    /// 3D Voxel LOD range whenever `lod_distance > voxel_lod_distance`.
     pub(super) fn far_terrain_choice(&self) -> (u32, bool) {
         let g = &self.settings.horizon;
         let reduced = g.far_detail == horizon_client::graphics::FarDetail::Reduced;
-        if g.voxel_lod {
-            return (0, reduced);
-        }
         let distance = match self.server_far_terrain() {
             Some(offer) => g.lod_distance.min(offer.distance),
             None => g.lod_distance,
         };
+        if g.voxel_lod && distance <= g.voxel_lod_distance {
+            return (0, reduced);
+        }
         (distance, reduced)
     }
 
@@ -292,11 +292,14 @@ impl Game<'_> {
 
     /// Only enabled LOD worlds extend the renderer's range, never simulation.
     pub(super) fn terrain_distance(&self) -> i32 {
+        let mut dist = self.streaming.radius;
         if self.lod.is_some() {
-            self.streaming.radius.max(self.lod_distance() as i32)
-        } else {
-            self.streaming.radius
+            dist = dist.max(self.lod_distance() as i32);
         }
+        if self.settings.horizon.voxel_lod {
+            dist = dist.max(self.settings.horizon.voxel_lod_distance as i32);
+        }
+        dist
     }
 
     /// The client streams to its chosen distance within the server's one-chunk margin.

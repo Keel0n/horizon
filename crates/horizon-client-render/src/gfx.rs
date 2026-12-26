@@ -12576,7 +12576,9 @@ impl Renderer {
                 let (resident_mask_bounds, resident_mask_words) =
                     voxel_lod_pipeline::build_chunk_mask(self.lod_detail_columns());
                 let (mut fog_color, fog_params) = fog_uniform(frame);
-                let lod_dist = self.voxel_lod_distance_blocks.max(frame.distance);
+                let has_far_2d_lod = !self.lods.is_empty();
+                let lod_dist = self.voxel_lod_distance_blocks;
+                let fog_dist = lod_dist.max(frame.distance);
                 let special_fog = frame.underwater || frame.sky_blocked || !frame.skybox;
                 let (fog_env, fog_enabled) = if special_fog {
                     (
@@ -12585,11 +12587,11 @@ impl Renderer {
                     )
                 } else {
                     // In clear open air (including high-altitude aerial views like Y=762),
-                    // apply gentle aerial perspective scaled to the LOD render distance
+                    // apply gentle aerial perspective scaled to the full horizon distance
                     // rather than the short near-world RD fog that obscures distant peaks.
                     fog_color[3] = fog_color[3].min(0.45);
-                    let env_start = frame.distance.max(384.0).min(lod_dist * 0.35);
-                    ([env_start, lod_dist * 1.15], true)
+                    let env_start = frame.distance.max(384.0).min(fog_dist * 0.35);
+                    ([env_start, fog_dist * 1.15], true)
                 };
                 let primary_proj = views.primary().projection;
                 let primary_vp = view_proj;
@@ -12620,6 +12622,7 @@ impl Renderer {
                             // 10x spyglass zoom still triggers full L1->L0 refinement.
                             subdivision_px: 96.0,
                             request_queue_limit: 512,
+                            has_far_2d_lod,
                             cleaner: None,
                         },
                     );

@@ -291,6 +291,8 @@ pub struct NinePhaseFrame<'a> {
     pub subdivision_px: f32,
     /// Backpressure request-queue limit for Stage 3 traversal.
     pub request_queue_limit: u32,
+    /// Whether 2.5D far LODs are drawn beyond the 3D Voxel LOD radius.
+    pub has_far_2d_lod: bool,
     /// Optional LRU cleaner scan parameters for Stage 3 traversal.
     pub cleaner: Option<CleanerUniforms>,
 }
@@ -1796,7 +1798,7 @@ impl VoxelLodNinePhase {
                     f32::from(u8::from(frame.fog_enabled)),
                     w as f32,
                     h as f32,
-                    0.0,
+                    f32::from(u8::from(frame.has_far_2d_lod)),
                 ],
             };
             queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&cu));
