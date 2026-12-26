@@ -2501,12 +2501,13 @@ mod tests {
         };
 
         let (w, h) = (2560.0f32, 1369.0f32);
-        let min_sss = (28.0_f32.powi(2)) / (w * h);
+        let min_sss = (96.0_f32.powi(2)) / (w * h);
 
-        // 1. Spyglass zoom (70 deg -> 7 deg FOV) on a distant L1 brick (64x64 at 1200 blocks):
-        // must increase s_screen dramatically and cross min_sss to request L1 -> L0 refinement.
-        let bmin = Vec3::new(-32.0, -32.0, -1232.0);
-        let bmax = Vec3::new(32.0, 32.0, -1168.0);
+        // 1. Spyglass zoom (70 deg -> 7 deg FOV) on a distant L1 brick (64x64 at 2000 blocks):
+        // must NOT trigger L0 at normal 70 deg FOV (avoiding 300k+ distant L0 bricks),
+        // but MUST increase s_screen dramatically and cross min_sss under spyglass zoom.
+        let bmin = Vec3::new(-32.0, -32.0, -2032.0);
+        let bmax = Vec3::new(32.0, 32.0, -1968.0);
         let normal_vp = Mat4::perspective_rh(70.0_f32.to_radians(), w / h, 65536.0, 0.05)
             * Mat4::look_to_rh(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
         let spyglass_vp = Mat4::perspective_rh(7.0_f32.to_radians(), w / h, 65536.0, 0.05)
@@ -2514,6 +2515,10 @@ mod tests {
         let (vis_n, s_normal) = project_s_screen(normal_vp, bmin, bmax);
         let (vis_s, s_spyglass) = project_s_screen(spyglass_vp, bmin, bmax);
         assert!(vis_n && vis_s);
+        assert!(
+            s_normal < min_sss,
+            "normal FOV at 2000 blocks must NOT subdivide L1->L0: s_normal={s_normal}, min_sss={min_sss}"
+        );
         assert!(
             s_spyglass > s_normal * 50.0,
             "spyglass must boost s_screen by >50x: normal={s_normal}, spyglass={s_spyglass}"

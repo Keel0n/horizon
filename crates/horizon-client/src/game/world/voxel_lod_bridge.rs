@@ -1236,9 +1236,14 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
         WorkerCmd::OctreeRequests(keys) => {
             let accepted = state.node_manager.submit_gpu_requests(&keys);
             let mut missing_parents = Vec::new();
+            // Avoid infinite L0/L1 eviction churn when the CPU brick cache is nearly full:
+            // keep coarse L4/L3/L2 always eligible, and gate L1->L0 refinement below 85% cap.
+            let allow_l0_refinement =
+                state.world.cached_brick_count() * 100 < state.config.max_cached_bricks * 85;
             for key in accepted {
+                let min_parent_level = if allow_l0_refinement { 1 } else { 2 };
                 if state.world.get_brick(key).is_none() {
-                    if (1..=MAX_LEVEL).contains(&key.level) {
+                    if (min_parent_level..=MAX_LEVEL).contains(&key.level) {
                         missing_parents.push(key);
                     }
                     state.node_manager.reject_request(key);
@@ -1261,7 +1266,7 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
                             }
                         }
                     }
-                    if quad_mask != 0x0F && (1..=MAX_LEVEL).contains(&key.level) {
+                    if quad_mask != 0x0F && (min_parent_level..=MAX_LEVEL).contains(&key.level) {
                         missing_parents.push(key);
                     }
                 }

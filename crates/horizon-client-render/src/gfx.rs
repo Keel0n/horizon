@@ -12615,7 +12615,10 @@ impl Renderer {
                             fog_env,
                             fog_enabled,
                             lod_distance_blocks: lod_dist,
-                            subdivision_px: 28.0,
+                            // 96 px over 6-face sum (~68 px silhouette = ~2.1 px/voxel):
+                            // keeps L0 within ~900 blocks at normal FOV (~55 chunks) while
+                            // 10x spyglass zoom still triggers full L1->L0 refinement.
+                            subdivision_px: 96.0,
                             request_queue_limit: 512,
                             cleaner: None,
                         },
