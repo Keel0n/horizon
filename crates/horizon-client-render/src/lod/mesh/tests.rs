@@ -1188,15 +1188,20 @@ fn emissive_lod_faces_skip_ao_in_vertex_colors() {
         )
     };
     let centre_top = |mesh: &SectionMesh| {
-        mesh.solid.as_chunks::<4>().0.iter().find(move |quad| {
-            normal(quad).y > 0.0
-                && quad.iter().all(|vertex| (vertex.pos[1] - 4.0).abs() < 0.01)
-                && {
-                    let x = quad.iter().map(|vertex| vertex.pos[0]).sum::<f32>() / 4.0;
-                    let z = quad.iter().map(|vertex| vertex.pos[2]).sum::<f32>() / 4.0;
-                    x > 3.9 && x < 5.1 && z > 3.9 && z < 5.1
-                }
-        })
+        mesh.solid
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .find(|quad| {
+                normal(quad).y > 0.0
+                    && quad.iter().all(|vertex| (vertex.pos[1] - 4.0).abs() < 0.01)
+                    && {
+                        let x = quad.iter().map(|vertex| vertex.pos[0]).sum::<f32>() / 4.0;
+                        let z = quad.iter().map(|vertex| vertex.pos[2]).sum::<f32>() / 4.0;
+                        x > 3.9 && x < 5.1 && z > 3.9 && z < 5.1
+                    }
+            })
+            .copied()
     };
 
     let ordinary = centre_top(&mesh_for(false)).expect("ordinary centre top");
