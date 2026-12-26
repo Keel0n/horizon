@@ -60,6 +60,24 @@ struct Material<L> {
     fluid: u8,
     opaque: bool,
 }
+// Keep the material layout compact while retaining the near mesher's rule that
+// light-emitting blocks never receive ambient occlusion. The low bits preserve
+// the existing water/lava kind, and the high bit is internal metadata.
+const MATERIAL_EMISSIVE: u8 = 0x80;
+const MATERIAL_FLUID_MASK: u8 = !MATERIAL_EMISSIVE;
+impl<L> Material<L> {
+    fn fluid_kind(&self) -> u8 {
+        self.fluid & MATERIAL_FLUID_MASK
+    }
+
+    fn is_fluid(&self) -> bool {
+        self.fluid_kind() != 0
+    }
+
+    fn is_emissive(&self) -> bool {
+        self.fluid & MATERIAL_EMISSIVE != 0
+    }
+}
 /// What a far face carries of its quad's look, chosen once per tile: nothing (`()`) where tiles
 /// carry no looks, so the paints, materials and segments a tile keeps and the key its faces
 /// merge by have their sizes before looks; the `QuadLook`'s words (`[u32; 2]`) where they do.
@@ -166,7 +184,7 @@ impl Mesher {
                 ..*span
             };
             let ground = self.material(&bare, direction, at, context);
-            if direction != Direction::Up || ground.fluid != 0 {
+            if direction != Direction::Up || ground.is_fluid() {
                 return ground;
             }
             let state = *self.snow.get_or_insert_with(|| {
@@ -286,6 +304,10 @@ impl Mesher {
         let biome = context.biomes.get(span.biome);
         let looks = self.looks;
         let fluid = styles.fluid != 0;
+        let emissive = context
+            .tables
+            .facts(span.state)
+            .is_some_and(|facts| facts.emission != 0);
         let shade = match direction {
             Direction::Up => 1.0,
             Direction::Down => 0.5,
@@ -324,7 +346,7 @@ impl Mesher {
                     }
                 })
             }),
-            fluid: styles.fluid,
+            fluid: styles.fluid | if emissive { MATERIAL_EMISSIVE } else { 0 },
             opaque: styles.opaque,
         }
     }
@@ -434,7 +456,7 @@ fn hides<L>(
 ) -> bool {
     material.opaque
         || neighbor.state == current.state
-        || (material.fluid != 0 && material.fluid == current_material.fluid)
+        || (material.is_fluid() && material.fluid_kind() == current_material.fluid_kind())
 }
 
 /// What faces merge by. The colour's alpha holds the HDR class and the block's light level
@@ -569,24 +591,27 @@ impl AoMode {
 }
 
 fn apply_ao<L: Look>(mut material: Material<L>, ao: f32, separate_ao: bool) -> Material<L> {
+    if material.is_emissive() {
+        return material;
+    }
     if separate_ao {
         // Under `separateAo`, the shader pack reads the whole alpha byte as
-        // occlusion (`mesher.rs:4108`, `mesher/fluid.rs:342`), so even
-        // unoccluded faces, emissive blocks, and fluids must write 255.
-        let a = if material.fluid != 0 || ao >= 1.0 {
+        // occlusion (`mesher.rs:4108`, `mesher/fluid.rs:342`). Emissive faces
+        // returned above retain their existing emission metadata.
+        let a = if material.is_fluid() || ao >= 1.0 {
             255
         } else {
             crate::fast_round::round_f32_to_u32(ao * 255.0).min(255)
         };
         for paint in material.faces.iter_mut().flatten() {
             paint.color = (paint.color & 0x00ff_ffff) | (a << 24);
-            if material.fluid == 0 {
+            if !material.is_fluid() {
                 paint.look = paint.look.with_ao(ao);
             }
         }
         return material;
     }
-    if ao >= 1.0 || material.fluid != 0 {
+    if ao >= 1.0 || material.is_fluid() {
         return material;
     }
     for paint in material.faces.iter_mut().flatten() {
@@ -604,7 +629,7 @@ fn apply_ao<L: Look>(mut material: Material<L>, ao: f32, separate_ao: bool) -> M
 /// structure or bridge with an air gap) does not darken the face beside it.
 fn has_opaque_above<L>(segments: &[Segment<'_, L>], plane: f32) -> bool {
     segments.iter().any(|s| {
-        s.material.opaque && s.material.fluid == 0 && s.min <= plane + 0.01 && s.max > plane + 0.01
+        s.material.opaque && !s.material.is_fluid() && s.min <= plane + 0.01 && s.max > plane + 0.01
     })
 }
 
@@ -612,7 +637,7 @@ fn has_opaque_above<L>(segments: &[Segment<'_, L>], plane: f32) -> bool {
 /// and above `plane` (a wall/trunk beside a recessed underside overhang).
 fn has_opaque_at<L>(segments: &[Segment<'_, L>], plane: f32) -> bool {
     segments.iter().any(|s| {
-        s.material.opaque && s.material.fluid == 0 && s.max > plane + 0.01 && s.min < plane - 0.01
+        s.material.opaque && !s.material.is_fluid() && s.max > plane + 0.01 && s.min < plane - 0.01
     })
 }
 
@@ -685,7 +710,7 @@ fn mesh_columns_with_ao<L: Look>(
     let heightmap_neighbors: [Vec<EdgeColumn<'_>>; 4];
     let (columns, neighbors) = if key.level >= HEIGHTMAP_LEVEL {
         let [ox, _, oz] = key.origin();
-        let mut fluid = |span: &Span| material(span, Direction::Up, [ox, oz]).fluid != 0;
+        let mut fluid = |span: &Span| material(span, Direction::Up, [ox, oz]).is_fluid();
         heightmap_columns = columns
             .iter()
             .map(|column| heightmap(column, &mut fluid))
@@ -744,7 +769,7 @@ fn mesh_columns_with_ao<L: Look>(
         neighbors,
         stride,
         |x, z| cell_step(x, z) == stride,
-        |span| material(span, Direction::Up, [ox, oz]).fluid != 0,
+        |span| material(span, Direction::Up, [ox, oz]).is_fluid(),
     );
     // A cell's faces take the colours at its centre. The tile's neighbours'
     // columns only hide faces, so their colours never show.
@@ -788,7 +813,7 @@ fn mesh_columns_with_ao<L: Look>(
                         span,
                         min: f32::from(span.min),
                         max: f32::from(span.max)
-                            - if current.fluid != 0 && top {
+                            - if current.is_fluid() && top {
                                 1.0 / 9.0
                             } else {
                                 0.0
@@ -1320,7 +1345,7 @@ fn add_side<L: Look>(
                 side
             }
         };
-        let ao = if ao_mode.enabled() && side.fluid == 0 {
+        let ao = if ao_mode.enabled() && !side.is_fluid() {
             ao_mode.step(usize::from(has_opaque_above(neighbor, v1)))
         } else {
             1.0

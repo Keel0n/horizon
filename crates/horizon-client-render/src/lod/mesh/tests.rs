@@ -1084,7 +1084,7 @@ fn separate_ao_keeps_rgb_clean_and_carries_ao_in_alpha() {
     assert_eq!(shaded.color & 0x00ff_ffff, 0x00c8_6432);
     assert_eq!(shaded.color >> 24, 194);
 
-    // Unoccluded emissive solid and fluids must write alpha 255 under separateAo.
+    // Emissive faces keep their emission byte, while fluids use opaque AO alpha.
     let emissive = Material::<()> {
         faces: [
             Some(Paint {
@@ -1096,11 +1096,13 @@ fn separate_ao_keeps_rgb_clean_and_carries_ao_in_alpha() {
             }),
             None,
         ],
-        fluid: 0,
+        fluid: MATERIAL_EMISSIVE,
         opaque: true,
     };
     let unoccluded = apply_ao(emissive, 1.0, true).faces[0].unwrap();
-    assert_eq!(unoccluded.color, 0xffc8_6432);
+    assert_eq!(unoccluded.color, 0x35c8_6432);
+    let occluded = apply_ao(emissive, AO_STEPS[2], true).faces[0].unwrap();
+    assert_eq!(occluded.color, 0x35c8_6432);
     let fluid = Material::<()> {
         fluid: 1,
         opaque: false,
@@ -1145,6 +1147,64 @@ fn separate_ao_keeps_rgb_clean_and_carries_ao_in_alpha() {
     assert_eq!(top.color & 0x00ff_ffff, 0x00ff_ffff);
     assert_eq!(top.color >> 24, 224);
 }
+
+#[test]
+fn emissive_lod_faces_skip_ao_in_vertex_colors() {
+    let mut columns = columns();
+    for column in &mut columns {
+        column.spans = vec![span(0, 4, 1)].into();
+    }
+    // The west neighbour is tall enough to occlude the top of the centre cell.
+    columns[4 * CELLS + 3].spans = vec![span(0, 8, 1)].into();
+
+    let mesh_for = |emissive| {
+        let mut columns = columns.clone();
+        if emissive {
+            columns[4 * CELLS + 4].spans = vec![span(0, 4, 3)].into();
+        }
+        let refs: Vec<&[Span]> = columns
+            .iter()
+            .map(|column| column.spans.as_slice())
+            .collect();
+        let no_edges = std::array::from_fn(|_| Vec::new());
+        mesh_columns_with_ao(
+            TileKey {
+                x: 0,
+                z: 0,
+                level: 0,
+            },
+            &refs,
+            (&FxHashSet::default(), None),
+            &no_edges,
+            &[],
+            AoMode::from_settings(0, true, true),
+            |span, direction, at| {
+                let mut material = material(span, direction, at);
+                if span.state.0 == 3 {
+                    material.fluid |= MATERIAL_EMISSIVE;
+                }
+                material
+            },
+        )
+    };
+    let centre_top = |mesh: &SectionMesh| {
+        mesh.solid.as_chunks::<4>().0.iter().find(|quad| {
+            normal(quad).y > 0.0
+                && quad.iter().all(|vertex| (vertex.pos[1] - 4.0).abs() < 0.01)
+                && {
+                    let x = quad.iter().map(|vertex| vertex.pos[0]).sum::<f32>() / 4.0;
+                    let z = quad.iter().map(|vertex| vertex.pos[2]).sum::<f32>() / 4.0;
+                    x > 3.9 && x < 5.1 && z > 3.9 && z < 5.1
+                }
+        })
+    };
+
+    let ordinary = centre_top(&mesh_for(false)).expect("ordinary centre top");
+    assert_eq!(ordinary[0].color >> 24, 224);
+    let emissive = centre_top(&mesh_for(true)).expect("emissive centre top");
+    assert!(emissive.iter().all(|vertex| vertex.color == u32::MAX));
+}
+
 #[test]
 fn top_ao_matches_between_tile_corner_and_interior_with_diagonal_neighbor() {
     let mut columns = columns();
