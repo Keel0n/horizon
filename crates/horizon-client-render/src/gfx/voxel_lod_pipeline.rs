@@ -2457,4 +2457,121 @@ mod tests {
         assert!(!camera_moved_for_hiz(Some(v1), v1));
         assert!(camera_moved_for_hiz(Some(v1), v2));
     }
+
+    #[test]
+    fn flythrough_360_turn_at_y1000_and_spyglass_zoom_subdivision() {
+        // Mirror exact s_screen + 6-plane frustum math from voxel_lod_traverse.wgsl.
+        let project_s_screen = |vp: Mat4, bmin: Vec3, bmax: Vec3| -> (bool, f32) {
+            let planes = extract_frustum_planes(vp.to_cols_array_2d());
+            let size = (bmax.x - bmin.x).max(32.0);
+            let margin = (size * 0.05).max(2.0);
+            for p in planes {
+                let pv = Vec3::new(
+                    if p[0] >= 0.0 { bmax.x } else { bmin.x },
+                    if p[1] >= 0.0 { bmax.y } else { bmin.y },
+                    if p[2] >= 0.0 { bmax.z } else { bmin.z },
+                );
+                if p[0] * pv.x + p[1] * pv.y + p[2] * pv.z + p[3] < -margin {
+                    return (false, 0.0);
+                }
+            }
+            let mut pts = [Vec3::ZERO; 8];
+            for (i, pt) in pts.iter_mut().enumerate() {
+                let c = Vec3::new(
+                    if (i & 1) != 0 { bmax.x } else { bmin.x },
+                    if (i & 2) != 0 { bmax.y } else { bmin.y },
+                    if (i & 4) != 0 { bmax.z } else { bmin.z },
+                );
+                let clip = vp * c.extend(1.0);
+                if clip.w <= 0.0 {
+                    return (true, 1.0);
+                }
+                let ndc = clip.truncate() / clip.w;
+                *pt = Vec3::new(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z);
+            }
+            let cross2 = |a: Vec3, b: Vec3| (a.x * b.y - a.y * b.x).abs();
+            let s = 0.5
+                * (cross2(pts[1] - pts[0], pts[2] - pts[0])
+                    + cross2(pts[1] - pts[0], pts[4] - pts[0])
+                    + cross2(pts[4] - pts[0], pts[2] - pts[0])
+                    + cross2(pts[6] - pts[7], pts[5] - pts[7])
+                    + cross2(pts[6] - pts[7], pts[3] - pts[7])
+                    + cross2(pts[3] - pts[7], pts[5] - pts[7]));
+            (true, s)
+        };
+
+        let (w, h) = (2560.0f32, 1369.0f32);
+        let min_sss = (28.0_f32.powi(2)) / (w * h);
+
+        // 1. Spyglass zoom (70 deg -> 7 deg FOV) on a distant L1 brick (64x64 at 1200 blocks):
+        // must increase s_screen dramatically and cross min_sss to request L1 -> L0 refinement.
+        let bmin = Vec3::new(-32.0, -32.0, -1232.0);
+        let bmax = Vec3::new(32.0, 32.0, -1168.0);
+        let normal_vp = Mat4::perspective_rh(70.0_f32.to_radians(), w / h, 65536.0, 0.05)
+            * Mat4::look_to_rh(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
+        let spyglass_vp = Mat4::perspective_rh(7.0_f32.to_radians(), w / h, 65536.0, 0.05)
+            * Mat4::look_to_rh(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
+        let (vis_n, s_normal) = project_s_screen(normal_vp, bmin, bmax);
+        let (vis_s, s_spyglass) = project_s_screen(spyglass_vp, bmin, bmax);
+        assert!(vis_n && vis_s);
+        assert!(
+            s_spyglass > s_normal * 50.0,
+            "spyglass must boost s_screen by >50x: normal={s_normal}, spyglass={s_spyglass}"
+        );
+        assert!(
+            s_spyglass > min_sss,
+            "spyglass s_screen ({s_spyglass}) must exceed min_sss ({min_sss}) to refine L1->L0"
+        );
+
+        // 2. Full 360-degree turn at Y=1000 looking slightly downward (-25 deg pitch):
+        // every 45-deg heading must see ground L4 bricks and trigger Hi-Z reset on turn.
+        let proj = Mat4::perspective_rh(70.0_f32.to_radians(), w / h, 65536.0, 0.05);
+        let pitch = (-25.0_f32).to_radians();
+        let mut prev_vp = None;
+        for step in 0..8 {
+            let yaw = (step as f32 * 45.0).to_radians();
+            let dir = Vec3::new(
+                yaw.sin() * pitch.cos(),
+                pitch.sin(),
+                -yaw.cos() * pitch.cos(),
+            )
+            .normalize();
+            let vp = proj * Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
+            assert!(
+                camera_moved_for_hiz(prev_vp, vp),
+                "45-deg turn step {step} must invalidate stale Hi-Z"
+            );
+            prev_vp = Some(vp);
+
+            // Ground L4 brick at 2000 blocks ahead along yaw, Y=0..512 (cam at Y=1000 -> -1000..-488).
+            let gx = yaw.sin() * 2000.0;
+            let gz = -yaw.cos() * 2000.0;
+            let (vis, _) = project_s_screen(
+                vp,
+                Vec3::new(gx - 256.0, -1000.0, gz - 256.0),
+                Vec3::new(gx + 256.0, -488.0, gz + 256.0),
+            );
+            assert!(
+                vis,
+                "ground L4 brick must remain visible at Y=1000 on heading {} deg",
+                step * 45
+            );
+        }
+
+        // 3. Fly-through chunk_mask pacing check (64 steps across moving 32-chunk RD):
+        // must complete well under micro-stutter budget (< 100 ms total for 64 frames).
+        let t0 = std::time::Instant::now();
+        for step in 0..64 {
+            let cols = (-16..=16)
+                .flat_map(move |dz| (-16..=16).map(move |dx| (step + dx, dz)));
+            let (bounds, words) = build_chunk_mask(cols);
+            assert_eq!(bounds[2], 33);
+            assert!(!words.is_empty());
+        }
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(100),
+            "64-frame fly-through chunk_mask build exceeded pacing budget: {:?}",
+            t0.elapsed()
+        );
+    }
 }

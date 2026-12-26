@@ -29,17 +29,21 @@ use horizon_world::worldgen::generator::{GeneratorWorker, LodColumn, OverworldGe
 
 use super::voxel_lod_bridge::BlockLodClass;
 
-/// Maximum background pregen worker threads (capped at 4 on 8-core/16-thread CPUs).
-const MAX_PREGEN_THREADS: usize = 4;
+/// Maximum background pregen worker threads (leaves 4 threads for render/server/OS).
+const MAX_PREGEN_THREADS: usize = 12;
 
 /// Bounded output queue from pregen workers to the `horizon-voxel-lod` worker thread.
-const PREGEN_OUT_CAP: usize = 64;
+const PREGEN_OUT_CAP: usize = 128;
 
 /// Inner ring radius (in chunks) where direct `L3` (`256x256` block) bricks refine `L4`.
 pub(super) const PREGEN_L3_MAX_RADIUS_CHUNKS: u32 = 256;
 
 /// Inner ring radius (in chunks) where direct `L2` (`128x128` block) bricks refine `L3`.
 pub(super) const PREGEN_L2_MAX_RADIUS_CHUNKS: u32 = 64;
+
+/// Inner ring radius (in chunks) where direct `L1` (`64x64` block) bricks refine `L2`
+/// right outside the near-world render distance border.
+pub(super) const PREGEN_L1_MAX_RADIUS_CHUNKS: u32 = 48;
 
 /// Equivalent chunk counts covered horizontally by one brick at each pyramid level.
 pub(super) const fn equiv_chunks_per_brick(level: u8) -> u64 {
@@ -53,6 +57,7 @@ pub(super) struct PregenConfig {
     pub(super) radius_chunks: u32,
     pub(super) l3_radius_chunks: u32,
     pub(super) l2_radius_chunks: u32,
+    pub(super) l1_radius_chunks: u32,
 }
 
 impl PregenConfig {
@@ -62,6 +67,7 @@ impl PregenConfig {
             radius_chunks: r,
             l3_radius_chunks: r.min(PREGEN_L3_MAX_RADIUS_CHUNKS),
             l2_radius_chunks: r.min(PREGEN_L2_MAX_RADIUS_CHUNKS),
+            l1_radius_chunks: r.min(PREGEN_L1_MAX_RADIUS_CHUNKS),
         }
     }
 }
@@ -72,6 +78,8 @@ pub(in crate::game) struct PregenStats {
     pub(in crate::game) l4_bricks: u64,
     pub(in crate::game) l3_bricks: u64,
     pub(in crate::game) l2_bricks: u64,
+    pub(in crate::game) l1_bricks: u64,
+    pub(in crate::game) l0_bricks: u64,
     pub(in crate::game) l0_chunks: u64,
     pub(in crate::game) rate_bps: f32,
     pub(in crate::game) equiv_chunks: u64,
@@ -550,6 +558,8 @@ struct PoolShared {
     l4_done: AtomicU64,
     l3_done: AtomicU64,
     l2_done: AtomicU64,
+    l1_done: AtomicU64,
+    l0_done: AtomicU64,
     tasks_done: AtomicU64,
     active_workers: std::sync::atomic::AtomicUsize,
 }
@@ -566,15 +576,24 @@ pub(super) struct PregenPool {
 }
 
 impl PregenPool {
-    /// Spawns a bounded low-priority pregen pool (`1..=4` threads, half of CPU threads).
+    /// Spawns a bounded background pregen pool (`1..=12` threads by default, leaving
+    /// 4 threads for render/server/OS; overrideable via `HORIZON_VOXEL_LOD_THREADS`).
     pub(super) fn spawn(
         ctx: Arc<PregenContext>,
         center_chunk: (i32, i32),
         config: PregenConfig,
         skip_keys: &HashSet<BrickKey>,
     ) -> Self {
-        let num_threads = (horizon_threads::available_parallelism().map_or(2, |n| n.get()) / 2)
-            .clamp(1, MAX_PREGEN_THREADS);
+        let cpus = horizon_threads::available_parallelism().map_or(4, |n| n.get());
+        let num_threads = std::env::var("HORIZON_VOXEL_LOD_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(1, cpus.max(1)))
+            .unwrap_or_else(|| {
+                cpus.saturating_sub(4)
+                    .max(cpus / 2)
+                    .clamp(1, MAX_PREGEN_THREADS)
+            });
         let (out_tx, out_rx) = mpsc::sync_channel(PREGEN_OUT_CAP);
         let initial_gen = 1u64;
         let initial_tasks = build_task_queue(initial_gen, center_chunk, config, skip_keys);
@@ -592,6 +611,8 @@ impl PregenPool {
             l4_done: AtomicU64::new(0),
             l3_done: AtomicU64::new(0),
             l2_done: AtomicU64::new(0),
+            l1_done: AtomicU64::new(0),
+            l0_done: AtomicU64::new(0),
             tasks_done: AtomicU64::new(0),
             active_workers: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -659,14 +680,14 @@ impl PregenPool {
         }
     }
 
-    /// Prioritizes on-demand `2x2` child sibling refinement (`L4 -> L3`, `L3 -> L2`)
-    /// requested by GPU octree traversal (e.g. high-altitude views or spyglass zoom).
+    /// Prioritizes on-demand `2x2` child sibling refinement (`L4 -> L3 -> L2 -> L1 -> L0`)
+    /// requested by GPU octree traversal (e.g. RD-border seams, high-altitude views, or spyglass zoom).
     pub(super) fn request_refinement(
         &self,
         parent_keys: &[BrickKey],
         skip_keys: &HashSet<BrickKey>,
     ) -> usize {
-        const MAX_PRIORITY_PER_CALL: usize = 32;
+        const MAX_PRIORITY_PER_CALL: usize = 64;
         if parent_keys.is_empty() {
             return 0;
         }
@@ -681,7 +702,7 @@ impl PregenPool {
             if pushed >= MAX_PRIORITY_PER_CALL {
                 break;
             }
-            if !(parent.level == 4 || parent.level == 3) {
+            if !(1..=4).contains(&parent.level) {
                 continue;
             }
             let child_level = parent.level - 1;
@@ -703,6 +724,7 @@ impl PregenPool {
                 }
             }
             if all_present {
+                q.priority_seen.remove(&key);
                 continue;
             }
             let generation = q.generation;
@@ -744,12 +766,16 @@ impl PregenPool {
         let l4 = self.shared.l4_done.load(Ordering::Relaxed);
         let l3 = self.shared.l3_done.load(Ordering::Relaxed);
         let l2 = self.shared.l2_done.load(Ordering::Relaxed);
-        let total = l4 + l3 + l2;
+        let l1 = self.shared.l1_done.load(Ordering::Relaxed);
+        let l0 = self.shared.l0_done.load(Ordering::Relaxed);
+        let total = l4 + l3 + l2 + l1 + l0;
         let elapsed_s = self.started_at.elapsed().as_secs_f32().max(0.001);
         let rate_bps = total as f32 / elapsed_s;
         let equiv_chunks = l4 * equiv_chunks_per_brick(4)
             + l3 * equiv_chunks_per_brick(3)
             + l2 * equiv_chunks_per_brick(2)
+            + l1 * equiv_chunks_per_brick(1)
+            + l0 * equiv_chunks_per_brick(0)
             + l0_chunks;
         let queued = self.shared.queue.lock().map_or(0, |q| q.tasks.len() as u64);
         let active = self.shared.active_workers.load(Ordering::Relaxed) as u64;
@@ -760,6 +786,8 @@ impl PregenPool {
             l4_bricks: l4,
             l3_bricks: l3,
             l2_bricks: l2,
+            l1_bricks: l1,
+            l0_bricks: l0,
             l0_chunks,
             rate_bps,
             equiv_chunks,
@@ -869,6 +897,30 @@ fn build_task_queue(
         }
     }
 
+    // 4. Direct L1 sibling quads (2x2 inside each L2 cell) in near-LOD ring
+    // so terrain just outside near RD smoothly transitions through L1 instead of jumping to L2/L3.
+    let l2_center = chunk_to_brick_xz(center_chunk, 2);
+    let l2_chunks_per_brick = (BRICK_SIZE as u32 / SECTION_SIZE as u32) << 2;
+    let l1_r_parents = config.l1_radius_chunks.div_ceil(l2_chunks_per_brick) as i32;
+    for (px, pz) in spiral_coords(l2_center, l1_r_parents) {
+        let mut all_present = true;
+        for oz in 0..2 {
+            for ox in 0..2 {
+                if !skip_keys.contains(&BrickKey::new(1, px * 2 + ox, 0, pz * 2 + oz)) {
+                    all_present = false;
+                }
+            }
+        }
+        if !all_present {
+            tasks.push_back(PregenTask {
+                generation,
+                level: 1,
+                x: px,
+                z: pz,
+            });
+        }
+    }
+
     tasks
 }
 
@@ -940,6 +992,9 @@ fn pregen_worker_loop(
             break;
         }
         shared.tasks_done.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut q) = shared.queue.lock() {
+            q.priority_seen.remove(&(task.level, task.x, task.z));
+        }
 
         if !bricks.is_empty() {
             let count = bricks.len() as u64;
@@ -952,6 +1007,12 @@ fn pregen_worker_loop(
                 }
                 2 => {
                     shared.l2_done.fetch_add(count, Ordering::Relaxed);
+                }
+                1 => {
+                    shared.l1_done.fetch_add(count, Ordering::Relaxed);
+                }
+                0 => {
+                    shared.l0_done.fetch_add(count, Ordering::Relaxed);
                 }
                 _ => {}
             }
@@ -1161,6 +1222,8 @@ mod tests {
             l4_done: AtomicU64::new(0),
             l3_done: AtomicU64::new(0),
             l2_done: AtomicU64::new(0),
+            l1_done: AtomicU64::new(0),
+            l0_done: AtomicU64::new(0),
             tasks_done: AtomicU64::new(0),
             active_workers: std::sync::atomic::AtomicUsize::new(0),
         };
@@ -1238,5 +1301,64 @@ mod tests {
         let w_vy = (63i32 - 1).div_euclid(4) as usize;
         assert_eq!(brick.get(1, w_vy, 0).block_id(), 3);
         assert!(brick.get(1, w_vy + 1, 0).is_air());
+    }
+
+    #[test]
+    fn task_queue_covers_l4_through_l1_and_supports_spyglass_l0_refinement() {
+        let cfg = PregenConfig::from_distance(256);
+        let tasks = build_task_queue(1, (0, 0), cfg, &HashSet::new());
+        assert!(tasks.iter().any(|t| t.level == 4), "must queue L4 roots");
+        assert!(tasks.iter().any(|t| t.level == 3), "must queue L3 ring");
+        assert!(tasks.iter().any(|t| t.level == 2), "must queue L2 ring");
+        assert!(
+            tasks.iter().any(|t| t.level == 1),
+            "must queue L1 ring right outside near RD"
+        );
+
+        // Verify on-demand refinement accepts L2 -> L1 and L1 -> L0 (spyglass zoom).
+        let shared = Arc::new(PoolShared {
+            queue: Mutex::new(SharedTaskQueue {
+                tasks: VecDeque::new(),
+                priority_seen: HashSet::new(),
+                generation: 1,
+                stopped: false,
+            }),
+            cv: Condvar::new(),
+            cancel: AtomicBool::new(false),
+            l4_done: AtomicU64::new(0),
+            l3_done: AtomicU64::new(0),
+            l2_done: AtomicU64::new(0),
+            l1_done: AtomicU64::new(0),
+            l0_done: AtomicU64::new(0),
+            tasks_done: AtomicU64::new(0),
+            active_workers: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let (_tx, rx) = mpsc::sync_channel(4);
+        let pool = PregenPool {
+            shared: Arc::clone(&shared),
+            out_rx: rx,
+            threads: Vec::new(),
+            generation: 1,
+            last_center: (0, 0),
+            config: cfg,
+            started_at: Instant::now(),
+        };
+
+        let reqs = [BrickKey::new(2, 1, 0, -1), BrickKey::new(1, 2, 0, -2)];
+        let pushed = pool.request_refinement(&reqs, &HashSet::new());
+        assert_eq!(pushed, 2, "must accept both L2->L1 and L1->L0 refinement");
+
+        // Simulating task completion clears priority_seen so a later 180-deg turn after
+        // cleaner collapse can immediately re-request the same cell.
+        {
+            let mut q = shared.queue.lock().unwrap();
+            let t = q.tasks.pop_front().unwrap();
+            q.priority_seen.remove(&(t.level, t.x, t.z));
+        }
+        let re_pushed = pool.request_refinement(&reqs, &HashSet::new());
+        assert_eq!(
+            re_pushed, 1,
+            "completed/collapsed cell must be re-requestable on 180-deg turn"
+        );
     }
 }

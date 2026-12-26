@@ -84,9 +84,9 @@ const MAX_CHUNKS_ENQUEUED_PER_FRAME: usize = 16;
 const FRAME_BUDGET: Duration = Duration::from_micros(1000);
 
 /// Worker processing batch sizes per loop tick.
-const WORKER_PYRAMID_REBUILDS_PER_TICK: usize = 16;
-const WORKER_MESH_BRICKS_PER_TICK: usize = 32;
-const WORKER_PREGEN_BATCHES_PER_TICK: usize = 16;
+const WORKER_PYRAMID_REBUILDS_PER_TICK: usize = 32;
+const WORKER_MESH_BRICKS_PER_TICK: usize = 64;
+const WORKER_PREGEN_BATCHES_PER_TICK: usize = 32;
 
 /// Periodic telemetry log interval.
 const STATS_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -1238,24 +1238,30 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
             let mut missing_parents = Vec::new();
             for key in accepted {
                 if state.world.get_brick(key).is_none() {
-                    if key.level == 4 || key.level == 3 {
+                    if (1..=MAX_LEVEL).contains(&key.level) {
                         missing_parents.push(key);
                     }
                     state.node_manager.reject_request(key);
                 } else {
                     // Ensure existing children are registered if already meshed,
-                    // and prioritize on-demand L3/L2 pregen when any child is absent.
-                    let mut all_children_present = true;
+                    // and prioritize on-demand L3/L2/L1/L0 pregen whenever any of the 4
+                    // horizontal child quadrants is absent (RD border, 180-deg turns, spyglass).
+                    let mut quad_mask = 0u8;
                     if let Some(children) = key.children() {
                         for ck in children {
                             if let Some(&cid) = state.mesh_ids.get(&ck) {
                                 state.register_octree_mesh(ck, cid);
-                            } else if state.world.get_brick(ck).is_none() {
-                                all_children_present = false;
+                                let q =
+                                    ((ck.z.rem_euclid(2) as u8) << 1) | (ck.x.rem_euclid(2) as u8);
+                                quad_mask |= 1u8 << q;
+                            } else if state.world.get_brick(ck).is_some() {
+                                let q =
+                                    ((ck.z.rem_euclid(2) as u8) << 1) | (ck.x.rem_euclid(2) as u8);
+                                quad_mask |= 1u8 << q;
                             }
                         }
                     }
-                    if !all_children_present && (key.level == 4 || key.level == 3) {
+                    if quad_mask != 0x0F && (1..=MAX_LEVEL).contains(&key.level) {
                         missing_parents.push(key);
                     }
                 }
@@ -2383,8 +2389,11 @@ impl VoxelLodBridge {
                 Ok(WorkerOut::Stats(t)) => {
                     let now = Instant::now();
                     let dt = now.duration_since(self.rate_sample_at).as_secs_f32();
-                    let cur_bricks =
-                        t.pregen.l4_bricks + t.pregen.l3_bricks + t.pregen.l2_bricks;
+                    let cur_bricks = t.pregen.l4_bricks
+                        + t.pregen.l3_bricks
+                        + t.pregen.l2_bricks
+                        + t.pregen.l1_bricks
+                        + t.pregen.l0_bricks;
                     if t.pregen.tasks_pending == 0 && t.pregen.active_workers == 0 {
                         self.pregen_tasks_per_sec = 0.0;
                         self.pregen_bricks_per_sec = 0.0;

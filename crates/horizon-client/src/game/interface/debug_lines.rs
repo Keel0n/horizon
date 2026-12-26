@@ -247,6 +247,10 @@ impl Game<'_> {
                             .value(p.l3_bricks)
                             .text(" L2:")
                             .value(p.l2_bricks)
+                            .text(" L1:")
+                            .value(p.l1_bricks)
+                            .text(" L0:")
+                            .value(p.l0_bricks)
                             .text(" ch:")
                             .value(s.ingested_chunks);
                         if s.dirty_mesh_len > 0 || s.live_chunks_pending > 0 {

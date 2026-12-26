@@ -34,6 +34,10 @@ pub const NODE_FLAG_REQUEST_SUBMITTED: u32 = 1 << 0;
 /// `flags_lo` bit 1 (`word2` bit 25): node is a top-level `L4` root (protected from freeing).
 pub const NODE_FLAG_IS_ROOT: u32 = 1 << 1;
 
+/// `flags_lo` bit 2 (`word2` bit 26): all 4 horizontal child quadrants `(ox, oz)` have
+/// drawable geometry (or complete subtrees), so GPU traversal can descend without air holes.
+pub const NODE_FLAG_CHILDREN_COMPLETE: u32 = 1 << 2;
+
 /// `flags_hi` mask (`word3` bits `[26..24]`): stores `child_count - 1` (`0..=7` -> `1..=8`).
 pub const NODE_CHILD_COUNT_MASK: u32 = 0x07;
 
@@ -156,6 +160,13 @@ impl GpuNode {
         (self.flags_lo() as u32 & NODE_FLAG_IS_ROOT) != 0
     }
 
+    /// Returns `true` if `NODE_FLAG_CHILDREN_COMPLETE` is set (all 4 horizontal child
+    /// quadrants have drawable coverage).
+    #[inline]
+    pub const fn children_complete(self) -> bool {
+        (self.flags_lo() as u32 & NODE_FLAG_CHILDREN_COMPLETE) != 0
+    }
+
     /// Returns the 24-bit `child_ptr` (or `NO_CHILDREN`/`EMPTY_CHILDREN`).
     #[inline]
     pub const fn child_ptr(self) -> u32 {
@@ -219,6 +230,18 @@ impl GpuNode {
     pub const fn with_is_root(mut self, is_root: bool) -> Self {
         let bit = NODE_FLAG_IS_ROOT << 24;
         if is_root {
+            self.0[2] |= bit;
+        } else {
+            self.0[2] &= !bit;
+        }
+        self
+    }
+
+    /// Returns a copy with `NODE_FLAG_CHILDREN_COMPLETE` set or cleared.
+    #[inline]
+    pub const fn with_children_complete(mut self, complete: bool) -> Self {
+        let bit = NODE_FLAG_CHILDREN_COMPLETE << 24;
+        if complete {
             self.0[2] |= bit;
         } else {
             self.0[2] &= !bit;
@@ -745,8 +768,13 @@ impl NodeManager {
         self.arena.free(child_ptr, child_count);
         self.nodes[parent_id as usize] = parent_node
             .with_children(NO_CHILDREN, 0)
+            .with_children_complete(false)
             .with_request_submitted(false);
         self.mark_dirty(parent_id);
+        let grand_parent = self.parents[parent_id as usize];
+        if grand_parent != NO_PARENT {
+            self.refresh_children_complete(grand_parent);
+        }
     }
 
     /// Updates a node's `mesh_id` and clears its `request_submitted` bit.
@@ -758,6 +786,10 @@ impl NodeManager {
         self.nodes[id as usize] = old.with_mesh_id(mesh_id).with_request_submitted(false);
         self.in_flight_requests.remove(&key);
         self.mark_dirty(id);
+        let parent_id = self.parents[id as usize];
+        if parent_id != NO_PARENT {
+            self.refresh_children_complete(parent_id);
+        }
         if prev < EMPTY_MESH && prev != mesh_id {
             self.reclaimed_mesh_ids.push(prev);
             Some(prev)
@@ -932,6 +964,7 @@ impl NodeManager {
         self.in_flight_requests.remove(&parent_key);
         self.pending_splits.remove(&parent_key);
         self.mark_dirty(parent_id);
+        self.refresh_children_complete(parent_id);
         Some(child_ptr)
     }
 
@@ -960,6 +993,7 @@ impl NodeManager {
             if old.mesh_id() != mesh_id {
                 self.nodes[cid as usize] = old.with_mesh_id(mesh_id);
                 self.mark_dirty(cid);
+                self.refresh_children_complete(parent_id);
             }
             self.in_flight_requests.remove(&child_key);
             return Some(cid);
@@ -1009,7 +1043,39 @@ impl NodeManager {
         self.in_flight_requests.remove(&parent_key);
         self.pending_splits.remove(&parent_key);
         self.mark_dirty(parent_id);
+        self.refresh_children_complete(parent_id);
         Some(new_leaf_id)
+    }
+
+    /// Recomputes `NODE_FLAG_CHILDREN_COMPLETE` on `start_id` and propagates upward.
+    ///
+    /// A parent's children are horizontally complete iff all 4 `(ox, oz)` child quadrants
+    /// are covered by at least one direct child that has a drawable mesh or a complete subtree.
+    fn refresh_children_complete(&mut self, start_id: u32) {
+        let mut cur = start_id;
+        while cur != NO_PARENT && (cur as usize) < self.nodes.len() {
+            let node = self.nodes[cur as usize];
+            let complete = if let Some((ptr, count)) = node.child_range() {
+                let mut quad_mask = 0u8;
+                for i in 0..u32::from(count) {
+                    let child = self.nodes[(ptr + i) as usize];
+                    if child.has_drawable_mesh() || child.children_complete() {
+                        let ck = child.brick_key();
+                        let q = ((ck.z.rem_euclid(2) as u8) << 1) | (ck.x.rem_euclid(2) as u8);
+                        quad_mask |= 1u8 << q;
+                    }
+                }
+                quad_mask == 0x0F
+            } else {
+                false
+            };
+            if node.children_complete() == complete {
+                break;
+            }
+            self.nodes[cur as usize] = node.with_children_complete(complete);
+            self.mark_dirty(cur);
+            cur = self.parents[cur as usize];
+        }
     }
 
     /// Deduplicates GPU `request_queue` keys, respecting VRAM backpressure pause.
@@ -1101,8 +1167,13 @@ impl NodeManager {
         self.arena.free(child_ptr, child_count);
         self.nodes[parent_id as usize] = parent_node
             .with_children(NO_CHILDREN, 0)
+            .with_children_complete(false)
             .with_request_submitted(false);
         self.mark_dirty(parent_id);
+        let grand_parent = self.parents[parent_id as usize];
+        if grand_parent != NO_PARENT {
+            self.refresh_children_complete(grand_parent);
+        }
         self.reclaimed_mesh_ids.extend_from_slice(&reclaimed);
 
         CollapseOutcome {
@@ -1796,5 +1867,55 @@ mod tests {
         assert_eq!(mgr.node_count(), 0);
         assert_eq!(mgr.high_water(), 0);
         mgr.verify_invariants().expect("final empty invariants");
+    }
+
+    #[test]
+    fn rd_border_partial_children_never_expose_air_and_180_turn_recovers_after_collapse() {
+        let mut mgr = NodeManager::new(1024);
+        let root_l4 = BrickKey::new(4, 0, 0, 0);
+        let root_id = mgr.insert_root(root_l4, 10).unwrap();
+        assert!(!mgr.node(root_id).unwrap().children_complete());
+
+        // Simulate 1, 2, 3 horizontal quadrants arriving (e.g. live chunks straddling RD border):
+        // parent MUST keep children_complete == false so traverse.wgsl keeps drawing parent mesh.
+        let l3_quads = [
+            BrickKey::new(3, 0, 0, 0),
+            BrickKey::new(3, 1, 0, 0),
+            BrickKey::new(3, 0, 0, 1),
+            BrickKey::new(3, 1, 0, 1),
+        ];
+        for (i, &ck) in l3_quads[..3].iter().enumerate() {
+            mgr.upsert_child(root_l4, ck, 20 + i as u32).unwrap();
+            assert!(
+                !mgr.node(root_id).unwrap().children_complete(),
+                "parent must not mark children_complete with only {} of 4 quadrants",
+                i + 1
+            );
+        }
+
+        // An EMPTY_MESH placeholder in the 4th quadrant MUST NOT mark children_complete.
+        mgr.upsert_child(root_l4, l3_quads[3], EMPTY_MESH).unwrap();
+        assert!(
+            !mgr.node(root_id).unwrap().children_complete(),
+            "EMPTY_MESH placeholder must not satisfy 4-quadrant coverage"
+        );
+
+        // Once the 4th quadrant gets a real drawable mesh, children_complete flips true.
+        assert_eq!(mgr.set_node_mesh(l3_quads[3], 23), None);
+        assert!(
+            mgr.node(root_id).unwrap().children_complete(),
+            "all 4 horizontal quadrants with real meshes must set children_complete"
+        );
+
+        // Simulate NodeCleaner collapsing the parent behind the camera, then 180-deg turn:
+        // flags must reset cleanly so GPU can immediately re-request refinement.
+        let outcome = mgr.collapse_node(root_id);
+        assert!(outcome.collapsed);
+        let collapsed = mgr.node(root_id).unwrap();
+        assert!(!collapsed.has_children());
+        assert!(!collapsed.children_complete());
+        assert!(!collapsed.is_request_submitted());
+        let accepted = mgr.submit_gpu_requests(&[root_l4]);
+        assert_eq!(accepted, vec![root_l4]);
     }
 }

@@ -12,6 +12,7 @@ const NO_CHILDREN: u32 = 0x00FFFFFFu;
 const EMPTY_CHILDREN: u32 = 0x00FFFFFEu;
 const NODE_PTR_MASK: u32 = 0x00FFFFFFu;
 const NODE_FLAG_REQUEST_SUBMITTED: u32 = 1u;
+const NODE_FLAG_CHILDREN_COMPLETE: u32 = 1u << 2u;
 const NODE_CHILD_COUNT_MASK: u32 = 0x07u;
 
 struct TraverseUniforms {
@@ -280,24 +281,31 @@ fn cs_traverse(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let has_children = child_ptr != NO_CHILDREN && child_ptr != EMPTY_CHILDREN;
+    let children_complete = (flags_lo & NODE_FLAG_CHILDREN_COMPLETE) != 0u;
     let has_mesh = mesh_id != NULL_MESH;
     let can_draw_mesh = has_mesh && mesh_id != EMPTY_MESH;
     let should_descend = (lvl != 0u) && (crosses_near || s_screen > params.viewport.z);
     let frame_id = params.frame_params.x;
 
-    // 5. Split / emit decision (zero-hole fallback keeps parent mesh visible until children ready).
+    // 5. Split / emit decision:
+    //    - Only descend when all 4 horizontal child quadrants are populated
+    //      (`children_complete`) OR when the parent itself has no drawable mesh.
+    //    - Otherwise keep drawing the parent mesh AND request the missing children
+    //      so partial RD-border or streaming bricks never leave air holes.
     if should_descend {
-        if has_children {
+        if has_children && (children_complete || !can_draw_mesh) {
             push_children(pass_idx, child_ptr, child_count);
-        } else if child_ptr == NO_CHILDREN {
+        } else if child_ptr == EMPTY_CHILDREN {
+            if can_draw_mesh {
+                last_render_frame[node_id] = frame_id;
+                emit_render_mesh(mesh_id);
+            }
+        } else {
             try_enqueue_request(node_id, w0, w1, flags_lo);
             last_render_frame[node_id] = frame_id;
             if can_draw_mesh {
                 emit_render_mesh(mesh_id);
             }
-        } else if can_draw_mesh {
-            last_render_frame[node_id] = frame_id;
-            emit_render_mesh(mesh_id);
         }
     } else if has_mesh {
         last_render_frame[node_id] = frame_id;
