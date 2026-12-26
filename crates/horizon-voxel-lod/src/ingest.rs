@@ -886,6 +886,40 @@ impl VoxelLodWorld {
         out
     }
 
+    /// Drains up to `max_count` dirty brick keys prioritized **nearest-first**
+    /// around `center_chunk` (breaking ties by finer LOD level first) so bricks
+    /// right in front of the player are meshed and uploaded ahead of distant horizon tiles.
+    pub fn take_dirty_mesh_nearest(
+        &mut self,
+        max_count: usize,
+        center_chunk: (i32, i32),
+    ) -> Vec<BrickKey> {
+        if self.dirty_mesh_queue.len() <= max_count {
+            return self.take_dirty_mesh(max_count);
+        }
+        let cx_blocks = i64::from(center_chunk.0) * SECTION_SIZE as i64 + (SECTION_SIZE as i64 / 2);
+        let cz_blocks = i64::from(center_chunk.1) * SECTION_SIZE as i64 + (SECTION_SIZE as i64 / 2);
+        let brick_dist_sq = |key: BrickKey| -> i64 {
+            let aabb = key.world_aabb();
+            let px = cx_blocks.clamp(aabb.min[0], aabb.max[0]);
+            let pz = cz_blocks.clamp(aabb.min[2], aabb.max[2]);
+            let dx = px - cx_blocks;
+            let dz = pz - cz_blocks;
+            dx * dx + dz * dz
+        };
+
+        let mut vec: Vec<BrickKey> = self.dirty_mesh_queue.drain(..).collect();
+        vec.sort_unstable_by_key(|&k| (brick_dist_sq(k), k.level));
+        let take = max_count.min(vec.len());
+        let mut out = Vec::with_capacity(take);
+        for key in vec.drain(..take) {
+            self.dirty_mesh_set.remove(&key);
+            out.push(key);
+        }
+        self.dirty_mesh_queue.extend(vec);
+        out
+    }
+
     /// Preloads existing cached bricks from the attached [`VoxelLodStore`]
     /// nearest-first around `center_chunk`, queuing them for meshing without
     /// marking them dirty on disk. Returns the number of bricks loaded.

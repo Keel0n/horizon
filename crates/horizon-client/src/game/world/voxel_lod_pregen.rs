@@ -45,6 +45,11 @@ pub(super) const PREGEN_L2_MAX_RADIUS_CHUNKS: u32 = 64;
 /// right outside the near-world render distance border.
 pub(super) const PREGEN_L1_MAX_RADIUS_CHUNKS: u32 = 48;
 
+/// Immediate inner ring radius (in chunks) where direct `L0` (`32x32` block) bricks
+/// are pregenerated first around the player so low-RD worlds (e.g. RD = 2) show
+/// crisp 1-block LODs right in front of the player before distant tiles generate.
+pub(super) const PREGEN_L0_MAX_RADIUS_CHUNKS: u32 = 16;
+
 /// Equivalent chunk counts covered horizontally by one brick at each pyramid level.
 pub(super) const fn equiv_chunks_per_brick(level: u8) -> u64 {
     let side_chunks = (BRICK_SIZE as u64 / SECTION_SIZE as u64) << level;
@@ -58,6 +63,7 @@ pub(super) struct PregenConfig {
     pub(super) l3_radius_chunks: u32,
     pub(super) l2_radius_chunks: u32,
     pub(super) l1_radius_chunks: u32,
+    pub(super) l0_radius_chunks: u32,
 }
 
 impl PregenConfig {
@@ -68,6 +74,7 @@ impl PregenConfig {
             l3_radius_chunks: r.min(PREGEN_L3_MAX_RADIUS_CHUNKS),
             l2_radius_chunks: r.min(PREGEN_L2_MAX_RADIUS_CHUNKS),
             l1_radius_chunks: r.min(PREGEN_L1_MAX_RADIUS_CHUNKS),
+            l0_radius_chunks: r.min(PREGEN_L0_MAX_RADIUS_CHUNKS),
         }
     }
 }
@@ -80,7 +87,9 @@ pub(in crate::game) struct PregenStats {
     pub(in crate::game) l2_bricks: u64,
     pub(in crate::game) l1_bricks: u64,
     pub(in crate::game) l0_bricks: u64,
+    #[allow(dead_code)]
     pub(in crate::game) l0_chunks: u64,
+    #[allow(dead_code)]
     pub(in crate::game) rate_bps: f32,
     pub(in crate::game) equiv_chunks: u64,
     pub(in crate::game) radius_chunks: u32,
@@ -582,7 +591,7 @@ impl PregenPool {
         ctx: Arc<PregenContext>,
         center_chunk: (i32, i32),
         config: PregenConfig,
-        skip_keys: &HashSet<BrickKey>,
+        skip_columns: &HashSet<(u8, i32, i32)>,
     ) -> Self {
         let cpus = horizon_threads::available_parallelism().map_or(4, |n| n.get());
         let num_threads = std::env::var("HORIZON_VOXEL_LOD_THREADS")
@@ -596,7 +605,7 @@ impl PregenPool {
             });
         let (out_tx, out_rx) = mpsc::sync_channel(PREGEN_OUT_CAP);
         let initial_gen = 1u64;
-        let initial_tasks = build_task_queue(initial_gen, center_chunk, config, skip_keys);
+        let initial_tasks = build_task_queue(initial_gen, center_chunk, config, skip_columns);
         let initial_len = initial_tasks.len();
 
         let shared = Arc::new(PoolShared {
@@ -660,7 +669,7 @@ impl PregenPool {
         &mut self,
         center_chunk: (i32, i32),
         config: PregenConfig,
-        skip_keys: &HashSet<BrickKey>,
+        skip_columns: &HashSet<(u8, i32, i32)>,
     ) {
         let old_l4 = chunk_to_brick_xz(self.last_center, 4);
         let new_l4 = chunk_to_brick_xz(center_chunk, 4);
@@ -670,7 +679,7 @@ impl PregenPool {
         self.last_center = center_chunk;
         self.config = config;
         self.generation = self.generation.wrapping_add(1).max(1);
-        let new_tasks = build_task_queue(self.generation, center_chunk, config, skip_keys);
+        let new_tasks = build_task_queue(self.generation, center_chunk, config, skip_columns);
         if let Ok(mut q) = self.shared.queue.lock() {
             q.generation = self.generation;
             q.priority_seen.clear();
@@ -682,10 +691,13 @@ impl PregenPool {
 
     /// Prioritizes on-demand `2x2` child sibling refinement (`L4 -> L3 -> L2 -> L1 -> L0`)
     /// requested by GPU octree traversal (e.g. RD-border seams, high-altitude views, or spyglass zoom).
+    ///
+    /// Uses `skip_columns` (`(level, bx, bz)` across ANY `by`) so terrain at `Y >= 64`
+    /// (`by = 1` for `L1`, `by = 2` for `L0`) is never mistaken for missing and regenerated in a loop.
     pub(super) fn request_refinement(
         &self,
         parent_keys: &[BrickKey],
-        skip_keys: &HashSet<BrickKey>,
+        skip_columns: &HashSet<(u8, i32, i32)>,
     ) -> usize {
         const MAX_PRIORITY_PER_CALL: usize = 64;
         if parent_keys.is_empty() {
@@ -697,8 +709,21 @@ impl PregenPool {
         if q.stopped || self.shared.cancel.load(Ordering::Acquire) {
             return 0;
         }
+        let mut sorted_parents: Vec<BrickKey> = parent_keys.to_vec();
+        let center = self.last_center;
+        // Sort farthest-first so pushing to the front leaves the nearest parents at the very head.
+        sorted_parents.sort_unstable_by_key(|&p| {
+            let aabb = p.world_aabb();
+            let cx = i64::from(center.0) * SECTION_SIZE as i64;
+            let cz = i64::from(center.1) * SECTION_SIZE as i64;
+            let px = cx.clamp(aabb.min[0], aabb.max[0]);
+            let pz = cz.clamp(aabb.min[2], aabb.max[2]);
+            let dx = px - cx;
+            let dz = pz - cz;
+            std::cmp::Reverse(dx * dx + dz * dz)
+        });
         let mut pushed = 0usize;
-        for &parent in parent_keys {
+        for parent in sorted_parents {
             if pushed >= MAX_PRIORITY_PER_CALL {
                 break;
             }
@@ -713,10 +738,9 @@ impl PregenPool {
             let mut all_present = true;
             for oz in 0..2 {
                 for ox in 0..2 {
-                    if !skip_keys.contains(&BrickKey::new(
+                    if !skip_columns.contains(&(
                         child_level,
                         parent.x * 2 + ox,
-                        0,
                         parent.z * 2 + oz,
                     )) {
                         all_present = false;
@@ -828,24 +852,57 @@ fn chunk_to_brick_xz(chunk: (i32, i32), level: u8) -> (i32, i32) {
     )
 }
 
+/// Distance in chunks from `center_chunk` to the closest corner of a `PregenTask`'s
+/// world footprint, used to strictly order pregeneration inside-out around the player.
+fn task_dist_sq_chunks(task: PregenTask, center_chunk: (i32, i32)) -> i64 {
+    // For L4, (x, z) is the L4 brick coord; for L3..L0, (x, z) is the parent brick coord
+    // whose 2x2 children are generated atomically.
+    let footprint_level = if task.level == 4 { 4 } else { task.level + 1 };
+    let chunks_per_footprint = (BRICK_SIZE as i64 / SECTION_SIZE as i64) << footprint_level;
+    let min_cx = i64::from(task.x) * chunks_per_footprint;
+    let max_cx = min_cx + chunks_per_footprint;
+    let min_cz = i64::from(task.z) * chunks_per_footprint;
+    let max_cz = min_cz + chunks_per_footprint;
+    let cx = i64::from(center_chunk.0);
+    let cz = i64::from(center_chunk.1);
+    let px = cx.clamp(min_cx, max_cx);
+    let pz = cz.clamp(min_cz, max_cz);
+    let dx = px - cx;
+    let dz = pz - cz;
+    dx * dx + dz * dz
+}
+
+fn task_radial_zone(dist_sq_chunks: i64) -> u8 {
+    if dist_sq_chunks <= 16 * 16 {
+        0 // Immediate around player (<= 256 blocks): L4..L0 complete first!
+    } else if dist_sq_chunks <= 48 * 48 {
+        1 // Near-mid ring (256..768 blocks): L4..L1
+    } else if dist_sq_chunks <= 128 * 128 {
+        2 // Mid ring (768..2048 blocks): L4..L2
+    } else if dist_sq_chunks <= 256 * 256 {
+        3 // Mid-far ring (2048..4096 blocks): L4..L3
+    } else {
+        4 // Far horizon (> 4096 blocks): L4
+    }
+}
+
 fn build_task_queue(
     generation: u64,
     center_chunk: (i32, i32),
     config: PregenConfig,
-    skip_keys: &HashSet<BrickKey>,
+    skip_columns: &HashSet<(u8, i32, i32)>,
 ) -> VecDeque<PregenTask> {
-    let mut tasks = VecDeque::new();
+    let mut raw_tasks: Vec<PregenTask> = Vec::new();
 
     // 1. Coarse L4 roots across full configured radius (512x512 blocks = 1024 chunks/brick).
     let l4_center = chunk_to_brick_xz(center_chunk, 4);
     let l4_chunks_per_brick = (BRICK_SIZE as u32 / SECTION_SIZE as u32) << 4;
     let l4_radius_bricks = config.radius_chunks.div_ceil(l4_chunks_per_brick) as i32;
     for (bx, bz) in spiral_coords(l4_center, l4_radius_bricks) {
-        // Fast skip if the primary overworld L4 brick (by = 0) is already cached.
-        if skip_keys.contains(&BrickKey::new(4, bx, 0, bz)) {
+        if skip_columns.contains(&(4, bx, bz)) {
             continue;
         }
-        tasks.push_back(PregenTask {
+        raw_tasks.push(PregenTask {
             generation,
             level: 4,
             x: bx,
@@ -859,13 +916,13 @@ fn build_task_queue(
         let mut all_present = true;
         for oz in 0..2 {
             for ox in 0..2 {
-                if !skip_keys.contains(&BrickKey::new(3, px * 2 + ox, 0, pz * 2 + oz)) {
+                if !skip_columns.contains(&(3, px * 2 + ox, pz * 2 + oz)) {
                     all_present = false;
                 }
             }
         }
         if !all_present {
-            tasks.push_back(PregenTask {
+            raw_tasks.push(PregenTask {
                 generation,
                 level: 3,
                 x: px,
@@ -882,13 +939,13 @@ fn build_task_queue(
         let mut all_present = true;
         for oz in 0..2 {
             for ox in 0..2 {
-                if !skip_keys.contains(&BrickKey::new(2, px * 2 + ox, 0, pz * 2 + oz)) {
+                if !skip_columns.contains(&(2, px * 2 + ox, pz * 2 + oz)) {
                     all_present = false;
                 }
             }
         }
         if !all_present {
-            tasks.push_back(PregenTask {
+            raw_tasks.push(PregenTask {
                 generation,
                 level: 2,
                 x: px,
@@ -897,8 +954,7 @@ fn build_task_queue(
         }
     }
 
-    // 4. Direct L1 sibling quads (2x2 inside each L2 cell) in near-LOD ring
-    // so terrain just outside near RD smoothly transitions through L1 instead of jumping to L2/L3.
+    // 4. Direct L1 sibling quads (2x2 inside each L2 cell) in near-LOD ring.
     let l2_center = chunk_to_brick_xz(center_chunk, 2);
     let l2_chunks_per_brick = (BRICK_SIZE as u32 / SECTION_SIZE as u32) << 2;
     let l1_r_parents = config.l1_radius_chunks.div_ceil(l2_chunks_per_brick) as i32;
@@ -906,13 +962,13 @@ fn build_task_queue(
         let mut all_present = true;
         for oz in 0..2 {
             for ox in 0..2 {
-                if !skip_keys.contains(&BrickKey::new(1, px * 2 + ox, 0, pz * 2 + oz)) {
+                if !skip_columns.contains(&(1, px * 2 + ox, pz * 2 + oz)) {
                     all_present = false;
                 }
             }
         }
         if !all_present {
-            tasks.push_back(PregenTask {
+            raw_tasks.push(PregenTask {
                 generation,
                 level: 1,
                 x: px,
@@ -921,7 +977,38 @@ fn build_task_queue(
         }
     }
 
-    tasks
+    // 5. Immediate L0 sibling quads (2x2 inside each L1 cell) around the player
+    // so low render distances (e.g. RD = 2) get crisp 1x1x1 LODs right in front of the player first.
+    let l1_center = chunk_to_brick_xz(center_chunk, 1);
+    let l1_chunks_per_brick = (BRICK_SIZE as u32 / SECTION_SIZE as u32) << 1;
+    let l0_r_parents = config.l0_radius_chunks.div_ceil(l1_chunks_per_brick) as i32;
+    for (px, pz) in spiral_coords(l1_center, l0_r_parents) {
+        let mut all_present = true;
+        for oz in 0..2 {
+            for ox in 0..2 {
+                if !skip_columns.contains(&(0, px * 2 + ox, pz * 2 + oz)) {
+                    all_present = false;
+                }
+            }
+        }
+        if !all_present {
+            raw_tasks.push(PregenTask {
+                generation,
+                level: 0,
+                x: px,
+                z: pz,
+            });
+        }
+    }
+
+    // Order strictly inside-out by radial zone around the player, preserving clockwise spiral
+    // order (stable sort) and emitting parent levels before children inside each zone so the
+    // octree completes right around the player in < 1s before expanding to the distant horizon.
+    raw_tasks.sort_by_key(|&t| {
+        let d2 = task_dist_sq_chunks(t, center_chunk);
+        (task_radial_zone(d2), d2, std::cmp::Reverse(t.level))
+    });
+    raw_tasks.into()
 }
 
 fn pregen_worker_loop(
@@ -1314,6 +1401,27 @@ mod tests {
             tasks.iter().any(|t| t.level == 1),
             "must queue L1 ring right outside near RD"
         );
+        assert!(
+            tasks.iter().any(|t| t.level == 0),
+            "must queue immediate L0 ring around player"
+        );
+
+        // Inside-out ordering: immediate L0 tasks around player MUST appear BEFORE distant L4 horizon tasks.
+        let first_l0_pos = tasks.iter().position(|t| t.level == 0).unwrap();
+        let last_l4_pos = tasks.iter().rposition(|t| t.level == 4).unwrap();
+        assert!(
+            first_l0_pos < last_l4_pos,
+            "near L0 tasks (pos {first_l0_pos}) must run before distant L4 horizon (pos {last_l4_pos})"
+        );
+
+        // Column skip check: bricks stored at by != 0 (e.g. L1 at by=1, L0 at by=2 for Y>=64 terrain)
+        // MUST be skipped so pregen never enters an infinite regeneration loop.
+        let mut skip_cols: HashSet<(u8, i32, i32)> = HashSet::new();
+        for oz in 0..2 {
+            for ox in 0..2 {
+                skip_cols.insert((1, 2 + ox, -2 + oz)); // children of parent (2, 1, -1)
+            }
+        }
 
         // Verify on-demand refinement accepts L2 -> L1 and L1 -> L0 (spyglass zoom).
         let shared = Arc::new(PoolShared {
@@ -1345,8 +1453,16 @@ mod tests {
         };
 
         let reqs = [BrickKey::new(2, 1, 0, -1), BrickKey::new(1, 2, 0, -2)];
+        // Parent (2, 1, -1) has all 4 L1 columns in skip_cols -> must be skipped (0 pushed for it),
+        // while (1, 2, -2) is missing L0 columns -> 1 pushed!
+        assert_eq!(
+            pool.request_refinement(&reqs, &skip_cols),
+            1,
+            "present L1 columns (even at by=1) must be skipped to prevent infinite regen loop"
+        );
+        // With empty skip_cols, both L2->L1 and L1->L0 are accepted (1 already in priority_seen).
         let pushed = pool.request_refinement(&reqs, &HashSet::new());
-        assert_eq!(pushed, 2, "must accept both L2->L1 and L1->L0 refinement");
+        assert_eq!(pushed, 1, "must accept L2->L1 refinement when missing");
 
         // Simulating task completion clears priority_seen so a later 180-deg turn after
         // cleaner collapse can immediately re-request the same cell.

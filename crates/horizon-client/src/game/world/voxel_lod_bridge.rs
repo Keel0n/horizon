@@ -179,6 +179,10 @@ pub(in crate::game) struct VoxelLodStats {
     pub(in crate::game) anvil_active: bool,
     pub(in crate::game) pregen_tasks_per_sec: f32,
     pub(in crate::game) pregen_bricks_per_sec: f32,
+    pub(in crate::game) pregen_inserted: u64,
+    pub(in crate::game) pregen_duplicates: u64,
+    pub(in crate::game) req_accepted: u64,
+    pub(in crate::game) req_pushed: u64,
     pub(in crate::game) pregen: super::voxel_lod_pregen::PregenStats,
 }
 
@@ -193,6 +197,10 @@ struct WorkerTelemetry {
     dirty_mesh_len: usize,
     dirty_pyramid_len: usize,
     pending_gpu_uploads: usize,
+    pregen_inserted: u64,
+    pregen_duplicates: u64,
+    req_accepted: u64,
+    req_pushed: u64,
     pregen: super::voxel_lod_pregen::PregenStats,
 }
 
@@ -276,6 +284,11 @@ struct WorkerState {
     last_stats_emit: Instant,
     last_flush: Instant,
     pending_out: VecDeque<WorkerOut>,
+    pregen_inserted: u64,
+    pregen_duplicates: u64,
+    req_accepted: u64,
+    req_pushed: u64,
+    req_log_count: u64,
 }
 
 impl WorkerState {
@@ -303,6 +316,11 @@ impl WorkerState {
             last_stats_emit: Instant::now(),
             last_flush: Instant::now(),
             pending_out: VecDeque::new(),
+            pregen_inserted: 0,
+            pregen_duplicates: 0,
+            req_accepted: 0,
+            req_pushed: 0,
+            req_log_count: 0,
         }
     }
 
@@ -317,9 +335,13 @@ impl WorkerState {
             return;
         }
         let cfg = super::voxel_lod_pregen::PregenConfig::from_distance(self.config.distance_chunks);
-        let skip_keys: HashSet<BrickKey> = self.world.pregen_keys().collect();
+        let skip_columns: HashSet<(u8, i32, i32)> = self
+            .world
+            .pregen_keys()
+            .map(|k| (k.level, k.x, k.z))
+            .collect();
         if let Some(pool) = self.pregen_pool.as_mut() {
-            pool.recenter_or_resize(self.center, cfg, &skip_keys);
+            pool.recenter_or_resize(self.center, cfg, &skip_columns);
             return;
         }
         let Some(terrain) = self.pregen_terrain.clone() else {
@@ -344,7 +366,7 @@ impl WorkerState {
             ctx,
             self.center,
             cfg,
-            &skip_keys,
+            &skip_columns,
         ));
     }
 
@@ -356,12 +378,36 @@ impl WorkerState {
         if batches.is_empty() {
             return false;
         }
+        let cx_blocks = i64::from(self.center.0) * SECTION_SIZE as i64;
+        let cz_blocks = i64::from(self.center.1) * SECTION_SIZE as i64;
         let mut inserted = 0usize;
         for batch in batches {
             let _ = (batch.generation, batch.level);
             for (key, brick) in batch.bricks {
                 if self.world.insert_pregen_brick_if_absent(key, brick) {
                     inserted += 1;
+                    self.pregen_inserted = self.pregen_inserted.saturating_add(1);
+                } else {
+                    self.pregen_duplicates = self.pregen_duplicates.saturating_add(1);
+                    if self.pregen_duplicates <= 20 || self.pregen_duplicates.is_multiple_of(100) {
+                        let aabb = key.world_aabb();
+                        let mx = (aabb.min[0] + aabb.max[0]) / 2;
+                        let mz = (aabb.min[2] + aabb.max[2]) / 2;
+                        let dist = (((mx - cx_blocks).pow(2) + (mz - cz_blocks).pow(2)) as f64)
+                            .sqrt()
+                            .round() as i64;
+                        log::warn!(
+                            "voxel-lod: redundant pregen brick skipped (dup #{}) key=L{}({},{},{}) dist={}b player_chunk=({},{})",
+                            self.pregen_duplicates,
+                            key.level,
+                            key.x,
+                            key.y,
+                            key.z,
+                            dist,
+                            self.center.0,
+                            self.center.1,
+                        );
+                    }
                 }
             }
         }
@@ -652,8 +698,10 @@ impl WorkerState {
             did_work = true;
         }
 
-        // Mesh dirty bricks and enqueue GPU uploads.
-        let dirty_keys = self.world.take_dirty_mesh(WORKER_MESH_BRICKS_PER_TICK);
+        // Mesh dirty bricks nearest-first around the player and enqueue GPU uploads.
+        let dirty_keys = self
+            .world
+            .take_dirty_mesh_nearest(WORKER_MESH_BRICKS_PER_TICK, self.center);
         if !dirty_keys.is_empty() {
             did_work = true;
             for key in dirty_keys {
@@ -801,6 +849,10 @@ impl WorkerState {
             dirty_mesh_len: self.world.dirty_mesh_len(),
             dirty_pyramid_len: self.world.dirty_pyramid_len(),
             pending_gpu_uploads: self.pending_out.len(),
+            pregen_inserted: self.pregen_inserted,
+            pregen_duplicates: self.pregen_duplicates,
+            req_accepted: self.req_accepted,
+            req_pushed: self.req_pushed,
             pregen,
         }));
     }
@@ -1235,6 +1287,7 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
         }
         WorkerCmd::OctreeRequests(keys) => {
             let accepted = state.node_manager.submit_gpu_requests(&keys);
+            state.req_accepted = state.req_accepted.saturating_add(accepted.len() as u64);
             let mut missing_parents = Vec::new();
             // Avoid infinite L0/L1 eviction churn when the CPU brick cache is nearly full:
             // keep coarse L4/L3/L2 always eligible, and gate L1->L0 refinement below 85% cap.
@@ -1274,8 +1327,39 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
             if !missing_parents.is_empty()
                 && let Some(pool) = state.pregen_pool.as_ref()
             {
-                let skip_keys: HashSet<BrickKey> = state.world.pregen_keys().collect();
-                pool.request_refinement(&missing_parents, &skip_keys);
+                let skip_columns: HashSet<(u8, i32, i32)> = state
+                    .world
+                    .pregen_keys()
+                    .map(|k| (k.level, k.x, k.z))
+                    .collect();
+                let pushed = pool.request_refinement(&missing_parents, &skip_columns);
+                if pushed > 0 {
+                    state.req_pushed = state.req_pushed.saturating_add(pushed as u64);
+                    state.req_log_count = state.req_log_count.saturating_add(1);
+                    if state.req_log_count <= 20 || state.req_log_count.is_multiple_of(50) {
+                        let first = missing_parents[0];
+                        let aabb = first.world_aabb();
+                        let cx_b = i64::from(state.center.0) * SECTION_SIZE as i64;
+                        let cz_b = i64::from(state.center.1) * SECTION_SIZE as i64;
+                        let mx = (aabb.min[0] + aabb.max[0]) / 2;
+                        let mz = (aabb.min[2] + aabb.max[2]) / 2;
+                        let dist = (((mx - cx_b).pow(2) + (mz - cz_b).pow(2)) as f64)
+                            .sqrt()
+                            .round() as i64;
+                        log::info!(
+                            "voxel-lod: gpu refinement pushed={pushed}/{} sample=L{}({},{},{}) dist={}b cached={}/{} allow_l0={}",
+                            missing_parents.len(),
+                            first.level,
+                            first.x,
+                            first.y,
+                            first.z,
+                            dist,
+                            state.world.cached_brick_count(),
+                            state.config.max_cached_bricks,
+                            allow_l0_refinement,
+                        );
+                    }
+                }
             }
             let batch = state.node_manager.take_update_batch();
             if !batch.is_empty() {
@@ -2462,6 +2546,10 @@ impl VoxelLodBridge {
             anvil_active: self.telemetry.anvil_active,
             pregen_tasks_per_sec: self.pregen_tasks_per_sec,
             pregen_bricks_per_sec: self.pregen_bricks_per_sec,
+            pregen_inserted: self.telemetry.pregen_inserted,
+            pregen_duplicates: self.telemetry.pregen_duplicates,
+            req_accepted: self.telemetry.req_accepted,
+            req_pushed: self.telemetry.req_pushed,
             pregen: self.telemetry.pregen,
         };
 
@@ -2474,7 +2562,7 @@ impl VoxelLodBridge {
             self.last_stats_log = Instant::now();
             let p = self.last_stats.pregen;
             log::info!(
-                "voxel-lod: bricks_gpu={} quads_gpu={} ingested_chunks={} surface_kept_pct={:.1}% cave_inpainted={} upload_us_last={} worker_queue_len={} anvil={}/{} pregen_l4_bricks={} pregen_l3_bricks={} pregen_l2_bricks={} pregen_l0_chunks={} pregen_rate_bps={:.1} pregen_equiv_chunks={} pregen_radius_chunks={}",
+                "voxel-lod: bricks_gpu={} quads_gpu={} ingested_chunks={} surface_kept_pct={:.1}% cave_inpainted={} upload_us_last={} worker_queue_len={} anvil={}/{} pregen_l4={} pregen_l3={} pregen_l2={} pregen_l1={} pregen_l0={} pregen_new={} pregen_dup={} req_acc={} req_pushed={} tasks={}/{} rate_bps={:.1} radius_ch={}",
                 self.last_stats.bricks_gpu,
                 self.last_stats.quads_gpu,
                 self.last_stats.ingested_chunks,
@@ -2487,9 +2575,15 @@ impl VoxelLodBridge {
                 p.l4_bricks,
                 p.l3_bricks,
                 p.l2_bricks,
-                p.l0_chunks,
-                p.rate_bps,
-                p.equiv_chunks,
+                p.l1_bricks,
+                p.l0_bricks,
+                self.last_stats.pregen_inserted,
+                self.last_stats.pregen_duplicates,
+                self.last_stats.req_accepted,
+                self.last_stats.req_pushed,
+                p.tasks_done,
+                p.tasks_total,
+                self.last_stats.pregen_bricks_per_sec,
                 p.radius_chunks,
             );
         }
