@@ -309,6 +309,52 @@ enum WorkerOut {
     Stats(WorkerTelemetry),
 }
 
+/// Immediately-flushed diagnostic text log (`<game_dir>/logs/voxel-lod-diag.log`)
+/// so fly-through crashes, VRAM pressure collapses, and LOD queue states remain
+/// inspectable on disk even after abrupt process termination.
+struct DiagLog {
+    file: std::fs::File,
+    path: PathBuf,
+    started_at: Instant,
+}
+
+impl DiagLog {
+    fn open_for_world(world_dir: &std::path::Path) -> Option<Self> {
+        let log_dir = world_dir
+            .parent()
+            .and_then(|saves| saves.parent())
+            .map(|home| home.join("logs"))
+            .unwrap_or_else(|| world_dir.join("horizon_voxel_lod"));
+        let _ = std::fs::create_dir_all(&log_dir);
+        let path = log_dir.join("voxel-lod-diag.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()?;
+        let mut diag = Self {
+            file,
+            path,
+            started_at: Instant::now(),
+        };
+        let unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        diag.write_line(&format!(
+            "=== session start unix={unix_secs} world={} ===",
+            world_dir.display()
+        ));
+        Some(diag)
+    }
+
+    fn write_line(&mut self, msg: &str) {
+        use std::io::Write as _;
+        let secs = self.started_at.elapsed().as_secs_f64();
+        let _ = writeln!(self.file, "[+{secs:8.2}s] {msg}");
+        let _ = self.file.flush();
+    }
+}
+
 struct WorkerState {
     world: VoxelLodWorld,
     node_manager: NodeManager,
@@ -334,8 +380,10 @@ struct WorkerState {
     pregen_terrain: Option<Arc<horizon_client::vanillagen::VanillaTerrain>>,
     pregen_pool: Option<super::voxel_lod_pregen::PregenPool>,
     last_stats_emit: Instant,
+    last_diag_emit: Instant,
     last_flush: Instant,
     last_lifecycle_tick: Instant,
+    diag_log: Option<DiagLog>,
     pending_out: VecDeque<WorkerOut>,
     pending_refinements: HashMap<BrickKey, PendingRefinement>,
     deferred_requests: HashSet<BrickKey>,
@@ -385,8 +433,10 @@ impl WorkerState {
             pregen_terrain: None,
             pregen_pool: None,
             last_stats_emit: now,
+            last_diag_emit: now,
             last_flush: now,
             last_lifecycle_tick: now,
+            diag_log: None,
             pending_out: VecDeque::new(),
             pending_refinements: HashMap::new(),
             deferred_requests: HashSet::new(),
@@ -697,6 +747,9 @@ impl WorkerState {
                     "voxel-lod: failed to flush disk store ({reason}) at {}: {err}",
                     dir.display()
                 );
+                if let Some(diag) = self.diag_log.as_mut() {
+                    diag.write_line(&format!("flush ERROR ({reason}): {err}"));
+                }
             }
         }
         self.last_flush = Instant::now();
@@ -737,6 +790,19 @@ impl WorkerState {
                 self.world = VoxelLodWorld::with_store(self.config.max_cached_bricks, store);
                 self.world.set_center_chunk(self.center);
                 self.store_dir = Some(dir);
+                self.diag_log = DiagLog::open_for_world(&world_dir);
+                if let Some(diag) = self.diag_log.as_mut() {
+                    log::info!(
+                        "voxel-lod: diagnostic log active at {}",
+                        diag.path.display()
+                    );
+                    diag.write_line(&format!(
+                        "open_store files={files} bytes={bytes} max_cached={} dist={} pregen={}",
+                        self.config.max_cached_bricks,
+                        self.config.distance_chunks,
+                        self.config.pregen_enabled
+                    ));
+                }
                 self.world_dir = Some(world_dir);
                 self.preloaded_center = None;
                 self.anvil_scanner = None;
@@ -1120,6 +1186,31 @@ impl WorkerState {
             req_in_flight: self.node_manager.in_flight_request_count(),
             pregen,
         }));
+        if self.last_diag_emit.elapsed() >= Duration::from_secs(10) {
+            self.last_diag_emit = Instant::now();
+            if let Some(diag) = self.diag_log.as_mut() {
+                let gpu_total: usize = self.gpu_by_level.iter().sum();
+                diag.write_line(&format!(
+                    "tick center={:?} gpu={} (L4:{} L3:{} L2:{} L1:{} L0:{}) ram={}/{} nodes={} cleaner_collapsed={} req_pend={} retry={} def={} dirty_mesh={} out_q={}",
+                    self.center,
+                    gpu_total,
+                    self.gpu_by_level[4],
+                    self.gpu_by_level[3],
+                    self.gpu_by_level[2],
+                    self.gpu_by_level[1],
+                    self.gpu_by_level[0],
+                    self.world.cached_brick_count(),
+                    self.config.max_cached_bricks,
+                    self.node_manager.node_count(),
+                    self.node_cleaner.total_collapsed_subtrees(),
+                    self.pending_refinements.len(),
+                    self.request_backoff.len(),
+                    self.deferred_requests.len(),
+                    self.world.dirty_mesh_len(),
+                    self.pending_out.len(),
+                ));
+            }
+        }
     }
 
     fn has_pending_work(&self) -> bool {
@@ -1961,6 +2052,7 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
                 |_| avg_mesh_bytes,
             );
             if report.collapsed_parents > 0 {
+                let mut removed_gpu = 0usize;
                 if !report.reclaimed_mesh_ids.is_empty() {
                     let reclaimed: HashSet<u32> =
                         report.reclaimed_mesh_ids.iter().copied().collect();
@@ -1970,16 +2062,37 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
                         .filter_map(|(&k, &id)| reclaimed.contains(&id).then_some(k))
                         .collect();
                     for k in stale_keys {
-                        let _ = state.free_mesh_id(k);
+                        if let Some(id) = state.free_mesh_id(k) {
+                            state.pending_out.push_back(WorkerOut::Remove {
+                                epoch,
+                                key: k,
+                                mesh_id: Some(id),
+                            });
+                            removed_gpu += 1;
+                        }
                         state.clear_request_tracking(k);
                     }
                 }
-                log::debug!(
-                    "voxel-lod: cleaner collapsed {} parent(s), freed {} child(ren), pressure={}",
+                log::info!(
+                    "voxel-lod: cleaner collapsed {} parent(s), freed {} child(ren), removed {} GPU brick(s), arena={}/{} MiB, pressure={}",
                     report.collapsed_parents,
                     report.freed_children,
+                    removed_gpu,
+                    used_bytes / (1024 * 1024),
+                    capacity_bytes / (1024 * 1024),
                     report.pressure_active,
                 );
+                if let Some(diag) = state.diag_log.as_mut() {
+                    diag.write_line(&format!(
+                        "cleaner collapsed={} freed_children={} removed_gpu={} arena={}/{}MiB pressure={}",
+                        report.collapsed_parents,
+                        report.freed_children,
+                        removed_gpu,
+                        used_bytes / (1024 * 1024),
+                        capacity_bytes / (1024 * 1024),
+                        report.pressure_active,
+                    ));
+                }
                 let batch = state.node_manager.take_update_batch();
                 if !batch.is_empty() {
                     state.pending_out.push_back(WorkerOut::OctreeBatch {

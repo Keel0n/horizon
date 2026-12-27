@@ -78,9 +78,10 @@ fn cs_ssao(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Radial view-space distance avoids wider/darker bands on left & right FOV edges.
     let dist = max(length(p_center), 1.0);
     let radius_scale = u.tuning.x * f32(1u << min(lod_level, 4u));
-    let px_radius = clamp((radius_scale / dist) * u.params.y * 0.45, 2.0, 20.0);
+    let px_radius = clamp((radius_scale / dist) * u.params.y * 0.55, 2.0, 28.0);
 
-    // Golden-angle rotated 8-tap screen-space spiral.
+    // Golden-angle rotated 12-tap screen-space spiral tuned to match vanilla
+    // Minecraft concave block-corner Ambient Occlusion (Smooth Lighting).
     let angle0 = hash12(vec2<f32>(px)) * 6.2831853;
     var occ = 0.0;
     var valid_taps = 0.0;
@@ -90,8 +91,8 @@ fn cs_ssao(@builtin(global_invocation_id) gid: vec3<u32>) {
     let view_n_len = length(view_n_raw);
     let normal_hint = select(vec3<f32>(0.0, 0.0, 1.0), view_n_raw / max(view_n_len, 1e-6), view_n_len > 1e-5);
 
-    for (var i = 0u; i < 8u; i = i + 1u) {
-        let frac = (f32(i) + 0.5) / 8.0;
+    for (var i = 0u; i < 12u; i = i + 1u) {
+        let frac = (f32(i) + 0.5) / 12.0;
         let ang = angle0 + f32(i) * 2.39996323;
         let r = sqrt(frac) * px_radius;
         let s_px = px + vec2<i32>(round(vec2<f32>(cos(ang), sin(ang)) * r));
@@ -109,18 +110,18 @@ fn cs_ssao(@builtin(global_invocation_id) gid: vec3<u32>) {
         let s_pos = reconstruct_view_pos(s_uv, s_depth);
         let delta = s_pos - p_center;
         let delta_len = length(delta);
-        if delta_len <= bias || delta_len >= radius_scale * 2.5 {
+        if delta_len <= bias || delta_len >= radius_scale * 2.2 {
             continue;
         }
         // Normal-oriented hemisphere check avoids yaw-dependent edge shadowing.
         let ndotl = dot(delta / delta_len, normal_hint);
-        if ndotl > 0.15 {
-            let range_w = 1.0 - smoothstep(radius_scale * 0.8, radius_scale * 2.5, delta_len);
-            occ = occ + range_w * ndotl;
+        if ndotl > 0.12 {
+            let range_w = 1.0 - smoothstep(radius_scale * 0.35, radius_scale * 2.2, delta_len);
+            occ = occ + range_w * pow(ndotl, 0.75);
         }
     }
 
     let ao_raw = select(0.0, (occ / valid_taps) * u.params.z, valid_taps > 0.0);
-    let ao = clamp(1.0 - ao_raw, 0.45, 1.0);
+    let ao = clamp(1.0 - ao_raw, 0.42, 1.0);
     textureStore(out_color, px, vec4<f32>(c.rgb * ao, 1.0));
 }

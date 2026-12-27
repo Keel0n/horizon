@@ -1707,8 +1707,8 @@ impl VoxelLodNinePhase {
                 let su = SsaoUniforms {
                     inv_proj: inv_proj.to_cols_array_2d(),
                     proj: view_mat.to_cols_array_2d(),
-                    params: [w as f32, h as f32, 0.55, enabled],
-                    tuning: [1.5, 0.08, 0.0, 0.0],
+                    params: [w as f32, h as f32, 1.55, enabled],
+                    tuning: [1.15, 0.05, 0.0, 0.0],
                 };
                 queue.write_buffer(&self.ssao_uniform_buf, 0, bytemuck::bytes_of(&su));
                 let sg = device.create_bind_group(&wgpu::BindGroupDescriptor {

@@ -39,6 +39,15 @@ pub const CLEANER_WGSL: &str = include_str!("voxel_lod_cleaner.wgsl");
 /// Initial quad capacity inside the GPU storage buffer (1M quads = 8 MiB).
 const INITIAL_QUAD_CAPACITY: u32 = 1 << 20;
 
+/// Computes the maximum safe `PackedQuad` (8-byte) capacity that fits strictly
+/// within both `max_storage_buffer_binding_size` and `max_buffer_size`, so
+/// `quad_buffer` can never exceed `wgpu` storage-buffer bind-group limits.
+#[inline]
+pub fn max_quad_buffer_capacity(max_storage_binding_size: u64, max_buffer_size: u64) -> u32 {
+    let limit_bytes = max_storage_binding_size.min(max_buffer_size);
+    (limit_bytes / 8).min(u64::from(u32::MAX)) as u32
+}
+
 /// Fixed entry count of the per-`biome_id` GPU tint LUT (`0..=255`).
 pub const BIOME_LUT_LEN: usize = 256;
 
@@ -1519,6 +1528,8 @@ struct ResidentBrick {
 pub struct VoxelLodRenderer {
     quad_buffer: wgpu::Buffer,
     quad_alloc: QuadSlabAllocator,
+    max_quad_capacity: u32,
+    quad_cap_warned: bool,
 
     brick_free_slots: Vec<u32>,
     brick_next_slot: u32,
@@ -1546,9 +1557,16 @@ impl VoxelLodRenderer {
         r32float_storage: bool,
         rgba8_storage: bool,
     ) -> Self {
+        let limits = device.limits();
+        let max_quad_capacity = max_quad_buffer_capacity(
+            limits.max_storage_buffer_binding_size,
+            limits.max_buffer_size,
+        )
+        .max(INITIAL_QUAD_CAPACITY);
+        let initial_cap = INITIAL_QUAD_CAPACITY.min(max_quad_capacity);
         let quad_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("voxel_lod_quads"),
-            size: u64::from(INITIAL_QUAD_CAPACITY) * 8,
+            size: u64::from(initial_cap) * 8,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -1583,7 +1601,9 @@ impl VoxelLodRenderer {
 
         Self {
             quad_buffer,
-            quad_alloc: QuadSlabAllocator::new(INITIAL_QUAD_CAPACITY),
+            quad_alloc: QuadSlabAllocator::new(initial_cap),
+            max_quad_capacity,
+            quad_cap_warned: false,
             brick_free_slots: Vec::new(),
             brick_next_slot: 0,
             resident: HashMap::new(),
@@ -1683,12 +1703,16 @@ impl VoxelLodRenderer {
         self.octree_gpu.poll_readback()
     }
 
-    /// Geometry quad arena usage `(used_bytes, capacity_bytes)` for `NodeCleaner`.
+    /// Geometry quad arena usage `(used_bytes, max_capacity_bytes)` for `NodeCleaner`.
+    ///
+    /// Reports against `max_quad_capacity` (the hardware storage-buffer binding cap)
+    /// so `NodeCleaner` triggers VRAM pressure and collapses old subtrees before
+    /// `quad_buffer` can ever approach the 2 GiB binding limit.
     #[inline]
     pub fn geometry_arena_usage_bytes(&self) -> (u64, u64) {
         (
             u64::from(self.quad_alloc.allocated()) * 8,
-            u64::from(self.quad_alloc.capacity()) * 8,
+            u64::from(self.max_quad_capacity) * 8,
         )
     }
 
@@ -1762,16 +1786,34 @@ impl VoxelLodRenderer {
         let alloc = match self.quad_alloc.alloc(quad_len) {
             Some(a) => a,
             None => {
-                self.grow_quad_buffer(
-                    device,
-                    queue,
-                    self.quad_alloc.capacity().max(quad_len) * 2,
-                );
-                self.quad_alloc
-                    .alloc(quad_len)
-                    .expect("quad buffer grown to fit allocation")
+                let desired = self
+                    .quad_alloc
+                    .capacity()
+                    .max(quad_len)
+                    .saturating_mul(2)
+                    .min(self.max_quad_capacity);
+                if desired > self.quad_alloc.capacity() {
+                    self.grow_quad_buffer(device, queue, desired);
+                }
+                match self.quad_alloc.alloc(quad_len) {
+                    Some(a) => a,
+                    None => {
+                        if !self.quad_cap_warned {
+                            self.quad_cap_warned = true;
+                            log::warn!(
+                                "voxel-lod: GPU quad buffer hit hardware binding cap ({}/{} quads, {} MiB); deferring upload for {key:?} until NodeCleaner frees slabs",
+                                self.quad_alloc.allocated(),
+                                self.max_quad_capacity,
+                                (u64::from(self.max_quad_capacity) * 8) / (1024 * 1024),
+                            );
+                        }
+                        self.nine_phase.clear_section_meta(queue, mesh_id);
+                        return;
+                    }
+                }
             }
         };
+        self.quad_cap_warned = false;
 
         let raw_quads: Vec<[u32; 2]> = mesh.quads.iter().map(|q| q.to_words()).collect();
         queue.write_buffer(
@@ -1908,10 +1950,24 @@ impl VoxelLodRenderer {
     }
 
     fn grow_quad_buffer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, new_cap: u32) {
+        let clamped_cap = new_cap.min(self.max_quad_capacity);
+        if clamped_cap <= self.quad_alloc.capacity() {
+            return;
+        }
+        let old_cap = self.quad_alloc.capacity();
         let old_size = self.quad_buffer.size();
+        let new_size = u64::from(clamped_cap) * 8;
+        log::info!(
+            "voxel-lod: growing GPU quad buffer {} -> {} quads ({} MiB -> {} MiB, cap={} MiB)",
+            old_cap,
+            clamped_cap,
+            old_size / (1024 * 1024),
+            new_size / (1024 * 1024),
+            (u64::from(self.max_quad_capacity) * 8) / (1024 * 1024),
+        );
         let new_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("voxel_lod_quads"),
-            size: u64::from(new_cap) * 8,
+            size: new_size,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -1923,7 +1979,7 @@ impl VoxelLodRenderer {
         copy_enc.copy_buffer_to_buffer(&self.quad_buffer, 0, &new_buf, 0, old_size);
         queue.submit(std::iter::once(copy_enc.finish()));
         self.quad_buffer = new_buf;
-        self.quad_alloc.grow(new_cap);
+        self.quad_alloc.grow(clamped_cap);
     }
 }
 
@@ -2128,5 +2184,19 @@ mod tests {
             crate::gfx::heuristic_vram_mib(wgpu::DeviceType::Cpu, None),
             1_024
         );
+    }
+
+    #[test]
+    fn max_quad_buffer_capacity_respects_storage_binding_limit() {
+        // Vulkan commonly reports `2 GiB - 4` (`2_147_483_644`) as max storage buffer binding size.
+        let binding_limit = 2_147_483_644u64;
+        let cap = max_quad_buffer_capacity(binding_limit, 4 * 1024 * 1024 * 1024);
+        assert_eq!(cap, 268_435_455);
+        assert!(u64::from(cap) * 8 <= binding_limit);
+        assert_eq!(u64::from(cap) * 8, 2_147_483_640);
+
+        // Smaller max_buffer_size also bounds capacity cleanly.
+        let small = max_quad_buffer_capacity(binding_limit, 128 * 1024 * 1024);
+        assert_eq!(small, 16_777_216);
     }
 }

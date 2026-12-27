@@ -509,19 +509,25 @@ pub(super) fn build_bricks_from_columns(
             } else if is_edge && c.water_top_y.is_some() {
                 // Seal steep underwater seabed drops across brick borders so
                 // grazing views of rivers/oceans never expose vertical sky cracks.
-                let drop_voxels = (16 / scale).max(2);
+                let drop_voxels = (24 / scale).max(2);
                 min_nbr_g = min_nbr_g.min(top_g - drop_voxels);
             }
-            // Clamp skirt floor in world blocks (64 blocks below sea level) AND never
-            // extend below `top_span_lo_y` (the bottom of a floating overhang/island span)
-            // so overhangs never turn into vertical stone pillars.
+            // Clamp skirt floor in world blocks (64 blocks below sea level). On dry
+            // land, also never extend below `top_span_lo_y` (the bottom of a floating
+            // overhang/island span) so overhangs never turn into vertical stone pillars.
+            // Underwater columns have no floating islands and may sit above submerged
+            // caves, so keep their seabed skirts watertight all the way to `min_nbr_g`.
             let min_skirt_vy = (sea_level - 64).div_euclid(scale);
             let span_lo_vy = if c.top_span_lo_y > i32::MIN + 1024 {
                 c.top_span_lo_y.div_euclid(scale)
             } else {
                 min_skirt_vy
             };
-            let floor_g = min_nbr_g.max(min_skirt_vy).max(span_lo_vy);
+            let floor_g = if c.water_top_y.is_some() {
+                min_nbr_g.max(min_skirt_vy)
+            } else {
+                min_nbr_g.max(min_skirt_vy).max(span_lo_vy)
+            };
             let skirt_start = floor_g.min(top_g);
             for vy in skirt_start..top_g {
                 set_world_vy(lx, vy, lz, c.skirt_voxel);
