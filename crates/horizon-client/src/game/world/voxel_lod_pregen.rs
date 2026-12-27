@@ -15,19 +15,23 @@
 //! groups matching their parent tile so GPU octree traversal never exposes a
 //! missing-quadrant hole during refinement.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use horizon_core::position::ChunkPos;
 use horizon_voxel_lod::{
-    BRICK_SIZE, Brick32, BrickKey, OpacityClass, PackedVoxel, SECTION_SIZE, ShapeHint,
+    BRICK_SIZE, Brick32, BrickKey, ChunkSurfaceConfig, DenseSection, EdgeSunlitStrip, OpacityClass,
+    PackedVoxel, SECTION_SIZE, ShapeHint, extract_chunk_surface_with_neighbors,
 };
-use horizon_world::worldgen::generator::{GeneratorWorker, LodColumn, OverworldGenerator};
+use horizon_world::worldgen::generator::{
+    GeneratorWorker, LodColumn, OverworldGenerator, ProtoChunk,
+};
 
-use super::voxel_lod_bridge::BlockLodClass;
+use super::voxel_lod_bridge::{BlockLodClass, MaterialLut};
 
 /// Maximum background pregen worker threads (leaves 4 threads for render/server/OS).
 const MAX_PREGEN_THREADS: usize = 12;
@@ -156,6 +160,7 @@ pub(super) struct PregenContext {
     pub(super) stone_class: BlockLodClass,
     pub(super) default_water_class: BlockLodClass,
     pub(super) sea_level: i32,
+    pub(super) lut: Arc<MaterialLut>,
 }
 
 /// Deterministic fast 2D integer hash (zero allocation, identical across threads).
@@ -630,6 +635,485 @@ pub(super) fn build_bricks_from_columns(
         }
     }
     out
+}
+
+/// Computes exact vanilla-style 3D BFS skylight across the entire `6x6` chunk grid
+/// (`96 x H x 96`, i.e. the `4x4` target block PLUS its 1-chunk halo) in one pass
+/// so vertical section boundaries, outer `4x4` chunk boundaries, overhangs, arches,
+/// cliffs, cave entrances, and underwater seabeds receive physically accurate
+/// `15 -> 14 -> ... -> 0` skylight with zero magic-number floors.
+fn compute_block_6x6_skylight(
+    chunks: &[Option<ProtoChunk>],
+    grid_stride: usize,
+    ctx: &PregenContext,
+) -> Option<(i32, usize, Vec<u8>, Vec<u8>)> {
+    const W: usize = 6 * SECTION_SIZE; // 96 blocks
+    let first = chunks.iter().find_map(|c| c.as_ref())?;
+    let min_y = first.terrain.min_y();
+    let height = first.terrain.height().max(0) as usize;
+    let section_count = height / SECTION_SIZE;
+    if height == 0 || section_count == 0 {
+        return None;
+    }
+
+    let plane = W * W;
+    let total = plane * height;
+    // open: 0 = opaque, 1 = air, 2 = water, 3 = transparent (foliage), 4 = translucent
+    let mut open = vec![1u8; total];
+    let mut sky = vec![0u8; total];
+
+    #[inline(always)]
+    fn idx3(x: usize, y: usize, z: usize) -> usize {
+        (y * (6 * SECTION_SIZE) + z) * (6 * SECTION_SIZE) + x
+    }
+
+    // 1. Populate opacity classification across the full 96 x H x 96 volume.
+    for gz in 0..6usize {
+        for gx in 0..6usize {
+            let Some(chunk) = chunks[gz * grid_stride + gx].as_ref() else {
+                continue;
+            };
+            let ox = gx * SECTION_SIZE;
+            let oz = gz * SECTION_SIZE;
+            for sy_idx in 0..section_count {
+                let Some(sec) = chunk.terrain.section(sy_idx) else {
+                    continue;
+                };
+                let oy = sy_idx * SECTION_SIZE;
+                for ly in 0..SECTION_SIZE {
+                    let y = oy + ly;
+                    let ly_off = ly << 8;
+                    for lz in 0..SECTION_SIZE {
+                        let z = oz + lz;
+                        let lz_off = ly_off | (lz << 4);
+                        for lx in 0..SECTION_SIZE {
+                            let state_id = sec.get(lz_off | lx).map_or(0, |s| s.0 as usize);
+                            let class =
+                                ctx.state_to_class.get(state_id).copied().unwrap_or_default();
+                            if class.mat_id == 0 || class.opacity == OpacityClass::Air {
+                                continue;
+                            }
+                            let code = if ctx.lut.is_water_mat(u32::from(class.mat_id)) {
+                                2u8
+                            } else if class.opacity == OpacityClass::Transparent {
+                                3u8
+                            } else if class.opacity == OpacityClass::Translucent {
+                                4u8
+                            } else {
+                                0u8
+                            };
+                            open[idx3(ox + lx, y, z)] = code;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Top-down vertical sky-light columns (exact vanilla rules: air preserves 15,
+    //    water/leaves/translucent attenuate by 1 per block, opaque stops vertical beam).
+    for z in 0..W {
+        for x in 0..W {
+            let mut cur = 15u8;
+            for y in (0..height).rev() {
+                let i = idx3(x, y, z);
+                match open[i] {
+                    1 => {
+                        sky[i] = cur;
+                    }
+                    2 | 3 | 4 => {
+                        cur = cur.saturating_sub(1);
+                        sky[i] = cur;
+                    }
+                    _ => {
+                        cur = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Exact 16-bucket 3D BFS skylight propagation into overhangs, arches, cliffs,
+    //    and cave entrances across all vertical section & chunk boundaries.
+    let mut buckets: [Vec<(u8, u16, u8)>; 16] = Default::default();
+    for y in 0..height {
+        for z in 0..W {
+            for x in 0..W {
+                let i = idx3(x, y, z);
+                let s = sky[i];
+                if s < 2 || open[i] == 0 {
+                    continue;
+                }
+                let next_s = s - 1;
+                let needs_prop = (x > 0 && open[i - 1] != 0 && sky[i - 1] < next_s)
+                    || (x + 1 < W && open[i + 1] != 0 && sky[i + 1] < next_s)
+                    || (z > 0 && open[i - W] != 0 && sky[i - W] < next_s)
+                    || (z + 1 < W && open[i + W] != 0 && sky[i + W] < next_s)
+                    || (y > 0 && open[i - plane] != 0 && sky[i - plane] < next_s)
+                    || (y + 1 < height && open[i + plane] != 0 && sky[i + plane] < next_s);
+                if needs_prop {
+                    buckets[s as usize].push((x as u8, y as u16, z as u8));
+                }
+            }
+        }
+    }
+
+    for level in (2..=15usize).rev() {
+        let next_s = (level - 1) as u8;
+        while let Some((xb, yb, zb)) = buckets[level].pop() {
+            let x = xb as usize;
+            let y = yb as usize;
+            let z = zb as usize;
+            let i = idx3(x, y, z);
+            if sky[i] != level as u8 {
+                continue;
+            }
+            let nbrs: [(usize, usize, usize, bool); 6] = [
+                (x.wrapping_sub(1), y, z, x > 0),
+                (x + 1, y, z, x + 1 < W),
+                (x, y, z.wrapping_sub(1), z > 0),
+                (x, y, z + 1, z + 1 < W),
+                (x, y.wrapping_sub(1), z, y > 0),
+                (x, y + 1, z, y + 1 < height),
+            ];
+            for (nx, ny, nz, ok) in nbrs {
+                if !ok {
+                    continue;
+                }
+                let ni = idx3(nx, ny, nz);
+                if open[ni] == 0 {
+                    continue;
+                }
+                if sky[ni] < next_s {
+                    sky[ni] = next_s;
+                    if next_s >= 2 {
+                        buckets[next_s as usize].push((nx as u8, ny as u16, nz as u8));
+                    }
+                }
+            }
+        }
+    }
+
+    Some((min_y, height, open, sky))
+}
+
+/// Converts one decorated real [`ProtoChunk`] inside the `6x6` grid (`gx, gz in 1..=4`)
+/// into compact [`DenseSection`]s using the exact precomputed `96 x H x 96` 3D BFS skylight.
+fn proto_chunk_to_dense_sections_bfs(
+    chunk: &ProtoChunk,
+    gx: usize,
+    gz: usize,
+    min_y: i32,
+    height: usize,
+    open: &[u8],
+    sky: &[u8],
+    ctx: &PregenContext,
+) -> Vec<(i32, DenseSection)> {
+    const W: usize = 6 * SECTION_SIZE;
+    let plane = W * W;
+    let section_count = height / SECTION_SIZE;
+    let base_sy = min_y.div_euclid(SECTION_SIZE as i32);
+    let biomes = chunk.biomes();
+    let ox = gx * SECTION_SIZE;
+    let oz = gz * SECTION_SIZE;
+
+    #[inline(always)]
+    fn idx3(x: usize, y: usize, z: usize) -> usize {
+        (y * (6 * SECTION_SIZE) + z) * (6 * SECTION_SIZE) + x
+    }
+
+    let mut out = Vec::with_capacity(section_count);
+    for sy_idx in 0..section_count {
+        let Some(sec) = chunk.terrain.section(sy_idx) else {
+            continue;
+        };
+        let biome_sec = biomes.section(sy_idx);
+        let oy = sy_idx * SECTION_SIZE;
+        let mut dense = DenseSection::empty();
+        let mut any_non_air = false;
+
+        for ly in 0..SECTION_SIZE {
+            let y = oy + ly;
+            let by_q = (ly >> 2) << 4;
+            let ly_off = ly << 8;
+            for lz in 0..SECTION_SIZE {
+                let z = oz + lz;
+                let bz_q = by_q | ((lz >> 2) << 2);
+                let lz_off = ly_off | (lz << 4);
+                for lx in 0..SECTION_SIZE {
+                    let x = ox + lx;
+                    let gi = idx3(x, y, z);
+                    let state_id = sec.get(lz_off | lx).map_or(0, |s| s.0 as usize);
+                    let class = ctx.state_to_class.get(state_id).copied().unwrap_or_default();
+
+                    if class.mat_id == 0 || class.opacity == OpacityClass::Air {
+                        let s = sky[gi];
+                        if s > 0 {
+                            dense.set(lx, ly, lz, PackedVoxel::air_with_light(s, 0));
+                        }
+                        continue;
+                    }
+
+                    any_non_air = true;
+                    let mut eff_sky = sky[gi];
+                    if open[gi] == 0 || open[gi] == 3 {
+                        // Opaque blocks (and foliage) inherit the brightest 6-adjacent
+                        // open-cell skylight from the full 96xHx96 BFS volume.
+                        if x > 0 && open[gi - 1] != 0 {
+                            eff_sky = eff_sky.max(sky[gi - 1]);
+                        }
+                        if x + 1 < W && open[gi + 1] != 0 {
+                            eff_sky = eff_sky.max(sky[gi + 1]);
+                        }
+                        if z > 0 && open[gi - W] != 0 {
+                            eff_sky = eff_sky.max(sky[gi - W]);
+                        }
+                        if z + 1 < W && open[gi + W] != 0 {
+                            eff_sky = eff_sky.max(sky[gi + W]);
+                        }
+                        if y + 1 < height && open[gi + plane] != 0 {
+                            eff_sky = eff_sky.max(sky[gi + plane]);
+                        }
+                        if y > 0 && open[gi - plane] != 0 {
+                            eff_sky = eff_sky.max(sky[gi - plane]);
+                        }
+                    }
+
+                    let biome = biome_sec
+                        .and_then(|bs| {
+                            let raw = bs[bz_q | (lx >> 2)].0 as usize;
+                            ctx.biome_map.get(raw).copied()
+                        })
+                        .unwrap_or(ctx.default_biome_id)
+                        .min(511);
+
+                    dense.set(
+                        lx,
+                        ly,
+                        lz,
+                        PackedVoxel::new(
+                            u32::from(class.mat_id),
+                            biome,
+                            eff_sky,
+                            0,
+                            class.opacity,
+                            class.shape,
+                        ),
+                    );
+                }
+            }
+        }
+
+        if any_non_air {
+            out.push((base_sy + sy_idx as i32, dense));
+        }
+    }
+    out
+}
+
+/// Generates a complete `2x2` horizontal sibling group of real `L0` (`32x32` block)
+/// bricks (`4x4 = 16` real decorated chunks) using Horizon's real
+/// [`OverworldGenerator`] (`generate_proto` + `decorate`) with a `6x6` proto-chunk
+/// halo, immediately extracts optimized surface-only `Brick32` shells via
+/// [`extract_chunk_surface_with_neighbors`], and drops all temporary `ProtoChunk`s.
+fn generate_real_l0_parent_bricks(
+    worker: &mut GeneratorWorker,
+    parent_bx: i32,
+    parent_bz: i32,
+    ctx: &PregenContext,
+    cancel: &AtomicBool,
+) -> Option<Vec<(BrickKey, Brick32)>> {
+    const GRID: usize = 6;
+    let base_cx = parent_bx * 4;
+    let base_cz = parent_bz * 4;
+
+    // 1. Generate 6x6 proto chunks (4x4 target chunks + 1-chunk halo for decoration).
+    let mut grid: Vec<Option<ProtoChunk>> = (0..(GRID * GRID)).map(|_| None).collect();
+    for gz in 0..GRID {
+        for gx in 0..GRID {
+            if cancel.load(Ordering::Acquire) {
+                return Some(Vec::new());
+            }
+            let cx = base_cx + gx as i32 - 1;
+            let cz = base_cz + gz as i32 - 1;
+            let Ok(proto) = worker.generate_proto(ChunkPos::new(cx, cz)) else {
+                return None;
+            };
+            grid[gz * GRID + gx] = Some(proto);
+        }
+    }
+
+    // 2. Decorate all 4x4 inner chunks in place (real trees, forests, icebergs,
+    //    snow, flowers, grass, ruins, villages, and modded/datapack features).
+    for gz in 1..=4 {
+        for gx in 1..=4 {
+            if cancel.load(Ordering::Acquire) {
+                return Some(Vec::new());
+            }
+            let mut region_vec = Vec::with_capacity(9);
+            for dz in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let rx = (gx as i32 + dx) as usize;
+                    let rz = (gz as i32 + dz) as usize;
+                    region_vec.push(grid[rz * GRID + rx].take()?);
+                }
+            }
+            let mut region: [ProtoChunk; 9] = region_vec.try_into().ok()?;
+            if worker.decorate(&mut region).is_err() {
+                return None;
+            }
+            for (i, chunk) in region.into_iter().enumerate() {
+                let dx = (i % 3) as i32 - 1;
+                let dz = (i / 3) as i32 - 1;
+                let rx = (gx as i32 + dx) as usize;
+                let rz = (gz as i32 + dz) as usize;
+                grid[rz * GRID + rx] = Some(chunk);
+            }
+        }
+    }
+
+    // 3. Compute exact 3D BFS skylight across the entire 6x6 chunk grid (96xHx96),
+    //    then extract surface-only shells for the inner 4x4 chunks and assemble L0 Brick32s.
+    let (min_y, height, open, sky) = compute_block_6x6_skylight(&grid, GRID, ctx)?;
+
+    // L0 pregen is a standalone surface shell: unlike live chunks, it has no
+    // later pass to recover from a stripped cave mouth, so keep cave inpainting
+    // enabled to seal those openings. Extraction still produces real sunlit
+    // edge profiles in this mode so neighboring chunks can keep the bank/cliff
+    // walls exposed across their shared border and seal deferred border cells.
+    let cfg = ChunkSurfaceConfig {
+        inpaint_caves: true,
+        ..ChunkSurfaceConfig::default()
+    };
+    let is_water = |v: PackedVoxel| ctx.lut.is_water_mat(v.block_id());
+    let is_lava = |v: PackedVoxel| ctx.lut.is_lava_mat(v.block_id());
+    let is_veg = |v: PackedVoxel| ctx.lut.is_vegetation_mat(v.block_id());
+    let skirt_voxel = |v: PackedVoxel| ctx.lut.skirt_voxel(v);
+
+    let mut edge_sunlit: HashMap<(i32, i32), [EdgeSunlitStrip; 4]> = HashMap::with_capacity(16);
+    let mut pending_borders: HashMap<(i32, i32), [Vec<horizon_voxel_lod::BorderCell>; 4]> =
+        HashMap::with_capacity(16);
+    let mut bricks: HashMap<BrickKey, Brick32> = HashMap::with_capacity(12);
+
+    for gz in 1..=4 {
+        for gx in 1..=4 {
+            if cancel.load(Ordering::Acquire) {
+                return Some(Vec::new());
+            }
+            let Some(chunk) = grid[gz * GRID + gx].take() else {
+                continue;
+            };
+            let cx = base_cx + gx as i32 - 1;
+            let cz = base_cz + gz as i32 - 1;
+            let dense_sections = proto_chunk_to_dense_sections_bfs(
+                &chunk,
+                gx,
+                gz,
+                min_y,
+                height,
+                &open,
+                &sky,
+                ctx,
+            );
+            drop(chunk);
+            if dense_sections.is_empty() {
+                continue;
+            }
+
+            let nbr_coords = [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)];
+            let neighbors = [
+                edge_sunlit.get(&nbr_coords[0]).map(|e| &e[1]),
+                edge_sunlit.get(&nbr_coords[1]).map(|e| &e[0]),
+                edge_sunlit.get(&nbr_coords[2]).map(|e| &e[3]),
+                edge_sunlit.get(&nbr_coords[3]).map(|e| &e[2]),
+            ];
+            let (filtered, _stats, profile) = extract_chunk_surface_with_neighbors(
+                &dense_sections,
+                cfg,
+                neighbors,
+                is_water,
+                is_lava,
+                is_veg,
+                skirt_voxel,
+            );
+
+            // Seal already-extracted neighbor borders exposed by this chunk's sunlit edges.
+            for (d, &(nx, nz)) in nbr_coords.iter().enumerate() {
+                let opp = d ^ 1;
+                let my_sunlit = &profile.sunlit[d];
+                if let Some(nbr_borders) = pending_borders.get_mut(&(nx, nz)) {
+                    for cell in std::mem::take(&mut nbr_borders[opp]) {
+                        let Some(sky) = my_sunlit.sunlit_sky(cell.u as usize, cell.y) else {
+                            continue;
+                        };
+                        let (lx, lz) = match opp {
+                            0 => (0, cell.u as i32),
+                            1 => (SECTION_SIZE as i32 - 1, cell.u as i32),
+                            2 => (cell.u as i32, 0),
+                            _ => (cell.u as i32, SECTION_SIZE as i32 - 1),
+                        };
+                        let wx = nx * SECTION_SIZE as i32 + lx;
+                        let wz = nz * SECTION_SIZE as i32 + lz;
+                        let v = if cell.is_dark_air {
+                            cell.voxel
+                        } else {
+                            cell.voxel.with_sky_light(cell.voxel.sky_light().max(sky))
+                        };
+                        if v.is_non_empty() {
+                            let bkey = BrickKey::new(
+                                0,
+                                wx.div_euclid(BRICK_SIZE as i32),
+                                cell.y.div_euclid(BRICK_SIZE as i32),
+                                wz.div_euclid(BRICK_SIZE as i32),
+                            );
+                            let b = bricks.entry(bkey).or_insert_with(Brick32::empty);
+                            let blx = wx.rem_euclid(BRICK_SIZE as i32) as usize;
+                            let bly = cell.y.rem_euclid(BRICK_SIZE as i32) as usize;
+                            let blz = wz.rem_euclid(BRICK_SIZE as i32) as usize;
+                            if !b.get(blx, bly, blz).is_non_empty() {
+                                b.set(blx, bly, blz, v);
+                            }
+                        }
+                    }
+                }
+            }
+            edge_sunlit.insert((cx, cz), profile.sunlit);
+            if profile.border_cells.iter().any(|b| !b.is_empty()) {
+                pending_borders.insert((cx, cz), profile.border_cells);
+            }
+
+            let bx = cx.div_euclid(2);
+            let bz = cz.div_euclid(2);
+            let ox = (cx.rem_euclid(2) as usize) * SECTION_SIZE;
+            let oz = (cz.rem_euclid(2) as usize) * SECTION_SIZE;
+
+            for (sy, sec) in filtered {
+                let by = sy.div_euclid(2);
+                let oy = (sy.rem_euclid(2) as usize) * SECTION_SIZE;
+                let key = BrickKey::new(0, bx, by, bz);
+                let brick = bricks.entry(key).or_insert_with(Brick32::empty);
+                for ly in 0..SECTION_SIZE {
+                    for lz in 0..SECTION_SIZE {
+                        for lx in 0..SECTION_SIZE {
+                            let v = sec.get(lx, ly, lz);
+                            if v.is_non_empty() {
+                                brick.set(ox + lx, oy + ly, oz + lz, v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(bricks.len());
+    for (key, mut brick) in bricks {
+        if !brick.is_empty() {
+            brick.compact();
+            out.push((key, brick));
+        }
+    }
+    Some(out)
 }
 
 /// Samples a `32x32` surface grid directly from `worker` and builds compact [`Brick32`]s.
@@ -1441,6 +1925,32 @@ fn pregen_worker_loop(
         let mut bricks = Vec::new();
         if task.level == 4 {
             bricks = generate_surface_bricks(&mut worker, 4, task.x, task.z, &ctx);
+        } else if task.level == 0 {
+            // Generate real decorated chunks via OverworldGenerator (proto + decorate)
+            // and extract optimized surface-only L0 bricks so vegetation, forests,
+            // icebergs, snow, and structures match live chunks block-for-block.
+            if let Some(real_bricks) =
+                generate_real_l0_parent_bricks(&mut worker, task.x, task.z, &ctx, &shared.cancel)
+            {
+                bricks = real_bricks;
+            } else {
+                // Safe fallback to lod_grid if real worldgen fails for any reason.
+                for oz in 0..2 {
+                    for ox in 0..2 {
+                        if shared.cancel.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let sub = generate_surface_bricks(
+                            &mut worker,
+                            0,
+                            task.x * 2 + ox,
+                            task.z * 2 + oz,
+                            &ctx,
+                        );
+                        bricks.extend(sub);
+                    }
+                }
+            }
         } else {
             // Generate all 4 horizontal siblings of the parent tile as one atomic batch
             // so `traverse.wgsl` never sees a partial quadrant hole.
@@ -1649,10 +2159,18 @@ mod tests {
         let l0_key = BrickKey::new(0, 0, 2, 0);
         assert!(world.has_brick_or_stored(l0_key));
 
-        // Pregen must refuse to overwrite the real brick.
+        // L0 pregen now also backfills a partial real brick: every column that
+        // already has real voxels stays untouched, while completely empty
+        // columns are filled from pregen.
         let fake_pregen = Brick32::uniform(test_grass());
-        assert!(!world.insert_pregen_brick_if_absent(l0_key, fake_pregen.clone()));
-        assert_eq!(world.get_brick(l0_key).unwrap().get(0, 0, 0), real_stone);
+        assert!(world.insert_pregen_brick_if_absent(l0_key, fake_pregen.clone()));
+        assert!(world.is_pregen_brick(l0_key));
+        let merged_l0 = world.get_brick(l0_key).unwrap();
+        // The real column keeps its solid section and is not padded with pregen.
+        assert_eq!(merged_l0.get(0, 0, 0), real_stone);
+        assert!(merged_l0.get(0, 20, 0).is_air());
+        // The previously empty half of the brick is filled from pregen.
+        assert_eq!(merged_l0.get(20, 20, 20), test_grass());
 
         // 2. Insert a coarse L4 pregen brick directly.
         let l4_key = BrickKey::new(4, 0, 0, 0);
@@ -1668,11 +2186,12 @@ mod tests {
         // Second pregen insert into the same L4 key must be skipped.
         assert!(!world.insert_pregen_brick_if_absent(l4_key, fake_pregen));
 
-        // 3. Rebuilding pyramid from the single real L0 chunk must patch only the real
-        // column inside L4 without erasing the other 1023 pregenerated columns!
+        // 3. Rebuilding pyramid from the mixed real/pregen L0 brick must patch only its
+        // populated columns inside L4 without erasing the other pregenerated columns!
         world.rebuild_dirty(16);
         let patched_l4 = world.get_brick(l4_key).expect("L4 still present");
         assert_eq!(patched_l4.get(0, 4, 0), real_stone);
+        assert_eq!(patched_l4.get(1, 4, 1), test_grass());
         assert_eq!(patched_l4.get(20, 4, 20), test_grass());
 
         // 4. Persisted disk check: flush and verify a second pregen rejects stored key.

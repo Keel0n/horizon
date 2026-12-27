@@ -122,22 +122,30 @@ pub fn build_static_quad_indices(quad_count: u32) -> Vec<u16> {
     indices
 }
 
-/// Packs rendered near-world chunk columns `(cx, cz)` into a compact 2D
-/// 1-bit-per-chunk bitmask for exact fragment cutout in `voxel_lod_draw.wgsl`.
-///
-/// Erodes the mask inward by 1 chunk: a bit `(cx, cz)` is set only when
-/// `(cx, cz)` AND all 4 cardinal neighbors `(cx±1, cz)`, `(cx, cz±1)` are
-/// present in `columns`. This prevents outer boundary chunks (e.g. at `RD = 2`)
-/// from carving sky-void chasms behind foreground cliffs, trees, and sand.
-///
-/// Returns `([min_cx, min_cz, width, height], words)` where bit
-/// `lz * width + lx` is `1` iff chunk `(min_cx + lx, min_cz + lz)` is an
-/// interior column. Returns `([0, 0, 0, 0], vec![0])` when empty or when no
-/// interior columns survive erosion.
-pub fn build_chunk_mask(columns: impl IntoIterator<Item = (i32, i32)>) -> ([i32; 4], Vec<u32>) {
+/// Two 1-bit-per-chunk cutout masks for `voxel_lod_draw.wgsl`, sharing `bounds`.
+pub struct ChunkCutoutMask {
+    /// `[min_cx, min_cz, width, height]`; all zero when there are no columns.
+    pub bounds: [i32; 4],
+    /// Eroded by one chunk. Opaque LOD is suppressed only in columns whose
+    /// four cardinal neighbours are also resident, so outer boundary chunks
+    /// cannot carve sky-void chasms behind foreground cliffs, trees, and sand.
+    pub solid_words: Vec<u32>,
+    /// Every complete resident column. Translucent LOD water is suppressed
+    /// here as well: a water surface is nearer than the real seabed depth that
+    /// opaque depth testing compares against, so without the outer ring the
+    /// LOD water blends over real water and leaves a visible transition frame.
+    pub translucent_words: Vec<u32>,
+}
+
+/// Packs complete near-world chunk columns `(cx, cz)` into the dual cutout mask.
+pub fn build_chunk_mask(columns: impl IntoIterator<Item = (i32, i32)>) -> ChunkCutoutMask {
     let cols: Vec<(i32, i32)> = columns.into_iter().collect();
     if cols.is_empty() {
-        return ([0, 0, 0, 0], vec![0]);
+        return ChunkCutoutMask {
+            bounds: [0, 0, 0, 0],
+            solid_words: vec![0],
+            translucent_words: vec![0],
+        };
     }
     let mut min_cx = i32::MAX;
     let mut max_cx = i32::MIN;
@@ -153,7 +161,11 @@ pub fn build_chunk_mask(columns: impl IntoIterator<Item = (i32, i32)>) -> ([i32;
     let height_i64 = i64::from(max_cz) - i64::from(min_cz) + 1;
     // Guard against absurdly scattered columns (e.g. during teleport frame).
     if width_i64 <= 0 || height_i64 <= 0 || width_i64 > 2048 || height_i64 > 2048 {
-        return ([0, 0, 0, 0], vec![0]);
+        return ChunkCutoutMask {
+            bounds: [0, 0, 0, 0],
+            solid_words: vec![0],
+            translucent_words: vec![0],
+        };
     }
     let width = width_i64 as usize;
     let height = height_i64 as usize;
@@ -164,8 +176,17 @@ pub fn build_chunk_mask(columns: impl IntoIterator<Item = (i32, i32)>) -> ([i32;
         let lz = (i64::from(cz) - i64::from(min_cz)) as usize;
         raw[lz * width + lx] = true;
     }
-    let mut words = vec![0u32; word_count.max(1)];
-    let mut any_interior = false;
+    // Raw resident coverage: used to suppress every LOD fragment, including
+    // translucent water, inside real near-world columns.
+    let mut translucent_words = vec![0u32; word_count.max(1)];
+    for (idx, &present) in raw.iter().enumerate() {
+        if present {
+            translucent_words[idx >> 5] |= 1u32 << (idx & 31);
+        }
+    }
+    // Eroded coverage: opaque LOD remains available on the outer boundary to
+    // fill behind real silhouettes, but is cut out inside complete columns.
+    let mut solid_words = vec![0u32; word_count.max(1)];
     if width >= 3 && height >= 3 {
         for lz in 1..(height - 1) {
             let row = lz * width;
@@ -173,16 +194,16 @@ pub fn build_chunk_mask(columns: impl IntoIterator<Item = (i32, i32)>) -> ([i32;
                 let idx = row + lx;
                 if raw[idx] && raw[idx - 1] && raw[idx + 1] && raw[idx - width] && raw[idx + width]
                 {
-                    words[idx >> 5] |= 1u32 << (idx & 31);
-                    any_interior = true;
+                    solid_words[idx >> 5] |= 1u32 << (idx & 31);
                 }
             }
         }
     }
-    if !any_interior {
-        return ([0, 0, 0, 0], vec![0]);
+    ChunkCutoutMask {
+        bounds: [min_cx, min_cz, width as i32, height as i32],
+        solid_words,
+        translucent_words,
     }
-    ([min_cx, min_cz, width as i32, height as i32], words)
 }
 
 /// Returns whether the camera matrix changed enough since the previous frame
@@ -273,8 +294,10 @@ pub struct NinePhaseFrame<'a> {
     pub resident_columns: &'a [[i32; 4]],
     /// Exact 2D rendered-chunk bitmask bounds `[min_cx, min_cz, width, height]`.
     pub resident_mask_bounds: [i32; 4],
-    /// Packed 1-bit-per-chunk words matching `resident_mask_bounds` (`&[0]` when empty).
+    /// Eroded 1-bit-per-chunk words for opaque LOD, matching `resident_mask_bounds`.
     pub resident_mask_words: &'a [u32],
+    /// Un-eroded 1-bit-per-chunk resident-column words for translucent LOD water.
+    pub resident_translucent_words: &'a [u32],
     /// Resolved single-sampled near-world opaque depth buffer (`Depth32Float`).
     pub near_depth_view: &'a wgpu::TextureView,
     pub near_depth_texture: &'a wgpu::Texture,
@@ -516,6 +539,8 @@ pub struct VoxelLodNinePhase {
     draw_uniform_buf: wgpu::Buffer,
     chunk_mask_buf: wgpu::Buffer,
     chunk_mask_cap_words: u32,
+    resident_mask_buf: wgpu::Buffer,
+    resident_mask_cap_words: u32,
     model_sampler: wgpu::Sampler,
 
     // Phase 7: Post-opaque SSAO
@@ -943,6 +968,7 @@ impl VoxelLodNinePhase {
                     count: None,
                 },
                 storage_ro_entry(11, wgpu::ShaderStages::FRAGMENT), // chunk_mask
+                storage_ro_entry(12, wgpu::ShaderStages::FRAGMENT), // resident_mask
             ],
         });
         let draw_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1029,6 +1055,12 @@ impl VoxelLodNinePhase {
             device,
             "voxel_lod_chunk_mask",
             u64::from(chunk_mask_cap_words) * 4,
+        );
+        let resident_mask_cap_words = 256u32;
+        let resident_mask_buf = storage_buf(
+            device,
+            "voxel_lod_resident_mask",
+            u64::from(resident_mask_cap_words) * 4,
         );
         let model_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("voxel_lod_model_sampler"),
@@ -1185,6 +1217,8 @@ impl VoxelLodNinePhase {
             draw_uniform_buf,
             chunk_mask_buf,
             chunk_mask_cap_words,
+            resident_mask_buf,
+            resident_mask_cap_words,
             model_sampler,
             ssao_pipeline,
             ssao_layout,
@@ -1421,7 +1455,7 @@ impl VoxelLodNinePhase {
             },
         );
 
-        // Upload exact 2D rendered-chunk bitmask for fragment cutout in Phases 1, 6, 8.
+        // Upload both 2D rendered-chunk bitmasks for fragment cutout in Phases 1, 6, 8.
         let mask_words = if frame.resident_mask_words.is_empty() {
             &[0u32][..]
         } else {
@@ -1434,6 +1468,22 @@ impl VoxelLodNinePhase {
             self.chunk_mask_cap_words = new_cap;
         }
         queue.write_buffer(&self.chunk_mask_buf, 0, bytemuck::cast_slice(mask_words));
+        let resident_words = if frame.resident_translucent_words.is_empty() {
+            &[0u32][..]
+        } else {
+            frame.resident_translucent_words
+        };
+        if resident_words.len() as u32 > self.resident_mask_cap_words {
+            let new_cap = (resident_words.len() as u32).next_power_of_two();
+            self.resident_mask_buf =
+                storage_buf(device, "voxel_lod_resident_mask", u64::from(new_cap) * 4);
+            self.resident_mask_cap_words = new_cap;
+        }
+        queue.write_buffer(
+            &self.resident_mask_buf,
+            0,
+            bytemuck::cast_slice(resident_words),
+        );
 
         // Prepare shared draw uniforms for Phases 1, 6, and 8.
         let packing = model_store.packing();
@@ -1455,7 +1505,7 @@ impl VoxelLodNinePhase {
                 16.0 / atlas_w.max(1) as f32,
                 16.0 / atlas_h.max(1) as f32,
                 0.5,
-                -2e-6,
+                -5e-7,
             ],
             mask_bounds: frame.resident_mask_bounds,
             debug_params: [u32::from(frame.debug_level_colors), 0, 0, 0],
@@ -1707,8 +1757,8 @@ impl VoxelLodNinePhase {
                 let su = SsaoUniforms {
                     inv_proj: inv_proj.to_cols_array_2d(),
                     proj: view_mat.to_cols_array_2d(),
-                    params: [w as f32, h as f32, 1.55, enabled],
-                    tuning: [1.15, 0.05, 0.0, 0.0],
+                    params: [w as f32, h as f32, 1.65, enabled],
+                    tuning: [1.15, 0.18, 0.0, 0.0],
                 };
                 queue.write_buffer(&self.ssao_uniform_buf, 0, bytemuck::bytes_of(&su));
                 let sg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2060,6 +2110,7 @@ impl VoxelLodNinePhase {
                     resource: wgpu::BindingResource::Sampler(lightmap_sampler),
                 },
                 buf_entry(11, &self.chunk_mask_buf),
+                buf_entry(12, &self.resident_mask_buf),
             ],
         })
     }
@@ -2409,28 +2460,33 @@ mod tests {
 
     #[test]
     fn chunk_mask_handles_negative_and_empty_coords() {
-        let (bounds, words) = build_chunk_mask(std::iter::empty());
-        assert_eq!(bounds, [0, 0, 0, 0]);
-        assert_eq!(words, vec![0]);
+        let empty = build_chunk_mask(std::iter::empty());
+        assert_eq!(empty.bounds, [0, 0, 0, 0]);
+        assert_eq!(empty.solid_words, vec![0]);
+        assert_eq!(empty.translucent_words, vec![0]);
 
-        // Isolated sparse columns have no interior cells after 1-chunk erosion.
+        // Isolated sparse columns have no interior cells after 1-chunk erosion,
+        // but remain resident for translucent-water cutout.
         let sparse = [(-5, -3), (-5, 0), (0, 0), (3, -2), (3, 1)];
-        let (bounds, words) = build_chunk_mask(sparse.iter().copied());
-        assert_eq!(bounds, [0, 0, 0, 0]);
-        assert_eq!(words, vec![0]);
+        let sparse_mask = build_chunk_mask(sparse.iter().copied());
+        assert_eq!(sparse_mask.bounds, [-5, -3, 9, 5]);
+        assert_eq!(sparse_mask.solid_words, vec![0, 0]);
+        let set_bits: u32 = sparse_mask.translucent_words.iter().map(|w| w.count_ones()).sum();
+        assert_eq!(set_bits, sparse.len() as u32);
     }
 
     #[test]
-    fn chunk_mask_erodes_outer_boundary_by_one_chunk() {
+    fn chunk_mask_cuts_water_on_outer_ring_but_only_interior_opaque() {
         let mut present = Vec::new();
         for cz in -2..=2 {
             for cx in -2..=2 {
                 present.push((cx, cz));
             }
         }
-        let (bounds, words) = build_chunk_mask(present.iter().copied());
-        assert_eq!(bounds, [-2, -2, 5, 5]);
-        let is_set = |cx: i32, cz: i32| -> bool {
+        let mask = build_chunk_mask(present.iter().copied());
+        assert_eq!(mask.bounds, [-2, -2, 5, 5]);
+        let is_set = |words: &[u32], cx: i32, cz: i32| -> bool {
+            let bounds = mask.bounds;
             let lx = cx - bounds[0];
             let lz = cz - bounds[1];
             if lx < 0 || lz < 0 || lx >= bounds[2] || lz >= bounds[3] {
@@ -2443,18 +2499,24 @@ mod tests {
             for cx in -2..=2 {
                 let interior = (-1..=1).contains(&cx) && (-1..=1).contains(&cz);
                 assert_eq!(
-                    is_set(cx, cz),
+                    is_set(&mask.solid_words, cx, cz),
                     interior,
-                    "unexpected mask bit for ({cx},{cz}) in 5x5 block"
+                    "unexpected opaque mask bit for ({cx},{cz}) in 5x5 block"
+                );
+                assert!(
+                    is_set(&mask.translucent_words, cx, cz),
+                    "outer-ring column ({cx},{cz}) must cut out translucent LOD water"
                 );
             }
         }
 
         // Cross/plus shape: only center has all 4 cardinal neighbors.
         let plus = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)];
-        let (bounds, words) = build_chunk_mask(plus.iter().copied());
-        assert_eq!(bounds, [-1, -1, 3, 3]);
-        assert_eq!(words, vec![1u32 << 4]);
+        let plus_mask = build_chunk_mask(plus.iter().copied());
+        assert_eq!(plus_mask.bounds, [-1, -1, 3, 3]);
+        assert_eq!(plus_mask.solid_words, vec![1u32 << 4]);
+        let set_bits: u32 = plus_mask.translucent_words.iter().map(|w| w.count_ones()).sum();
+        assert_eq!(set_bits, plus.len() as u32);
     }
 
     #[test]
@@ -2579,9 +2641,10 @@ mod tests {
         for step in 0..64 {
             let cols = (-16..=16)
                 .flat_map(move |dz| (-16..=16).map(move |dx| (step + dx, dz)));
-            let (bounds, words) = build_chunk_mask(cols);
-            assert_eq!(bounds[2], 33);
-            assert!(!words.is_empty());
+            let mask = build_chunk_mask(cols);
+            assert_eq!(mask.bounds[2], 33);
+            assert!(!mask.solid_words.is_empty());
+            assert!(!mask.translucent_words.is_empty());
         }
         assert!(
             t0.elapsed() < std::time::Duration::from_millis(100),

@@ -881,7 +881,8 @@ where
                                 voxel: v,
                                 is_dark_air: false,
                             });
-                        } else if v.is_air()
+                        } else if !config.inpaint_caves
+                            && v.is_air()
                             && v.sky_light() == 0
                             && !already_kept
                             && let Some(cap) = pick_dark_cap(x, y, z, col)

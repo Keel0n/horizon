@@ -22,6 +22,30 @@ struct CompositeUniforms {
     debug_params: vec4<u32>,
 }
 
+// Bilateral filtering keeps the low-frequency biome/tint field smooth, but its
+// wide near-water kernel also attenuates the 16x16 water sprite's wave detail.
+// Restore microtexture at vanilla-parity amplitude so LOD water keeps the same
+// crisp surface as real water instead of reading as a matte boundary.
+//
+// The detail source is a local 4-neighbour high-pass of the raw translucent
+// buffer, NOT raw minus the wide bilateral result: the wide residual still
+// contains low-frequency tint steps at coarse voxel boundaries, and boosting
+// it sharpens those into artificial staircases. A one-pixel high-pass isolates
+// the water sprite's waves. The pass band is per-channel premultiplied linear
+// RGB: |detail| <= START passes fully, fades smoothly through smoothstep, and is
+// rejected above END. A large one-pixel jump is a tint/biome boundary, not a
+// water wave, so it gets no boost and the smooth low-frequency field keeps the
+// soft gradient of the bilateral base.
+const WATER_DETAIL_GAIN: f32 = 1.8;
+const WATER_DETAIL_PASS_START: vec3<f32> = vec3<f32>(0.0059, 0.0118, 0.0157);
+const WATER_DETAIL_PASS_END: vec3<f32> = vec3<f32>(0.0157, 0.0353, 0.0451);
+// Restore contrast in the foreground where the bilateral kernel reaches its
+// widest radius around the real-chunk boundary. Beyond it, keep the smooth
+// low-frequency field: minified LOD water needs no extra grain on mid-distance
+// shallows. `dist_world` is the opaque seabed behind the translucent water.
+const WATER_DETAIL_NEAR_FULL: f32 = 128.0;
+const WATER_DETAIL_NEAR_END: f32 = 148.0;
+
 @group(0) @binding(0) var<uniform> u: CompositeUniforms;
 @group(0) @binding(1) var lod_color: texture_2d<f32>;
 @group(0) @binding(2) var lod_depth: texture_depth_2d;
@@ -117,7 +141,7 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
 
     // Depth-aware bilateral screen-space blur on translucent LOD water so sharp
     // per-voxel biome boundaries smoothly blend like vanilla Biome Blend.
-    var blended_trans = trans_c;
+    var blurred_trans = trans_c;
     if has_trans && !debug_level_colors && eff_d > 0.0 {
         let r_px = clamp(2.5 * (u.misc.z * 0.65) / dist_world, 1.5, 14.0);
         let max_px = dim - vec2<i32>(1);
@@ -152,7 +176,64 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
             sum_c = sum_c + n_t * spatial_w;
             sum_w = sum_w + spatial_w;
         }
-        blended_trans = sum_c / max(sum_w, 1e-4);
+        blurred_trans = sum_c / max(sum_w, 1e-4);
+    }
+
+    // Keep the smoothed colour/alpha field for smooth biome blending, then add
+    // back bounded microtexture measured against the local 4-neighbour mean.
+    var blended_trans = blurred_trans;
+    if has_trans && !debug_level_colors && eff_d > 0.0 {
+        let hi_px = dim - vec2<i32>(1);
+        let p_l = clamp(px + vec2<i32>(-1, 0), vec2<i32>(0), hi_px);
+        let p_r = clamp(px + vec2<i32>(1, 0), vec2<i32>(0), hi_px);
+        let p_u = clamp(px + vec2<i32>(0, -1), vec2<i32>(0), hi_px);
+        let p_d = clamp(px + vec2<i32>(0, 1), vec2<i32>(0), hi_px);
+        let t_l = textureLoad(lod_trans, p_l, 0);
+        let t_r = textureLoad(lod_trans, p_r, 0);
+        let t_u = textureLoad(lod_trans, p_u, 0);
+        let t_d = textureLoad(lod_trans, p_d, 0);
+        let a_min = min(min(t_l.a, t_r.a), min(min(t_u.a, t_d.a), trans_c.a));
+        let a_max = max(max(t_l.a, t_r.a), max(max(t_u.a, t_d.a), trans_c.a));
+        let d_tol = eff_d * 0.14;
+        let d_l = textureLoad(lod_depth, p_l, 0);
+        let d_r = textureLoad(lod_depth, p_r, 0);
+        let d_u = textureLoad(lod_depth, p_u, 0);
+        let d_d = textureLoad(lod_depth, p_d, 0);
+        let same_layer = a_min > 0.01
+            && a_max - a_min <= 0.25
+            && abs(d_l - eff_d) <= d_tol
+            && abs(d_r - eff_d) <= d_tol
+            && abs(d_u - eff_d) <= d_tol
+            && abs(d_d - eff_d) <= d_tol;
+        // Never take a high-pass across a water edge: mixed water/land/sky
+        // neighbours would darken the shore silhouette (undershoot fringe).
+        // Only interior texels of one translucent water surface are eligible.
+        let near_weight = select(
+            0.0,
+            1.0 - smoothstep(WATER_DETAIL_NEAR_FULL, WATER_DETAIL_NEAR_END, dist_world),
+            same_layer,
+        );
+        if near_weight > 0.001 {
+            let local_mean = (t_l.rgb + t_r.rgb + t_u.rgb + t_d.rgb) * 0.25;
+            let local_detail = trans_c.rgb - local_mean;
+            let keep = vec3<f32>(1.0) - smoothstep(
+                WATER_DETAIL_PASS_START,
+                WATER_DETAIL_PASS_END,
+                abs(local_detail),
+            );
+            let detail = local_detail * keep * near_weight;
+            // Bound the restored wave contrast around the smoothed base. On
+            // shallow water over bright sand an unbounded negative high-pass
+            // excursion could darken a whole stroke to near black along the
+            // shoreline; vanilla waves modulate the surface, they never turn
+            // it into an opaque black fringe.
+            let restored_rgb = clamp(
+                blurred_trans.rgb + detail * WATER_DETAIL_GAIN,
+                blurred_trans.rgb * 0.75,
+                blurred_trans.rgb * 1.35,
+            );
+            blended_trans = vec4<f32>(restored_rgb, clamp(blurred_trans.a, 0.0, 1.0));
+        }
     }
 
     // Premultiplied-alpha composition: output (rgb * alpha, alpha).

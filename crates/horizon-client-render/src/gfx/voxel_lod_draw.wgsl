@@ -23,6 +23,11 @@ const MODEL_FLAG_USES_BIOME_LUT: u32 = 1u << 1u;
 const MODEL_FLAG_IS_TRANSLUCENT: u32 = 1u << 2u;
 const MODEL_FLAG_SHADED_AND_AO: u32 = 1u << 3u;
 const MODEL_FLAG_IS_FLUID: u32 = 1u << 4u;
+// Real vanilla water receives sky/specular lift from the animated surface;
+// the static baked water impostor lacks that term and reads ~6.5% low at the
+// RD boundary. Match the mean luminance of the real surface so the residual
+// LOD ocean continues seamlessly instead of outlining the real-chunk square.
+const WATER_SHADING_GAIN: f32 = 1.065;
 
 struct SectionMeta {
     pos_lo: u32,
@@ -74,12 +79,15 @@ struct DrawUniforms {
 @group(0) @binding(8) var bound_depth_tex: texture_depth_2d;
 @group(0) @binding(9) var lightmap: texture_2d<f32>;
 @group(0) @binding(10) var lightmap_sampler: sampler;
+// Eroded interior mask for opaque LOD (keeps boundary opaque fallback behind silhouettes).
 @group(0) @binding(11) var<storage, read> chunk_mask: array<u32>;
+// Raw mask of every complete real near-world column, including its outer ring.
+@group(0) @binding(12) var<storage, read> resident_mask: array<u32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    // .x = packed flags (cutout | tint_state<<1 | face<<3 | len_m1<<6 | wid_m1<<10 | translucent<<14 | emissive<<15 | has_ao<<16 | lvl<<17)
+    // .x = packed flags (cutout | tint_state<<1 | face<<3 | len_m1<<6 | wid_m1<<10 | translucent<<14 | emissive<<15 | has_ao<<16 | lvl<<17 | fluid<<20)
     // .y = model_id
     // .z = packed light_rgb (24b) | ssao_meta (8b)
     // .w = packed tint_rgb (24b) | 0xFF (8b)
@@ -334,27 +342,17 @@ fn vs_main(
     // so negative depth_bias can never push clip.z <= 0.0 and clip the terrain.
     clip.z = select(biased_z, max(biased_z, clip.z * 0.99), clip.w > 0.0 && clip.z > 0.0);
 
-    // Precompute lightmap sample * cardinal directional shade.
+    // Sample the exact vanilla lightmap texture directly (matching real chunks 1:1
+    // so underwater seabed depth attenuation and cave skylight gradients have zero
+    // brightness jump across the RD boundary).
     let eff_bl = max(block_light, emission);
     let light_uv = clamp(
         (vec2<f32>(eff_bl, sky_light) + 0.5) / 16.0,
         vec2<f32>(0.5 / 16.0),
         vec2<f32>(15.5 / 16.0),
     );
-    let sky_ref = textureSampleLevel(
-        lightmap,
-        lightmap_sampler,
-        vec2<f32>(0.5 / 16.0, 15.5 / 16.0),
-        0.0,
-    ).rgb;
-    let is_dark_cave = sky_light < 0.5 && eff_bl < 0.5;
-    let ambient_floor = select(
-        max(vec3<f32>(0.10), sky_ref * 0.42),
-        vec3<f32>(0.09),
-        is_dark_cave,
-    );
     let raw_light = select(
-        max(textureSampleLevel(lightmap, lightmap_sampler, light_uv, 0.0).rgb, ambient_floor),
+        textureSampleLevel(lightmap, lightmap_sampler, light_uv, 0.0).rgb,
         vec3<f32>(1.0),
         is_emissive,
     );
@@ -380,7 +378,8 @@ fn vs_main(
         | (select(0u, 1u, is_translucent) << 14u)
         | (select(0u, 1u, is_emissive) << 15u)
         | (select(0u, 1u, has_ao) << 16u)
-        | (lvl << 17u);
+        | (lvl << 17u)
+        | (select(0u, 1u, is_fluid) << 20u);
 
     var out: VsOut;
     out.clip_pos = clip;
@@ -404,6 +403,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let max_u_tile = f32((flags >> 6u) & 0x0Fu);
     let max_v_tile = f32((flags >> 10u) & 0x0Fu);
     let is_translucent = ((flags >> 14u) & 1u) != 0u;
+    let is_fluid = ((flags >> 20u) & 1u) != 0u;
     let model_id = in.inter_data.y;
 
     // 1. Derivatives MUST be computed BEFORE any discard or fract() for strict
@@ -412,8 +412,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dx = dpdx(in.uv * tile_scale);
     let dy = dpdy(in.uv * tile_scale);
 
-    // 2. Exact 2D rendered-chunk bitmask cutout (zero i64/u64): discards any
-    // LOD fragment inside a chunk column that has uploaded near-world sections.
+    // 2. Exact 2D rendered-chunk bitmask cutout (zero i64/u64).
+    // Opaque LOD uses the eroded mask so outer boundary columns can still fill
+    // opaque gaps behind real silhouettes. Translucent LOD (water surface) uses
+    // the un-eroded resident mask: the water plane is closer than the real
+    // seabed depth stored in the near depth buffer, so depth alone cannot stop
+    // it blending over real water in the outer ring of RD=2 and leaving a
+    // visible transition frame. No LOD water is allowed inside any real column.
     if u.mask_bounds.z > 0 && u.mask_bounds.w > 0 {
         let rel_bx = i32(floor(in.world_rel.x));
         let rel_bz = i32(floor(in.world_rel.z));
@@ -423,9 +428,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let lz = cz - u.mask_bounds.y;
         if lx >= 0 && lz >= 0 && lx < u.mask_bounds.z && lz < u.mask_bounds.w {
             let bit_idx = u32(lz * u.mask_bounds.z + lx);
-            let word = chunk_mask[bit_idx >> 5u];
-            if (word & (1u << (bit_idx & 31u))) != 0u {
-                discard;
+            let bit = 1u << (bit_idx & 31u);
+            if is_translucent {
+                if (resident_mask[bit_idx >> 5u] & bit) != 0u {
+                    discard;
+                }
+            } else {
+                if (chunk_mask[bit_idx >> 5u] & bit) != 0u {
+                    discard;
+                }
             }
         }
     }
@@ -506,7 +517,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if is_translucent {
-        return vec4<f32>(lit_rgb, max(texel.a, 0.05));
+        let water_rgb = select(lit_rgb, lit_rgb * WATER_SHADING_GAIN, is_fluid);
+        return vec4<f32>(water_rgb, max(texel.a, 0.05));
     }
     // Opaque pass writes SSAO metadata into alpha for Phase 7 compute SSAO.
     return vec4<f32>(lit_rgb, f32(ssao_meta) / 255.0);

@@ -131,7 +131,7 @@ pub(super) struct BlockLodClass {
 }
 
 /// Shared lookup tables sent to the background worker for live, Anvil, & pregen ingestion.
-struct MaterialLut {
+pub(super) struct MaterialLut {
     name_to_class: HashMap<String, BlockLodClass>,
     snowy_name_to_class: HashMap<String, BlockLodClass>,
     state_to_class: Arc<Vec<BlockLodClass>>,
@@ -152,22 +152,22 @@ struct MaterialLut {
 
 impl MaterialLut {
     #[inline]
-    fn is_water_mat(&self, mat_id: u32) -> bool {
+    pub(super) fn is_water_mat(&self, mat_id: u32) -> bool {
         mat_id <= u16::MAX as u32 && self.water_mat_ids.contains(&(mat_id as u16))
     }
 
     #[inline]
-    fn is_lava_mat(&self, mat_id: u32) -> bool {
+    pub(super) fn is_lava_mat(&self, mat_id: u32) -> bool {
         mat_id <= u16::MAX as u32 && self.lava_mat_ids.contains(&(mat_id as u16))
     }
 
     #[inline]
-    fn is_vegetation_mat(&self, mat_id: u32) -> bool {
+    pub(super) fn is_vegetation_mat(&self, mat_id: u32) -> bool {
         mat_id <= u16::MAX as u32 && self.vegetation_mat_ids.contains(&(mat_id as u16))
     }
 
     #[inline]
-    fn skirt_voxel(&self, v: PackedVoxel) -> PackedVoxel {
+    pub(super) fn skirt_voxel(&self, v: PackedVoxel) -> PackedVoxel {
         if let Some(dirt_id) = self.dirt_mat_id
             && v.block_id() <= u16::MAX as u32
             && self.grassy_surface_mat_ids.contains(&(v.block_id() as u16))
@@ -495,6 +495,7 @@ impl WorkerState {
             water_mat_ids: Arc::clone(&lut.water_mat_ids),
             stone_class: lut.stone_class,
             default_water_class: lut.default_water_class,
+            lut,
         });
         self.pregen_pool = Some(super::voxel_lod_pregen::PregenPool::spawn(
             ctx,
@@ -2960,6 +2961,24 @@ impl VoxelLodBridge {
                 })
             })
             .unwrap_or_default();
+        // Treat always-submerged underwater plants (seagrass/kelp) as water in LOD
+        // so the mesher never emits 5 extra translucent water faces around every
+        // submerged stem (which caused bright cyan speckles on deep ocean floors).
+        if default_water_class.mat_id != 0 {
+            for (sid, class) in classes.iter_mut().enumerate() {
+                if let Some(state) = registry.state(horizon_world::registry::BlockStateId(sid as u32))
+                    && matches!(
+                        state.name.as_str(),
+                        "minecraft:seagrass"
+                            | "minecraft:tall_seagrass"
+                            | "minecraft:kelp"
+                            | "minecraft:kelp_plant"
+                    )
+                {
+                    *class = default_water_class;
+                }
+            }
+        }
         let dirt_mat_id = name_to_class.get("minecraft:dirt").map(|c| c.mat_id);
         let lut = Arc::new(MaterialLut {
             name_to_class,
@@ -3448,12 +3467,16 @@ fn extract_chunk_sections(
                             let l = section.light.get(idx + SECTION_SIZE * SECTION_SIZE);
                             nbr_sky = nbr_sky.max(l >> 4);
                             nbr_blk = nbr_blk.max(l & 0x0F);
+                        } else {
+                            // Top row of section (`ly == 15`) directly touches `ly == 0`
+                            // of the section above, whose skylight is `above_sky[col]`.
+                            nbr_sky = nbr_sky.max(above_sky[col]);
                         }
                         if eff_sky == 0 {
                             eff_sky = if use_section_sky {
-                                nbr_sky.max(above_sky[col])
+                                nbr_sky
                             } else {
-                                nbr_sky.max(above_sky[col]).max(15)
+                                nbr_sky.max(above_sky[col])
                             };
                         }
                         if eff_blk == 0 {

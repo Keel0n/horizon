@@ -85,7 +85,9 @@ fn cs_ssao(@builtin(global_invocation_id) gid: vec3<u32>) {
     let angle0 = hash12(vec2<f32>(px)) * 6.2831853;
     var occ = 0.0;
     var valid_taps = 0.0;
-    let bias = u.tuning.y * f32(1u << min(lod_level, 4u));
+    // Distance-scaled bias prevents Reverse-Z depth_bias across the live-chunk / LOD
+    // boundary from triggering a false dark SSAO crease line on flat terrain.
+    let bias = max(u.tuning.y * f32(1u << min(lod_level, 4u)), dist * 0.004);
     let world_n = face_normal(face);
     let view_n_raw = (u.view_mat * vec4<f32>(world_n, 0.0)).xyz;
     let view_n_len = length(view_n_raw);
@@ -113,9 +115,10 @@ fn cs_ssao(@builtin(global_invocation_id) gid: vec3<u32>) {
         if delta_len <= bias || delta_len >= radius_scale * 2.2 {
             continue;
         }
-        // Normal-oriented hemisphere check avoids yaw-dependent edge shadowing.
+        // Normal-oriented hemisphere check with 0.28 threshold rejects shallow
+        // coplanar depth-bias steps while preserving crisp 90-degree corner AO.
         let ndotl = dot(delta / delta_len, normal_hint);
-        if ndotl > 0.12 {
+        if ndotl > 0.28 {
             let range_w = 1.0 - smoothstep(radius_scale * 0.35, radius_scale * 2.2, delta_len);
             occ = occ + range_w * pow(ndotl, 0.75);
         }

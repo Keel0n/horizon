@@ -284,7 +284,15 @@ fn cs_traverse(@builtin(global_invocation_id) gid: vec3<u32>) {
     let children_complete = (flags_lo & NODE_FLAG_CHILDREN_COMPLETE) != 0u;
     let has_mesh = mesh_id != NULL_MESH;
     let can_draw_mesh = has_mesh && mesh_id != EMPTY_MESH;
-    let should_descend = (lvl != 0u) && (crosses_near || s_screen > params.viewport.z);
+    // Refine coarse horizon tiers (L4/L3) and elevated mountain peaks (L2 by >= 1,
+    // Y >= 128) one extra LOD level finer so mountain silhouettes never appear as
+    // giant blocky squares on the horizon.
+    let eff_thresh = select(
+        params.viewport.z,
+        params.viewport.z * 0.25,
+        lvl >= 3u || (lvl == 2u && pos_lvl.y >= 1),
+    );
+    let should_descend = (lvl != 0u) && (crosses_near || s_screen > eff_thresh);
     let frame_id = params.frame_params.x;
 
     // 5. Split / emit decision:

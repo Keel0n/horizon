@@ -12576,7 +12576,7 @@ impl Renderer {
                 // Build exact 2D bitmask of chunks whose entire column has uploaded
                 // near-world sections (including empty ones) so partial/unbuilt chunks
                 // during startup or RD changes never carve 16x16 sky-blue holes in LOD.
-                let (resident_mask_bounds, resident_mask_words) =
+                let chunk_cutout =
                     voxel_lod_pipeline::build_chunk_mask(self.lod_detail_columns());
                 let (mut fog_color, fog_params) = fog_uniform(frame);
                 let has_far_2d_lod = !self.lods.is_empty();
@@ -12609,8 +12609,9 @@ impl Renderer {
                             proj: primary_proj,
                             cam_world: [camera.x, camera.y, camera.z],
                             resident_columns,
-                            resident_mask_bounds,
-                            resident_mask_words: &resident_mask_words,
+                            resident_mask_bounds: chunk_cutout.bounds,
+                            resident_mask_words: &chunk_cutout.solid_words,
+                            resident_translucent_words: &chunk_cutout.translucent_words,
                             near_depth_view: world_depth,
                             near_depth_texture: world_depth.texture(),
                             scene_color_view: world_view,
