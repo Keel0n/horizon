@@ -23,8 +23,9 @@ use horizon_core::nbt::Tag;
 use horizon_core::position::ChunkPos;
 use horizon_voxel_lod::{
     BorderCell, BrickKey, BrickMesh, ChunkSurfaceConfig, DenseSection, EMPTY_MESH, EdgeSunlitStrip,
-    MAX_LEVEL, MAX_NODE_CAPACITY, ModelMetadataTable, NodeCleaner, NodeManager, NodeUpdateBatch,
-    OpacityClass, PackedVoxel, SECTION_SIZE, ShapeHint, VoxelLodStore, VoxelLodWorld,
+    LEVEL_COUNT, MAX_LEVEL, MAX_NODE_CAPACITY, ModelMetadataTable, NodeCleaner, NodeManager,
+    NodeUpdateBatch, OpacityClass, PackedVoxel, PregenInsertResult, SECTION_SIZE, ShapeHint,
+    StoreHydrateResult, VoxelLodStore, VoxelLodWorld,
 };
 use horizon_world::region::RegionFile;
 
@@ -94,8 +95,31 @@ const STATS_LOG_INTERVAL: Duration = Duration::from_secs(5);
 /// Periodic disk cache flush interval on the worker thread.
 const STORE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Periodic request lifecycle maintenance interval on the worker thread.
+const REQUEST_LIFECYCLE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Maximum retries for an unservable GPU octree request before parking it until
+/// world/center state changes.
+const MAX_REQUEST_RETRIES: u8 = 3;
+
+/// Chunk-distance movement threshold from the last preload/hydrate center before
+/// incrementally hydrating newly-near persisted bricks from the disk store.
+const RECENTER_HYDRATE_THRESHOLD_CHUNKS: i32 = 8;
+
 /// Maximum Anvil region chunks decoded per worker tick before yielding.
 const ANVIL_CHUNKS_PER_TICK: usize = 8;
+
+#[derive(Clone, Copy, Debug)]
+struct PendingRefinement {
+    started_at: Instant,
+    retries: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BackoffEntry {
+    next_retry_at: Instant,
+    retries: u8,
+}
 
 /// Compact per-block-state classification cached once when the material LUT builds.
 #[derive(Clone, Copy, Default)]
@@ -116,6 +140,8 @@ struct MaterialLut {
     biome_name_to_id: HashMap<String, u16>,
     biome_id_to_name: Arc<Vec<String>>,
     canopy: super::voxel_lod_pregen::CanopyPalette,
+    trunks: super::voxel_lod_pregen::TrunkPalette,
+    winter: super::voxel_lod_pregen::WinterPalette,
     default_biome_id: u16,
     water_mat_ids: Arc<HashSet<u16>>,
     lava_mat_ids: HashSet<u16>,
@@ -164,6 +190,9 @@ impl MaterialLut {
 #[derive(Clone, Copy, Debug, Default)]
 pub(in crate::game) struct VoxelLodStats {
     pub(in crate::game) bricks_gpu: usize,
+    pub(in crate::game) gpu_by_level: [usize; LEVEL_COUNT],
+    pub(in crate::game) cached_bricks: usize,
+    pub(in crate::game) max_cached_bricks: usize,
     pub(in crate::game) quads_gpu: u32,
     pub(in crate::game) ingested_chunks: u64,
     pub(in crate::game) surface_kept_pct: f32,
@@ -181,13 +210,23 @@ pub(in crate::game) struct VoxelLodStats {
     pub(in crate::game) pregen_bricks_per_sec: f32,
     pub(in crate::game) pregen_inserted: u64,
     pub(in crate::game) pregen_duplicates: u64,
+    pub(in crate::game) hydrated_bricks: u64,
     pub(in crate::game) req_accepted: u64,
     pub(in crate::game) req_pushed: u64,
+    pub(in crate::game) req_hydrated: u64,
+    pub(in crate::game) req_already_complete: u64,
+    pub(in crate::game) req_pending: usize,
+    pub(in crate::game) req_deferred: usize,
+    pub(in crate::game) req_backoff: usize,
+    pub(in crate::game) req_in_flight: usize,
     pub(in crate::game) pregen: super::voxel_lod_pregen::PregenStats,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct WorkerTelemetry {
+    gpu_by_level: [usize; LEVEL_COUNT],
+    cached_bricks: usize,
+    max_cached_bricks: usize,
     ingested_chunks: u64,
     surface_kept_pct: f32,
     cave_openings_inpainted: u64,
@@ -199,8 +238,15 @@ struct WorkerTelemetry {
     pending_gpu_uploads: usize,
     pregen_inserted: u64,
     pregen_duplicates: u64,
+    hydrated_bricks: u64,
     req_accepted: u64,
     req_pushed: u64,
+    req_hydrated: u64,
+    req_already_complete: u64,
+    req_pending: usize,
+    req_deferred: usize,
+    req_backoff: usize,
+    req_in_flight: usize,
     pregen: super::voxel_lod_pregen::PregenStats,
 }
 
@@ -213,6 +259,7 @@ enum WorkerCmd {
         chunk_x: i32,
         chunk_z: i32,
     },
+    SetZoom(bool),
     SetConfig(WorkerConfig),
     IngestChunk {
         chunk_x: i32,
@@ -267,66 +314,105 @@ struct WorkerState {
     node_manager: NodeManager,
     node_cleaner: NodeCleaner,
     mesh_ids: HashMap<BrickKey, u32>,
+    gpu_by_level: [usize; LEVEL_COUNT],
     mesh_id_free: Vec<u32>,
     next_octree_mesh_id: u32,
     lut: Option<Arc<MaterialLut>>,
     model_table: Option<Arc<ModelMetadataTable>>,
     store_dir: Option<PathBuf>,
+    world_dir: Option<PathBuf>,
     ingested_chunks: HashSet<(i32, i32)>,
     ingested_count: u64,
     edge_sunlit: HashMap<(i32, i32), [EdgeSunlitStrip; 4]>,
     pending_borders: HashMap<(i32, i32), [Vec<BorderCell>; 4]>,
     center: (i32, i32),
+    center_known: bool,
+    zoom_active: bool,
+    preloaded_center: Option<(i32, i32)>,
     config: WorkerConfig,
     anvil_scanner: Option<AnvilScanner>,
     pregen_terrain: Option<Arc<horizon_client::vanillagen::VanillaTerrain>>,
     pregen_pool: Option<super::voxel_lod_pregen::PregenPool>,
     last_stats_emit: Instant,
     last_flush: Instant,
+    last_lifecycle_tick: Instant,
     pending_out: VecDeque<WorkerOut>,
+    pending_refinements: HashMap<BrickKey, PendingRefinement>,
+    deferred_requests: HashSet<BrickKey>,
+    request_backoff: HashMap<BrickKey, BackoffEntry>,
+    unresolvable_requests: HashSet<BrickKey>,
     pregen_inserted: u64,
+    pregen_merged: u64,
     pregen_duplicates: u64,
+    pregen_empty: u64,
+    hydrated_bricks: u64,
     req_accepted: u64,
     req_pushed: u64,
+    req_hydrated: u64,
+    req_already_complete: u64,
+    req_registered_existing: u64,
+    req_deferred_total: u64,
+    req_backoff_total: u64,
     req_log_count: u64,
 }
 
 impl WorkerState {
     fn new() -> Self {
         let config = WorkerConfig::default();
+        let now = Instant::now();
         Self {
             world: VoxelLodWorld::new(config.max_cached_bricks),
             node_manager: NodeManager::new(MAX_NODE_CAPACITY),
             node_cleaner: NodeCleaner::default(),
             mesh_ids: HashMap::new(),
+            gpu_by_level: [0; LEVEL_COUNT],
             mesh_id_free: Vec::new(),
             next_octree_mesh_id: 0,
             lut: None,
             model_table: None,
             store_dir: None,
+            world_dir: None,
             ingested_chunks: HashSet::new(),
             ingested_count: 0,
             edge_sunlit: HashMap::new(),
             pending_borders: HashMap::new(),
             center: (0, 0),
+            center_known: false,
+            zoom_active: false,
+            preloaded_center: None,
             config,
             anvil_scanner: None,
             pregen_terrain: None,
             pregen_pool: None,
-            last_stats_emit: Instant::now(),
-            last_flush: Instant::now(),
+            last_stats_emit: now,
+            last_flush: now,
+            last_lifecycle_tick: now,
             pending_out: VecDeque::new(),
+            pending_refinements: HashMap::new(),
+            deferred_requests: HashSet::new(),
+            request_backoff: HashMap::new(),
+            unresolvable_requests: HashSet::new(),
             pregen_inserted: 0,
+            pregen_merged: 0,
             pregen_duplicates: 0,
+            pregen_empty: 0,
+            hydrated_bricks: 0,
             req_accepted: 0,
             req_pushed: 0,
+            req_hydrated: 0,
+            req_already_complete: 0,
+            req_registered_existing: 0,
+            req_deferred_total: 0,
+            req_backoff_total: 0,
             req_log_count: 0,
         }
     }
 
     fn sync_pregen_pool(&mut self) {
-        let active =
-            self.config.pregen_enabled && self.pregen_terrain.is_some() && self.lut.is_some();
+        let active = self.config.pregen_enabled
+            && self.pregen_terrain.is_some()
+            && self.lut.is_some()
+            && self.center_known;
         if !active {
             if let Some(pool) = self.pregen_pool.take() {
                 pool.cancel();
@@ -335,11 +421,7 @@ impl WorkerState {
             return;
         }
         let cfg = super::voxel_lod_pregen::PregenConfig::from_distance(self.config.distance_chunks);
-        let skip_columns: HashSet<(u8, i32, i32)> = self
-            .world
-            .pregen_keys()
-            .map(|k| (k.level, k.x, k.z))
-            .collect();
+        let skip_columns = self.world.skippable_pregen_columns();
         if let Some(pool) = self.pregen_pool.as_mut() {
             pool.recenter_or_resize(self.center, cfg, &skip_columns);
             return;
@@ -355,6 +437,8 @@ impl WorkerState {
             biome_map: Arc::new(terrain.biome_map().to_vec()),
             biome_id_to_name: Arc::clone(&lut.biome_id_to_name),
             canopy: lut.canopy,
+            trunks: lut.trunks,
+            winter: lut.winter,
             terrain,
             state_to_class: Arc::clone(&lut.state_to_class),
             default_biome_id: lut.default_biome_id,
@@ -380,38 +464,69 @@ impl WorkerState {
         }
         let cx_blocks = i64::from(self.center.0) * SECTION_SIZE as i64;
         let cz_blocks = i64::from(self.center.1) * SECTION_SIZE as i64;
-        let mut inserted = 0usize;
+        let mut progressed = 0usize;
         for batch in batches {
             let _ = (batch.generation, batch.level);
             for (key, brick) in batch.bricks {
-                if self.world.insert_pregen_brick_if_absent(key, brick) {
-                    inserted += 1;
-                    self.pregen_inserted = self.pregen_inserted.saturating_add(1);
-                } else {
-                    self.pregen_duplicates = self.pregen_duplicates.saturating_add(1);
-                    if self.pregen_duplicates <= 20 || self.pregen_duplicates.is_multiple_of(100) {
-                        let aabb = key.world_aabb();
-                        let mx = (aabb.min[0] + aabb.max[0]) / 2;
-                        let mz = (aabb.min[2] + aabb.max[2]) / 2;
-                        let dist = (((mx - cx_blocks).pow(2) + (mz - cz_blocks).pow(2)) as f64)
-                            .sqrt()
-                            .round() as i64;
-                        log::warn!(
-                            "voxel-lod: redundant pregen brick skipped (dup #{}) key=L{}({},{},{}) dist={}b player_chunk=({},{})",
-                            self.pregen_duplicates,
-                            key.level,
-                            key.x,
-                            key.y,
-                            key.z,
-                            dist,
-                            self.center.0,
-                            self.center.1,
-                        );
+                match self.world.insert_pregen_brick(key, brick) {
+                    PregenInsertResult::InsertedNew => {
+                        progressed += 1;
+                        self.pregen_inserted = self.pregen_inserted.saturating_add(1);
+                    }
+                    PregenInsertResult::MergedIntoExisting => {
+                        progressed += 1;
+                        self.pregen_inserted = self.pregen_inserted.saturating_add(1);
+                        self.pregen_merged = self.pregen_merged.saturating_add(1);
+                    }
+                    PregenInsertResult::HydratedFromStore => {
+                        self.hydrated_bricks = self.hydrated_bricks.saturating_add(1);
+                        if !self.mesh_ids.contains_key(&key) && self.world.mark_mesh_dirty(key) {
+                            progressed += 1;
+                        }
+                    }
+                    PregenInsertResult::AlreadyResident => {
+                        // Ensure an unmeshed resident brick is queued rather than orphaned,
+                        // counting only genuinely redundant work as a pregen duplicate.
+                        if !self.mesh_ids.contains_key(&key)
+                            && !self.world.is_dirty_mesh(key)
+                            && self.world.get_brick(key).is_some_and(|b| !b.is_empty())
+                        {
+                            self.world.mark_mesh_dirty(key);
+                            self.hydrated_bricks = self.hydrated_bricks.saturating_add(1);
+                            progressed += 1;
+                        } else {
+                            self.pregen_duplicates = self.pregen_duplicates.saturating_add(1);
+                            if self.pregen_duplicates <= 20
+                                || self.pregen_duplicates.is_multiple_of(100)
+                            {
+                                let aabb = key.world_aabb();
+                                let mx = (aabb.min[0] + aabb.max[0]) / 2;
+                                let mz = (aabb.min[2] + aabb.max[2]) / 2;
+                                let dist = (((mx - cx_blocks).pow(2) + (mz - cz_blocks).pow(2))
+                                    as f64)
+                                    .sqrt()
+                                    .round() as i64;
+                                log::warn!(
+                                    "voxel-lod: redundant pregen brick skipped (dup #{}) key=L{}({},{},{}) dist={}b player_chunk=({},{})",
+                                    self.pregen_duplicates,
+                                    key.level,
+                                    key.x,
+                                    key.y,
+                                    key.z,
+                                    dist,
+                                    self.center.0,
+                                    self.center.1,
+                                );
+                            }
+                        }
+                    }
+                    PregenInsertResult::Empty => {
+                        self.pregen_empty = self.pregen_empty.saturating_add(1);
                     }
                 }
             }
         }
-        inserted > 0
+        progressed > 0
     }
 
     fn alloc_mesh_id(&mut self, key: BrickKey) -> u32 {
@@ -427,13 +542,57 @@ impl WorkerState {
             id
         });
         self.mesh_ids.insert(key, id);
+        if (key.level as usize) < LEVEL_COUNT {
+            self.gpu_by_level[key.level as usize] += 1;
+        }
         id
     }
 
     fn free_mesh_id(&mut self, key: BrickKey) -> Option<u32> {
         let id = self.mesh_ids.remove(&key)?;
+        if (key.level as usize) < LEVEL_COUNT {
+            self.gpu_by_level[key.level as usize] =
+                self.gpu_by_level[key.level as usize].saturating_sub(1);
+        }
         self.mesh_id_free.push(id);
         Some(id)
+    }
+
+    fn clear_request_tracking(&mut self, key: BrickKey) {
+        self.pending_refinements.remove(&key);
+        self.deferred_requests.remove(&key);
+        self.request_backoff.remove(&key);
+        self.unresolvable_requests.remove(&key);
+    }
+
+    fn clear_completed_ancestors(&mut self, key: BrickKey) {
+        let mut cur = Some(key);
+        while let Some(k) = cur {
+            if self.node_manager.is_children_complete(k) {
+                self.clear_request_tracking(k);
+            }
+            cur = k.parent();
+        }
+    }
+
+    fn schedule_backoff(&mut self, key: BrickKey, prev_retries: u8) {
+        self.pending_refinements.remove(&key);
+        self.deferred_requests.remove(&key);
+        let next_retries = prev_retries.saturating_add(1);
+        self.req_backoff_total = self.req_backoff_total.saturating_add(1);
+        if next_retries > MAX_REQUEST_RETRIES {
+            self.request_backoff.remove(&key);
+            self.unresolvable_requests.insert(key);
+        } else {
+            let delay_secs = (2u64 << (next_retries - 1).min(4)).min(32);
+            self.request_backoff.insert(
+                key,
+                BackoffEntry {
+                    next_retry_at: Instant::now() + Duration::from_secs(delay_secs),
+                    retries: next_retries,
+                },
+            );
+        }
     }
 
     /// Synchronizes `key`'s `mesh_id` into `NodeManager` so `GpuNode::mesh_id`
@@ -479,6 +638,40 @@ impl WorkerState {
 
             let _ = self.node_manager.upsert_child(parent, child, target_mesh);
         }
+        self.clear_completed_ancestors(key);
+    }
+
+    fn run_initial_preload_if_ready(&mut self) {
+        if self.store_dir.is_none() || !self.center_known || self.preloaded_center.is_some() {
+            return;
+        }
+        // Leave 20% RAM cache headroom so live chunks, pyramid rebuilds, and on-demand
+        // hydration do not immediately trigger eviction churn or disable L0 refinement.
+        let preload_cap = ((self.config.max_cached_bricks * 80) / 100).max(1);
+        let report = self
+            .world
+            .preload_from_store_report(self.center, preload_cap);
+        self.preloaded_center = Some(self.center);
+        self.hydrated_bricks = self.hydrated_bricks.saturating_add(report.total as u64);
+        if report.total > 0 {
+            log::info!(
+                "voxel-lod: preloaded {} cached brick(s) from disk store around chunk {:?} (cap={preload_cap}/{} L0={} L1={} L2={} L3={} L4={})",
+                report.total,
+                self.center,
+                self.config.max_cached_bricks,
+                report.by_level[0],
+                report.by_level[1],
+                report.by_level[2],
+                report.by_level[3],
+                report.by_level[4],
+            );
+        }
+        if self.anvil_scanner.is_none()
+            && let Some(world_dir) = self.world_dir.as_deref()
+        {
+            self.anvil_scanner = AnvilScanner::discover(world_dir, self.center);
+        }
+        self.sync_pregen_pool();
     }
 
     fn flush_store_logged(&mut self, reason: &str) {
@@ -527,6 +720,7 @@ impl WorkerState {
                     self.node_manager.clear();
                     self.node_cleaner = NodeCleaner::default();
                     self.mesh_ids.clear();
+                    self.gpu_by_level = [0; LEVEL_COUNT];
                     self.mesh_id_free.clear();
                     self.next_octree_mesh_id = 0;
                     self.ingested_chunks.clear();
@@ -534,23 +728,22 @@ impl WorkerState {
                     self.edge_sunlit.clear();
                     self.pending_borders.clear();
                     self.pending_out.clear();
+                    self.pending_refinements.clear();
+                    self.deferred_requests.clear();
+                    self.request_backoff.clear();
+                    self.unresolvable_requests.clear();
+                    self.preloaded_center = None;
                 }
                 self.world = VoxelLodWorld::with_store(self.config.max_cached_bricks, store);
                 self.world.set_center_chunk(self.center);
-                let preloaded = self
-                    .world
-                    .preload_from_store(self.center, self.config.max_cached_bricks);
-                if preloaded > 0 {
-                    log::info!(
-                        "voxel-lod: preloaded {preloaded} cached brick(s) from disk store around chunk {:?} (budget={})",
-                        self.center,
-                        self.config.max_cached_bricks
-                    );
-                }
                 self.store_dir = Some(dir);
+                self.world_dir = Some(world_dir);
+                self.preloaded_center = None;
+                self.anvil_scanner = None;
                 self.last_flush = Instant::now();
-                self.anvil_scanner = AnvilScanner::discover(&world_dir, self.center);
-                self.sync_pregen_pool();
+                // Defer preload / Anvil / pregen until the real player chunk center is known
+                // so the cache budget is never wasted on world origin (0, 0).
+                self.run_initial_preload_if_ready();
             }
             Err(err) => {
                 log::warn!(
@@ -568,13 +761,18 @@ impl WorkerState {
         self.pregen_terrain = None;
         self.flush_store_logged("clear");
         self.world = VoxelLodWorld::new(self.config.max_cached_bricks);
+        self.center_known = false;
+        self.zoom_active = false;
+        self.preloaded_center = None;
         self.world.set_center_chunk(self.center);
         self.node_manager.clear();
         self.node_cleaner = NodeCleaner::default();
         self.mesh_ids.clear();
+        self.gpu_by_level = [0; LEVEL_COUNT];
         self.mesh_id_free.clear();
         self.next_octree_mesh_id = 0;
         self.store_dir = None;
+        self.world_dir = None;
         self.ingested_chunks.clear();
         self.ingested_count = 0;
         self.edge_sunlit.clear();
@@ -582,6 +780,23 @@ impl WorkerState {
         self.anvil_scanner = None;
         self.last_flush = Instant::now();
         self.pending_out.clear();
+        self.pending_refinements.clear();
+        self.deferred_requests.clear();
+        self.request_backoff.clear();
+        self.unresolvable_requests.clear();
+        self.pregen_inserted = 0;
+        self.pregen_merged = 0;
+        self.pregen_duplicates = 0;
+        self.pregen_empty = 0;
+        self.hydrated_bricks = 0;
+        self.req_accepted = 0;
+        self.req_pushed = 0;
+        self.req_hydrated = 0;
+        self.req_already_complete = 0;
+        self.req_registered_existing = 0;
+        self.req_deferred_total = 0;
+        self.req_backoff_total = 0;
+        self.req_log_count = 0;
     }
 
     fn ingest_chunk_sections(
@@ -728,7 +943,11 @@ impl WorkerState {
                 }
                 if let Some(mesh) = mesh_opt {
                     let child_mask = self.children_mask(key);
-                    self.node_manager.fulfill_request(key);
+                    let req_quads = self
+                        .world
+                        .get_brick(key)
+                        .map_or(0x0F, |b| b.occupied_quadrant_mask());
+                    let had_drawable = self.mesh_ids.contains_key(&key);
                     let mesh_id = if mesh.is_empty() {
                         if let Some(old_id) = self.free_mesh_id(key) {
                             self.pending_out.push_back(WorkerOut::Remove {
@@ -740,10 +959,28 @@ impl WorkerState {
                         if self.node_manager.node_id(key).is_some() {
                             let _ = self.node_manager.set_node_mesh(key, EMPTY_MESH);
                         }
+                        if key.level == 0 {
+                            self.node_manager.fulfill_request(key);
+                            self.clear_request_tracking(key);
+                        }
                         EMPTY_MESH
                     } else {
                         let mesh_id = self.alloc_mesh_id(key);
                         self.register_octree_mesh(key, mesh_id);
+                        if key.level >= 1 {
+                            self.node_manager.set_required_quads(key, req_quads);
+                            self.clear_completed_ancestors(key);
+                        }
+                        // Only fulfill `key` itself when it was previously unmeshed, is L0,
+                        // or has all required children complete — never cancel an active
+                        // child-refinement request on a coarse parent during a neighbor re-mesh.
+                        if key.level == 0
+                            || !had_drawable
+                            || self.node_manager.is_children_complete(key)
+                        {
+                            self.node_manager.fulfill_request(key);
+                            self.clear_request_tracking(key);
+                        }
                         self.pending_out.push_back(WorkerOut::Upsert {
                             epoch,
                             key,
@@ -756,6 +993,7 @@ impl WorkerState {
                     let _ = mesh_id;
                 } else {
                     self.node_manager.reject_request(key);
+                    self.clear_request_tracking(key);
                     if self.node_manager.node_id(key).is_some() {
                         let _ = self.node_manager.set_node_mesh(key, EMPTY_MESH);
                     }
@@ -857,6 +1095,9 @@ impl WorkerState {
             |p| p.stats(0),
         );
         let _ = out_tx.try_send(WorkerOut::Stats(WorkerTelemetry {
+            gpu_by_level: self.gpu_by_level,
+            cached_bricks: self.world.cached_brick_count(),
+            max_cached_bricks: self.config.max_cached_bricks,
             ingested_chunks: self.ingested_count,
             surface_kept_pct: surf.kept_pct(),
             cave_openings_inpainted: surf.cave_openings_inpainted,
@@ -868,8 +1109,15 @@ impl WorkerState {
             pending_gpu_uploads: self.pending_out.len(),
             pregen_inserted: self.pregen_inserted,
             pregen_duplicates: self.pregen_duplicates,
+            hydrated_bricks: self.hydrated_bricks,
             req_accepted: self.req_accepted,
             req_pushed: self.req_pushed,
+            req_hydrated: self.req_hydrated,
+            req_already_complete: self.req_already_complete,
+            req_pending: self.pending_refinements.len(),
+            req_deferred: self.deferred_requests.len(),
+            req_backoff: self.request_backoff.len(),
+            req_in_flight: self.node_manager.in_flight_request_count(),
             pregen,
         }));
     }
@@ -879,10 +1127,334 @@ impl WorkerState {
             || self.world.dirty_mesh_len() > 0
             || !self.pending_out.is_empty()
             || self.anvil_scanner.is_some()
+            || !self.pending_refinements.is_empty()
+            || !self.request_backoff.is_empty()
             || self
                 .pregen_pool
                 .as_ref()
                 .is_some_and(|p| p.has_pending_tasks())
+    }
+
+    /// Processes a batch of GPU octree subdivision requests:
+    /// 1. Fulfills keys whose required children are genuinely complete in `NodeManager`.
+    /// 2. Links already-meshed children from `mesh_ids` into `NodeManager`.
+    /// 3. Hydrates persisted/RAM children directly into `dirty_mesh_queue` without
+    ///    spawning redundant pregen tasks and without prematurely calling `fulfill_request`.
+    /// 4. Dispatches `PregenPool::request_refinement` only for truly missing quadrants.
+    /// 5. Parks policy-gated or unservable requests with bounded backoff while keeping
+    ///    `REQUEST_SUBMITTED = 1` on GPU so steady-state `req_acc` stops growing.
+    fn handle_octree_requests(&mut self, keys: &[BrickKey], epoch: u64) {
+        let accepted = self.node_manager.submit_gpu_requests(keys);
+        if accepted.is_empty() {
+            return;
+        }
+        self.req_accepted = self.req_accepted.saturating_add(accepted.len() as u64);
+        let mut missing_parents = Vec::new();
+        let allow_l0_global =
+            self.world.cached_brick_count() * 100 < self.config.max_cached_bricks * 85;
+        let cx_b = i64::from(self.center.0) * SECTION_SIZE as i64;
+        let cz_b = i64::from(self.center.1) * SECTION_SIZE as i64;
+        let near_radius_sq = (32 * SECTION_SIZE as i64).pow(2);
+        let now = Instant::now();
+
+        for key in accepted {
+            let prev_retries = self
+                .request_backoff
+                .remove(&key)
+                .map(|b| b.retries)
+                .or_else(|| self.pending_refinements.get(&key).map(|p| p.retries))
+                .unwrap_or(0);
+            self.deferred_requests.remove(&key);
+            self.unresolvable_requests.remove(&key);
+
+            if self.node_manager.is_children_complete(key) {
+                self.req_already_complete = self.req_already_complete.saturating_add(1);
+                self.clear_request_tracking(key);
+                self.node_manager.fulfill_request(key);
+                continue;
+            }
+
+            // Link any children that are already meshed on GPU into NodeManager.
+            if let Some(children) = key.children() {
+                for ck in children {
+                    if let Some(&cid) = self.mesh_ids.get(&ck) {
+                        let already_linked = self
+                            .node_manager
+                            .node_id(ck)
+                            .and_then(|id| self.node_manager.node(id))
+                            .is_some_and(|n| n.mesh_id() == cid);
+                        if !already_linked {
+                            self.register_octree_mesh(ck, cid);
+                            self.req_registered_existing =
+                                self.req_registered_existing.saturating_add(1);
+                        }
+                    }
+                }
+            }
+
+            if self.node_manager.is_children_complete(key) {
+                self.req_already_complete = self.req_already_complete.saturating_add(1);
+                self.clear_request_tracking(key);
+                self.node_manager.fulfill_request(key);
+                continue;
+            }
+
+            // If `key` itself is not meshed on GPU yet, try hydrating/queuing it directly.
+            if !self.mesh_ids.contains_key(&key) {
+                match self.world.hydrate_brick_from_store(key) {
+                    StoreHydrateResult::Hydrated => {
+                        self.hydrated_bricks = self.hydrated_bricks.saturating_add(1);
+                        self.req_hydrated = self.req_hydrated.saturating_add(1);
+                        self.world.mark_mesh_dirty(key);
+                        self.pending_refinements.insert(
+                            key,
+                            PendingRefinement {
+                                started_at: now,
+                                retries: prev_retries,
+                            },
+                        );
+                        if key.level == 0 {
+                            continue;
+                        }
+                    }
+                    StoreHydrateResult::AlreadyResident => {
+                        if self.world.mark_mesh_dirty(key) {
+                            self.req_hydrated = self.req_hydrated.saturating_add(1);
+                        }
+                        self.pending_refinements.insert(
+                            key,
+                            PendingRefinement {
+                                started_at: now,
+                                retries: prev_retries,
+                            },
+                        );
+                        if key.level == 0 {
+                            continue;
+                        }
+                    }
+                    StoreHydrateResult::Empty | StoreHydrateResult::NotFound => {
+                        if key.level == 0 {
+                            self.schedule_backoff(key, prev_retries);
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if key.level == 0 {
+                // Already meshed L0 leaf: cannot subdivide further.
+                self.clear_request_tracking(key);
+                self.node_manager.fulfill_request(key);
+                continue;
+            }
+
+            let aabb = key.world_aabb();
+            let px = cx_b.clamp(aabb.min[0], aabb.max[0]);
+            let pz = cz_b.clamp(aabb.min[2], aabb.max[2]);
+            let near_player = (px - cx_b).pow(2) + (pz - cz_b).pow(2) <= near_radius_sq;
+            // Allow L1 -> L0 refinement when cache has headroom, within 32 chunks of the
+            // player, or whenever the player is actively zooming (e.g. spyglass).
+            let min_parent_level = if allow_l0_global || near_player || self.zoom_active {
+                1
+            } else {
+                2
+            };
+            if key.level < min_parent_level {
+                // Policy-deferred far L1 -> L0 refinement: keep `REQUEST_SUBMITTED = 1` on GPU
+                // until the player moves within near range or cache headroom opens up.
+                self.deferred_requests.insert(key);
+                self.req_deferred_total = self.req_deferred_total.saturating_add(1);
+                continue;
+            }
+
+            let required_mask = self.node_manager.required_quad_mask(key);
+            let covered_mask = self.node_manager.covered_quad_mask(key);
+            let mut queued_mask = 0u8;
+
+            if let Some(children) = key.children() {
+                for ck in children {
+                    let q = ((ck.z.rem_euclid(2) as u8) << 1) | (ck.x.rem_euclid(2) as u8);
+                    if self.mesh_ids.contains_key(&ck) {
+                        continue;
+                    }
+                    match self.world.hydrate_brick_from_store(ck) {
+                        StoreHydrateResult::Hydrated => {
+                            self.hydrated_bricks = self.hydrated_bricks.saturating_add(1);
+                            self.req_hydrated = self.req_hydrated.saturating_add(1);
+                            self.world.mark_mesh_dirty(ck);
+                            queued_mask |= 1u8 << q;
+                        }
+                        StoreHydrateResult::AlreadyResident => {
+                            if self.world.mark_mesh_dirty(ck) {
+                                self.req_hydrated = self.req_hydrated.saturating_add(1);
+                            }
+                            queued_mask |= 1u8 << q;
+                        }
+                        StoreHydrateResult::Empty | StoreHydrateResult::NotFound => {}
+                    }
+                }
+            }
+
+            let missing_quads = required_mask & !(covered_mask | queued_mask);
+            if missing_quads == 0 {
+                // All required child quadrants are either on GPU or queued for meshing.
+                // Keep `REQUEST_SUBMITTED = 1` until `step_work` finishes registering them.
+                self.pending_refinements.insert(
+                    key,
+                    PendingRefinement {
+                        started_at: now,
+                        retries: prev_retries,
+                    },
+                );
+            } else if key.y >= 0 && self.pregen_pool.is_some() {
+                self.pending_refinements.insert(
+                    key,
+                    PendingRefinement {
+                        started_at: now,
+                        retries: prev_retries,
+                    },
+                );
+                missing_parents.push(key);
+            } else {
+                // Unservable right now (e.g. underground negative-Y or pregen disabled):
+                // park with bounded backoff so GPU stops re-requesting every frame.
+                self.schedule_backoff(key, prev_retries);
+            }
+        }
+
+        if !missing_parents.is_empty()
+            && let Some(pool) = self.pregen_pool.as_ref()
+        {
+            let skip_columns = self.world.skippable_pregen_columns();
+            let pushed = pool.request_refinement(&missing_parents, &skip_columns);
+            if pushed > 0 {
+                self.req_pushed = self.req_pushed.saturating_add(pushed as u64);
+                self.req_log_count = self.req_log_count.saturating_add(1);
+                if self.req_log_count <= 20 || self.req_log_count.is_multiple_of(50) {
+                    let first = missing_parents[0];
+                    let aabb = first.world_aabb();
+                    let mx = (aabb.min[0] + aabb.max[0]) / 2;
+                    let mz = (aabb.min[2] + aabb.max[2]) / 2;
+                    let dist = (((mx - cx_b).pow(2) + (mz - cz_b).pow(2)) as f64)
+                        .sqrt()
+                        .round() as i64;
+                    log::info!(
+                        "voxel-lod: gpu refinement pushed={pushed}/{} sample=L{}({},{},{}) dist={}b cached={}/{} allow_l0={}",
+                        missing_parents.len(),
+                        first.level,
+                        first.x,
+                        first.y,
+                        first.z,
+                        dist,
+                        self.world.cached_brick_count(),
+                        self.config.max_cached_bricks,
+                        allow_l0_global,
+                    );
+                }
+            }
+        }
+
+        let batch = self.node_manager.take_update_batch();
+        if !batch.is_empty() {
+            self.pending_out.push_back(WorkerOut::OctreeBatch {
+                epoch,
+                batch: Box::new(batch),
+            });
+        }
+    }
+
+    /// Periodic maintenance for deferred, backed-off, and stalled pending requests.
+    fn tick_request_lifecycle(&mut self, epoch: u64, force: bool) {
+        let now = Instant::now();
+        if !force && now.duration_since(self.last_lifecycle_tick) < REQUEST_LIFECYCLE_INTERVAL {
+            return;
+        }
+        self.last_lifecycle_tick = now;
+
+        // 1. Wake deferred L1 requests when cache headroom opens, spyglass zoom is active,
+        // or the player moves within near range.
+        if !self.deferred_requests.is_empty() {
+            let allow_l0_global =
+                self.world.cached_brick_count() * 100 < self.config.max_cached_bricks * 80;
+            let cx_b = i64::from(self.center.0) * SECTION_SIZE as i64;
+            let cz_b = i64::from(self.center.1) * SECTION_SIZE as i64;
+            let near_radius_sq = (32 * SECTION_SIZE as i64).pow(2);
+            let wake: Vec<BrickKey> = self
+                .deferred_requests
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    if allow_l0_global || self.zoom_active {
+                        return true;
+                    }
+                    let aabb = k.world_aabb();
+                    let px = cx_b.clamp(aabb.min[0], aabb.max[0]);
+                    let pz = cz_b.clamp(aabb.min[2], aabb.max[2]);
+                    (px - cx_b).pow(2) + (pz - cz_b).pow(2) <= near_radius_sq
+                })
+                .collect();
+            for key in wake {
+                self.deferred_requests.remove(&key);
+                self.node_manager.reject_request(key);
+            }
+        }
+
+        // 2. Release backoff entries whose retry timer expired.
+        if !self.request_backoff.is_empty() {
+            let ready: Vec<BrickKey> = self
+                .request_backoff
+                .iter()
+                .filter_map(|(&k, entry)| (now >= entry.next_retry_at).then_some(k))
+                .collect();
+            for key in ready {
+                // Keep retry count in `request_backoff` until re-accepted so retries stay bounded.
+                self.node_manager.reject_request(key);
+            }
+        }
+
+        // 3. Settle pending refinements that finished or stalled with no remaining work.
+        if !self.pending_refinements.is_empty() {
+            let pregen_idle = self.pregen_pool.as_ref().is_none_or(|p| {
+                let st = p.stats(0);
+                st.tasks_pending == 0 && st.active_workers == 0
+            });
+            let mut completed = Vec::new();
+            let mut timed_out = Vec::new();
+            for (&key, &entry) in &self.pending_refinements {
+                if self.node_manager.is_children_complete(key) {
+                    completed.push(key);
+                    continue;
+                }
+                let child_queued = key
+                    .children()
+                    .is_some_and(|ch| ch.iter().any(|ck| self.world.is_dirty_mesh(*ck)))
+                    || self.world.is_dirty_mesh(key);
+                if child_queued {
+                    continue;
+                }
+                let elapsed = now.duration_since(entry.started_at);
+                let stalled = (pregen_idle && elapsed >= Duration::from_millis(500))
+                    || elapsed >= Duration::from_secs(6);
+                if stalled {
+                    timed_out.push((key, entry.retries));
+                }
+            }
+            for key in completed {
+                self.clear_request_tracking(key);
+                self.node_manager.fulfill_request(key);
+            }
+            for (key, retries) in timed_out {
+                self.schedule_backoff(key, retries);
+            }
+        }
+
+        let batch = self.node_manager.take_update_batch();
+        if !batch.is_empty() {
+            self.pending_out.push_back(WorkerOut::OctreeBatch {
+                epoch,
+                batch: Box::new(batch),
+            });
+        }
     }
 }
 
@@ -1208,6 +1780,28 @@ fn decode_anvil_sections(root: &Tag, lut: &MaterialLut) -> Vec<(i32, DenseSectio
                 continue;
             }
             let block_light = if c.is_lava { 15 } else { 0 };
+            let eff_sky = if let Some(bytes) = sky_light_bytes {
+                // Opaque blocks store 0 skylight in Minecraft; sample the cell directly
+                // above (e.g. water column attenuation) so underwater seabeds stay properly dark.
+                let read_sky = |i: usize| -> u8 {
+                    let raw_b = bytes[i >> 1];
+                    if (i & 1) == 0 {
+                        raw_b & 0x0F
+                    } else {
+                        raw_b >> 4
+                    }
+                };
+                let self_sky = read_sky(idx);
+                if self_sky > 0 {
+                    self_sky
+                } else if y + 1 < SECTION_SIZE {
+                    read_sky(idx + SECTION_SIZE * SECTION_SIZE).max(1)
+                } else {
+                    15
+                }
+            } else {
+                15
+            };
             dense.set(
                 x,
                 y,
@@ -1215,7 +1809,7 @@ fn decode_anvil_sections(root: &Tag, lut: &MaterialLut) -> Vec<(i32, DenseSectio
                 PackedVoxel::new(
                     u32::from(c.mat_id),
                     section_biome,
-                    15,
+                    eff_sky,
                     block_light,
                     c.opacity,
                     c.shape,
@@ -1257,11 +1851,52 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
         }
         WorkerCmd::SetCenter { chunk_x, chunk_z } => {
             state.center = (chunk_x, chunk_z);
+            state.center_known = true;
             state.world.set_center_chunk(state.center);
+            if state.preloaded_center.is_none() && state.store_dir.is_some() {
+                state.run_initial_preload_if_ready();
+            } else if let Some((px, pz)) = state.preloaded_center
+                && (chunk_x - px)
+                    .abs()
+                    .max((chunk_z - pz).abs())
+                    >= RECENTER_HYDRATE_THRESHOLD_CHUNKS
+            {
+                let max_new = (state.config.max_cached_bricks / 4).max(256);
+                let mesh_ids = &state.mesh_ids;
+                let report =
+                    state
+                        .world
+                        .hydrate_near_from_store(state.center, max_new, |k| {
+                            mesh_ids.contains_key(&k)
+                        });
+                state.preloaded_center = Some(state.center);
+                state.hydrated_bricks = state.hydrated_bricks.saturating_add(report.total as u64);
+                if report.total > 0 {
+                    log::info!(
+                        "voxel-lod: hydrated {} near persisted brick(s) after move to chunk {:?} (L0={} L1={} L2={} L3={} L4={})",
+                        report.total,
+                        state.center,
+                        report.by_level[0],
+                        report.by_level[1],
+                        report.by_level[2],
+                        report.by_level[3],
+                        report.by_level[4],
+                    );
+                }
+            }
             if let Some(scanner) = state.anvil_scanner.as_mut() {
                 scanner.recenter(state.center);
             }
+            state.tick_request_lifecycle(epoch, true);
             state.sync_pregen_pool();
+        }
+        WorkerCmd::SetZoom(active) => {
+            if state.zoom_active != active {
+                state.zoom_active = active;
+                if active {
+                    state.tick_request_lifecycle(epoch, true);
+                }
+            }
         }
         WorkerCmd::SetConfig(config) => {
             if config.max_cached_bricks != state.config.max_cached_bricks {
@@ -1304,102 +1939,7 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
             }
         }
         WorkerCmd::OctreeRequests(keys) => {
-            let accepted = state.node_manager.submit_gpu_requests(&keys);
-            state.req_accepted = state.req_accepted.saturating_add(accepted.len() as u64);
-            let mut missing_parents = Vec::new();
-            // Avoid infinite L0/L1 eviction churn when the CPU brick cache is nearly full,
-            // while ALWAYS allowing L1->L0 refinement within 32 chunks of the player so
-            // low-RD borders (e.g. RD = 2) never stay stuck on coarse L1/L2 blocks.
-            let allow_l0_global =
-                state.world.cached_brick_count() * 100 < state.config.max_cached_bricks * 85;
-            let cx_b = i64::from(state.center.0) * SECTION_SIZE as i64;
-            let cz_b = i64::from(state.center.1) * SECTION_SIZE as i64;
-            let near_radius_sq = (32 * SECTION_SIZE as i64).pow(2);
-            for key in accepted {
-                let aabb = key.world_aabb();
-                let px = cx_b.clamp(aabb.min[0], aabb.max[0]);
-                let pz = cz_b.clamp(aabb.min[2], aabb.max[2]);
-                let near_player = (px - cx_b).pow(2) + (pz - cz_b).pow(2) <= near_radius_sq;
-                let min_parent_level = if allow_l0_global || near_player { 1 } else { 2 };
-
-                let present = state.world.get_brick(key).is_some()
-                    || state.mesh_ids.contains_key(&key)
-                    || state.world.has_brick_or_stored(key);
-                if !present {
-                    // Underground/empty nodes (e.g. L4(x, -1, z)) have no surface brick:
-                    // keep `request_submitted` set instead of calling `reject_request` so
-                    // `traverse.wgsl` stops re-requesting the same node every frame.
-                    if (min_parent_level..=MAX_LEVEL).contains(&key.level) && key.y >= 0 {
-                        missing_parents.push(key);
-                    }
-                } else {
-                    // Ensure existing children are registered if already meshed,
-                    // and prioritize on-demand L3/L2/L1/L0 pregen whenever any of the 4
-                    // horizontal child quadrants is absent (RD border, 180-deg turns, spyglass).
-                    let mut quad_mask = 0u8;
-                    if let Some(children) = key.children() {
-                        for ck in children {
-                            if let Some(&cid) = state.mesh_ids.get(&ck) {
-                                state.register_octree_mesh(ck, cid);
-                                let q =
-                                    ((ck.z.rem_euclid(2) as u8) << 1) | (ck.x.rem_euclid(2) as u8);
-                                quad_mask |= 1u8 << q;
-                            } else if state.world.get_brick(ck).is_some() {
-                                let q =
-                                    ((ck.z.rem_euclid(2) as u8) << 1) | (ck.x.rem_euclid(2) as u8);
-                                quad_mask |= 1u8 << q;
-                            }
-                        }
-                    }
-                    if quad_mask == 0x0F {
-                        state.node_manager.fulfill_request(key);
-                    } else if (min_parent_level..=MAX_LEVEL).contains(&key.level) {
-                        missing_parents.push(key);
-                    }
-                }
-            }
-            if !missing_parents.is_empty()
-                && let Some(pool) = state.pregen_pool.as_ref()
-            {
-                let skip_columns: HashSet<(u8, i32, i32)> = state
-                    .world
-                    .pregen_keys()
-                    .map(|k| (k.level, k.x, k.z))
-                    .collect();
-                let pushed = pool.request_refinement(&missing_parents, &skip_columns);
-                if pushed > 0 {
-                    state.req_pushed = state.req_pushed.saturating_add(pushed as u64);
-                    state.req_log_count = state.req_log_count.saturating_add(1);
-                    if state.req_log_count <= 20 || state.req_log_count.is_multiple_of(50) {
-                        let first = missing_parents[0];
-                        let aabb = first.world_aabb();
-                        let mx = (aabb.min[0] + aabb.max[0]) / 2;
-                        let mz = (aabb.min[2] + aabb.max[2]) / 2;
-                        let dist = (((mx - cx_b).pow(2) + (mz - cz_b).pow(2)) as f64)
-                            .sqrt()
-                            .round() as i64;
-                        log::info!(
-                            "voxel-lod: gpu refinement pushed={pushed}/{} sample=L{}({},{},{}) dist={}b cached={}/{} allow_l0={}",
-                            missing_parents.len(),
-                            first.level,
-                            first.x,
-                            first.y,
-                            first.z,
-                            dist,
-                            state.world.cached_brick_count(),
-                            state.config.max_cached_bricks,
-                            allow_l0_global,
-                        );
-                    }
-                }
-            }
-            let batch = state.node_manager.take_update_batch();
-            if !batch.is_empty() {
-                state.pending_out.push_back(WorkerOut::OctreeBatch {
-                    epoch,
-                    batch: Box::new(batch),
-                });
-            }
+            state.handle_octree_requests(&keys, epoch);
         }
         WorkerCmd::CleanerCandidates {
             candidates,
@@ -1421,6 +1961,19 @@ fn handle_cmd(state: &mut WorkerState, cmd: WorkerCmd, epoch: u64) -> bool {
                 |_| avg_mesh_bytes,
             );
             if report.collapsed_parents > 0 {
+                if !report.reclaimed_mesh_ids.is_empty() {
+                    let reclaimed: HashSet<u32> =
+                        report.reclaimed_mesh_ids.iter().copied().collect();
+                    let stale_keys: Vec<BrickKey> = state
+                        .mesh_ids
+                        .iter()
+                        .filter_map(|(&k, &id)| reclaimed.contains(&id).then_some(k))
+                        .collect();
+                    for k in stale_keys {
+                        let _ = state.free_mesh_id(k);
+                        state.clear_request_tracking(k);
+                    }
+                }
                 log::debug!(
                     "voxel-lod: cleaner collapsed {} parent(s), freed {} child(ren), pressure={}",
                     report.collapsed_parents,
@@ -1527,6 +2080,7 @@ fn worker_main(
         let current_gen = generation.load(Ordering::Acquire);
         let did_pregen = state.step_pregen();
         let did_work = state.step_work(current_gen) || did_pregen;
+        state.tick_request_lifecycle(current_gen, false);
         let _ = state.flush_pending_out(&out_tx);
 
         let did_anvil = if !did_work && state.pending_out.len() < OUT_CHANNEL_CAP {
@@ -1609,6 +2163,7 @@ pub(super) struct VoxelLodBridge {
     bake_rx: Option<Receiver<BakedModelsMsg>>,
     store_dir: Option<PathBuf>,
     last_center: Option<(i32, i32)>,
+    last_zoom: bool,
     last_config: WorkerConfig,
     last_pregen_terrain_key: Option<(usize, u64)>,
     pregen_diag_logged: bool,
@@ -1697,6 +2252,7 @@ impl VoxelLodBridge {
             bake_rx: None,
             store_dir: None,
             last_center: None,
+            last_zoom: false,
             last_config: WorkerConfig::default(),
             last_pregen_terrain_key: None,
             pregen_diag_logged: false,
@@ -1850,6 +2406,7 @@ impl VoxelLodBridge {
         self.bake_rx = None;
         self.store_dir = None;
         self.last_center = None;
+        self.last_zoom = false;
         self.last_pregen_terrain_key = None;
         self.pregen_diag_logged = false;
         self.telemetry = WorkerTelemetry::default();
@@ -2245,6 +2802,29 @@ impl VoxelLodBridge {
             azalea: lookup_leaf("minecraft:azalea_leaves", oak_leaf),
             pale_oak: lookup_leaf("minecraft:pale_oak_leaves", dark_oak_leaf),
         };
+        let oak_log = lookup_leaf("minecraft:oak_log", BlockLodClass::default());
+        let dark_oak_log = lookup_leaf("minecraft:dark_oak_log", oak_log);
+        let trunks = super::voxel_lod_pregen::TrunkPalette {
+            oak: oak_log,
+            dark_oak: dark_oak_log,
+            birch: lookup_leaf("minecraft:birch_log", oak_log),
+            spruce: lookup_leaf("minecraft:spruce_log", oak_log),
+            jungle: lookup_leaf("minecraft:jungle_log", oak_log),
+            cherry: lookup_leaf("minecraft:cherry_log", oak_log),
+            acacia: lookup_leaf("minecraft:acacia_log", oak_log),
+            mangrove: lookup_leaf("minecraft:mangrove_log", oak_log),
+            pale_oak: lookup_leaf("minecraft:pale_oak_log", dark_oak_log),
+        };
+        let snow_block = lookup_leaf("minecraft:snow_block", BlockLodClass::default());
+        let ice = lookup_leaf("minecraft:ice", BlockLodClass::default());
+        let packed_ice = lookup_leaf("minecraft:packed_ice", ice);
+        let winter = super::voxel_lod_pregen::WinterPalette {
+            snow_layer: lookup_leaf("minecraft:snow", snow_block),
+            snow_block,
+            ice,
+            packed_ice,
+            blue_ice: lookup_leaf("minecraft:blue_ice", packed_ice),
+        };
         let stone_class = name_to_class
             .get("minecraft:stone")
             .copied()
@@ -2277,6 +2857,8 @@ impl VoxelLodBridge {
             biome_name_to_id,
             biome_id_to_name: Arc::new(biome_id_to_name),
             canopy,
+            trunks,
+            winter,
             default_biome_id,
             water_mat_ids: Arc::new(water_mat_ids),
             lava_mat_ids,
@@ -2329,10 +2911,13 @@ impl VoxelLodBridge {
 
     /// Enqueues at most 2 newly loaded chunks via non-blocking `try_send` and
     /// drains ready worker outputs within a strict `500 µs` (`0.5 ms`) frame budget.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn update(
         &mut self,
         world: &World,
         center: (i32, i32),
+        center_ready: bool,
+        zoom_active: bool,
         radius: i32,
         pack: &PackResources,
         biomes: &horizon_client::biome::Biomes,
@@ -2373,13 +2958,17 @@ impl VoxelLodBridge {
             cz + r_blocks + SECTION_SIZE as f32,
         ]));
 
-        if self.last_center != Some(center)
+        if center_ready
+            && self.last_center != Some(center)
             && self.try_send_cmd(WorkerCmd::SetCenter {
                 chunk_x: center.0,
                 chunk_z: center.1,
             })
         {
             self.last_center = Some(center);
+        }
+        if self.last_zoom != zoom_active && self.try_send_cmd(WorkerCmd::SetZoom(zoom_active)) {
+            self.last_zoom = zoom_active;
         }
 
         // Enqueue player-edited chunks first so block edits immediately resync L0..L4.
@@ -2563,6 +3152,9 @@ impl VoxelLodBridge {
         let upload_us_last = upload_start.elapsed().as_micros() as u64;
         self.last_stats = VoxelLodStats {
             bricks_gpu: renderer.voxel_lod_brick_count(),
+            gpu_by_level: self.telemetry.gpu_by_level,
+            cached_bricks: self.telemetry.cached_bricks,
+            max_cached_bricks: self.telemetry.max_cached_bricks,
             quads_gpu: renderer.voxel_lod_quad_count(),
             ingested_chunks: self.telemetry.ingested_chunks,
             surface_kept_pct: self.telemetry.surface_kept_pct,
@@ -2580,8 +3172,15 @@ impl VoxelLodBridge {
             pregen_bricks_per_sec: self.pregen_bricks_per_sec,
             pregen_inserted: self.telemetry.pregen_inserted,
             pregen_duplicates: self.telemetry.pregen_duplicates,
+            hydrated_bricks: self.telemetry.hydrated_bricks,
             req_accepted: self.telemetry.req_accepted,
             req_pushed: self.telemetry.req_pushed,
+            req_hydrated: self.telemetry.req_hydrated,
+            req_already_complete: self.telemetry.req_already_complete,
+            req_pending: self.telemetry.req_pending,
+            req_deferred: self.telemetry.req_deferred,
+            req_backoff: self.telemetry.req_backoff,
+            req_in_flight: self.telemetry.req_in_flight,
             pregen: self.telemetry.pregen,
         };
 
@@ -2593,9 +3192,17 @@ impl VoxelLodBridge {
         {
             self.last_stats_log = Instant::now();
             let p = self.last_stats.pregen;
+            let g = self.last_stats.gpu_by_level;
             log::info!(
-                "voxel-lod: bricks_gpu={} quads_gpu={} ingested_chunks={} surface_kept_pct={:.1}% cave_inpainted={} upload_us_last={} worker_queue_len={} anvil={}/{} pregen_l4={} pregen_l3={} pregen_l2={} pregen_l1={} pregen_l0={} pregen_new={} pregen_dup={} req_acc={} req_pushed={} tasks={}/{} rate_bps={:.1} radius_ch={}",
+                "voxel-lod: bricks_gpu={} (L4:{} L3:{} L2:{} L1:{} L0:{}) cached={}/{} quads_gpu={} ingested_chunks={} surface_kept_pct={:.1}% cave_inpainted={} upload_us_last={} worker_queue_len={} anvil={}/{} pregen_attempts=(L4:{} L3:{} L2:{} L1:{} L0:{}) pregen_new={} hydrated={} pregen_dup={} req_acc={} req_pushed={} req_hyd={} req_done={} req_pend={} req_def={} req_bo={} req_inflight={} tasks={}/{} rate_bps={:.1} radius_ch={}",
                 self.last_stats.bricks_gpu,
+                g[4],
+                g[3],
+                g[2],
+                g[1],
+                g[0],
+                self.last_stats.cached_bricks,
+                self.last_stats.max_cached_bricks,
                 self.last_stats.quads_gpu,
                 self.last_stats.ingested_chunks,
                 self.last_stats.surface_kept_pct,
@@ -2610,9 +3217,16 @@ impl VoxelLodBridge {
                 p.l1_bricks,
                 p.l0_bricks,
                 self.last_stats.pregen_inserted,
+                self.last_stats.hydrated_bricks,
                 self.last_stats.pregen_duplicates,
                 self.last_stats.req_accepted,
                 self.last_stats.req_pushed,
+                self.last_stats.req_hydrated,
+                self.last_stats.req_already_complete,
+                self.last_stats.req_pending,
+                self.last_stats.req_deferred,
+                self.last_stats.req_backoff,
+                self.last_stats.req_in_flight,
                 p.tasks_done,
                 p.tasks_total,
                 self.last_stats.pregen_bricks_per_sec,
@@ -2806,5 +3420,208 @@ mod tests {
         let low_vram = compute_dynamic_brick_budget(4096, Some(2_048));
         assert!(low_vram >= MIN_DYNAMIC_BRICKS);
         assert!(low_vram < MAX_DYNAMIC_BRICKS);
+    }
+
+    #[test]
+    fn worker_defers_preload_until_real_center_arrives_and_hydrates_persisted_children() {
+        let dir = std::env::temp_dir().join(format!(
+            "hvxl-bridge-hydrate-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp world dir");
+
+        let stone = PackedVoxel::new(1, 0, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let full_brick = horizon_voxel_lod::Brick32::uniform(stone);
+        let l2_parent = BrickKey::new(2, 9, 0, 12);
+        let l1_children = [
+            BrickKey::new(1, 18, 1, 24),
+            BrickKey::new(1, 19, 1, 24),
+            BrickKey::new(1, 18, 1, 25),
+            BrickKey::new(1, 19, 1, 25),
+        ];
+        {
+            let mut store = VoxelLodStore::open(&dir).expect("open store");
+            store.put_brick(l2_parent, &full_brick).unwrap();
+            for &ck in &l1_children {
+                store.put_brick(ck, &full_brick).unwrap();
+            }
+            store.flush().expect("flush");
+        }
+
+        let mut state = WorkerState::new();
+        // Opening store before real center is known must NOT preload around (0, 0).
+        handle_cmd(&mut state, WorkerCmd::OpenStore(dir.clone()), 1);
+        assert_eq!(state.world.cached_brick_count(), 0);
+        assert_eq!(state.preloaded_center, None);
+
+        // Sending real player center triggers preload around (72, 101).
+        handle_cmd(
+            &mut state,
+            WorkerCmd::SetCenter {
+                chunk_x: 72,
+                chunk_z: 101,
+            },
+            1,
+        );
+        assert_eq!(state.preloaded_center, Some((72, 101)));
+        assert_eq!(state.world.cached_brick_count(), 5);
+        assert_eq!(state.hydrated_bricks, 5);
+
+        // Simulate a tight-budget eviction case: only L2 parent is meshed/registered on GPU,
+        // while all 4 L1 children exist only on disk (absent from RAM and mesh_ids).
+        let mut evicted_state = WorkerState::new();
+        handle_cmd(&mut evicted_state, WorkerCmd::OpenStore(dir.clone()), 1);
+        evicted_state.center = (72, 101);
+        evicted_state.center_known = true;
+        evicted_state.preloaded_center = Some((72, 101));
+        assert_eq!(
+            evicted_state.world.hydrate_brick_from_store(l2_parent),
+            StoreHydrateResult::Hydrated
+        );
+        evicted_state.world.mark_mesh_dirty(l2_parent);
+        assert!(evicted_state.step_work(1));
+        assert!(evicted_state.mesh_ids.contains_key(&l2_parent));
+        assert_eq!(evicted_state.gpu_by_level[2], 1);
+        assert_eq!(evicted_state.gpu_by_level[1], 0);
+        assert!(!evicted_state.node_manager.is_children_complete(l2_parent));
+
+        // GPU requests refinement of L2 parent: all 4 L1 children must hydrate from store,
+        // NOT be prematurely fulfilled while unmeshed, and repeated frames must NOT spin req_acc.
+        evicted_state.handle_octree_requests(&[l2_parent], 1);
+        assert_eq!(evicted_state.req_accepted, 1);
+        assert_eq!(evicted_state.req_hydrated, 4);
+        assert_eq!(evicted_state.req_pushed, 0);
+        assert!(!evicted_state.node_manager.is_children_complete(l2_parent));
+        assert!(evicted_state.node_manager.is_request_in_flight(l2_parent));
+        assert_eq!(evicted_state.pending_refinements.len(), 1);
+
+        // Repeated request while children are queued must be deduplicated cleanly.
+        evicted_state.handle_octree_requests(&[l2_parent], 1);
+        assert_eq!(evicted_state.req_accepted, 1);
+
+        // Meshing the hydrated L1 children registers them and completes the L2 parent.
+        while evicted_state.world.dirty_mesh_len() > 0 {
+            evicted_state.step_work(1);
+        }
+        assert_eq!(evicted_state.gpu_by_level[1], 4);
+        assert!(evicted_state.node_manager.is_children_complete(l2_parent));
+        assert!(!evicted_state.node_manager.is_request_in_flight(l2_parent));
+        assert!(evicted_state.pending_refinements.is_empty());
+        assert_eq!(
+            evicted_state.world.dirty_store_len(),
+            0,
+            "hydrating persisted children must never mark store dirty"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unservable_request_parks_in_backoff_without_infinite_req_acc_growth() {
+        let mut state = WorkerState::new();
+        state.center = (72, 101);
+        state.center_known = true;
+        // Register a coarse L2 parent with no store and no pregen pool (unservable).
+        let parent = BrickKey::new(2, 9, 0, 12);
+        let mid = state.alloc_mesh_id(parent);
+        state.register_octree_mesh(parent, mid);
+
+        state.handle_octree_requests(&[parent], 1);
+        assert_eq!(state.req_accepted, 1);
+        assert_eq!(state.request_backoff.len(), 1);
+        assert!(state.node_manager.is_request_in_flight(parent));
+
+        // Subsequent frames must NOT increment req_accepted while backed off.
+        for _ in 0..10 {
+            state.handle_octree_requests(&[parent], 1);
+        }
+        assert_eq!(state.req_accepted, 1);
+
+        // Exhaust retries -> parked in unresolvable_requests, still suppressing GPU spam.
+        for _ in 0..MAX_REQUEST_RETRIES {
+            if let Some(entry) = state.request_backoff.get_mut(&parent) {
+                entry.next_retry_at = Instant::now() - Duration::from_secs(1);
+            }
+            state.tick_request_lifecycle(1, true);
+            state.handle_octree_requests(&[parent], 1);
+        }
+        assert!(state.request_backoff.is_empty());
+        assert!(state.unresolvable_requests.contains(&parent));
+        assert!(state.node_manager.is_request_in_flight(parent));
+        let settled_acc = state.req_accepted;
+        state.handle_octree_requests(&[parent], 1);
+        assert_eq!(state.req_accepted, settled_acc);
+    }
+
+    #[test]
+    fn spyglass_zoom_wakes_deferred_far_l1_and_allows_l0_refinement() {
+        let dir = std::env::temp_dir().join(format!("hvxl-bridge-spyglass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp world dir");
+
+        let stone = PackedVoxel::new(1, 0, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let full_brick = horizon_voxel_lod::Brick32::uniform(stone);
+        // Far L1 brick ~50 chunks (> 32 chunks near threshold) away from player at (0, 0).
+        let far_l1 = BrickKey::new(1, 13, 1, 0);
+        let l0_children = [
+            BrickKey::new(0, 26, 2, 0),
+            BrickKey::new(0, 27, 2, 0),
+            BrickKey::new(0, 26, 2, 1),
+            BrickKey::new(0, 27, 2, 1),
+        ];
+        {
+            let mut store = VoxelLodStore::open(&dir).expect("open store");
+            store.put_brick(far_l1, &full_brick).unwrap();
+            for &ck in &l0_children {
+                store.put_brick(ck, &full_brick).unwrap();
+            }
+            store.flush().expect("flush");
+        }
+
+        let mut state = WorkerState::new();
+        // Tiny budget=1 so cached_brick_count() >= 85% -> allow_l0_global == false.
+        state.config.max_cached_bricks = 1;
+        state.world.set_max_cached_bricks(1);
+        handle_cmd(&mut state, WorkerCmd::OpenStore(dir.clone()), 1);
+        state.center = (0, 0);
+        state.center_known = true;
+        state.preloaded_center = Some((0, 0));
+
+        // Load and mesh only the far L1 parent (fills 1/1 -> allow_l0_global == false).
+        assert_eq!(
+            state.world.hydrate_brick_from_store(far_l1),
+            StoreHydrateResult::Hydrated
+        );
+        state.world.mark_mesh_dirty(far_l1);
+        assert!(state.step_work(1));
+        assert!(state.mesh_ids.contains_key(&far_l1));
+
+        // Without spyglass zoom, far L1 is policy-deferred (does NOT refine to L0).
+        state.handle_octree_requests(&[far_l1], 1);
+        assert!(state.deferred_requests.contains(&far_l1));
+        assert_eq!(state.req_hydrated, 0);
+
+        // Activating spyglass zoom wakes the deferred L1 and allows L1 -> L0 hydration.
+        state.config.max_cached_bricks = 16;
+        state.world.set_max_cached_bricks(16);
+        handle_cmd(&mut state, WorkerCmd::SetZoom(true), 1);
+        assert!(!state.deferred_requests.contains(&far_l1));
+        assert!(!state.node_manager.is_request_in_flight(far_l1));
+
+        // Keep cache >= 85% full while zoom is active to verify zoom overrides allow_l0_global.
+        state.config.max_cached_bricks = 1;
+        state.world.set_max_cached_bricks(16);
+        state.handle_octree_requests(&[far_l1], 1);
+        assert!(!state.deferred_requests.contains(&far_l1));
+        assert_eq!(state.req_hydrated, 4);
+
+        while state.world.dirty_mesh_len() > 0 {
+            state.step_work(1);
+        }
+        assert_eq!(state.gpu_by_level[0], 4);
+        assert!(state.node_manager.is_children_complete(far_l1));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

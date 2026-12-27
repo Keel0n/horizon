@@ -937,6 +937,12 @@ impl Game<'_> {
             .as_ref()
             .map(|p| [p.position.x, p.position.y, p.position.z])
             .and_then(|camera| self.lod_aim(camera));
+        // Read the F3 debug renderer status before `self.renderer.as_mut()`
+        // borrows self for the rest of this function.
+        let voxel_lod_debug_level_colors = self.debug_entry(
+            horizon_client::debug_entries::VOXEL_LOD_LEVELS_RENDERER,
+        );
+        let voxel_lod_zoom_active = self.scoping();
         if let Some(renderer) = self.renderer.as_mut() {
             let g = &self.settings.horizon;
             let budgeted = g.chunk_updates > 0 || g.upload_budget_kib > 0;
@@ -1096,6 +1102,7 @@ impl Game<'_> {
             }
             let voxel_lod_on = self.settings.horizon.voxel_lod;
             renderer.set_voxel_lod_enabled(voxel_lod_on);
+            renderer.set_voxel_lod_debug_level_colors(voxel_lod_debug_level_colors);
             if voxel_lod_on {
                 let lod_distance_chunks = self.settings.horizon.voxel_lod_distance;
                 let lod_pregen = self.settings.horizon.voxel_lod_pregen;
@@ -1161,6 +1168,8 @@ impl Game<'_> {
                 self.voxel_lod_bridge.update(
                     &self.world,
                     self.streaming.center,
+                    self.player.is_some(),
+                    voxel_lod_zoom_active,
                     radius,
                     &self.pack,
                     biomes,

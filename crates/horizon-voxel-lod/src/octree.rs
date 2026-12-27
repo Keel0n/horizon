@@ -544,6 +544,7 @@ struct PendingChildSplit {
 pub struct NodeManager {
     nodes: Vec<GpuNode>,
     parents: Vec<u32>,
+    required_quads: Vec<u8>,
     key_to_node: HashMap<BrickKey, u32>,
     top_level_roots: Vec<u32>,
     root_positions: HashMap<u32, usize>,
@@ -568,6 +569,7 @@ impl NodeManager {
         Self {
             nodes: Vec::new(),
             parents: Vec::new(),
+            required_quads: Vec::new(),
             key_to_node: HashMap::new(),
             top_level_roots: Vec::new(),
             root_positions: HashMap::new(),
@@ -642,6 +644,74 @@ impl NodeManager {
         self.in_flight_requests.len()
     }
 
+    /// Returns `true` if `key` is currently tracked as an in-flight GPU request.
+    #[inline]
+    pub fn is_request_in_flight(&self, key: BrickKey) -> bool {
+        self.in_flight_requests.contains(&key)
+    }
+
+    /// Iterates over all keys currently tracked in `in_flight_requests`.
+    #[inline]
+    pub fn in_flight_requests(&self) -> impl Iterator<Item = BrickKey> + '_ {
+        self.in_flight_requests.iter().copied()
+    }
+
+    /// Returns `true` if `key` exists in the octree and its `NODE_FLAG_CHILDREN_COMPLETE`
+    /// flag is currently set.
+    #[inline]
+    pub fn is_children_complete(&self, key: BrickKey) -> bool {
+        self.key_to_node
+            .get(&key)
+            .and_then(|&id| self.nodes.get(id as usize))
+            .is_some_and(|n| n.children_complete())
+    }
+
+    /// Returns the 4-bit required horizontal quadrant mask for `key` (defaults to `0x0F`).
+    #[inline]
+    pub fn required_quad_mask(&self, key: BrickKey) -> u8 {
+        self.key_to_node
+            .get(&key)
+            .and_then(|&id| self.required_quads.get(id as usize))
+            .copied()
+            .unwrap_or(0x0F)
+            & 0x0F
+    }
+
+    /// Returns the 4-bit horizontal quadrant mask currently covered by direct children
+    /// of `key` that have a drawable mesh or a complete subtree.
+    pub fn covered_quad_mask(&self, key: BrickKey) -> u8 {
+        let Some(&id) = self.key_to_node.get(&key) else {
+            return 0;
+        };
+        let Some((ptr, count)) = self.nodes[id as usize].child_range() else {
+            return 0;
+        };
+        let mut quad_mask = 0u8;
+        for i in 0..u32::from(count) {
+            let child = self.nodes[(ptr + i) as usize];
+            if child.has_drawable_mesh() || child.children_complete() {
+                let ck = child.brick_key();
+                let q = ((ck.z.rem_euclid(2) as u8) << 1) | (ck.x.rem_euclid(2) as u8);
+                quad_mask |= 1u8 << q;
+            }
+        }
+        quad_mask
+    }
+
+    /// Sets the 4-bit required horizontal quadrant mask for `key` (based on which
+    /// quadrants actually contain voxels in `key`'s brick) and recomputes
+    /// `NODE_FLAG_CHILDREN_COMPLETE` upward.
+    pub fn set_required_quads(&mut self, key: BrickKey, mask: u8) {
+        let Some(&id) = self.key_to_node.get(&key) else {
+            return;
+        };
+        let clamped = mask & 0x0F;
+        if self.required_quads[id as usize] != clamped {
+            self.required_quads[id as usize] = clamped;
+            self.refresh_children_complete(id);
+        }
+    }
+
     /// Returns `true` if `key` currently has a pending `leaf -> inner` split.
     #[inline]
     pub fn has_pending_split(&self, key: BrickKey) -> bool {
@@ -652,6 +722,7 @@ impl NodeManager {
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.parents.clear();
+        self.required_quads.clear();
         self.key_to_node.clear();
         self.top_level_roots.clear();
         self.root_positions.clear();
@@ -668,6 +739,7 @@ impl NodeManager {
         if self.nodes.len() < len {
             self.nodes.resize(len, GpuNode::EMPTY);
             self.parents.resize(len, NO_PARENT);
+            self.required_quads.resize(len, 0x0F);
         }
     }
 
@@ -699,6 +771,7 @@ impl NodeManager {
         self.ensure_storage_len(self.arena.high_water());
         self.nodes[id as usize] = GpuNode::leaf(key, mesh_id, true);
         self.parents[id as usize] = NO_PARENT;
+        self.required_quads[id as usize] = 0x0F;
         self.key_to_node.insert(key, id);
         let pos = self.top_level_roots.len();
         self.top_level_roots.push(id);
@@ -738,6 +811,7 @@ impl NodeManager {
         self.pending_splits.remove(&key);
         self.nodes[root_id as usize] = GpuNode::EMPTY;
         self.parents[root_id as usize] = NO_PARENT;
+        self.required_quads[root_id as usize] = 0x0F;
         self.arena.free(root_id, 1);
         self.mark_dirty(root_id);
         self.reclaimed_mesh_ids.extend_from_slice(&reclaimed);
@@ -763,6 +837,7 @@ impl NodeManager {
             self.pending_splits.remove(&ckey);
             self.nodes[cid as usize] = GpuNode::EMPTY;
             self.parents[cid as usize] = NO_PARENT;
+            self.required_quads[cid as usize] = 0x0F;
             self.mark_dirty(cid);
         }
         self.arena.free(child_ptr, child_count);
@@ -777,14 +852,20 @@ impl NodeManager {
         }
     }
 
-    /// Updates a node's `mesh_id` and clears its `request_submitted` bit.
-    /// Returns the previous drawable `mesh_id` if replaced.
+    /// Updates a node's `mesh_id`. Clears `request_submitted` only if the node
+    /// previously had no mesh (`NULL_MESH`) so an in-flight child-refinement
+    /// request on an already-drawable parent is not prematurely reset by a
+    /// neighbor re-mesh. Returns the previous drawable `mesh_id` if replaced.
     pub fn set_node_mesh(&mut self, key: BrickKey, mesh_id: u32) -> Option<u32> {
         let &id = self.key_to_node.get(&key)?;
         let old = self.nodes[id as usize];
         let prev = old.mesh_id();
-        self.nodes[id as usize] = old.with_mesh_id(mesh_id).with_request_submitted(false);
-        self.in_flight_requests.remove(&key);
+        let mut updated = old.with_mesh_id(mesh_id);
+        if prev == NULL_MESH {
+            updated = updated.with_request_submitted(false);
+            self.in_flight_requests.remove(&key);
+        }
+        self.nodes[id as usize] = updated;
         self.mark_dirty(id);
         let parent_id = self.parents[id as usize];
         if parent_id != NO_PARENT {
@@ -952,6 +1033,7 @@ impl NodeManager {
             let cid = child_ptr + i as u32;
             self.nodes[cid as usize] = GpuNode::leaf(ck, mesh_id, false);
             self.parents[cid as usize] = parent_id;
+            self.required_quads[cid as usize] = 0x0F;
             self.key_to_node.insert(ck, cid);
             self.in_flight_requests.remove(&ck);
             self.mark_dirty(cid);
@@ -1015,9 +1097,11 @@ impl NodeManager {
                 let old_cid = old_ptr + i;
                 let new_cid = new_ptr + i;
                 let child_node = self.nodes[old_cid as usize];
+                let child_req = self.required_quads[old_cid as usize];
                 let ck = child_node.brick_key();
                 self.nodes[new_cid as usize] = child_node;
                 self.parents[new_cid as usize] = parent_id;
+                self.required_quads[new_cid as usize] = child_req;
                 self.key_to_node.insert(ck, new_cid);
                 if let Some((g_ptr, g_cnt)) = child_node.child_range() {
                     for g in 0..u32::from(g_cnt) {
@@ -1033,14 +1117,16 @@ impl NodeManager {
         let new_leaf_id = new_ptr + u32::from(old_count);
         self.nodes[new_leaf_id as usize] = GpuNode::leaf(child_key, mesh_id, false);
         self.parents[new_leaf_id as usize] = parent_id;
+        self.required_quads[new_leaf_id as usize] = 0x0F;
         self.key_to_node.insert(child_key, new_leaf_id);
         self.in_flight_requests.remove(&child_key);
         self.mark_dirty(new_leaf_id);
 
-        self.nodes[parent_id as usize] = self.nodes[parent_id as usize]
-            .with_children(new_ptr, new_count)
-            .with_request_submitted(false);
-        self.in_flight_requests.remove(&parent_key);
+        // Preserve `request_submitted` on `parent_id` until `refresh_children_complete`
+        // confirms all required horizontal quadrants are covered; clearing it on partial
+        // child insertion would trigger redundant GPU re-requests while siblings load.
+        self.nodes[parent_id as usize] =
+            self.nodes[parent_id as usize].with_children(new_ptr, new_count);
         self.pending_splits.remove(&parent_key);
         self.mark_dirty(parent_id);
         self.refresh_children_complete(parent_id);
@@ -1049,13 +1135,19 @@ impl NodeManager {
 
     /// Recomputes `NODE_FLAG_CHILDREN_COMPLETE` on `start_id` and propagates upward.
     ///
-    /// A parent's children are horizontally complete iff all 4 `(ox, oz)` child quadrants
-    /// are covered by at least one direct child that has a drawable mesh or a complete subtree.
+    /// A parent's children are horizontally complete iff every required `(ox, oz)`
+    /// quadrant (default `0x0F`, or the parent brick's occupied quadrants) is covered
+    /// by at least one direct child that has a drawable mesh or a complete subtree.
+    /// When a node transitions to complete, any in-flight refinement request on that
+    /// node is automatically fulfilled.
     fn refresh_children_complete(&mut self, start_id: u32) {
         let mut cur = start_id;
         while cur != NO_PARENT && (cur as usize) < self.nodes.len() {
             let node = self.nodes[cur as usize];
-            let complete = if let Some((ptr, count)) = node.child_range() {
+            let req = self.required_quads.get(cur as usize).copied().unwrap_or(0x0F) & 0x0F;
+            let complete = if req == 0 {
+                false
+            } else if let Some((ptr, count)) = node.child_range() {
                 let mut quad_mask = 0u8;
                 for i in 0..u32::from(count) {
                     let child = self.nodes[(ptr + i) as usize];
@@ -1065,15 +1157,27 @@ impl NodeManager {
                         quad_mask |= 1u8 << q;
                     }
                 }
-                quad_mask == 0x0F
+                (quad_mask & req) == req
             } else {
                 false
             };
-            if node.children_complete() == complete {
-                break;
+            if complete {
+                let key = node.brick_key();
+                self.in_flight_requests.remove(&key);
+                if node.children_complete() && !node.is_request_submitted() {
+                    break;
+                }
+                self.nodes[cur as usize] = node
+                    .with_children_complete(true)
+                    .with_request_submitted(false);
+                self.mark_dirty(cur);
+            } else {
+                if !node.children_complete() {
+                    break;
+                }
+                self.nodes[cur as usize] = node.with_children_complete(false);
+                self.mark_dirty(cur);
             }
-            self.nodes[cur as usize] = node.with_children_complete(complete);
-            self.mark_dirty(cur);
             cur = self.parents[cur as usize];
         }
     }
@@ -1161,6 +1265,7 @@ impl NodeManager {
             self.pending_splits.remove(&ckey);
             self.nodes[cid as usize] = GpuNode::EMPTY;
             self.parents[cid as usize] = NO_PARENT;
+            self.required_quads[cid as usize] = 0x0F;
             self.mark_dirty(cid);
         }
 
@@ -1917,5 +2022,49 @@ mod tests {
         assert!(!collapsed.is_request_submitted());
         let accepted = mgr.submit_gpu_requests(&[root_l4]);
         assert_eq!(accepted, vec![root_l4]);
+    }
+
+    #[test]
+    fn partial_children_keep_request_in_flight_until_required_quadrants_complete() {
+        let mut mgr = NodeManager::new(256);
+        let root_l4 = BrickKey::new(4, 0, 0, 0);
+        let root_id = mgr.insert_root(root_l4, 1).unwrap();
+        let l3 = [
+            BrickKey::new(3, 0, 0, 0),
+            BrickKey::new(3, 1, 0, 0),
+            BrickKey::new(3, 0, 0, 1),
+            BrickKey::new(3, 1, 0, 1),
+        ];
+
+        assert_eq!(mgr.submit_gpu_requests(&[root_l4]), vec![root_l4]);
+        assert!(mgr.is_request_in_flight(root_l4));
+
+        // Inserting 3 of 4 children must NOT clear `request_submitted` or mark complete.
+        for (i, &ck) in l3[..3].iter().enumerate() {
+            mgr.upsert_child(root_l4, ck, 10 + i as u32).unwrap();
+            assert!(!mgr.is_children_complete(root_l4));
+            assert!(
+                mgr.is_request_in_flight(root_l4),
+                "request must stay in flight while quadrant 3 is still missing"
+            );
+            assert!(mgr.node(root_id).unwrap().is_request_submitted());
+        }
+
+        // Inserting the 4th child completes all 4 quadrants and fulfills the request.
+        mgr.upsert_child(root_l4, l3[3], 13).unwrap();
+        assert!(mgr.is_children_complete(root_l4));
+        assert!(!mgr.is_request_in_flight(root_l4));
+        assert!(!mgr.node(root_id).unwrap().is_request_submitted());
+
+        // Sparse mountain-peak parent: only 2 quadrants occupied -> completes once both ready.
+        let peak_l4 = BrickKey::new(4, 1, 1, 0);
+        mgr.insert_root(peak_l4, 50).unwrap();
+        mgr.set_required_quads(peak_l4, 0b0011);
+        let peak_c0 = BrickKey::new(3, 2, 2, 0);
+        let peak_c1 = BrickKey::new(3, 3, 2, 0);
+        mgr.upsert_child(peak_l4, peak_c0, 51).unwrap();
+        assert!(!mgr.is_children_complete(peak_l4));
+        mgr.upsert_child(peak_l4, peak_c1, 52).unwrap();
+        assert!(mgr.is_children_complete(peak_l4));
     }
 }

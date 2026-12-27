@@ -2501,6 +2501,8 @@ pub struct Renderer {
     voxel_lod_enabled: bool,
     voxel_lod_live_bounds: Option<[f32; 4]>,
     voxel_lod_distance_blocks: f32,
+    /// Flat per-level debug colouring of 3D Voxel LOD geometry (F3 debug option).
+    voxel_lod_debug_level_colors: bool,
     detail_columns: FxHashMap<(i32, i32), SectionMask>,
     /// Bumped whenever a column becomes or stops being complete.
     detail_revision: u64,
@@ -6170,6 +6172,7 @@ impl Renderer {
             voxel_lod_enabled: true,
             voxel_lod_live_bounds: None,
             voxel_lod_distance_blocks: 16384.0,
+            voxel_lod_debug_level_colors: false,
             detail_columns: Default::default(),
             detail_revision: 0,
             upload_retries: UploadRetries::default(),
@@ -12595,6 +12598,7 @@ impl Renderer {
                 };
                 let primary_proj = views.primary().projection;
                 let primary_vp = view_proj;
+                let debug_level_colors = self.voxel_lod_debug_level_colors;
                 if let Some(vlod) = self.voxel_lod.as_mut() {
                     vlod.execute_nine_phase(
                         &self.device,
@@ -12623,6 +12627,7 @@ impl Renderer {
                             subdivision_px: 96.0,
                             request_queue_limit: 512,
                             has_far_2d_lod,
+                            debug_level_colors,
                             cleaner: None,
                         },
                     );
@@ -15352,6 +15357,13 @@ impl Renderer {
     /// Sets the maximum 3D voxel LOD horizon distance in blocks (`>= 256.0`).
     pub fn set_voxel_lod_distance(&mut self, blocks: f32) {
         self.voxel_lod_distance_blocks = blocks.max(256.0);
+    }
+
+    /// Enables flat debug colours keyed by 3D Voxel LOD level (`L0..=L4`).
+    /// The colour pass is applied inside the voxel LOD draw and composite
+    /// shaders, leaving ordinary chunks and 2.5D LOD untouched.
+    pub fn set_voxel_lod_debug_level_colors(&mut self, enabled: bool) {
+        self.voxel_lod_debug_level_colors = enabled;
     }
 
     /// Enables or disables Phase 7 post-opaque SSAO for the 3D voxel LOD renderer.

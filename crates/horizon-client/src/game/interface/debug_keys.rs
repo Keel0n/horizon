@@ -721,6 +721,18 @@ impl Game<'_> {
                 });
                 true
             }
+            DebugAction::VoxelLodLevels if player => {
+                let on = self.debug_entries.toggle_status(
+                    horizon_client::debug_entries::VOXEL_LOD_LEVELS_RENDERER,
+                    self.debug,
+                );
+                self.debug_translated(if on {
+                    "horizon.debug.voxel_lod_levels.on"
+                } else {
+                    "horizon.debug.voxel_lod_levels.off"
+                });
+                true
+            }
             DebugAction::ClearChat => {
                 // ChatComponent.clearMessages(false): sent history stays.
                 self.clear_chat_unless_kept(false);
@@ -917,7 +929,8 @@ impl Game<'_> {
             DebugAction::ShowHitboxes
             | DebugAction::ShowChunkBorders
             | DebugAction::SwitchGameMode
-            | DebugAction::CopyLocation => false,
+            | DebugAction::CopyLocation
+            | DebugAction::VoxelLodLevels => false,
         }
     }
     /// `ServerboundChangeGameModePacket` handled by the integrated server:

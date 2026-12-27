@@ -211,6 +211,111 @@ impl Brick32 {
         self.non_empty as usize
     }
 
+    /// Returns a 4-bit mask of horizontal `(ox, oz)` quadrants (`0..4`, bit = `(oz << 1) | ox`)
+    /// that contain at least one non-empty voxel (`x >= 16` -> `ox = 1`, `z >= 16` -> `oz = 1`).
+    pub fn occupied_quadrant_mask(&self) -> u8 {
+        if self.non_empty == 0 {
+            return 0;
+        }
+        match &self.storage {
+            BrickStorage::Empty => 0,
+            BrickStorage::Uniform(v) => {
+                if v.is_non_empty() {
+                    0x0F
+                } else {
+                    0
+                }
+            }
+            BrickStorage::Palette8 { palette, indices } => {
+                let mut mask = 0u8;
+                for (idx, &p) in indices.iter().enumerate() {
+                    if palette[p as usize].is_non_empty() {
+                        let ox = ((idx >> 4) & 1) as u8;
+                        let oz = ((idx >> 9) & 1) as u8;
+                        mask |= 1u8 << ((oz << 1) | ox);
+                        if mask == 0x0F {
+                            return 0x0F;
+                        }
+                    }
+                }
+                mask
+            }
+            BrickStorage::Palette16 { palette, indices } => {
+                let mut mask = 0u8;
+                for (idx, &p) in indices.iter().enumerate() {
+                    if palette[p as usize].is_non_empty() {
+                        let ox = ((idx >> 4) & 1) as u8;
+                        let oz = ((idx >> 9) & 1) as u8;
+                        mask |= 1u8 << ((oz << 1) | ox);
+                        if mask == 0x0F {
+                            return 0x0F;
+                        }
+                    }
+                }
+                mask
+            }
+            BrickStorage::Dense(data) => {
+                let mut mask = 0u8;
+                for (idx, v) in data.iter().enumerate() {
+                    if v.is_non_empty() {
+                        let ox = ((idx >> 4) & 1) as u8;
+                        let oz = ((idx >> 9) & 1) as u8;
+                        mask |= 1u8 << ((oz << 1) | ox);
+                        if mask == 0x0F {
+                            return 0x0F;
+                        }
+                    }
+                }
+                mask
+            }
+        }
+    }
+
+    /// Returns `true` if at least one horizontal `(x, z)` column in this brick has
+    /// zero non-empty voxels (i.e. the brick is partial / has unfilled columns).
+    pub fn has_any_empty_column(&self) -> bool {
+        if self.non_empty == 0 {
+            return true;
+        }
+        match &self.storage {
+            BrickStorage::Empty => true,
+            BrickStorage::Uniform(v) => !v.is_non_empty(),
+            BrickStorage::Palette8 { palette, indices } => {
+                let mut col_bits = [0u32; 32];
+                for (idx, &p) in indices.iter().enumerate() {
+                    if palette[p as usize].is_non_empty() {
+                        let x = idx & 31;
+                        let z = (idx >> 5) & 31;
+                        col_bits[z] |= 1u32 << x;
+                    }
+                }
+                col_bits.iter().any(|&row| row != u32::MAX)
+            }
+            BrickStorage::Palette16 { palette, indices } => {
+                let mut col_bits = [0u32; 32];
+                for (idx, &p) in indices.iter().enumerate() {
+                    if palette[p as usize].is_non_empty() {
+                        let x = idx & 31;
+                        let z = (idx >> 5) & 31;
+                        col_bits[z] |= 1u32 << x;
+                    }
+                }
+                col_bits.iter().any(|&row| row != u32::MAX)
+            }
+            BrickStorage::Dense(data) => {
+                let mut col_bits = [0u32; 32];
+                for (idx, v) in data.iter().enumerate() {
+                    if v.is_non_empty() {
+                        let x = idx & 31;
+                        let z = (idx >> 5) & 31;
+                        col_bits[z] |= 1u32 << x;
+                    }
+                }
+                col_bits.iter().any(|&row| row != u32::MAX)
+            }
+        }
+    }
+
     /// Returns the monotonic mutation counter for this brick.
     #[inline]
     pub const fn version(&self) -> u64 {

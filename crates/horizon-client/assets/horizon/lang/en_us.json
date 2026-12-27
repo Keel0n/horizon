@@ -1243,6 +1243,8 @@
   "horizon.debug.pass_detail.part": "%s › %s: %s ms",
   "horizon.debug.pass_detail.counters": "%s: %s fragments, %s per pixel, %s vertices, %s of %s triangles kept",
   "horizon.debug.pass_detail.no_counters": "GPU counters: Vulkan only",
+  "horizon.debug.voxel_lod_levels.on": "3D Voxel LOD level colors: ON (L0 blue, L1 cyan, L2 green, L3 yellow, L4 red).",
+  "horizon.debug.voxel_lod_levels.off": "3D Voxel LOD level colors: OFF.",
   "horizon.perf.started": "Profiling the client and server. %s",
   "horizon.perf.uploading": "Uploading the profile…",
   "horizon.perf.shared": "Shared: %s %s",

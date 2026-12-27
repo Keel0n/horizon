@@ -3590,10 +3590,47 @@ where
             ));
         }
         drop(material);
-        for (index, (sample, _)) in result.iter_mut().enumerate() {
+        let air = self
+            .data
+            .registry
+            .default_state("minecraft:air")
+            .unwrap_or(BlockStateId(0));
+        for (index, (sample, spans)) in result.iter_mut().enumerate() {
             if let Some(sample) = sample {
                 let wx = x + (index % side) as i32 * width;
                 let wz = z + (index / side) as i32 * width;
+                // Apply vanilla's exact world-seed frozen-ocean iceberg extension so
+                // pregenerated LOD icebergs match real chunks block-for-block.
+                if matches!(
+                    self.data.biome_name(sample.biome),
+                    "minecraft:frozen_ocean" | "minecraft:deep_frozen_ocean"
+                ) && let Some((w_top, _)) = sample.water
+                {
+                    let mut col = SpanMaterialColumn {
+                        spans,
+                        air,
+                        data: &self.data,
+                        top_written: None,
+                    };
+                    let surface_y = sample.height.max(w_top);
+                    let _ = self.extensions.frozen_ocean_with_melt(
+                        &mut col,
+                        [wx, wz],
+                        surface_y,
+                        sample.height.min(self.settings.sea_level - 32),
+                        |pos, sea| {
+                            Ok(worker.temperatures[sample.biome.0 as usize]
+                                .should_melt_frozen_ocean_iceberg_slightly(pos, sea))
+                        },
+                    );
+                    if let Some((ice_y, ice_state)) = col.top_written
+                        && ice_y + 1 >= w_top
+                    {
+                        sample.height = ice_y + 1;
+                        sample.state = ice_state;
+                        sample.water = None;
+                    }
+                }
                 sample.snows = self.snows_on(worker, sample, wx, wz);
             }
         }
@@ -4140,6 +4177,93 @@ pub struct SurfaceSample {
     pub biome: BiomeId,
     /// Snow falls on it: it stands in the open, where its biome is cold enough.
     pub snows: bool,
+}
+
+struct SpanMaterialColumn<'a> {
+    spans: &'a mut Vec<(i32, i32, BlockStateId)>,
+    air: BlockStateId,
+    data: &'a GeneratorData,
+    top_written: Option<(i32, BlockStateId)>,
+}
+
+impl super::material_extensions::MaterialColumn for SpanMaterialColumn<'_> {
+    type Error = std::convert::Infallible;
+
+    fn block(&mut self, y: i32) -> Result<BlockStateId, Self::Error> {
+        for &(lo, hi, st) in self.spans.iter() {
+            if lo <= y && y < hi {
+                return Ok(st);
+            }
+        }
+        Ok(self.air)
+    }
+
+    fn set_block(&mut self, y: i32, state: BlockStateId) -> Result<(), Self::Error> {
+        if self.top_written.is_none_or(|(ty, _)| y > ty) {
+            self.top_written = Some((y, state));
+        }
+        if let Some(idx) = self.spans.iter().position(|&(lo, hi, _)| lo <= y && y < hi) {
+            let (lo, hi, old) = self.spans[idx];
+            if old == state {
+                return Ok(());
+            }
+            let mut repl = Vec::with_capacity(3);
+            if y + 1 < hi {
+                repl.push((y + 1, hi, old));
+            }
+            repl.push((y, y + 1, state));
+            if lo < y {
+                repl.push((lo, y, old));
+            }
+            self.spans.splice(idx..=idx, repl);
+        } else {
+            // Insert keeping spans ordered top-to-bottom (descending `hi`).
+            let pos = self
+                .spans
+                .iter()
+                .position(|&(_, hi, _)| hi <= y)
+                .unwrap_or(self.spans.len());
+            if pos > 0 && self.spans[pos - 1].0 == y + 1 && self.spans[pos - 1].2 == state {
+                self.spans[pos - 1].0 = y;
+            } else if pos < self.spans.len()
+                && self.spans[pos].1 == y
+                && self.spans[pos].2 == state
+            {
+                self.spans[pos].1 = y + 1;
+            } else {
+                self.spans.insert(pos, (y, y + 1, state));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_air(&self, state: BlockStateId) -> bool {
+        self.data.states.get(state).is_air()
+    }
+
+    fn same_block(&self, left: BlockStateId, right: BlockStateId) -> bool {
+        left == right
+            || self
+                .data
+                .registry
+                .state(left)
+                .zip(self.data.registry.state(right))
+                .is_some_and(|(l, r)| l.name == r.name)
+    }
+
+    fn top_block_y(&mut self, min_y: i32, max_y: i32) -> Result<i32, Self::Error> {
+        let mut best = min_y - 1;
+        for &(lo, hi, st) in self.spans.iter() {
+            if self.data.states.get(st).is_air() {
+                continue;
+            }
+            let top = (hi - 1).min(max_y);
+            if top >= lo && top > best {
+                best = top;
+            }
+        }
+        Ok(best)
+    }
 }
 
 pub type LodColumn = (Option<SurfaceSample>, Vec<(i32, i32, BlockStateId)>);

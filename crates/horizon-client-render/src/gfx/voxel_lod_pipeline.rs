@@ -236,6 +236,8 @@ pub struct DrawStageUniforms {
     pub render_params: [f32; 4],
     /// `[min_cx, min_cz, width_chunks, height_chunks]` (`0` when empty).
     pub mask_bounds: [i32; 4],
+    /// x: `1` when flat per-level debug colours are enabled; other lanes reserved.
+    pub debug_params: [u32; 4],
 }
 
 #[repr(C)]
@@ -255,6 +257,8 @@ pub struct CompositeUniforms {
     pub fog_color: [f32; 4],
     pub fog_params: [f32; 4],
     pub misc: [f32; 4],
+    /// x: `1` when LOD-level debug colours bypass fog/fade; other lanes reserved.
+    pub debug_params: [u32; 4],
 }
 
 /// Per-frame parameters passed into [`VoxelLodNinePhase::execute`].
@@ -293,6 +297,8 @@ pub struct NinePhaseFrame<'a> {
     pub request_queue_limit: u32,
     /// Whether 2.5D far LODs are drawn beyond the 3D Voxel LOD radius.
     pub has_far_2d_lod: bool,
+    /// Whether 3D LOD geometry is drawn in flat colours keyed by level.
+    pub debug_level_colors: bool,
     /// Optional LRU cleaner scan parameters for Stage 3 traversal.
     pub cleaner: Option<CleanerUniforms>,
 }
@@ -1452,6 +1458,7 @@ impl VoxelLodNinePhase {
                 -2e-6,
             ],
             mask_bounds: frame.resident_mask_bounds,
+            debug_params: [u32::from(frame.debug_level_colors), 0, 0, 0],
         };
         queue.write_buffer(&self.draw_uniform_buf, 0, bytemuck::bytes_of(&draw_u));
 
@@ -1800,6 +1807,7 @@ impl VoxelLodNinePhase {
                     h as f32,
                     f32::from(u8::from(frame.has_far_2d_lod)),
                 ],
+                debug_params: [u32::from(frame.debug_level_colors), 0, 0, 0],
             };
             queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&cu));
             let cg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2262,9 +2270,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuBlockModel>(), 64);
         assert_eq!(std::mem::size_of::<BoundUniforms>(), 96);
         assert_eq!(std::mem::size_of::<CmdGenUniforms>(), 144);
-        assert_eq!(std::mem::size_of::<DrawStageUniforms>(), 128);
+        assert_eq!(std::mem::size_of::<DrawStageUniforms>(), 144);
         assert_eq!(std::mem::size_of::<SsaoUniforms>(), 160);
-        assert_eq!(std::mem::size_of::<CompositeUniforms>(), 112);
+        assert_eq!(std::mem::size_of::<CompositeUniforms>(), 128);
     }
 
     #[test]

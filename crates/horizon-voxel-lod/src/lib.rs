@@ -23,7 +23,10 @@ pub use coords::{
     BRICK_AREA, BRICK_SIZE, BRICK_VOLUME, BrickKey, LEVEL_COUNT, MAX_LEVEL, REGION_SIDE, RegionKey,
     WorldAabb, voxel_coords, voxel_index,
 };
-pub use ingest::{DenseSection, SECTION_SIZE, SECTION_VOLUME, SectionInput, VoxelLodWorld};
+pub use ingest::{
+    DenseSection, PregenInsertResult, PreloadReport, SECTION_SIZE, SECTION_VOLUME, SectionInput,
+    StoreHydrateResult, VoxelLodWorld,
+};
 pub use mesh::{
     BUCKET_COUNT, BrickMesh, BrickNeighbors, DecodedQuad, EMPTY_AABB_PACKED, FaceDir,
     MAX_QUAD_SPAN, MeshBucket, ModelMetaEntry, ModelMetadataTable, PackedAabb, PackedQuad,
@@ -48,8 +51,9 @@ pub use model_bakery::{
 pub use octree::{
     ChildBlockArena, CleanerReport, CollapseOutcome, DEFAULT_CLEANER_CANDIDATE_CAP, EMPTY_CHILDREN,
     EMPTY_MESH, GpuNode, MAX_CHILDREN_PER_NODE, MAX_NODE_CAPACITY, NO_CHILDREN, NO_PARENT,
-    NODE_CHILD_COUNT_MASK, NODE_FLAG_IS_ROOT, NODE_FLAG_REQUEST_SUBMITTED, NODE_PTR_MASK,
-    NULL_MESH, NodeCleaner, NodeCleanerConfig, NodeManager, NodeUpdateBatch,
+    NODE_CHILD_COUNT_MASK, NODE_FLAG_CHILDREN_COMPLETE, NODE_FLAG_IS_ROOT,
+    NODE_FLAG_REQUEST_SUBMITTED, NODE_PTR_MASK, NULL_MESH, NodeCleaner, NodeCleanerConfig,
+    NodeManager, NodeUpdateBatch,
 };
 pub use pyramid::downsample_2x2x2;
 pub use store::VoxelLodStore;

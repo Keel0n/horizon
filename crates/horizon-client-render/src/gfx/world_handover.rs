@@ -83,6 +83,7 @@ impl Renderer {
             voxel_lod_enabled,
             voxel_lod_live_bounds,
             voxel_lod_distance_blocks,
+            voxel_lod_debug_level_colors,
         );
         // Until the game gives this renderer its pack again (`world_held`).
         self.world_held = from.external.is_some();

@@ -101,7 +101,7 @@ pub(in crate::game) struct PregenStats {
 }
 
 /// Lightweight palette of leaf block classes used for deterministic distant
-/// biome canopy hints at `L2`/`L3`/`L4`.
+/// biome canopy hints at `L0..=L4`.
 #[derive(Clone, Copy, Default)]
 pub(super) struct CanopyPalette {
     pub(super) oak: BlockLodClass,
@@ -116,6 +116,32 @@ pub(super) struct CanopyPalette {
     pub(super) pale_oak: BlockLodClass,
 }
 
+/// Lightweight palette of log block classes used for deterministic `L0`/`L1`
+/// tree trunks during direct surface pregeneration.
+#[derive(Clone, Copy, Default)]
+pub(super) struct TrunkPalette {
+    pub(super) oak: BlockLodClass,
+    pub(super) dark_oak: BlockLodClass,
+    pub(super) birch: BlockLodClass,
+    pub(super) spruce: BlockLodClass,
+    pub(super) jungle: BlockLodClass,
+    pub(super) cherry: BlockLodClass,
+    pub(super) acacia: BlockLodClass,
+    pub(super) mangrove: BlockLodClass,
+    pub(super) pale_oak: BlockLodClass,
+}
+
+/// Snow and ice block classes used for deterministic cold-biome snow cover,
+/// frozen water surfaces, and frozen-ocean icebergs during pregeneration.
+#[derive(Clone, Copy, Default)]
+pub(super) struct WinterPalette {
+    pub(super) snow_layer: BlockLodClass,
+    pub(super) snow_block: BlockLodClass,
+    pub(super) ice: BlockLodClass,
+    pub(super) packed_ice: BlockLodClass,
+    pub(super) blue_ice: BlockLodClass,
+}
+
 /// Read-only lookup tables shared across pregen worker threads.
 pub(super) struct PregenContext {
     pub(super) terrain: Arc<horizon_client::vanillagen::VanillaTerrain>,
@@ -123,6 +149,8 @@ pub(super) struct PregenContext {
     pub(super) biome_map: Arc<Vec<u16>>,
     pub(super) biome_id_to_name: Arc<Vec<String>>,
     pub(super) canopy: CanopyPalette,
+    pub(super) trunks: TrunkPalette,
+    pub(super) winter: WinterPalette,
     pub(super) default_biome_id: u16,
     pub(super) water_mat_ids: Arc<HashSet<u16>>,
     pub(super) stone_class: BlockLodClass,
@@ -142,41 +170,138 @@ fn world_hash(wx: i32, wz: i32) -> u32 {
     h
 }
 
-/// Returns `(leaf_class, density_pct, max_extra_height_blocks)` for biomes that
-/// visibly read as forested/canopied from high altitude and long range.
+/// Smooth deterministic 2D value noise in `[0.0, 1.0]` on a grid of `cell_size` blocks,
+/// identical across all LOD levels `L0..=L4`.
+#[inline]
+fn smooth_noise_2d(wx: i32, wz: i32, cell_size: i32) -> f32 {
+    let cs = cell_size.max(1);
+    let gx = wx.div_euclid(cs);
+    let gz = wz.div_euclid(cs);
+    let fx = wx.rem_euclid(cs) as f32 / cs as f32;
+    let fz = wz.rem_euclid(cs) as f32 / cs as f32;
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sz = fz * fz * (3.0 - 2.0 * fz);
+    let hash01 = |x: i32, z: i32| -> f32 { (world_hash(x, z) & 0xFFFF) as f32 / 65535.0 };
+    let v00 = hash01(gx, gz);
+    let v10 = hash01(gx + 1, gz);
+    let v01 = hash01(gx, gz + 1);
+    let v11 = hash01(gx + 1, gz + 1);
+    let a = v00 + (v10 - v00) * sx;
+    let b = v01 + (v11 - v01) * sx;
+    a + (b - a) * sz
+}
+
+#[inline]
+fn biome_short_name(biome_name: &str) -> &str {
+    biome_name
+        .split_once(':')
+        .map_or(biome_name, |(_, short)| short)
+}
+
+#[inline]
+fn is_frozen_water_biome(short: &str) -> bool {
+    matches!(
+        short,
+        "frozen_river"
+            | "frozen_ocean"
+            | "deep_frozen_ocean"
+            | "snowy_plains"
+            | "snowy_taiga"
+            | "snowy_slopes"
+            | "ice_spikes"
+            | "frozen_peaks"
+    ) || short.contains("frozen")
+}
+
+/// Returns `(leaf_class, trunk_class, density_pct, max_extra_height_blocks, is_conifer)`
+/// for vanilla and modded/datapack forested biomes.
+#[inline]
+fn biome_tree_spec(
+    biome_name: &str,
+    canopy: &CanopyPalette,
+    trunks: &TrunkPalette,
+) -> Option<(BlockLodClass, BlockLodClass, u32, i32, bool)> {
+    let short = biome_short_name(biome_name);
+    let (cls, trunk, density, max_h, conifer) = match short {
+        "cherry_grove" => (canopy.cherry, trunks.cherry, 58, 9, false),
+        "dark_forest" => (canopy.dark_oak, trunks.dark_oak, 82, 10, false),
+        "pale_garden" => (canopy.pale_oak, trunks.pale_oak, 78, 10, false),
+        // Dappled bamboo-jungle accent (never thick opaque cubic bamboo poles).
+        "bamboo_jungle" => (canopy.jungle, trunks.jungle, 46, 11, false),
+        "jungle" => (canopy.jungle, trunks.jungle, 78, 13, false),
+        "sparse_jungle" => (canopy.jungle, trunks.jungle, 40, 10, false),
+        "birch_forest" | "old_growth_birch_forest" => (canopy.birch, trunks.birch, 62, 8, false),
+        "taiga" | "snowy_taiga" | "old_growth_pine_taiga" | "old_growth_spruce_taiga" => {
+            (canopy.spruce, trunks.spruce, 68, 11, true)
+        }
+        "forest" | "flower_forest" => (canopy.oak, trunks.oak, 64, 8, false),
+        "grove" => (canopy.spruce, trunks.spruce, 56, 9, true),
+        "windswept_forest" => (canopy.spruce, trunks.spruce, 44, 9, true),
+        "windswept_hills" | "windswept_gravelly_hills" => (canopy.spruce, trunks.spruce, 14, 8, true),
+        "meadow" => (canopy.oak, trunks.oak, 14, 6, false),
+        "plains" | "sunflower_plains" => (canopy.oak, trunks.oak, 6, 6, false),
+        "snowy_plains" => (canopy.spruce, trunks.spruce, 6, 8, true),
+        "savanna" | "savanna_plateau" | "windswept_savanna" => {
+            (canopy.acacia, trunks.acacia, 32, 6, false)
+        }
+        "swamp" => (canopy.oak, trunks.oak, 42, 7, false),
+        "mangrove_swamp" => (canopy.mangrove, trunks.mangrove, 62, 8, false),
+        "wooded_badlands" => (canopy.oak, trunks.oak, 34, 6, false),
+        "lush_caves" => (canopy.azalea, trunks.oak, 30, 5, false),
+        _ => {
+            // Keyword fallback for modded/datapack forested & autumn biomes (e.g. Terralith, BOP).
+            if short.contains("cherry") || short.contains("sakura") {
+                (canopy.cherry, trunks.cherry, 56, 9, false)
+            } else if short.contains("taiga")
+                || short.contains("spruce")
+                || short.contains("pine")
+                || short.contains("redwood")
+                || short.contains("sequoia")
+                || short.contains("conifer")
+                || short.contains("boreal")
+            {
+                (canopy.spruce, trunks.spruce, 62, 11, true)
+            } else if short.contains("birch") || short.contains("aspen") {
+                (canopy.birch, trunks.birch, 58, 8, false)
+            } else if short.contains("jungle") || short.contains("rainforest") {
+                (canopy.jungle, trunks.jungle, 72, 12, false)
+            } else if short.contains("autumn")
+                || short.contains("maple")
+                || short.contains("maple_forest")
+                || short.contains("amber")
+                || short.contains("crimson_woods")
+                || short.contains("orchard")
+                || short.contains("forest")
+                || short.contains("wood")
+                || short.contains("grove")
+                || short.contains("thicket")
+            {
+                (canopy.oak, trunks.oak, 60, 8, false)
+            } else if short.contains("savanna") || short.contains("chaparral") {
+                (canopy.acacia, trunks.acacia, 30, 6, false)
+            } else if short.contains("swamp") || short.contains("bayou") || short.contains("marsh") {
+                (canopy.oak, trunks.oak, 38, 7, false)
+            } else {
+                return None;
+            }
+        }
+    };
+    if cls.mat_id == 0 {
+        None
+    } else {
+        Some((cls, trunk, density, max_h, conifer))
+    }
+}
+
+/// Legacy wrapper returning `(leaf_class, density_pct, max_extra_height_blocks)`.
+#[cfg(test)]
 #[inline]
 fn biome_canopy_spec(
     biome_name: &str,
     canopy: &CanopyPalette,
 ) -> Option<(BlockLodClass, u32, i32)> {
-    let short = biome_name.strip_prefix("minecraft:").unwrap_or(biome_name);
-    let (cls, density, max_h) = match short {
-        "cherry_grove" => (canopy.cherry, 58, 9),
-        "dark_forest" => (canopy.dark_oak, 82, 10),
-        "pale_garden" => (canopy.pale_oak, 78, 10),
-        // Dappled bamboo-jungle accent (never thick opaque cubic bamboo poles).
-        "bamboo_jungle" => (canopy.jungle, 46, 11),
-        "jungle" => (canopy.jungle, 78, 13),
-        "sparse_jungle" => (canopy.jungle, 40, 10),
-        "birch_forest" | "old_growth_birch_forest" => (canopy.birch, 62, 8),
-        "taiga" | "snowy_taiga" | "old_growth_pine_taiga" | "old_growth_spruce_taiga" => {
-            (canopy.spruce, 68, 11)
-        }
-        "forest" | "flower_forest" => (canopy.oak, 64, 8),
-        "grove" => (canopy.spruce, 56, 9),
-        "meadow" => (canopy.oak, 14, 6),
-        "savanna" | "savanna_plateau" | "windswept_savanna" => (canopy.acacia, 32, 6),
-        "swamp" => (canopy.oak, 42, 7),
-        "mangrove_swamp" => (canopy.mangrove, 62, 8),
-        "wooded_badlands" => (canopy.oak, 34, 6),
-        "lush_caves" => (canopy.azalea, 30, 5),
-        _ => return None,
-    };
-    if cls.mat_id == 0 {
-        None
-    } else {
-        Some((cls, density, max_h))
-    }
+    biome_tree_spec(biome_name, canopy, &TrunkPalette::default())
+        .map(|(cls, _, density, max_h, _)| (cls, density, max_h))
 }
 
 /// One generated batch of bricks for a single tile (or `2x2` sibling group).
@@ -248,13 +373,29 @@ pub(super) fn spiral_coords(center: (i32, i32), max_radius: i32) -> Vec<(i32, i3
 #[derive(Clone, Copy)]
 pub(super) struct ColumnCell {
     pub(super) ground_top_y: i32,
+    /// Bottom world Y of the contiguous solid rock span containing `ground_top_y`
+    /// (`i32::MIN` when unknown/unbounded). Prevents floating overhangs from
+    /// stretching down into solid rectangular stone pillars.
+    pub(super) top_span_lo_y: i32,
+    /// Optional lower solid ground surface beneath an overhang/floating island air gap.
+    pub(super) under_ground_y: Option<i32>,
+    pub(super) under_ground_voxel: PackedVoxel,
     pub(super) ground_voxel: PackedVoxel,
     pub(super) skirt_voxel: PackedVoxel,
     pub(super) water_top_y: Option<i32>,
     pub(super) water_voxel: PackedVoxel,
-    /// Optional deterministic canopy crown hint (`level <= 4`, dry land only).
+    /// Optional deterministic canopy crown hint (`L2..=L4`, dry land only) or L0/L1 leaf voxel.
     pub(super) canopy_voxel: PackedVoxel,
     pub(super) canopy_extra_h: i32,
+    /// Optional deterministic 3D tree trunk & crown bounds for `L0`/`L1` (dry land only).
+    pub(super) tree_trunk_voxel: PackedVoxel,
+    pub(super) tree_trunk_h: i32,
+    pub(super) tree_crown_lo: i32,
+    pub(super) tree_crown_hi: i32,
+    /// Optional snow cover placed above dry land (`L0` snow layer, `L1..=L4` snow cap).
+    pub(super) snow_voxel: PackedVoxel,
+    /// Optional frozen surface ice replacing the top water voxel on frozen rivers/oceans.
+    pub(super) ice_top_voxel: PackedVoxel,
     pub(super) present: bool,
 }
 
@@ -262,12 +403,21 @@ impl Default for ColumnCell {
     fn default() -> Self {
         Self {
             ground_top_y: 0,
+            top_span_lo_y: i32::MIN,
+            under_ground_y: None,
+            under_ground_voxel: PackedVoxel::AIR,
             ground_voxel: PackedVoxel::AIR,
             skirt_voxel: PackedVoxel::AIR,
             water_top_y: None,
             water_voxel: PackedVoxel::AIR,
             canopy_voxel: PackedVoxel::AIR,
             canopy_extra_h: 0,
+            tree_trunk_voxel: PackedVoxel::AIR,
+            tree_trunk_h: 0,
+            tree_crown_lo: 0,
+            tree_crown_hi: 0,
+            snow_voxel: PackedVoxel::AIR,
+            ice_top_voxel: PackedVoxel::AIR,
             present: false,
         }
     }
@@ -352,45 +502,112 @@ pub(super) fn build_bricks_from_columns(
                 min_nbr_g = min_nbr_g.min(ground_vy[idx + BRICK_SIZE]);
             }
             if is_edge && top_g > sea_vy {
-                // Seal brick boundaries down to sea level so adjacent ocean/valley
-                // bricks never expose sky under a cliff face.
-                min_nbr_g = min_nbr_g.min(sea_vy);
+                // Seal brick boundaries below sea level so adjacent river/ocean
+                // bricks never expose sky under a cliff or riverbank face.
+                let edge_sea_floor = (sea_level - 16).div_euclid(scale);
+                min_nbr_g = min_nbr_g.min(edge_sea_floor);
             } else if is_edge && c.water_top_y.is_some() {
                 // Seal steep underwater seabed drops across brick borders so
-                // grazing views of distant oceans never glint with sky cracks.
-                min_nbr_g = min_nbr_g.min(top_g - 2);
+                // grazing views of rivers/oceans never expose vertical sky cracks.
+                let drop_voxels = (16 / scale).max(2);
+                min_nbr_g = min_nbr_g.min(top_g - drop_voxels);
             }
-            // Clamp skirt floor to avoid deep negative-Y bloat on extreme spikes.
-            let floor_g = min_nbr_g.max(sea_vy - 4).max(-4);
+            // Clamp skirt floor in world blocks (64 blocks below sea level) AND never
+            // extend below `top_span_lo_y` (the bottom of a floating overhang/island span)
+            // so overhangs never turn into vertical stone pillars.
+            let min_skirt_vy = (sea_level - 64).div_euclid(scale);
+            let span_lo_vy = if c.top_span_lo_y > i32::MIN + 1024 {
+                c.top_span_lo_y.div_euclid(scale)
+            } else {
+                min_skirt_vy
+            };
+            let floor_g = min_nbr_g.max(min_skirt_vy).max(span_lo_vy);
             let skirt_start = floor_g.min(top_g);
             for vy in skirt_start..top_g {
                 set_world_vy(lx, vy, lz, c.skirt_voxel);
             }
             set_world_vy(lx, top_g, lz, c.ground_voxel);
 
-            // Water surface + solid-to-surface column fill for watertight translucent oceans/rivers.
+            // If this column is a floating overhang/island with real solid terrain
+            // below an air gap, emit the lower ground surface + shallow local skirt.
+            if let Some(ug_y) = c.under_ground_y
+                && c.under_ground_voxel.is_non_empty()
+            {
+                let ug_vy = (ug_y - 1).div_euclid(scale);
+                if ug_vy + 1 < skirt_start {
+                    let ug_floor = (ug_vy - (4 / scale).max(1)).max(min_skirt_vy);
+                    for vy in ug_floor..ug_vy {
+                        set_world_vy(lx, vy, lz, c.skirt_voxel);
+                    }
+                    set_world_vy(lx, ug_vy, lz, c.under_ground_voxel);
+                }
+            }
+
+            // Water surface + solid-to-surface column fill with vanilla-like skylight
+            // attenuation with depth (1 skylight level per block of water).
             let w_vy = water_vy[idx];
             if w_vy > top_g {
                 for vy in (top_g + 1)..=w_vy {
-                    set_world_vy(lx, vy, lz, c.water_voxel);
+                    let v = if vy == w_vy && c.ice_top_voxel.is_non_empty() {
+                        c.ice_top_voxel
+                    } else {
+                        let depth_blocks = ((w_vy - vy) * scale).clamp(0, 14) as u8;
+                        c.water_voxel
+                            .with_sky_light(15u8.saturating_sub(depth_blocks).max(1))
+                    };
+                    set_world_vy(lx, vy, lz, v);
                 }
-            } else if c.canopy_voxel.is_non_empty() && c.canopy_extra_h > 0 {
-                // Deterministic biome canopy crown hint on dry land only (never over water).
-                // At L2/L3 this gives organic dappled crowns with varied heights; at L4 it
-                // adds subtle forest tint variation without inflating flat slabs.
-                let extra_voxels = if level <= 3 {
-                    ((c.canopy_extra_h + scale - 1) / scale).clamp(1, 2)
+            } else if level <= 1 && (c.tree_trunk_h > 0 || c.tree_crown_hi > 0) {
+                // Deterministic 3D tree trunks & rounded/conical crowns on L0/L1 dry land.
+                let trunk_v = if c.tree_trunk_h > 0 && c.tree_trunk_voxel.is_non_empty() {
+                    ((c.tree_trunk_h + scale - 1) / scale).max(1)
                 } else {
-                    1
+                    0
                 };
-                if level <= 3 {
-                    for dv in 1..=extra_voxels {
+                if trunk_v > 0 {
+                    for dv in 1..=trunk_v {
+                        set_world_vy(lx, top_g + dv, lz, c.tree_trunk_voxel);
+                    }
+                } else if c.snow_voxel.is_non_empty() {
+                    if level == 0 {
+                        set_world_vy(lx, top_g + 1, lz, c.snow_voxel);
+                    } else {
+                        set_world_vy(lx, top_g, lz, c.snow_voxel);
+                    }
+                }
+                if c.tree_crown_hi > 0 && c.canopy_voxel.is_non_empty() {
+                    let lo_v = ((c.tree_crown_lo + scale - 1) / scale).max(1);
+                    let hi_v = ((c.tree_crown_hi + scale - 1) / scale).max(lo_v);
+                    for dv in lo_v..=hi_v {
                         set_world_vy(lx, top_g + dv, lz, c.canopy_voxel);
                     }
-                } else {
-                    // At L4 (16-block cells), replace only the top surface voxel so distant
-                    // forests keep their biome canopy color without raising hills by 16 blocks.
-                    set_world_vy(lx, top_g, lz, c.canopy_voxel);
+                }
+            } else {
+                if c.snow_voxel.is_non_empty() {
+                    if level == 0 {
+                        set_world_vy(lx, top_g + 1, lz, c.snow_voxel);
+                    } else {
+                        set_world_vy(lx, top_g, lz, c.snow_voxel);
+                    }
+                }
+                if c.canopy_voxel.is_non_empty() && c.canopy_extra_h > 0 {
+                    // Deterministic biome canopy crown hint on dry land only (never over water).
+                    // At L2/L3 this gives organic dappled crowns with varied heights; at L4 it
+                    // adds subtle forest tint variation without inflating flat slabs.
+                    let extra_voxels = if level <= 3 {
+                        ((c.canopy_extra_h + scale - 1) / scale).clamp(1, 2)
+                    } else {
+                        1
+                    };
+                    if level <= 3 {
+                        for dv in 1..=extra_voxels {
+                            set_world_vy(lx, top_g + dv, lz, c.canopy_voxel);
+                        }
+                    } else {
+                        // At L4 (16-block cells), replace only the top surface voxel so distant
+                        // forests keep their biome canopy color without raising hills by 16 blocks.
+                        set_world_vy(lx, top_g, lz, c.canopy_voxel);
+                    }
                 }
             }
         }
@@ -442,7 +659,7 @@ fn lod_columns_to_cells(
     ctx: &PregenContext,
 ) -> Box<[ColumnCell; BRICK_SIZE * BRICK_SIZE]> {
     let mut cells = Box::new([ColumnCell::default(); BRICK_SIZE * BRICK_SIZE]);
-    for (i, (surf_opt, _spans)) in columns.iter().take(BRICK_SIZE * BRICK_SIZE).enumerate() {
+    for (i, (surf_opt, spans)) in columns.iter().take(BRICK_SIZE * BRICK_SIZE).enumerate() {
         let Some(surf) = surf_opt else {
             continue;
         };
@@ -465,10 +682,66 @@ fn lod_columns_to_cells(
             .copied()
             .unwrap_or(ctx.default_biome_id)
             .min(511);
+
+        // Inspect 3D vertical spans to detect floating overhangs / islands and
+        // preserve the real lower ground surface beneath air gaps.
+        let mut top_span_lo_y = i32::MIN;
+        let mut under_ground_y = None;
+        let mut under_ground_voxel = PackedVoxel::AIR;
+        if !spans.is_empty() {
+            let mut cur_lo = surf.height;
+            let mut found_top = false;
+            for &(lo, hi, st) in spans {
+                let st_cls = ctx
+                    .state_to_class
+                    .get(st.0 as usize)
+                    .copied()
+                    .unwrap_or(ctx.stone_class);
+                if st_cls.mat_id == 0
+                    || st_cls.opacity == OpacityClass::Air
+                    || ctx.water_mat_ids.contains(&st_cls.mat_id)
+                {
+                    continue;
+                }
+                if !found_top {
+                    if hi >= surf.height && lo < surf.height {
+                        cur_lo = lo;
+                        found_top = true;
+                    }
+                } else if hi >= cur_lo {
+                    cur_lo = cur_lo.min(lo);
+                } else {
+                    // Air gap detected below the top solid mass: record lower surface.
+                    under_ground_y = Some(hi);
+                    under_ground_voxel = PackedVoxel::new(
+                        u32::from(st_cls.mat_id),
+                        biome,
+                        12,
+                        if st_cls.is_lava { 15 } else { 0 },
+                        st_cls.opacity,
+                        st_cls.shape,
+                    );
+                    break;
+                }
+            }
+            if found_top {
+                top_span_lo_y = cur_lo;
+            }
+        }
+
+        // Attenuate underwater seabed skylight (1 level per block of water depth)
+        // to match real Minecraft ocean/river floor darkness.
+        let seabed_sky = match surf.water {
+            Some((wt, _)) if wt > surf.height => {
+                let depth = (wt - surf.height).clamp(0, 14) as u8;
+                15u8.saturating_sub(depth).max(1)
+            }
+            _ => 15,
+        };
         let ground_voxel = PackedVoxel::new(
             u32::from(class.mat_id),
             biome,
-            15,
+            seabed_sky,
             if class.is_lava { 15 } else { 0 },
             class.opacity,
             class.shape,
@@ -481,7 +754,7 @@ fn lod_columns_to_cells(
         let skirt_voxel = PackedVoxel::new(
             u32::from(skirt_class.mat_id),
             biome,
-            15,
+            seabed_sky,
             0,
             skirt_class.opacity,
             ShapeHint::FullCube,
@@ -508,45 +781,153 @@ fn lod_columns_to_cells(
             }
             _ => (None, PackedVoxel::AIR),
         };
-        let (canopy_voxel, canopy_extra_h) = if water_top_y.is_none() {
-            let bname = ctx
-                .biome_id_to_name
-                .get(biome as usize)
-                .map_or("", String::as_str);
-            if let Some((leaf_cls, density_pct, max_h)) = biome_canopy_spec(bname, &ctx.canopy) {
-                let h = world_hash(wx.div_euclid(scale.max(1)), wz.div_euclid(scale.max(1)));
-                if (h % 100) < density_pct {
-                    let min_h = (max_h / 2).max(2);
-                    let span = (max_h - min_h + 1).max(1) as u32;
-                    let crown_h = min_h + ((h >> 8) % span) as i32;
-                    (
-                        PackedVoxel::new(
+        let bname = ctx
+            .biome_id_to_name
+            .get(biome as usize)
+            .map_or("", String::as_str);
+        let short_biome = biome_short_name(bname);
+
+        let mut ice_top_voxel = PackedVoxel::AIR;
+        if water_top_y.is_some() && is_frozen_water_biome(short_biome) && ctx.winter.ice.mat_id != 0
+        {
+            let is_ocean = short_biome == "frozen_ocean" || short_biome == "deep_frozen_ocean";
+            if !is_ocean || smooth_noise_2d(wx, wz, 28) > 0.44 {
+                ice_top_voxel = PackedVoxel::new(
+                    u32::from(ctx.winter.ice.mat_id),
+                    biome,
+                    15,
+                    0,
+                    ctx.winter.ice.opacity,
+                    ShapeHint::FullCube,
+                );
+            }
+        }
+
+        // Use vanilla's exact `surf.snows` temperature/altitude check for snow cover.
+        let snow_voxel = if water_top_y.is_none() && surf.snows {
+            let already_snow_or_ice = class.mat_id == ctx.winter.snow_layer.mat_id
+                || class.mat_id == ctx.winter.snow_block.mat_id
+                || class.mat_id == ctx.winter.ice.mat_id
+                || class.mat_id == ctx.winter.packed_ice.mat_id
+                || class.mat_id == ctx.winter.blue_ice.mat_id;
+            if already_snow_or_ice {
+                PackedVoxel::AIR
+            } else {
+                let sc = if scale == 1 && ctx.winter.snow_layer.mat_id != 0 {
+                    ctx.winter.snow_layer
+                } else {
+                    ctx.winter.snow_block
+                };
+                if sc.mat_id != 0 {
+                    PackedVoxel::new(u32::from(sc.mat_id), biome, 15, 0, sc.opacity, sc.shape)
+                } else {
+                    PackedVoxel::AIR
+                }
+            }
+        } else {
+            PackedVoxel::AIR
+        };
+
+        let mut canopy_voxel = PackedVoxel::AIR;
+        let mut canopy_extra_h = 0i32;
+        let mut tree_trunk_voxel = PackedVoxel::AIR;
+        let mut tree_trunk_h = 0i32;
+        let mut tree_crown_lo = 0i32;
+        let mut tree_crown_hi = 0i32;
+
+        if water_top_y.is_none()
+            && let Some((leaf_cls, trunk_cls, density_pct, max_h, is_conifer)) =
+                biome_tree_spec(bname, &ctx.canopy, &ctx.trunks)
+        {
+            if scale <= 2 {
+                // O(1) 8x8-block cell grid: each tree center sits in [2..=5] of its cell
+                // so a crown of radius 2 never clips across brick boundaries.
+                let cell_x = wx.div_euclid(8);
+                let cell_z = wz.div_euclid(8);
+                let ch = world_hash(cell_x.wrapping_mul(37).wrapping_add(11), cell_z.wrapping_mul(91).wrapping_sub(17));
+                if (ch % 100) < density_pct {
+                    let tx = cell_x * 8 + 2 + ((ch >> 8) & 3) as i32;
+                    let tz = cell_z * 8 + 2 + ((ch >> 10) & 3) as i32;
+                    let dx = wx - tx;
+                    let dz = wz - tz;
+                    let dist_sq = dx * dx + dz * dz;
+                    let base_h = if is_conifer { 5 } else { 4 };
+                    let trunk_h = (base_h + ((ch >> 12) % 3) as i32).min(max_h);
+                    if dist_sq <= 5 {
+                        canopy_voxel = PackedVoxel::new(
                             u32::from(leaf_cls.mat_id),
                             biome,
                             15,
                             0,
                             leaf_cls.opacity,
                             ShapeHint::FullCube,
-                        ),
-                        crown_h,
-                    )
-                } else {
-                    (PackedVoxel::AIR, 0)
+                        );
+                        if dist_sq == 0 && trunk_cls.mat_id != 0 {
+                            tree_trunk_voxel = PackedVoxel::new(
+                                u32::from(trunk_cls.mat_id),
+                                biome,
+                                15,
+                                0,
+                                trunk_cls.opacity,
+                                ShapeHint::FullCube,
+                            );
+                            tree_trunk_h = trunk_h;
+                        }
+                        if is_conifer {
+                            if dist_sq == 0 {
+                                tree_crown_lo = trunk_h + 1;
+                                tree_crown_hi = trunk_h + 3;
+                            } else if dist_sq <= 2 {
+                                tree_crown_lo = (trunk_h - 2).max(2);
+                                tree_crown_hi = trunk_h + 2;
+                            } else {
+                                tree_crown_lo = (trunk_h - 2).max(2);
+                                tree_crown_hi = trunk_h;
+                            }
+                        } else if dist_sq <= 2 {
+                            tree_crown_lo = (trunk_h - 1).max(2);
+                            tree_crown_hi = trunk_h + 1;
+                        } else {
+                            tree_crown_lo = (trunk_h - 1).max(2);
+                            tree_crown_hi = trunk_h;
+                        }
+                    }
                 }
             } else {
-                (PackedVoxel::AIR, 0)
+                let h = world_hash(wx.div_euclid(scale.max(1)), wz.div_euclid(scale.max(1)));
+                if (h % 100) < density_pct {
+                    let min_h = (max_h / 2).max(2);
+                    let span = (max_h - min_h + 1).max(1) as u32;
+                    canopy_extra_h = min_h + ((h >> 8) % span) as i32;
+                    canopy_voxel = PackedVoxel::new(
+                        u32::from(leaf_cls.mat_id),
+                        biome,
+                        15,
+                        0,
+                        leaf_cls.opacity,
+                        ShapeHint::FullCube,
+                    );
+                }
             }
-        } else {
-            (PackedVoxel::AIR, 0)
-        };
+        }
+
         cells[i] = ColumnCell {
             ground_top_y: surf.height,
+            top_span_lo_y,
+            under_ground_y,
+            under_ground_voxel,
             ground_voxel,
             skirt_voxel,
             water_top_y,
             water_voxel,
             canopy_voxel,
             canopy_extra_h,
+            tree_trunk_voxel,
+            tree_trunk_h,
+            tree_crown_lo,
+            tree_crown_hi,
+            snow_voxel,
+            ice_top_voxel,
             present: true,
         };
     }
@@ -1023,7 +1404,6 @@ fn pregen_worker_loop(
         if shared.cancel.load(Ordering::Acquire) {
             break;
         }
-        shared.tasks_done.fetch_add(1, Ordering::Relaxed);
         let task = {
             let Ok(mut q) = shared.queue.lock() else {
                 break;
@@ -1188,6 +1568,7 @@ mod tests {
                         canopy_voxel: PackedVoxel::AIR,
                         canopy_extra_h: 0,
                         present: true,
+                        ..ColumnCell::default()
                     };
                 } else {
                     // Ocean where seabed (50) and sea level (63) fall in the same L4 voxel Y=3.
@@ -1200,6 +1581,7 @@ mod tests {
                         canopy_voxel: PackedVoxel::AIR,
                         canopy_extra_h: 0,
                         present: true,
+                        ..ColumnCell::default()
                     };
                 }
             }
@@ -1370,6 +1752,7 @@ mod tests {
             canopy_voxel: leaf_voxel,
             canopy_extra_h: 8,
             present: true,
+            ..ColumnCell::default()
         };
         cells[1] = ColumnCell {
             ground_top_y: 58,
@@ -1380,6 +1763,7 @@ mod tests {
             canopy_voxel: leaf_voxel,
             canopy_extra_h: 8,
             present: true,
+            ..ColumnCell::default()
         };
         let bricks = build_bricks_from_columns(2, 0, 0, 63, &cells);
         let (_, brick) = &bricks[0];
@@ -1476,5 +1860,135 @@ mod tests {
             re_pushed, 1,
             "completed/collapsed cell must be re-requestable on 180-deg turn"
         );
+    }
+
+    #[test]
+    fn l0_underwater_cliff_below_y58_keeps_watertight_skirt_wall() {
+        let stone = test_stone();
+        let water = test_water();
+        let mut cells = [ColumnCell::default(); BRICK_SIZE * BRICK_SIZE];
+        // Steep underwater riverbed dropping from Y=56 to Y=44 (all below sea_level=63).
+        for z in 0..BRICK_SIZE {
+            for x in 0..BRICK_SIZE {
+                let idx = z * BRICK_SIZE + x;
+                let depth_y = if x < 16 { 56 } else { 44 };
+                cells[idx] = ColumnCell {
+                    ground_top_y: depth_y,
+                    ground_voxel: stone,
+                    skirt_voxel: stone,
+                    water_top_y: Some(63),
+                    water_voxel: water,
+                    present: true,
+                    ..ColumnCell::default()
+                };
+            }
+        }
+        let bricks = build_bricks_from_columns(0, 0, 0, 63, &cells);
+        let b1 = bricks
+            .iter()
+            .find(|(k, _)| *k == BrickKey::new(0, 0, 1, 0))
+            .map(|(_, b)| b)
+            .expect("by=1 brick covering Y=32..64");
+        // At x=15 (cliff lip at Y=55), vertical skirt MUST seal every block down to Y=43!
+        for wy in 43..=55 {
+            let ly = (wy - 32) as usize;
+            assert_eq!(
+                b1.get(15, ly, 5).block_id(),
+                1,
+                "underwater skirt missing at wy={wy} (would expose sky hole through water)"
+            );
+        }
+    }
+
+    #[test]
+    fn pregen_builds_snow_cover_frozen_ice_overhangs_and_l0_trees() {
+        let grass = test_grass();
+        let stone = test_stone();
+        let water = test_water();
+        let snow = PackedVoxel::new(10, 1, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let ice = PackedVoxel::new(11, 1, 15, 0, OpacityClass::Translucent, ShapeHint::FullCube);
+        let log = PackedVoxel::new(13, 1, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let leaf = PackedVoxel::new(14, 1, 15, 0, OpacityClass::Transparent, ShapeHint::FullCube);
+
+        let mut cells = [ColumnCell::default(); BRICK_SIZE * BRICK_SIZE];
+        // Column (2, 2): cold snowy ground -> snow layer at top_g + 1.
+        cells[2 * BRICK_SIZE + 2] = ColumnCell {
+            ground_top_y: 70,
+            ground_voxel: grass,
+            skirt_voxel: stone,
+            snow_voxel: snow,
+            present: true,
+            ..ColumnCell::default()
+        };
+        // Column (4, 2): frozen river -> ice crust at sea level + depth-attenuated water light.
+        cells[2 * BRICK_SIZE + 4] = ColumnCell {
+            ground_top_y: 48,
+            ground_voxel: stone,
+            skirt_voxel: stone,
+            water_top_y: Some(63),
+            water_voxel: water,
+            ice_top_voxel: ice,
+            present: true,
+            ..ColumnCell::default()
+        };
+        // Column (6, 2): L0 3D tree trunk + crown on dry land.
+        cells[2 * BRICK_SIZE + 6] = ColumnCell {
+            ground_top_y: 70,
+            ground_voxel: grass,
+            skirt_voxel: stone,
+            canopy_voxel: leaf,
+            tree_trunk_voxel: log,
+            tree_trunk_h: 4,
+            tree_crown_lo: 5,
+            tree_crown_hi: 6,
+            present: true,
+            ..ColumnCell::default()
+        };
+        // Column (7, 2): lower valley neighbor at Y=68 adjacent to the overhang.
+        cells[2 * BRICK_SIZE + 7] = ColumnCell {
+            ground_top_y: 68,
+            ground_voxel: grass,
+            skirt_voxel: stone,
+            present: true,
+            ..ColumnCell::default()
+        };
+        // Column (8, 2): floating overhang [86..90) above ground at Y=68 -> NO stone pillar in air gap!
+        cells[2 * BRICK_SIZE + 8] = ColumnCell {
+            ground_top_y: 90,
+            top_span_lo_y: 86,
+            under_ground_y: Some(68),
+            under_ground_voxel: grass,
+            ground_voxel: grass,
+            skirt_voxel: stone,
+            present: true,
+            ..ColumnCell::default()
+        };
+
+        let bricks = build_bricks_from_columns(0, 0, 0, 63, &cells);
+        let b2 = bricks
+            .iter()
+            .find(|(k, _)| *k == BrickKey::new(0, 0, 2, 0))
+            .map(|(_, b)| b)
+            .expect("by=2 brick covering Y=64..96");
+        // Snow layer on top of Y=69 ground -> Y=70 (ly=6).
+        assert_eq!(b2.get(2, 6, 2).block_id(), 10);
+        // L0 tree trunk Y=70..73 (ly=6..=9) and leaf crown Y=74..75 (ly=10..=11).
+        assert_eq!(b2.get(6, 7, 2).block_id(), 13);
+        assert_eq!(b2.get(6, 10, 2).block_id(), 14);
+        // Floating overhang keeps [86..89] solid, air gap [69..85] empty, and lower ground at Y=67!
+        assert_eq!(b2.get(8, 89 - 64, 2).block_id(), 2);
+        assert_eq!(b2.get(8, 86 - 64, 2).block_id(), 1);
+        assert!(b2.get(8, 78 - 64, 2).is_air(), "air gap under overhang must not become a stone pillar");
+        assert_eq!(b2.get(8, 67 - 64, 2).block_id(), 2);
+        // Modded autumn forest biome matches keyword fallback.
+        let leaf_cls = BlockLodClass {
+            mat_id: 42,
+            opacity: OpacityClass::Transparent,
+            shape: ShapeHint::FullCube,
+            is_lava: false,
+        };
+        let canopy = CanopyPalette { oak: leaf_cls, ..Default::default() };
+        assert!(biome_canopy_spec("terralith:autumn_forest", &canopy).is_some());
+        assert!(biome_canopy_spec("biomesoplenty:maple_woods", &canopy).is_some());
     }
 }

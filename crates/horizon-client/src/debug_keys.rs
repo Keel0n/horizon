@@ -32,6 +32,8 @@ pub enum DebugAction {
     RecordSession,
     /// F3+E: write the bundle now.
     ExportRepro,
+    /// F3+J: toggle flat per-level debug colours on 3D Voxel LOD geometry.
+    VoxelLodLevels,
 }
 
 /// The mappings `handleDebugKeys` tests, in its order.
@@ -74,11 +76,12 @@ pub const ACTIONS: [(&str, DebugAction); 20] = [
 ];
 
 /// Horizon's own debug keys: fixed, so they never enter the options table that
-/// vanilla parity compares (`MAPPINGS`). Off until the AI Agent page enables
-/// them; `Game` decides that in `debug_action`.
-const HORIZON_ACTIONS: [(&str, DebugAction); 2] = [
+/// vanilla parity compares (`MAPPINGS`). R/E stay off until the AI Agent page
+/// enables repro shortcuts; J toggles the 3D Voxel LOD level-colour overlay.
+const HORIZON_ACTIONS: [(&str, DebugAction); 3] = [
     ("key.keyboard.r", DebugAction::RecordSession),
     ("key.keyboard.e", DebugAction::ExportRepro),
+    ("key.keyboard.j", DebugAction::VoxelLodLevels),
 ];
 
 /// GLFW's key actions.
@@ -360,6 +363,17 @@ mod tests {
         press(&mut k, &mut h, &b, F3, 20);
         release(&mut k, &mut h, &b, F3);
         assert_eq!(h.overlay, 1);
+    }
+
+    #[test]
+    fn f3_j_runs_the_voxel_lod_level_colour_action() {
+        let (mut k, mut h, b) = (DebugKeys::default(), Host::default(), KeyBinds::default());
+        press(&mut k, &mut h, &b, F3, 0);
+        assert!(!press(&mut k, &mut h, &b, "key.keyboard.j", 10));
+        assert_eq!(h.actions, [(DebugAction::VoxelLodLevels, false)]);
+        release(&mut k, &mut h, &b, "key.keyboard.j");
+        release(&mut k, &mut h, &b, F3);
+        assert_eq!(h.overlay, 0);
     }
 
     #[test]

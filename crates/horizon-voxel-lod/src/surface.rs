@@ -856,8 +856,17 @@ where
                     for ly in 0..SECTION_SIZE {
                         let y = base_y + ly as i32;
                         let v = sec.get(x, ly, z);
-                        if v.is_air() && v.sky_light() > 0 && y <= top_non_air {
-                            edge_profile.sunlit[d].subsurface_sunlit[u].push((y, v.sky_light()));
+                        // Treat both sunlit air and translucent surface water as exposing
+                        // so adjacent chunks keep their vertical underwater bank/cliff walls.
+                        if (v.is_air() && v.sky_light() > 0 && y <= top_non_air)
+                            || (col.kind == ColumnKind::Water
+                                && y > col.surface_y
+                                && y <= top_base
+                                && is_water(v))
+                        {
+                            edge_profile.sunlit[d]
+                                .subsurface_sunlit[u]
+                                .push((y, v.sky_light().max(1)));
                         }
                         if !need_border || col.inpainted || y >= col.surface_y {
                             continue;
@@ -2439,6 +2448,64 @@ mod tests {
                 .iter()
                 .any(|c| c.u == 5 && c.y == 71 && c.is_dark_air)
         );
+    }
+
+    #[test]
+    fn cross_chunk_deep_river_keeps_vertical_underwater_bank_wall() {
+        let cfg = ChunkSurfaceConfig {
+            inpaint_caves: false,
+            edge_skirt_depth: 6,
+            ..ChunkSurfaceConfig::default()
+        };
+        // Chunk B (north, z=15 edge): deep river with water Y=51..=62 and seabed at Y=50.
+        let mut sec_b3 = DenseSection::empty();
+        for z in 0..SECTION_SIZE {
+            for x in 0..SECTION_SIZE {
+                for ly in 0..SECTION_SIZE {
+                    let y = 48 + ly as i32;
+                    if y <= 50 {
+                        sec_b3.set(x, ly, z, stone());
+                    } else if y <= 62 {
+                        sec_b3.set(x, ly, z, water());
+                    } else {
+                        sec_b3.set(x, ly, z, PackedVoxel::air_with_light(15, 0));
+                    }
+                }
+            }
+        }
+        let (_, _, edge_b) = extract_chunk_surface_with_neighbors(
+            &[(3, sec_b3)],
+            cfg,
+            [None, None, None, None],
+            |v| v.block_id() == ID_WATER,
+            |_| false,
+            |_| false,
+            |v| v,
+        );
+        // Chunk A (south, z=0 edge): solid riverbank at Y=63 (13 blocks above B's riverbed!).
+        let mut sec_a3 = DenseSection::filled(stone());
+        for z in 0..SECTION_SIZE {
+            for x in 0..SECTION_SIZE {
+                sec_a3.set(x, 15, z, grass()); // y = 63
+            }
+        }
+        let (out_a, _, _) = extract_chunk_surface_with_neighbors(
+            &[(3, sec_a3)],
+            cfg,
+            [None, None, Some(&edge_b.sunlit[3]), None],
+            |v| v.block_id() == ID_WATER,
+            |_| false,
+            |_| false,
+            |v| v,
+        );
+        // Bank wall at z=0 MUST remain solid all the way down to Y=51 (below edge_skirt_depth=6!).
+        for y in 51..=63 {
+            let v = get_block(&out_a, 5, y, 0);
+            assert!(
+                v.is_non_empty(),
+                "missing underwater bank wall voxel at y={y} (would expose sky through river)"
+            );
+        }
     }
 
     #[test]

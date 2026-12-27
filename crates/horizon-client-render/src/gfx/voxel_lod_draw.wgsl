@@ -50,15 +50,17 @@ struct GpuBlockModel {
 struct DrawUniforms {
     // Camera-relative Reverse-Z view-projection matrix (pre-translated by -cam_sub).
     view_proj: mat4x4<f32>,
-    // xyz: integer L0 section coord floor(cam_world / 32), w: reversed-Z depth bias.
+    // xyz: integer L0 section coord floor(cam_world / 32), w: reserved (0).
     cam_sec_bias: vec4<i32>,
     // x: packing_mode (0 = PerModel 48x32, 1 = Grid8x4 384x128),
     // y: model_count, z: inv_atlas_w, w: inv_atlas_h.
     atlas_params: vec4<f32>,
-    // x: tile_u (16/w), y: tile_v (16/h), z: cutout_alpha_ref (0.1), w: depth_bias_f32.
+    // x: tile_u (16/w), y: tile_v (16/h), z: cutout_alpha_ref (0.5), w: depth_bias_f32.
     render_params: vec4<f32>,
     // x: min_cx, y: min_cz, z: width_chunks, w: height_chunks (0 when empty).
     mask_bounds: vec4<i32>,
+    // x: 1 when LOD geometry is tinted by its level for debugging; 0 normally.
+    debug_params: vec4<u32>,
 }
 
 @group(0) @binding(0) var<uniform> u: DrawUniforms;
@@ -148,6 +150,18 @@ fn unpack_rgb_be(packed: u32) -> vec3<f32> {
     let g = f32((packed >> 8u) & 0xFFu) / 255.0;
     let b = f32(packed & 0xFFu) / 255.0;
     return vec3<f32>(r, g, b);
+}
+
+// Flat, unlit colours for the debug LOD-level overlay: blue (finest, L0)
+// through cyan, green and yellow to red (coarsest, L4).
+fn lod_level_debug_rgb(level: u32) -> vec3<f32> {
+    switch level {
+        case 0u: { return vec3<f32>(0.08, 0.25, 1.0); }
+        case 1u: { return vec3<f32>(0.0, 0.85, 1.0); }
+        case 2u: { return vec3<f32>(0.10, 0.95, 0.20); }
+        case 3u: { return vec3<f32>(1.0, 0.85, 0.05); }
+        default: { return vec3<f32>(1.0, 0.08, 0.10); }
+    }
 }
 
 // Computes corner position (in voxel units inside the section) and tiled UV.
@@ -477,6 +491,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let light_rgb = unpack_rgba8(light_packed);
     let ssao_meta = (light_packed >> 24u) & 0xFFu;
     let lit_rgb = texel.rgb * light_rgb;
+
+    // Debug LOD-level colours bypass texture/tint/light so only the level
+    // decides the hue. Translucent LOD is drawn opaque for an unambiguous map.
+    // Opaque keeps bit 7 (LOD drawn) but clears has_ao, so Phase 7 passes the
+    // flat colour through and normalizes coverage alpha to 1.0.
+    if u.debug_params.x != 0u {
+        let lod_level = (flags >> 17u) & 0x7u;
+        let debug_rgb = lod_level_debug_rgb(lod_level);
+        if is_translucent {
+            return vec4<f32>(debug_rgb, 1.0);
+        }
+        return vec4<f32>(debug_rgb, 128.0 / 255.0);
+    }
 
     if is_translucent {
         return vec4<f32>(lit_rgb, max(texel.a, 0.05));

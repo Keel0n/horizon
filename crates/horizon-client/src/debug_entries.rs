@@ -126,8 +126,11 @@ const fn renderer(path: &'static str) -> Entry {
     }
 }
 
+/// Horizon debug renderer: flat per-level colours on 3D Voxel LOD geometry.
+pub const VOXEL_LOD_LEVELS_RENDERER: &str = "voxel_lod_levels";
+
 /// `DebugScreenEntries`' registrations, in their order.
-pub const ENTRIES: [Entry; 49] = [
+pub const ENTRIES: [Entry; 50] = [
     text("game_version", true),
     text("fps", true),
     text("tps", true),
@@ -177,6 +180,7 @@ pub const ENTRIES: [Entry; 49] = [
     renderer("visualize_chunks_on_server"),
     renderer("visualize_sky_light_sections"),
     renderer("chunk_section_visibility"),
+    renderer(VOXEL_LOD_LEVELS_RENDERER),
 ];
 
 /// The entries native mods registered (`register_debug_entries`), kept once at start.
@@ -635,7 +639,7 @@ mod tests {
     #[test]
     fn the_list_sorts_text_before_renderers() {
         let all = search("");
-        assert_eq!(all.len(), 49);
+        assert_eq!(all.len(), 50);
         assert_eq!(all[0].path, "biome");
         let first_renderer = all
             .iter()
@@ -648,6 +652,10 @@ mod tests {
                 .all(|e| e.category == Category::Renderer)
         );
         assert_eq!(search("chunk_b").len(), 1);
+        let voxel = search(VOXEL_LOD_LEVELS_RENDERER);
+        assert_eq!(voxel.len(), 1);
+        assert_eq!(voxel[0].category, Category::Renderer);
+        assert!(!DebugEntries::default().enabled(VOXEL_LOD_LEVELS_RENDERER, true, false));
     }
 
     #[test]

@@ -520,7 +520,12 @@ pub fn bake_models_from_render_assets(
             .properties
             .get("waterlogged")
             .is_some_and(|v| v == "true");
-        let culls_same = name.contains("glass") || name.contains("ice");
+        let culls_same = name.contains("glass")
+            || name.contains("ice")
+            || name == "minecraft:snow"
+            || name.ends_with("_carpet")
+            || name == "minecraft:moss_carpet"
+            || name == "minecraft:pale_moss_carpet";
 
         let id = bakery.bake_model(
             &ModelBakeInput {

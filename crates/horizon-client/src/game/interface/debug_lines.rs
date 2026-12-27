@@ -233,24 +233,48 @@ impl Game<'_> {
                                 .value(s.dirty_mesh_len)
                                 .text(" gpu:")
                                 .value(s.pending_gpu_uploads)
+                        } else if s.req_pending > 0 || s.req_backoff > 0 {
+                            let mut f = Fact::default()
+                                .value("Refining")
+                                .text(" pending:")
+                                .value(s.req_pending);
+                            if s.req_backoff > 0 {
+                                f = f.text(" retry:").value(s.req_backoff);
+                            }
+                            if s.req_deferred > 0 {
+                                f = f.text(" def:").value(s.req_deferred);
+                            }
+                            f
+                        } else if s.req_deferred > 0 {
+                            Fact::default()
+                                .value("Idle")
+                                .text(" (deferred:")
+                                .value(s.req_deferred)
+                                .text(")")
                         } else {
                             Fact::default().value("Idle").text(" (ready)")
                         };
                         d.fact(Group::Memory, "Voxel LOD Gen", gen_fact);
 
+                        let g = s.gpu_by_level;
+                        let gen_attempts = p.l4_bricks
+                            + p.l3_bricks
+                            + p.l2_bricks
+                            + p.l1_bricks
+                            + p.l0_bricks;
                         let mut detail = Fact::default()
                             .text("gpu:")
                             .value(s.bricks_gpu)
                             .text(" L4:")
-                            .value(p.l4_bricks)
+                            .value(g[4])
                             .text(" L3:")
-                            .value(p.l3_bricks)
+                            .value(g[3])
                             .text(" L2:")
-                            .value(p.l2_bricks)
+                            .value(g[2])
                             .text(" L1:")
-                            .value(p.l1_bricks)
+                            .value(g[1])
                             .text(" L0:")
-                            .value(p.l0_bricks)
+                            .value(g[0])
                             .text(" ch:")
                             .value(s.ingested_chunks);
                         if s.dirty_mesh_len > 0 || s.live_chunks_pending > 0 {
@@ -259,6 +283,32 @@ impl Game<'_> {
                                 .value(s.dirty_mesh_len + s.live_chunks_pending);
                         }
                         d.fact(Group::Memory, "Voxel LOD", detail);
+                        let mut io_fact = Fact::default()
+                            .text("ram:")
+                            .value(s.cached_bricks)
+                            .text("/")
+                            .value(s.max_cached_bricks)
+                            .text(" hyd:")
+                            .value(s.hydrated_bricks)
+                            .text(" new:")
+                            .value(s.pregen_inserted)
+                            .text(" gen:")
+                            .value(gen_attempts);
+                        if s.pregen_duplicates > 0 {
+                            io_fact = io_fact.text(" dup:").value(s.pregen_duplicates);
+                        }
+                        d.fact(Group::Memory, "Voxel LOD Cache", io_fact);
+                        if self.debug_entry(
+                            horizon_client::debug_entries::VOXEL_LOD_LEVELS_RENDERER,
+                        ) {
+                            d.fact(
+                                Group::Memory,
+                                "Voxel LOD Colors",
+                                Fact::default().text(
+                                    "L0 blue | L1 cyan | L2 green | L3 yellow | L4 red",
+                                ),
+                            );
+                        }
                     }
                 }
                 "particle_render_stats" => d.fact(

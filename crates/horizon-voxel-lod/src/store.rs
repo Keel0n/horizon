@@ -217,6 +217,19 @@ impl VoxelLodStore {
         Ok(out)
     }
 
+    /// Loads and decodes all valid bricks for `region_key` only if the region is
+    /// already cached in memory or its `.hvxl` file exists on disk (avoids
+    /// inserting empty placeholder entries for absent regions).
+    pub fn load_existing_region_bricks(
+        &mut self,
+        region_key: RegionKey,
+    ) -> io::Result<Vec<(BrickKey, Brick32)>> {
+        if !self.regions.contains_key(&region_key) && !self.region_path(region_key).exists() {
+            return Ok(Vec::new());
+        }
+        self.load_region_bricks(region_key)
+    }
+
     /// Walks `<root>/L*/*.hvxl` and returns `(file_count, total_bytes)`.
     pub fn disk_stats(&self) -> (usize, u64) {
         let mut files = 0usize;

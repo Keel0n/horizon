@@ -15,8 +15,11 @@ struct CompositeUniforms {
     fog_color: vec4<f32>,
     // x: env_start, y: env_end, z: fade_start (90% rd), w: fade_end (100% rd).
     fog_params: vec4<f32>,
-    // x: fog_enabled (1/0), y: width, z: height, w: unused.
+    // x: fog_enabled (1/0), y: width, z: height, w: has_far_2d_lod (1/0).
     misc: vec4<f32>,
+    // x: 1 when LOD-level debug colours are active; fog and far fade are
+    // bypassed so each level keeps its exact flat colour out to the LOD edge.
+    debug_params: vec4<u32>,
 }
 
 @group(0) @binding(0) var<uniform> u: CompositeUniforms;
@@ -65,7 +68,8 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
 
     var fade = 1.0;
     var env_f = 0.0;
-    if d > 0.0 {
+    let debug_level_colors = u.debug_params.x != 0u;
+    if d > 0.0 && !debug_level_colors {
         let uv = (vec2<f32>(px) + 0.5) / max(u.misc.yz, vec2<f32>(1.0));
         let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, d, 1.0);
         let world_h = u.inv_view_proj * ndc;

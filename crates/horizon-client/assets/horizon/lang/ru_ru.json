@@ -1249,6 +1249,8 @@
   "horizon.debug.pass_detail.part": "%s › %s: %s мс",
   "horizon.debug.pass_detail.counters": "%s: %s фрагментов, %s на пиксель, %s вершин, %s из %s треугольников сохранено",
   "horizon.debug.pass_detail.no_counters": "Счётчик GPU: только Vulkan",
+  "horizon.debug.voxel_lod_levels.on": "Цвета уровней 3D Voxel LOD: ВКЛ (L0 синий, L1 голубой, L2 зелёный, L3 жёлтый, L4 красный).",
+  "horizon.debug.voxel_lod_levels.off": "Цвета уровней 3D Voxel LOD: ВЫКЛ.",
   "horizon.perf.started": "Профилирование клиента и сервера. %s",
   "horizon.perf.uploading": "Загрузка профиля…",
   "horizon.perf.shared": "Отправлено: %s %s",
