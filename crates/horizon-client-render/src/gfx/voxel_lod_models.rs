@@ -17,7 +17,7 @@ use horizon_assets::model::Direction;
 use horizon_core::position::BlockPos;
 use horizon_voxel_lod::{
     AIR_MODEL_ID, AtlasPacking, BiomeTintChannel, GpuBlockModel, MODEL_MIP_COUNT, ModelBakeInput,
-    ModelBakery, ModelFace, ModelQuadInput, QuadLayer, QuadTint, SpriteSource,
+    ModelBakery, ModelFace, ModelQuadInput, ProxyParts, QuadLayer, QuadTint, SpriteSource,
 };
 use horizon_world::registry::{BlockRegistry, BlockStateId};
 
@@ -34,6 +34,8 @@ pub struct BakedModelCatalog {
     pub bakery: ModelBakery,
     /// Mapping from Horizon `BlockStateId.0` to deduplicated `model_id: u16`.
     pub state_to_model: Vec<u16>,
+    /// Per state: extra stair-proxy box models emitted beside the primary model.
+    pub state_proxy: Vec<ProxyParts>,
 }
 
 /// GPU-side `ModelStore` holding the impostor `Texture2DArray`, 64-byte model SSBO,
@@ -461,40 +463,39 @@ struct ProxyFace {
     is_solid_opaque: bool,
 }
 
-/// Explicit block-name whitelist for the full-cube proxy.
+/// Explicit block-name whitelist for the coarse full-cube proxy.
 ///
-/// Stairs, fences, and walls are built from opaque boxes sharing one texture
-/// family, so a textured cube is a faithful coarse stand-in. Other opaque
-/// multi-plane models (fence gates, anvils, cauldrons, bells, pistons, shelves,
-/// hoppers, composters, brewing stands, ...) are sparse or have several
-/// unrelated sprites; filling their whole cell would invent geometry and pick
-/// an arbitrary sprite, so they keep the existing handling.
+/// Fences and walls are built from opaque boxes sharing one texture family, so
+/// a textured cube is an acceptable coarse stand-in at distance. Stairs are
+/// NOT proxied as full cubes: they use the multi-box stair proxy below so the
+/// stepped silhouette is preserved. Other opaque multi-plane models (fence
+/// gates, anvils, cauldrons, bells, pistons, shelves, hoppers, composters,
+/// brewing stands, ...) are sparse or have several unrelated sprites; filling
+/// their whole cell would invent geometry and pick an arbitrary sprite, so they
+/// keep the existing handling.
 #[inline]
 fn is_full_cube_proxy_block(name: &str) -> bool {
     // Exact suffixes: `*_fence` excludes `*_fence_gate`; `*_wall` excludes
     // wall signs, torches, banners, and other wall-mounted blocks.
-    name.ends_with("_stairs") || name.ends_with("_fence") || name.ends_with("_wall")
+    name.ends_with("_fence") || name.ends_with("_wall")
+}
+
+/// Exact suffix whitelist for the true stair-shaped multi-box proxy.
+#[inline]
+fn is_stair_proxy_block(name: &str) -> bool {
+    name.ends_with("_stairs")
 }
 
 /// Returns the per-direction sprite (layer, tint index, constant colour) when
-/// `name` is whitelisted and its model is fully opaque solid geometry spanning
-/// more than one depth plane on at least one face direction. Returns `None` for
-/// non-whitelisted blocks, ordinary full cubes, and single-plane boxes such as
-/// slabs, which keep their exact baked impostor.
-fn multi_plane_opaque_proxy(
-    name: &str,
-    faces: impl IntoIterator<Item = ProxyFace>,
-) -> Option<[(u32, i32, Option<i32>); 6]> {
-    if !is_full_cube_proxy_block(name) {
-        return None;
-    }
+/// `faces` is fully opaque solid geometry spanning more than one depth plane on
+/// at least one face direction. Returns `None` for ordinary full cubes,
+/// single-plane boxes such as slabs, and any cutout/translucent/mixed model.
+fn multi_plane_opaque_proxy(faces: &[ProxyFace]) -> Option<[(u32, i32, Option<i32>); 6]> {
     const EPS: f32 = 1.0e-4;
     let mut plane = [None::<f32>; 6];
     let mut sprite: [Option<(u32, i32, Option<i32>)>; 6] = [None; 6];
-    let mut any = false;
     let mut multi_plane = false;
-    for face in faces {
-        any = true;
+    for &face in faces {
         if !face.is_solid_opaque {
             // Cutout/translucent/mixed models keep their existing handling.
             return None;
@@ -519,7 +520,7 @@ fn multi_plane_opaque_proxy(
             Some(_) => {}
         }
     }
-    if !any || !multi_plane {
+    if faces.is_empty() || !multi_plane {
         return None;
     }
     let mut out = [(0u32, 0i32, None); 6];
@@ -527,6 +528,212 @@ fn multi_plane_opaque_proxy(
         *slot = chosen?;
     }
     Some(out)
+}
+
+/// Coarse full-cube proxy for whitelisted fence/wall blocks only.
+fn coarse_cube_proxy(name: &str, faces: &[ProxyFace]) -> Option<[(u32, i32, Option<i32>); 6]> {
+    if !is_full_cube_proxy_block(name) {
+        return None;
+    }
+    multi_plane_opaque_proxy(faces)
+}
+
+/// Per-direction opaque sprites of a stair model, keyed by world facing.
+/// Stairs use one texture family per block, so the first opaque face for each
+/// direction is the correct sprite for projecting that direction onto every
+/// proxy box. Returns `None` if any face is cutout/translucent or a direction
+/// has no opaque face.
+fn opaque_directional_sprites(faces: &[ProxyFace]) -> Option<[(u32, i32, Option<i32>); 6]> {
+    if faces.is_empty() || faces.iter().any(|face| !face.is_solid_opaque) {
+        return None;
+    }
+    let mut sprite: [Option<(u32, i32, Option<i32>)>; 6] = [None; 6];
+    for &face in faces {
+        let dir = face.facing as usize;
+        if sprite[dir].is_none() {
+            sprite[dir] = Some((face.layer, face.tint_index, face.color));
+        }
+    }
+    let mut out = [(0u32, 0i32, None); 6];
+    for (slot, chosen) in out.iter_mut().zip(sprite) {
+        *slot = chosen?;
+    }
+    Some(out)
+}
+
+/// A stair is the union of a full-footprint half-slab (its base layer) and one
+/// to three half-cells in the opposite layer. `boxes[..count]` are the
+/// axis-aligned cuboids to bake as ordinary impostor models, base slab first.
+#[derive(Clone, Debug, PartialEq)]
+struct StairProxyPlan {
+    sprites: [(u32, i32, Option<i32>); 6],
+    boxes: [([f32; 3], [f32; 3]); 3],
+    count: usize,
+}
+
+const fn stair_bit(xi: usize, zi: usize) -> u8 {
+    1 << (xi + 2 * zi)
+}
+
+// Occupancy of the unrotated bottom stair models in the upper layer.
+// Canonical `block/stairs`: upper step over the +X (east) half.
+const STAIR_STRAIGHT_MASK: u8 = stair_bit(1, 0) | stair_bit(1, 1);
+// Canonical `block/inner_stairs`: +X half plus north-west corner (+z high).
+const STAIR_INNER_MASK: u8 = stair_bit(1, 0) | stair_bit(1, 1) | stair_bit(0, 1);
+// Canonical `block/outer_stairs`: only the south-east quarter.
+const STAIR_OUTER_MASK: u8 = stair_bit(1, 1);
+
+/// `x = 180` flips world Z (and Y, handled by swapping the layer).
+fn flip_z_cells(mask: u8) -> u8 {
+    let mut out = 0u8;
+    for zi in 0..2 {
+        for xi in 0..2 {
+            if mask & stair_bit(xi, zi) != 0 {
+                out |= stair_bit(xi, 1 - zi);
+            }
+        }
+    }
+    out
+}
+
+/// Clockwise `y = 90` (east -> south -> west -> north).
+fn rotate_y90_cells(mask: u8) -> u8 {
+    let mut out = 0u8;
+    for zi in 0..2 {
+        for xi in 0..2 {
+            if mask & stair_bit(xi, zi) != 0 {
+                out |= stair_bit(1 - zi, xi);
+            }
+        }
+    }
+    out
+}
+
+/// Horizontal facing of a stair in clockwise `y` quarter-turns from east.
+fn facing_quarter_turns(facing: &str) -> Option<u8> {
+    match facing {
+        "east" => Some(0),
+        "south" => Some(1),
+        "west" => Some(2),
+        "north" => Some(3),
+        _ => None,
+    }
+}
+
+/// Occupancy mask of the partial layer for one stair state, or `None` for
+/// unknown properties.
+fn stair_partial_mask(facing: &str, half: &str, shape: &str) -> Option<u8> {
+    let facing_turn = facing_quarter_turns(facing)?;
+    let outer = shape.starts_with("outer_");
+    let inner = shape.starts_with("inner_");
+    let straight = shape == "straight";
+    if !straight && !inner && !outer {
+        return None;
+    }
+    let canonical = if straight {
+        STAIR_STRAIGHT_MASK
+    } else if inner {
+        STAIR_INNER_MASK
+    } else {
+        STAIR_OUTER_MASK
+    };
+    let left = shape.ends_with("_left");
+    let mask = match half {
+        "bottom" => canonical,
+        "top" => flip_z_cells(canonical),
+        _ => return None,
+    };
+    // Vanilla blockstate rotations: bottom straight/right use the facing turn
+    // directly, bottom left variants add 270; top straight/left use the facing
+    // turn directly, top right variants add 90.
+    let extra = if straight {
+        0
+    } else if (half == "bottom" && left) || (half == "top" && !left) {
+        if half == "bottom" { 3 } else { 1 }
+    } else {
+        0
+    };
+    let turns = (facing_turn + extra) % 4;
+    let mut rotated = mask;
+    for _ in 0..turns {
+        rotated = rotate_y90_cells(rotated);
+    }
+    Some(rotated)
+}
+
+/// Splits one stair layer's 2×2 half-cell mask into at most two cuboids.
+#[allow(clippy::too_many_arguments)]
+fn stair_layer_boxes(
+    mask: u8,
+    y0: f32,
+    y1: f32,
+    boxes: &mut [([f32; 3], [f32; 3]); 3],
+    count: &mut usize,
+) {
+    let mut push = |min: [f32; 3], max: [f32; 3]| {
+        boxes[*count] = (min, max);
+        *count += 1;
+    };
+    let row_z0 = mask & 0b0011;
+    let row_z1 = (mask >> 2) & 0b0011;
+    if row_z0 == row_z1 && (row_z0 == 0b0001 || row_z0 == 0b0010) {
+        // Straight along Z: both rows share the same single X half.
+        let x0 = if row_z0 == 0b0001 { 0.0 } else { 0.5 };
+        push([x0, y0, 0.0], [x0 + 0.5, y1, 1.0]);
+        return;
+    }
+    for (zi, row) in [(0usize, row_z0), (1usize, row_z1)] {
+        let z0 = zi as f32 * 0.5;
+        match row {
+            0b0000 => {}
+            0b0011 => push([0.0, y0, z0], [1.0, y1, z0 + 0.5]),
+            _ => {
+                if row & 0b0001 != 0 {
+                    push([0.0, y0, z0], [0.5, y1, z0 + 0.5]);
+                }
+                if row & 0b0010 != 0 {
+                    push([0.5, y0, z0], [1.0, y1, z0 + 0.5]);
+                }
+            }
+        }
+    }
+}
+
+/// Builds the stair-shaped proxy plan from explicit state properties plus the
+/// state's actual opaque faces (for per-direction sprites).
+fn stair_proxy_plan(
+    facing: &str,
+    half: &str,
+    shape: &str,
+    faces: &[ProxyFace],
+) -> Option<StairProxyPlan> {
+    let sprites = opaque_directional_sprites(faces)?;
+    let partial = stair_partial_mask(facing, half, shape)?;
+    if partial == 0 || partial == 0b1111 {
+        return None;
+    }
+    let base_layer = match half {
+        "bottom" => 0usize,
+        "top" => 1usize,
+        _ => return None,
+    };
+    let partial_layer = 1 - base_layer;
+    let layer_y = |layer: usize| -> (f32, f32) { if layer == 0 { (0.0, 0.5) } else { (0.5, 1.0) } };
+    let mut boxes = [([0.0f32; 3], [1.0f32; 3]); 3];
+    let mut count = 0usize;
+    let (base_y0, base_y1) = layer_y(base_layer);
+    boxes[count] = ([0.0, base_y0, 0.0], [1.0, base_y1, 1.0]);
+    count += 1;
+    let (partial_y0, partial_y1) = layer_y(partial_layer);
+    stair_layer_boxes(partial, partial_y0, partial_y1, &mut boxes, &mut count);
+    if count == 0 || count > boxes.len() {
+        return None;
+    }
+    Some(StairProxyPlan {
+        sprites,
+        boxes,
+        count,
+    })
 }
 
 /// Canonical full-cube quads, same outward winding as the fluid baker.
@@ -570,20 +777,41 @@ const PROXY_CUBE_POSITIONS: [[[f32; 3]; 4]; 6] = [
 ];
 const PROXY_CUBE_UVS: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
 
-fn full_cube_proxy_quads(faces: [(u32, QuadTint); 6]) -> Vec<ModelQuadInput> {
+/// Builds six outward-wound quads for the axis-aligned cuboid `min..max` using
+/// one `(sprite_id, tint)` per canonical face direction
+/// `[DOWN, UP, NORTH, SOUTH, WEST, EAST]`.
+fn cuboid_proxy_quads(
+    min: [f32; 3],
+    max: [f32; 3],
+    faces: [(u32, QuadTint); 6],
+) -> Vec<ModelQuadInput> {
     faces
         .into_iter()
         .enumerate()
-        .map(|(i, (sprite_id, tint))| ModelQuadInput {
-            positions: PROXY_CUBE_POSITIONS[i],
-            uvs: PROXY_CUBE_UVS,
-            sprite_id,
-            layer: QuadLayer::Solid,
-            tint,
-            double_sided: false,
-            cull_face: Some(ModelFace::ALL[i]),
+        .map(|(i, (sprite_id, tint))| {
+            let positions = std::array::from_fn(|corner| {
+                let unit = PROXY_CUBE_POSITIONS[i][corner];
+                [
+                    min[0] + (max[0] - min[0]) * unit[0],
+                    min[1] + (max[1] - min[1]) * unit[1],
+                    min[2] + (max[2] - min[2]) * unit[2],
+                ]
+            });
+            ModelQuadInput {
+                positions,
+                uvs: PROXY_CUBE_UVS,
+                sprite_id,
+                layer: QuadLayer::Solid,
+                tint,
+                double_sided: false,
+                cull_face: Some(ModelFace::ALL[i]),
+            }
         })
         .collect()
+}
+
+fn full_cube_proxy_quads(faces: [(u32, QuadTint); 6]) -> Vec<ModelQuadInput> {
+    cuboid_proxy_quads([0.0; 3], [1.0; 3], faces)
 }
 
 /// Bakes all block states into a deduplicated [`ModelBakery`] using CPU-resident
@@ -598,6 +826,7 @@ pub fn bake_models_from_render_assets(
     let mut bakery = ModelBakery::new();
     let state_count = registry.len();
     let mut state_to_model = vec![AIR_MODEL_ID; state_count];
+    let mut state_proxy = vec![ProxyParts::EMPTY; state_count];
 
     // Pre-bake standard fluid models so waterlogged blocks can link to them.
     let water_layer = render
@@ -668,9 +897,9 @@ pub fn bake_models_from_render_assets(
             continue;
         }
 
-        let opaque_proxy = multi_plane_opaque_proxy(
-            name,
-            models.iter().flat_map(|(_, baked)| {
+        let proxy_faces: Vec<ProxyFace> = models
+            .iter()
+            .flat_map(|(_, baked)| {
                 baked.faces.iter().map(|face| ProxyFace {
                     facing: face.quad.facing,
                     positions: face.quad.positions,
@@ -679,8 +908,89 @@ pub fn bake_models_from_render_assets(
                     color: face.quad.color,
                     is_solid_opaque: face.opaque && !face.translucent,
                 })
-            }),
-        );
+            })
+            .collect();
+
+        // Solid opaque stairs get a true stair-shaped proxy: a base half-slab
+        // plus one or two step cuboids, each baked as an ordinary impostor.
+        if is_stair_proxy_block(name) {
+            let stair_props = match (
+                state.properties.get("facing"),
+                state.properties.get("half"),
+                state.properties.get("shape"),
+            ) {
+                (Some(facing), Some(half), Some(shape)) => {
+                    Some((facing.as_str(), half.as_str(), shape.as_str()))
+                }
+                _ => None,
+            };
+            if let Some((facing, half, shape)) = stair_props
+                && let Some(plan) = stair_proxy_plan(facing, half, shape, &proxy_faces)
+            {
+                let face_sprites = plan.sprites.map(|(sprite_id, tint_index, color)| {
+                    let tint = if let Some(color) = color {
+                        QuadTint::Constant((color as u32) & 0x00FF_FFFF)
+                    } else {
+                        tint_source_to_quad_tint(tables.tint_source(state_id, tint_index))
+                    };
+                    (sprite_id, tint)
+                });
+                let light_emission = models
+                    .iter()
+                    .flat_map(|(_, baked)| baked.faces.iter())
+                    .map(|face| face.quad.light_emission)
+                    .max()
+                    .unwrap_or(0);
+                let has_ao = models.iter().all(|(_, baked)| baked.ambient_occlusion);
+                let is_waterlogged = state
+                    .properties
+                    .get("waterlogged")
+                    .is_some_and(|v| v == "true");
+                let fluid_model_id = if is_waterlogged || is_always_submerged_aquatic_plant(name) {
+                    water_model_id
+                } else {
+                    AIR_MODEL_ID
+                };
+                let mut ids = [AIR_MODEL_ID; 3];
+                let mut all_baked = true;
+                for (slot, id) in ids.iter_mut().enumerate().take(plan.count) {
+                    let (min, max) = plan.boxes[slot];
+                    let quads = cuboid_proxy_quads(min, max, face_sprites);
+                    *id = bakery.bake_model(
+                        &ModelBakeInput {
+                            quads,
+                            fluid_model_id,
+                            light_emission,
+                            has_ao,
+                            ..Default::default()
+                        },
+                        &sprites,
+                    );
+                    if *id == AIR_MODEL_ID {
+                        all_baked = false;
+                        break;
+                    }
+                }
+                if all_baked {
+                    state_to_model[raw_id] = ids[0];
+                    state_proxy[raw_id] = match plan.count {
+                        1 => ProxyParts::EMPTY,
+                        2 => ProxyParts {
+                            extra: [ids[1], AIR_MODEL_ID],
+                            count: 1,
+                        },
+                        3 => ProxyParts {
+                            extra: [ids[1], ids[2]],
+                            count: 2,
+                        },
+                        _ => ProxyParts::EMPTY,
+                    };
+                    continue;
+                }
+            }
+        }
+
+        let opaque_proxy = coarse_cube_proxy(name, &proxy_faces);
 
         let mut quads = Vec::new();
         let mut light_emission = 0u8;
@@ -721,11 +1031,10 @@ pub fn bake_models_from_render_assets(
             }
         }
         if let Some(proxy) = opaque_proxy {
-            // Whitelisted stairs/fences/walls cannot be represented by one
-            // average-depth rectangle per face: the average plane lands between
-            // real surfaces and greedy-merged masks stretch over a whole run of
-            // blocks. Draw them as solid full cubes textured with their own
-            // per-face sprites.
+            // Fences and walls still use the coarse full-cube proxy: one
+            // average-depth plane per face lands between real surfaces and
+            // greedy-merged masks stretch over a run of blocks. Draw them as
+            // solid full cubes textured with their own per-face sprites.
             let proxy = proxy.map(|(sprite_id, tint_index, color)| {
                 let tint = if let Some(color) = color {
                     QuadTint::Constant((color as u32) & 0x00FF_FFFF)
@@ -782,6 +1091,7 @@ pub fn bake_models_from_render_assets(
     BakedModelCatalog {
         bakery,
         state_to_model,
+        state_proxy,
     }
 }
 
@@ -789,7 +1099,8 @@ pub fn bake_models_from_render_assets(
 mod tests {
     use super::{
         AIR_MODEL_ID, Direction, ModelBakeInput, ModelBakery, ModelFace, ProxyFace, QuadTint,
-        full_cube_proxy_quads, is_full_cube_proxy_block, multi_plane_opaque_proxy,
+        coarse_cube_proxy, cuboid_proxy_quads, full_cube_proxy_quads, is_full_cube_proxy_block,
+        is_stair_proxy_block, stair_partial_mask, stair_proxy_plan,
     };
     use super::{
         biome_rgb_table_from_biomes, is_always_submerged_aquatic_plant, is_cross_vegetation_block,
@@ -981,8 +1292,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn multi_plane_stairs_fall_back_to_full_cube_proxy() {
+    fn stair_like_faces() -> Vec<ProxyFace> {
         let mut faces = Vec::new();
         // Lower full slab [0,0,0]..[1,0.5,1].
         for (facing, depth) in [
@@ -998,14 +1308,35 @@ mod tests {
         // Upper step [0.5,0.5,0]..[1,1,1] adds a second plane on Up and West.
         faces.push(proxy_face(Direction::Up, 1.0, 7, true));
         faces.push(proxy_face(Direction::West, 0.5, 7, true));
-        let proxy = multi_plane_opaque_proxy("minecraft:oak_stairs", faces)
-            .expect("stairs need the full-cube proxy");
-        assert_eq!(proxy, [(7, -1, None); 6]);
+        faces
+    }
+
+    fn face_sprites(layer: u32) -> [(u32, i32, Option<i32>); 6] {
+        [(layer, -1, None); 6]
+    }
+
+    fn assert_stair_boxes(plan: &super::StairProxyPlan, expected: &[([f32; 3], [f32; 3])]) {
+        assert_eq!(plan.count, expected.len());
+        for (slot, want) in expected.iter().enumerate() {
+            assert_eq!(&plan.boxes[slot], want, "box {slot}");
+        }
+    }
+
+    #[test]
+    fn multi_plane_fences_and_walls_keep_coarse_full_cube_proxy() {
+        let faces = stair_like_faces();
+        for name in ["minecraft:oak_fence", "minecraft:cobblestone_wall"] {
+            assert_eq!(
+                coarse_cube_proxy(name, &faces),
+                Some([(7, -1, None); 6]),
+                "{name} should keep the coarse cube proxy"
+            );
+        }
     }
 
     #[test]
     fn single_plane_slab_keeps_its_exact_impostor() {
-        let faces = [
+        let faces: Vec<ProxyFace> = [
             (Direction::Down, 0.0),
             (Direction::Up, 0.5),
             (Direction::North, 0.0),
@@ -1014,42 +1345,45 @@ mod tests {
             (Direction::East, 1.0),
         ]
         .into_iter()
-        .map(|(facing, depth)| proxy_face(facing, depth, 3, true));
-        assert_eq!(
-            multi_plane_opaque_proxy("minecraft:stone_slab", faces.clone()),
-            None
-        );
-        // Even a whitelisted family keeps its baked impostor when single-plane.
-        assert_eq!(
-            multi_plane_opaque_proxy("minecraft:oak_stairs", faces),
-            None
-        );
+        .map(|(facing, depth)| proxy_face(facing, depth, 3, true))
+        .collect();
+        assert_eq!(coarse_cube_proxy("minecraft:stone_slab", &faces), None);
+        // Even a whitelisted fence family keeps its baked impostor when single-plane.
+        assert_eq!(coarse_cube_proxy("minecraft:oak_fence", &faces), None);
     }
 
     #[test]
     fn cutout_multi_plane_model_is_not_replaced_by_an_opaque_cube() {
-        let mut faces = Vec::new();
-        for facing in Direction::ALL {
-            faces.push(proxy_face(facing, 0.0, 9, true));
-        }
-        faces.push(proxy_face(Direction::Up, 0.5, 9, false));
-        assert_eq!(
-            multi_plane_opaque_proxy("minecraft:oak_stairs", faces),
-            None
-        );
+        let mut faces = stair_like_faces();
+        faces[0].is_solid_opaque = false;
+        assert_eq!(coarse_cube_proxy("minecraft:oak_fence", &faces), None);
+        assert_eq!(stair_proxy_plan("east", "bottom", "straight", &faces), None);
     }
 
     #[test]
-    fn proxy_whitelist_allows_only_stairs_fences_and_walls() {
+    fn proxy_whitelists_separate_stairs_from_coarse_cube_families() {
         for name in [
-            "minecraft:oak_stairs",
-            "minecraft:dark_oak_stairs",
             "minecraft:oak_fence",
             "minecraft:crimson_fence",
             "minecraft:cobblestone_wall",
             "minecraft:polished_tuff_wall",
         ] {
             assert!(is_full_cube_proxy_block(name), "{name} should be proxied");
+            assert!(!is_stair_proxy_block(name), "{name} is not a stair");
+        }
+        for name in [
+            "minecraft:oak_stairs",
+            "minecraft:dark_oak_stairs",
+            "minecraft:packed_ice_brick_stairs",
+        ] {
+            assert!(
+                is_stair_proxy_block(name),
+                "{name} should get the stair proxy"
+            );
+            assert!(
+                !is_full_cube_proxy_block(name),
+                "{name} must not collapse to a full cube"
+            );
         }
         for name in [
             "minecraft:oak_fence_gate",
@@ -1075,6 +1409,7 @@ mod tests {
                 !is_full_cube_proxy_block(name),
                 "{name} must not be proxied"
             );
+            assert!(!is_stair_proxy_block(name), "{name} is not a stair");
         }
     }
 
@@ -1082,19 +1417,7 @@ mod tests {
     fn non_whitelisted_multi_plane_models_never_get_proxy() {
         // Stair-like opaque multi-plane geometry would pass the geometry check;
         // the block-name whitelist must reject these before inspecting faces.
-        let mut faces = Vec::new();
-        for (facing, depth) in [
-            (Direction::Down, 0.0),
-            (Direction::Up, 0.5),
-            (Direction::North, 0.0),
-            (Direction::South, 1.0),
-            (Direction::West, 0.0),
-            (Direction::East, 1.0),
-        ] {
-            faces.push(proxy_face(facing, depth, 7, true));
-        }
-        faces.push(proxy_face(Direction::Up, 1.0, 7, true));
-        faces.push(proxy_face(Direction::West, 0.5, 7, true));
+        let faces = stair_like_faces();
         for name in [
             "minecraft:oak_fence_gate",
             "minecraft:anvil",
@@ -1108,22 +1431,134 @@ mod tests {
             "minecraft:bell",
         ] {
             assert_eq!(
-                multi_plane_opaque_proxy(name, faces.clone()),
+                coarse_cube_proxy(name, &faces),
                 None,
                 "{name} must not receive the full-cube proxy"
             );
+            assert!(!is_stair_proxy_block(name), "{name} is not a stair");
         }
-        for name in [
-            "minecraft:oak_stairs",
-            "minecraft:oak_fence",
-            "minecraft:cobblestone_wall",
-        ] {
-            assert_eq!(
-                multi_plane_opaque_proxy(name, faces.clone()),
-                Some([(7, -1, None); 6]),
-                "{name} should receive the full-cube proxy"
-            );
-        }
+        // Stairs never take the coarse cube path; they go through the plan.
+        assert_eq!(coarse_cube_proxy("minecraft:oak_stairs", &faces), None);
+    }
+
+    #[test]
+    fn straight_bottom_stair_plan_is_base_slab_plus_step_box() {
+        let faces = stair_like_faces();
+        let plan = stair_proxy_plan("east", "bottom", "straight", &faces).expect("stair plan");
+        assert_eq!(plan.sprites, face_sprites(7));
+        assert_eq!(
+            plan.boxes[0],
+            ([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]),
+            "first box is the half-height base slab, not a full cube"
+        );
+        // Facing east: the upper step covers only the +X half.
+        assert_stair_boxes(
+            &plan,
+            &[
+                ([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]),
+                ([0.5, 0.5, 0.0], [1.0, 1.0, 1.0]),
+            ],
+        );
+    }
+
+    #[test]
+    fn straight_stair_plan_handles_all_facings_and_top_half() {
+        let faces = stair_like_faces();
+        let step = |facing: &str, half: &str| {
+            let plan = stair_proxy_plan(facing, half, "straight", &faces).expect("stair plan");
+            assert_eq!(plan.count, 2);
+            // Base slab always fills the footprint at its half of the cell.
+            let base = if half == "bottom" {
+                ([0.0, 0.0, 0.0], [1.0, 0.5, 1.0])
+            } else {
+                ([0.0, 0.5, 0.0], [1.0, 1.0, 1.0])
+            };
+            assert_eq!(plan.boxes[0], base, "{facing}/{half} base");
+            plan.boxes[1]
+        };
+        assert_eq!(step("east", "bottom"), ([0.5, 0.5, 0.0], [1.0, 1.0, 1.0]));
+        assert_eq!(step("south", "bottom"), ([0.0, 0.5, 0.5], [1.0, 1.0, 1.0]));
+        assert_eq!(step("west", "bottom"), ([0.0, 0.5, 0.0], [0.5, 1.0, 1.0]));
+        assert_eq!(step("north", "bottom"), ([0.0, 0.5, 0.0], [1.0, 1.0, 0.5]));
+        assert_eq!(step("east", "top"), ([0.5, 0.0, 0.0], [1.0, 0.5, 1.0]));
+        assert_eq!(step("south", "top"), ([0.0, 0.0, 0.5], [1.0, 0.5, 1.0]));
+        assert_eq!(step("west", "top"), ([0.0, 0.0, 0.0], [0.5, 0.5, 1.0]));
+        assert_eq!(step("north", "top"), ([0.0, 0.0, 0.0], [1.0, 0.5, 0.5]));
+    }
+
+    #[test]
+    fn inner_and_outer_stair_plans_cover_the_vanilla_quarter_patterns() {
+        // Canonical masks: inner = 3 cells (L), outer = 1 corner cell.
+        assert_eq!(
+            stair_partial_mask("east", "bottom", "inner_right"),
+            Some(0b1110)
+        );
+        assert_eq!(
+            stair_partial_mask("east", "bottom", "outer_right"),
+            Some(0b1000)
+        );
+        assert_eq!(
+            stair_partial_mask("east", "top", "inner_left"),
+            Some(0b1011)
+        );
+        let faces = stair_like_faces();
+        let inner = stair_proxy_plan("east", "bottom", "inner_right", &faces).expect("inner plan");
+        assert_stair_boxes(
+            &inner,
+            &[
+                ([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]),
+                ([0.5, 0.5, 0.0], [1.0, 1.0, 0.5]),
+                ([0.0, 0.5, 0.5], [1.0, 1.0, 1.0]),
+            ],
+        );
+        let outer = stair_proxy_plan("east", "bottom", "outer_right", &faces).expect("outer plan");
+        assert_stair_boxes(
+            &outer,
+            &[
+                ([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]),
+                ([0.5, 0.5, 0.5], [1.0, 1.0, 1.0]),
+            ],
+        );
+    }
+
+    #[test]
+    fn stair_proxy_boxes_bake_as_non_full_cuboids() {
+        let mut sprites = VecSpriteSource::new();
+        let layer = sprites.add(16, 16, [190u8, 110, 70, 255].repeat(256));
+        let mut bakery = ModelBakery::new();
+        let ids: Vec<u16> = [
+            ([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]),
+            ([0.5, 0.5, 0.0], [1.0, 1.0, 1.0]),
+        ]
+        .into_iter()
+        .map(|(min, max)| {
+            bakery.bake_model(
+                &ModelBakeInput {
+                    quads: cuboid_proxy_quads(min, max, [(layer, QuadTint::None); 6]),
+                    ..Default::default()
+                },
+                &sprites,
+            )
+        })
+        .collect();
+        let base = bakery.model(ids[0]).expect("base model");
+        let step = bakery.model(ids[1]).expect("step model");
+        // Neither component is a full cube: the stair silhouette must stay open
+        // in its missing quadrant instead of becoming a solid block.
+        assert!(!base.gpu.is_full_occluding());
+        assert!(!step.gpu.is_full_occluding());
+        // Base slab: full footprint, top surface at half height (indent 32/64).
+        let base_up = base.gpu.face(ModelFace::Up);
+        assert_eq!(base_up.bounds, [0, 15, 0, 15]);
+        assert_eq!(base_up.indent_64, 32);
+        // Step box: top at full height over the +X half only.
+        let step_up = step.gpu.face(ModelFace::Up);
+        assert_eq!(step_up.bounds, [8, 15, 0, 15]);
+        assert_eq!(step_up.indent_64, 0);
+        // Step box: its -X face is exposed only above the middle height.
+        let step_west = step.gpu.face(ModelFace::West);
+        assert_eq!(step_west.bounds, [0, 15, 0, 7]);
+        assert_eq!(step_west.indent_64, 32);
     }
 
     #[test]

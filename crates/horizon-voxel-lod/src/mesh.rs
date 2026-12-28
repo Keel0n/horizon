@@ -965,12 +965,48 @@ impl ModelMetaEntry {
     }
 }
 
+/// Extra proxy component models emitted in addition to a voxel's primary model.
+///
+/// Stairs are baked as a union of two or three axis-aligned cuboids (a base
+/// half-slab plus one or two upper/lower step boxes). The primary model is the
+/// base slab resolved through the block map; `extra` holds the remaining box
+/// models. Empty for every non-proxy voxel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProxyParts {
+    /// Additional component `model_id`s emitted after the primary model.
+    pub extra: [u16; 2],
+    /// Number of valid entries in `extra` (`0..=2`).
+    pub count: u8,
+}
+
+impl ProxyParts {
+    /// No proxy components.
+    pub const EMPTY: Self = Self {
+        extra: [AIR_MODEL_ID; 2],
+        count: 0,
+    };
+
+    /// `true` when this voxel expands to multi-box proxy geometry.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.count == 0
+    }
+
+    /// Iterates the extra component model ids.
+    #[inline]
+    pub fn ids(self) -> impl Iterator<Item = u16> {
+        self.extra.into_iter().take(self.count as usize)
+    }
+}
+
 /// CPU-side model metadata lookup table bridging [`ModelBakery`] / [`GpuBlockModel`]
 /// to the 3-layer bitmask mesher.
 #[derive(Clone, Debug)]
 pub struct ModelMetadataTable {
     entries: Vec<ModelMetaEntry>,
     block_to_model: Option<Vec<u16>>,
+    /// Multi-box proxy components indexed by voxel `block_id` (material id).
+    proxy_parts: Vec<ProxyParts>,
 }
 
 impl Default for ModelMetadataTable {
@@ -985,6 +1021,7 @@ impl ModelMetadataTable {
         Self {
             entries: vec![ModelMetaEntry::AIR],
             block_to_model: None,
+            proxy_parts: Vec::new(),
         }
     }
 
@@ -998,6 +1035,7 @@ impl ModelMetadataTable {
         Self {
             entries,
             block_to_model: None,
+            proxy_parts: Vec::new(),
         }
     }
 
@@ -1010,6 +1048,7 @@ impl ModelMetadataTable {
         Self {
             entries,
             block_to_model: None,
+            proxy_parts: Vec::new(),
         }
     }
 
@@ -1026,6 +1065,21 @@ impl ModelMetadataTable {
     pub fn with_block_map(mut self, block_to_model: Vec<u16>) -> Self {
         self.block_to_model = Some(block_to_model);
         self
+    }
+
+    /// Attaches per-`block_id` multi-box proxy component models.
+    pub fn with_proxy_parts(mut self, proxy_parts: Vec<ProxyParts>) -> Self {
+        self.proxy_parts = proxy_parts;
+        self
+    }
+
+    /// Proxy components for a voxel `block_id` (material id), or [`ProxyParts::EMPTY`].
+    #[inline]
+    pub fn proxy_parts(&self, block_id: u32) -> ProxyParts {
+        self.proxy_parts
+            .get(block_id as usize)
+            .copied()
+            .unwrap_or(ProxyParts::EMPTY)
     }
 
     /// Resolves a voxel's `block_id` into its `model_id: u16`.
@@ -1370,6 +1424,12 @@ fn fluid_model_id_of(id: u16, entry: ModelMetaEntry) -> u16 {
     } else {
         entry.fluid_model_id
     }
+}
+
+/// `true` for voxels whose faces are emitted as multi-box proxy components.
+#[inline]
+fn is_proxy_voxel(v: PackedVoxel, models: Option<&ModelMetadataTable>) -> bool {
+    models.is_some_and(|t| !t.proxy_parts(v.block_id()).is_empty())
 }
 
 fn build_bitmasks(
@@ -1784,6 +1844,9 @@ fn mesh_brick_inner(
                         let x = op_bits.trailing_zeros() as usize;
                         op_bits &= op_bits - 1;
                         let voxel = brick.get(x, y, z);
+                        if is_proxy_voxel(voxel, models) {
+                            continue;
+                        }
                         let (model_id, meta) = resolve_entry(voxel, models);
                         let nb = sample_neighbor(brick, neighbors, face, x, y, z);
                         if (nop_adj & (1u32 << x)) != 0
@@ -1817,6 +1880,9 @@ fn mesh_brick_inner(
                             let x = nop_bits.trailing_zeros() as usize;
                             nop_bits &= nop_bits - 1;
                             let voxel = brick.get(x, y, z);
+                            if is_proxy_voxel(voxel, models) {
+                                continue;
+                            }
                             let (model_id, meta) = resolve_entry(voxel, models);
                             if meta.is_double_sided() {
                                 continue;
@@ -1983,6 +2049,9 @@ fn mesh_brick_inner(
                         let x = op_bits.trailing_zeros() as usize;
                         op_bits &= op_bits - 1;
                         let voxel = brick.get(x, y, z);
+                        if is_proxy_voxel(voxel, models) {
+                            continue;
+                        }
                         let (model_id, meta) = resolve_entry(voxel, models);
                         let nb = sample_neighbor(brick, neighbors, face, x, y, z);
                         if (nop_adj & (1u32 << x)) != 0
@@ -2013,6 +2082,9 @@ fn mesh_brick_inner(
                             let x = nop_bits.trailing_zeros() as usize;
                             nop_bits &= nop_bits - 1;
                             let voxel = brick.get(x, y, z);
+                            if is_proxy_voxel(voxel, models) {
+                                continue;
+                            }
                             let (model_id, meta) = resolve_entry(voxel, models);
                             if meta.is_double_sided() {
                                 continue;
@@ -2170,6 +2242,55 @@ fn mesh_brick_inner(
                         blk,
                     ));
                     aabb.expand([x as u8, y as u8, z as u8], [x as u8, y as u8, z as u8]);
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2b. Multi-box proxy components (stairs)
+    //
+    // A stair is baked as a base half-slab plus one or two step boxes. Every
+    // component is an ordinary closed axis-aligned cuboid impostor; emit all of
+    // its faces at unit span (no greedy merging). Interfaces between touching
+    // boxes have opposite normals and are hidden by the outer faces of the
+    // neighbouring box, while a face exposed through a neighbour's missing
+    // quadrant stays visible.
+    // -------------------------------------------------------------------------
+    if let Some(table) = models
+        && !table.proxy_parts.is_empty()
+    {
+        for y in 0..BRICK_SIZE {
+            for z in 0..BRICK_SIZE {
+                for x in 0..BRICK_SIZE {
+                    let voxel = brick.get(x, y, z);
+                    if voxel.is_air() {
+                        continue;
+                    }
+                    let parts = table.proxy_parts(voxel.block_id());
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    let primary = table.resolve_model_id(voxel.block_id());
+                    aabb.expand([x as u8, y as u8, z as u8], [x as u8, y as u8, z as u8]);
+                    for model_id in std::iter::once(primary).chain(parts.ids()) {
+                        let meta = table.entry(model_id);
+                        if meta.is_empty() {
+                            continue;
+                        }
+                        for face in FaceDir::CARDINALS {
+                            if !meta.face_exists(face) {
+                                continue;
+                            }
+                            let nb = sample_neighbor(brick, neighbors, face, x, y, z);
+                            let (sky, blk) = face_light(voxel, nb, meta, face);
+                            let biome = compact_biome(voxel.biome_id(), meta.uses_biome_lut());
+                            let quad = PackedQuad::new(
+                                x as u8, y as u8, z as u8, 1, 1, face, model_id, biome, sky, blk,
+                            );
+                            buckets[face.solid_bucket() as usize].push(quad);
+                        }
+                    }
                 }
             }
         }
@@ -3017,5 +3138,61 @@ mod tests {
         let mesh = mesh_brick_with_models(&brick, BrickNeighbors::none(), &models);
         assert_eq!(faces_of(&mesh, ICE_MODEL, FaceDir::PosX), 1);
         assert_eq!(faces_of(&mesh, GLASS_MODEL, FaceDir::NegX), 1);
+    }
+
+    #[test]
+    fn stair_proxy_voxel_emits_both_box_components_with_unit_quads() {
+        const STAIR_MAT: u32 = 1;
+        let mut base = solid_gpu_model(false, 0);
+        let mut step = solid_gpu_model(false, 0);
+        // Partial cuboids do not occlude neighbours as full cubes.
+        base.flags &= !MODEL_FLAG_FULL_OCCLUDING;
+        step.flags &= !MODEL_FLAG_FULL_OCCLUDING;
+        for word in base.face_data.iter_mut().chain(step.face_data.iter_mut()) {
+            *word &= !FACE_BIT_OCCLUDES;
+        }
+        let table = ModelMetadataTable::from_gpu_models(&[GpuBlockModel::default(), base, step])
+            .with_block_map(vec![AIR_MODEL_ID, 1])
+            .with_proxy_parts(vec![
+                ProxyParts::EMPTY,
+                ProxyParts {
+                    extra: [2, AIR_MODEL_ID],
+                    count: 1,
+                },
+            ]);
+        let mut brick = Brick32::empty();
+        let stair = PackedVoxel::new(
+            STAIR_MAT,
+            0,
+            15,
+            0,
+            OpacityClass::Opaque,
+            ShapeHint::FullCube,
+        );
+        brick.set(5, 5, 5, stair);
+        let mesh = mesh_brick_with_models(&brick, BrickNeighbors::none(), &table);
+        let decoded: Vec<DecodedQuad> = mesh.quads.iter().map(|q| decode_quad(*q)).collect();
+        // Two closed boxes x six faces, each at span 1x1 (never merged, never a
+        // single full cube).
+        assert_eq!(decoded.len(), 12);
+        for d in &decoded {
+            assert_eq!((d.x, d.y, d.z), (5, 5, 5));
+            assert_eq!((d.len, d.wid), (1, 1));
+            assert!(matches!(d.model_id, 1 | 2), "component model ids only");
+        }
+        for model_id in [1u16, 2] {
+            for face in FaceDir::CARDINALS {
+                assert_eq!(
+                    decoded
+                        .iter()
+                        .filter(|d| d.model_id == model_id && d.face == face)
+                        .count(),
+                    1,
+                    "model {model_id} face {face:?}"
+                );
+            }
+        }
+        assert_eq!(mesh.tight_aabb.min, [5, 5, 5]);
+        assert_eq!(mesh.tight_aabb.max, [5, 5, 5]);
     }
 }

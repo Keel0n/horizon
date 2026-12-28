@@ -23,6 +23,7 @@ const MODEL_FLAG_USES_BIOME_LUT: u32 = 1u << 1u;
 const MODEL_FLAG_IS_TRANSLUCENT: u32 = 1u << 2u;
 const MODEL_FLAG_SHADED_AND_AO: u32 = 1u << 3u;
 const MODEL_FLAG_IS_FLUID: u32 = 1u << 4u;
+const MODEL_FLAG_IS_ICE_FAMILY: u32 = 1u << 12u;
 // Real vanilla water receives sky/specular lift from the animated surface;
 // the static baked water impostor lacks that term and reads ~6.5% low at the
 // RD boundary. Match the mean luminance of the real surface so the residual
@@ -299,6 +300,7 @@ fn vs_main(
     let tint_state = (face_data >> 24u) & 0x03u;
     let is_translucent = (model.flags & MODEL_FLAG_IS_TRANSLUCENT) != 0u;
     let is_fluid = (model.flags & MODEL_FLAG_IS_FLUID) != 0u;
+    let is_ice_family = (model.flags & MODEL_FLAG_IS_ICE_FAMILY) != 0u;
     let has_ao = (model.flags & MODEL_FLAG_SHADED_AND_AO) != 0u;
     let emission = f32((model.flags >> 8u) & 0x0Fu);
     let is_emissive = emission >= 14.0;
@@ -340,7 +342,23 @@ fn vs_main(
         local_p.x = local_p.x + off.x;
         local_p.z = local_p.z + off.y;
     }
-    let world_rel = local_p + vec3<f32>(base_sec * 32);
+    var world_rel = local_p + vec3<f32>(base_sec * 32);
+    // Coarse (L1..L4) sea-level water/translucent ice is stored in the voxel
+    // whose top grid plane is world Y=64 (L1 base 62, L2 60, L3 56, L4 48),
+    // while the real/L0 surface is ice top 63.0 and water top 62.875. Without
+    // correction a coarse ocean layer sits 1.0 block above the fine L0 ice
+    // top and 0.875 above it for water, so L0 ice floes next to pending coarse
+    // parents read as sunken inside a raised water tray. Shift only that
+    // coarse sea-level layer of fluids and translucent ice-family models down
+    // one world block; opaque packed/blue ice, glass, terrain and all L0 stay.
+    let coarse_sea_top_grid = (pos_lvl.y * 32 + i32(qy) + 1) * scale_i;
+    let coarse_sea_layer = lvl > 0u
+        && is_translucent
+        && (is_fluid || is_ice_family)
+        && coarse_sea_top_grid == 64;
+    if coarse_sea_layer {
+        world_rel.y = world_rel.y - 1.0;
+    }
 
     var clip = u.view_proj * vec4<f32>(world_rel, 1.0);
     let biased_z = clip.z + u.render_params.w * clip.w;

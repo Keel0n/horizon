@@ -2636,6 +2636,7 @@ impl VoxelLodBridge {
                             max_mat = max_mat.max(c.mat_id as usize);
                         }
                         let mut mat_to_model = vec![horizon_voxel_lod::AIR_MODEL_ID; max_mat + 1];
+                        let mut mat_proxy = vec![horizon_voxel_lod::ProxyParts::EMPTY; max_mat + 1];
                         for (state_idx, c) in self.classes.iter().enumerate() {
                             if c.mat_id == 0 {
                                 continue;
@@ -2646,11 +2647,15 @@ impl VoxelLodBridge {
                                     == horizon_voxel_lod::AIR_MODEL_ID
                             {
                                 mat_to_model[c.mat_id as usize] = model_id;
+                                if let Some(&parts) = msg.catalog.state_proxy.get(state_idx) {
+                                    mat_proxy[c.mat_id as usize] = parts;
+                                }
                             }
                         }
                         let table = Arc::new(
                             ModelMetadataTable::from_bakery(&msg.catalog.bakery)
-                                .with_block_map(mat_to_model),
+                                .with_block_map(mat_to_model)
+                                .with_proxy_parts(mat_proxy),
                         );
                         if !self.try_send_cmd(WorkerCmd::SetModelTable(Arc::clone(&table))) {
                             self.pending_model_table = Some(table);

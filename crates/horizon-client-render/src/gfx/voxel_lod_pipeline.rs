@@ -24,6 +24,8 @@
 //!   popping on rapid camera turns).
 //! - **Phase 7 (Post-opaque SSAO):** lightweight compute SSAO reading alpha-packed
 //!   `(face | lod<<3 | has_ao<<6 | drawn<<7)` + combined depth when enabled.
+//!   Phase 7a writes raw AO to scratch; Phase 7b spatially filters it and
+//!   multiplies the original LOD colour so per-pixel sampling noise is removed.
 //! - **Phase 8 (Translucent back-to-front):** draws sorted `translucent_draws`
 //!   with `SRC_ALPHA, ONE_MINUS_SRC_ALPHA` and `depth_write = false`.
 //! - **Phase 9 (Composite):** blends LOD into main scene `world_view` +
@@ -55,6 +57,9 @@ pub const CMDGEN_WGSL: &str = include_str!("voxel_lod_cmdgen.wgsl");
 
 /// WGSL compute shader for Phase 7 post-opaque SSAO.
 pub const SSAO_WGSL: &str = include_str!("voxel_lod_ssao.wgsl");
+
+/// WGSL compute shader for Phase 7b edge-aware SSAO denoise.
+pub const SSAO_FILTER_WGSL: &str = include_str!("voxel_lod_ssao_filter.wgsl");
 
 /// WGSL vertex/fragment shader for Phases 1, 6, and 8 (vertex-pulled quads).
 pub const DRAW_WGSL: &str = include_str!("voxel_lod_draw.wgsl");
@@ -514,6 +519,14 @@ impl ScreenTargets {
         });
         let lod_ssao_view = lod_ssao_tex.create_view(&Default::default());
 
+        // Phase 7a temporarily stores raw SSAO here (storage binding) until
+        // Phase 7b denoises it into lod_ssao; Phase 8 then clears and renders
+        // translucent LOD into the same target as before.
+        let mut trans_usage =
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        if rgba8_storage {
+            trans_usage |= wgpu::TextureUsages::STORAGE_BINDING;
+        }
         let lod_trans_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("voxel_lod_trans_color"),
             size,
@@ -521,7 +534,7 @@ impl ScreenTargets {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: trans_usage,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -655,6 +668,8 @@ pub struct VoxelLodNinePhase {
     // Phase 7: Post-opaque SSAO
     ssao_pipeline: Option<wgpu::ComputePipeline>,
     ssao_layout: Option<wgpu::BindGroupLayout>,
+    ssao_filter_pipeline: Option<wgpu::ComputePipeline>,
+    ssao_filter_layout: Option<wgpu::BindGroupLayout>,
     ssao_uniform_buf: wgpu::Buffer,
 
     // Phase 9: Composite
@@ -1181,42 +1196,83 @@ impl VoxelLodNinePhase {
             ..Default::default()
         });
 
-        // Phase 7: Post-opaque SSAO
-        let (ssao_pipeline, ssao_layout) = if rgba8_storage {
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("voxel_lod_ssao_layout"),
-                entries: &[
-                    uniform_entry(
-                        0,
-                        wgpu::ShaderStages::COMPUTE,
-                        size_of_u64::<SsaoUniforms>(),
-                    ),
-                    float_tex_entry(1, wgpu::ShaderStages::COMPUTE),
-                    depth_tex_entry(2, wgpu::ShaderStages::COMPUTE),
-                    storage_tex_w_entry(3, wgpu::TextureFormat::Rgba8Unorm),
-                ],
-            });
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("voxel_lod_ssao_wgsl"),
-                source: wgpu::ShaderSource::Wgsl(SSAO_WGSL.into()),
-            });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("voxel_lod_ssao_pl"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
-            let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("voxel_lod_ssao_pipeline"),
-                layout: Some(&pl),
-                module: &module,
-                entry_point: Some("cs_ssao"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-            (Some(pipe), Some(layout))
-        } else {
-            (None, None)
-        };
+        // Phase 7a: Post-opaque SSAO (raw AO) + Phase 7b: edge-aware denoise.
+        let (ssao_pipeline, ssao_layout, ssao_filter_pipeline, ssao_filter_layout) =
+            if rgba8_storage {
+                let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("voxel_lod_ssao_layout"),
+                    entries: &[
+                        uniform_entry(
+                            0,
+                            wgpu::ShaderStages::COMPUTE,
+                            size_of_u64::<SsaoUniforms>(),
+                        ),
+                        float_tex_entry(1, wgpu::ShaderStages::COMPUTE),
+                        depth_tex_entry(2, wgpu::ShaderStages::COMPUTE),
+                        storage_tex_w_entry(3, wgpu::TextureFormat::Rgba8Unorm),
+                    ],
+                });
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("voxel_lod_ssao_wgsl"),
+                    source: wgpu::ShaderSource::Wgsl(SSAO_WGSL.into()),
+                });
+                let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("voxel_lod_ssao_pl"),
+                    bind_group_layouts: &[Some(&layout)],
+                    immediate_size: 0,
+                });
+                let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("voxel_lod_ssao_pipeline"),
+                    layout: Some(&pl),
+                    module: &module,
+                    entry_point: Some("cs_ssao"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+                let filter_layout =
+                    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("voxel_lod_ssao_filter_layout"),
+                        entries: &[
+                            uniform_entry(
+                                0,
+                                wgpu::ShaderStages::COMPUTE,
+                                size_of_u64::<SsaoUniforms>(),
+                            ),
+                            // Original opaque LOD colour (not the raw-AO scratch target).
+                            float_tex_entry(1, wgpu::ShaderStages::COMPUTE),
+                            // Phase 7a raw AO + metadata + coverage.
+                            float_tex_entry(2, wgpu::ShaderStages::COMPUTE),
+                            depth_tex_entry(3, wgpu::ShaderStages::COMPUTE),
+                            storage_tex_w_entry(4, wgpu::TextureFormat::Rgba8Unorm),
+                        ],
+                    });
+                let filter_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("voxel_lod_ssao_filter_wgsl"),
+                    source: wgpu::ShaderSource::Wgsl(SSAO_FILTER_WGSL.into()),
+                });
+                let filter_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("voxel_lod_ssao_filter_pl"),
+                    bind_group_layouts: &[Some(&filter_layout)],
+                    immediate_size: 0,
+                });
+                let filter_pipe =
+                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("voxel_lod_ssao_filter_pipeline"),
+                        layout: Some(&filter_pl),
+                        module: &filter_module,
+                        entry_point: Some("cs_ssao_filter"),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    });
+                (
+                    Some(pipe),
+                    Some(layout),
+                    Some(filter_pipe),
+                    Some(filter_layout),
+                )
+            } else {
+                (None, None, None, None)
+            };
         let ssao_uniform_buf = uniform_buffer(
             device,
             "voxel_lod_ssao_uniforms",
@@ -1331,6 +1387,8 @@ impl VoxelLodNinePhase {
             model_sampler,
             ssao_pipeline,
             ssao_layout,
+            ssao_filter_pipeline,
+            ssao_filter_layout,
             ssao_uniform_buf,
             composite_pipeline,
             composite_layout,
@@ -1856,11 +1914,17 @@ impl VoxelLodNinePhase {
         }
 
         // ---------------------------------------------------------------------
-        // Phase 7: Post-opaque SSAO (always runs when supported so output alpha
-        // is clean 1.0/0.0 coverage even when SSAO shading itself is disabled).
+        // Phase 7a/7b: Post-opaque SSAO + edge-aware denoise. Always runs when
+        // supported so the final alpha is clean 1.0/0.0 coverage even when AO
+        // shading itself is disabled (raw AO is then flat 1.0).
         // ---------------------------------------------------------------------
         let active_color_view =
-            if let (Some(pipe), Some(layout)) = (&self.ssao_pipeline, &self.ssao_layout) {
+            if let (Some(pipe), Some(layout), Some(filter_pipe), Some(filter_layout)) = (
+                &self.ssao_pipeline,
+                &self.ssao_layout,
+                &self.ssao_filter_pipeline,
+                &self.ssao_filter_layout,
+            ) {
                 let view_mat = inv_proj * frame.view_proj;
                 let enabled = f32::from(u8::from(self.ssao_mode == VoxelLodSsaoMode::On));
                 let su = SsaoUniforms {
@@ -1885,17 +1949,56 @@ impl VoxelLodNinePhase {
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
+                            // Raw AO scratch; Phase 7b reads it and writes lod_ssao.
+                            resource: wgpu::BindingResource::TextureView(&targets.lod_trans_view),
+                        },
+                    ],
+                });
+                {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("voxel_lod_phase7a_ssao_raw"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_pipeline(pipe);
+                    cpass.set_bind_group(0, &sg, &[]);
+                    cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                }
+
+                // Phase 7b: average raw AO over the same coplanar face pixels
+                // (9x9 Gaussian), removing the 12-tap per-pixel sampling grain
+                // without blurring snow texels, lighting, or neighbouring faces.
+                let fg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("voxel_lod_ssao_filter_group"),
+                    layout: filter_layout,
+                    entries: &[
+                        buf_entry(0, &self.ssao_uniform_buf),
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&targets.lod_color_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&targets.lod_trans_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&targets.lod_depth_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
                             resource: wgpu::BindingResource::TextureView(&targets.lod_ssao_view),
                         },
                     ],
                 });
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("voxel_lod_phase7_ssao"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(pipe);
-                cpass.set_bind_group(0, &sg, &[]);
-                cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("voxel_lod_phase7b_ssao_denoise"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_pipeline(filter_pipe);
+                    cpass.set_bind_group(0, &fg, &[]);
+                    cpass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                }
                 &targets.lod_ssao_view
             } else {
                 &targets.lod_color_view
@@ -2420,6 +2523,7 @@ mod tests {
         validate_wgsl("voxel_lod_hiz_fallback.wgsl", HIZ_FALLBACK_WGSL);
         validate_wgsl("voxel_lod_cmdgen.wgsl", CMDGEN_WGSL);
         validate_wgsl("voxel_lod_ssao.wgsl", SSAO_WGSL);
+        validate_wgsl("voxel_lod_ssao_filter.wgsl", SSAO_FILTER_WGSL);
         validate_wgsl("voxel_lod_draw.wgsl", DRAW_WGSL);
         validate_wgsl("voxel_lod_composite.wgsl", COMPOSITE_WGSL);
     }

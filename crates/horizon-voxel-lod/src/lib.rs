@@ -30,9 +30,9 @@ pub use ingest::{
 pub use mesh::{
     BUCKET_COUNT, BrickMesh, BrickNeighbors, DecodedQuad, EMPTY_AABB_PACKED, FaceDir,
     MAX_QUAD_SPAN, MeshBucket, ModelMetaEntry, ModelMetadataTable, PackedAabb, PackedQuad,
-    QUAD_BIOME_SHIFT, QUAD_BLOCK_LIGHT_SHIFT, QUAD_FACE_SHIFT, QUAD_LEN_SHIFT, QUAD_MODEL_HI_SHIFT,
-    QUAD_MODEL_LO_SHIFT, QUAD_SKY_LIGHT_SHIFT, QUAD_WID_SHIFT, QUAD_X_SHIFT, QUAD_Y_SHIFT,
-    QUAD_Z_SHIFT, ScanMesher2D, ScanQuad, SectionMeta, decode_quad, mesh_brick,
+    ProxyParts, QUAD_BIOME_SHIFT, QUAD_BLOCK_LIGHT_SHIFT, QUAD_FACE_SHIFT, QUAD_LEN_SHIFT,
+    QUAD_MODEL_HI_SHIFT, QUAD_MODEL_LO_SHIFT, QUAD_SKY_LIGHT_SHIFT, QUAD_WID_SHIFT, QUAD_X_SHIFT,
+    QUAD_Y_SHIFT, QUAD_Z_SHIFT, ScanMesher2D, ScanQuad, SectionMeta, decode_quad, mesh_brick,
     mesh_brick_with_models, quad_voxel_bounds,
 };
 pub use model_bakery::{

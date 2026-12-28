@@ -1,9 +1,20 @@
 // Phase 7 Post-Opaque Screen-Space Ambient Occlusion (SSAO) for 3D voxel LOD.
 //
 // Reads LOD opaque color (alpha packs `face:3 | lod:3 | has_ao:1`) and combined
-// Reverse-Z depth (near-world opaque + LOD opaque depth), computes lightweight
-// 8-tap golden-angle contact AO respecting cardinal face normals and LOD scale,
-// and writes AO-modulated RGB (preserving alpha) to the output storage texture.
+// Reverse-Z depth (near-world opaque + LOD opaque depth), computes a stochastic
+// 12-tap golden-angle contact AO respecting cardinal face normals and LOD scale,
+// and writes the raw AO scalar to the scratch storage texture. Phase 7b then
+// spatially filters it before multiplying the opaque color.
+//
+// The 12 taps are intentionally too sparse for a clean per-pixel result: the
+// per-pixel rotation decorrelates the residual error, and Phase 7b removes it.
+// Do NOT multiply `c.rgb` by this raw, noisy AO here.
+//
+// Raw output layout (`rgba8unorm` scratch texture):
+//   R = AO factor in [0.42, 1.0]
+//   G = original SSAO metadata byte (`face | lod<<3 | has_ao<<6 | drawn<<7`)
+//   B = 0
+//   A = coverage (1 for drawn opaque, 0 for untouched pixels)
 //
 // Zero subgroup dependency, zero 64-bit integer usage.
 
@@ -58,15 +69,15 @@ fn cs_ssao(@builtin(global_invocation_id) gid: vec3<u32>) {
     let has_ao = (ssao_bits >> 6u) & 1u;
     let d_center = textureLoad(combined_depth, px, 0);
 
-    // Skip empty/untouched pixels (bit 7 = LOD_DRAWN_BIT).
-    // Always output clean coverage alpha (1.0 for drawn opaque, 0.0 for empty)
-    // so Phase 9 composite never confuses metadata bits with translucency alpha.
+    // Skip empty/untouched pixels (bit 7 = LOD_DRAWN_BIT). Coverage lives in
+    // alpha now, so Phase 7b/9 never see the metadata byte as translucency.
     if (ssao_bits & 0x80u) == 0u || d_center <= 0.0 {
         textureStore(out_color, px, vec4<f32>(0.0));
         return;
     }
+    let meta_f = f32(ssao_bits) / 255.0;
     if has_ao == 0u || u.params.w < 0.5 {
-        textureStore(out_color, px, vec4<f32>(c.rgb, 1.0));
+        textureStore(out_color, px, vec4<f32>(1.0, meta_f, 0.0, 1.0));
         return;
     }
 
@@ -126,5 +137,5 @@ fn cs_ssao(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let ao_raw = select(0.0, (occ / valid_taps) * u.params.z, valid_taps > 0.0);
     let ao = clamp(1.0 - ao_raw, 0.42, 1.0);
-    textureStore(out_color, px, vec4<f32>(c.rgb * ao, 1.0));
+    textureStore(out_color, px, vec4<f32>(ao, meta_f, 0.0, 1.0));
 }

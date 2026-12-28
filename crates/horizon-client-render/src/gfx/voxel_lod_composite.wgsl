@@ -33,21 +33,29 @@ struct CompositeUniforms {
 // composite recognise a pure, single-layer water surface from the existing
 // `lod_trans` buffer alone: no new render target or binding is required.
 //
-// 1. Bilateral filtering keeps the low-frequency biome/tint field smooth
-//    (matching vanilla Biome Blend) while preserving depth edges. Only water
-//    pixels can be a centre or a tap, so ice, glass, lava and land pass
-//    through unchanged.
-// 2. Its wide near-water kernel attenuates the 16x16 water sprite's wave
-//    detail, so restore microtexture at vanilla-parity amplitude for water
-//    only. The detail is a local 4-neighbour high-pass of the raw translucent
-//    buffer, not raw minus the wide bilateral result: the wide residual still
-//    contains low-frequency tint steps at coarse voxel boundaries, and
-//    boosting it sharpens those into artificial staircases. The pass band is
-//    per-channel premultiplied linear RGB: |detail| <= START passes fully,
-//    fades smoothly through smoothstep, and is rejected above END. Large
-//    one-pixel jumps are tint/biome boundaries, not waves, and get no boost.
-//    All four neighbours must be water-tagged at the same depth, so a
-//    water/ice or water/land edge is never high-passed.
+// 1. A dense, wide bilateral kernel keeps the low-frequency biome/tint field
+//    smooth (stronger than vanilla Biome Blend, per r8 feedback) while
+//    preserving depth edges. Radius now has a screen-space floor and grows
+//    with an enlarged world radius, so far LOD cells no longer collapse to a
+//    1.5 px kernel. Taps are two concentric rings (8 at 0.5R every 45 deg,
+//    16 at R every 22.5 deg): the old 12 taps covered only four directions
+//    and read as radial spokes at wide radius. Only water pixels can be a
+//    centre or a tap, so ice, glass, lava and land pass through unchanged.
+// 2. The wide kernel attenuates the 16x16 water sprite's wave detail, so
+//    restore microtexture for water only. The detail is a local 4-neighbour
+//    high-pass of the raw translucent buffer, not raw minus the wide
+//    bilateral result: the wide residual still contains low-frequency tint
+//    steps at coarse voxel boundaries, and boosting it sharpens those into
+//    artificial staircases. The pass band is per-channel premultiplied linear
+//    RGB: |detail| <= START passes fully, fades smoothly through smoothstep,
+//    and is rejected above END. Large one-pixel jumps are tint/biome
+//    boundaries, not waves, and get no boost. All four neighbours must be
+//    water-tagged at the same depth, so a water/ice or water/land edge is
+//    never high-passed. GAIN stays 1.8 in this candidate: after the wider
+//    blur the simulated wave contrast is still 0.81..0.87 of raw and the
+//    high-pass energy is actually slightly below the r8 HEAD kernel; dropping
+//    GAIN to 1.5 would cut wave contrast to ~0.68..0.75 of raw (matte risk).
+//    If the GPU pass still shows radial streaks, tune GAIN to 1.5 first.
 const WATER_DETAIL_GAIN: f32 = 1.8;
 const WATER_DETAIL_PASS_START: vec3<f32> = vec3<f32>(0.0059, 0.0118, 0.0157);
 const WATER_DETAIL_PASS_END: vec3<f32> = vec3<f32>(0.0157, 0.0353, 0.0451);
@@ -57,6 +65,22 @@ const WATER_DETAIL_PASS_END: vec3<f32> = vec3<f32>(0.0157, 0.0353, 0.0451);
 // shallows. `dist_world` is the opaque seabed behind the translucent water.
 const WATER_DETAIL_NEAR_FULL: f32 = 128.0;
 const WATER_DETAIL_NEAR_END: f32 = 148.0;
+// Stronger pure-water tint kernel. The old radius was
+// clamp(2.5*(height*0.65)/dist, 1.5, 14.0), collapsing to 1.5 px on far water.
+// 4.0 world-equivalent radius gives 1.5x..2.1x wider gradients near/mid
+// water; screen-relative floor (0.7% height) and cap (2.1% height) make far
+// coarse cells blend over ~14 px at 1440p instead of ~2..4 px.
+const WATER_BLEND_WORLD_RADIUS: f32 = 4.0;
+const WATER_BLEND_MIN_PX: f32 = 5.0;
+const WATER_BLEND_MIN_FRAC: f32 = 0.007;
+const WATER_BLEND_MAX_PX: f32 = 24.0;
+const WATER_BLEND_MAX_FRAC: f32 = 0.021;
+// Centre weight is lowered from 2.0 to 1.0 so the rings dominate more of the
+// average (12.6 total weight before -> 17.8 now, centre share 15.9% -> 5.6%).
+// Inner ring (8 taps) weights sum 8.0; outer ring (16 taps) sum 8.8.
+const WATER_BLEND_CENTER_WEIGHT: f32 = 1.0;
+const WATER_BLEND_INNER_WEIGHT: f32 = 1.0;
+const WATER_BLEND_OUTER_WEIGHT: f32 = 0.55;
 // Pure single-layer water is written with exactly 180/255 alpha by
 // `voxel_lod_draw.wgsl` (the vanilla water_still sprite alpha, so opacity is
 // unchanged). Every other translucent fragment is moved off this value before
@@ -173,31 +197,55 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
     );
 
     // Depth-aware bilateral screen-space blur on translucent LOD water so sharp
-    // per-voxel biome boundaries smoothly blend like vanilla Biome Blend. Only
-    // water-tagged texels can be averaged or contribute taps; the opaque-seabed
-    // depth gate still rejects taps across seabed steps and water edges.
+    // per-voxel biome boundaries blend into a wider, smoother tint gradient.
+    // Only water-tagged texels can be averaged or contribute taps; the
+    // opaque-seabed depth gate still rejects taps across seabed steps and
+    // water edges. Stronger dense-ring kernel: see constants above.
     var blurred_trans = trans_c;
     if is_pure_water && eff_d > 0.0 {
-        let r_px = clamp(2.5 * (u.misc.z * 0.65) / dist_world, 1.5, 14.0);
+        let screen_h = max(u.misc.z, 1.0);
+        let r_min = max(WATER_BLEND_MIN_PX, screen_h * WATER_BLEND_MIN_FRAC);
+        let r_max = max(WATER_BLEND_MAX_PX, screen_h * WATER_BLEND_MAX_FRAC);
+        let r_px = clamp(
+            WATER_BLEND_WORLD_RADIUS * (screen_h * 0.65) / dist_world,
+            r_min,
+            r_max,
+        );
         let max_px = dim - vec2<i32>(1);
         let d_tol = eff_d * 0.14;
-        var sum_c = trans_c * 2.0;
-        var sum_w = 2.0;
-        let offsets = array<vec2<f32>, 12>(
+        var sum_c = trans_c * WATER_BLEND_CENTER_WEIGHT;
+        var sum_w = WATER_BLEND_CENTER_WEIGHT;
+        // Two dense concentric rings. Angles are measured from +X, matching
+        // the screen-space pixel offsets multiplied by r_px below.
+        let offsets = array<vec2<f32>, 24>(
+            // Inner ring, radius 0.5R, every 45 degrees (8 taps).
             vec2<f32>(0.5, 0.0),
-            vec2<f32>(-0.5, 0.0),
+            vec2<f32>(0.353553, 0.353553),
             vec2<f32>(0.0, 0.5),
+            vec2<f32>(-0.353553, 0.353553),
+            vec2<f32>(-0.5, 0.0),
+            vec2<f32>(-0.353553, -0.353553),
             vec2<f32>(0.0, -0.5),
+            vec2<f32>(0.353553, -0.353553),
+            // Outer ring, radius R, every 22.5 degrees (16 taps).
             vec2<f32>(1.0, 0.0),
-            vec2<f32>(-1.0, 0.0),
+            vec2<f32>(0.923880, 0.382683),
+            vec2<f32>(0.707107, 0.707107),
+            vec2<f32>(0.382683, 0.923880),
             vec2<f32>(0.0, 1.0),
+            vec2<f32>(-0.382683, 0.923880),
+            vec2<f32>(-0.707107, 0.707107),
+            vec2<f32>(-0.923880, 0.382683),
+            vec2<f32>(-1.0, 0.0),
+            vec2<f32>(-0.923880, -0.382683),
+            vec2<f32>(-0.707107, -0.707107),
+            vec2<f32>(-0.382683, -0.923880),
             vec2<f32>(0.0, -1.0),
-            vec2<f32>(0.707, 0.707),
-            vec2<f32>(-0.707, 0.707),
-            vec2<f32>(0.707, -0.707),
-            vec2<f32>(-0.707, -0.707),
+            vec2<f32>(0.382683, -0.923880),
+            vec2<f32>(0.707107, -0.707107),
+            vec2<f32>(0.923880, -0.382683),
         );
-        for (var i = 0u; i < 12u; i = i + 1u) {
+        for (var i = 0u; i < 24u; i = i + 1u) {
             let n_px = clamp(px + vec2<i32>(round(offsets[i] * r_px)), vec2<i32>(0), max_px);
             let n_t = textureLoad(lod_trans, n_px, 0);
             if !is_water_tag(n_t.a) {
@@ -207,7 +255,7 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
             if n_d <= 0.0 || abs(n_d - eff_d) > d_tol {
                 continue;
             }
-            let spatial_w = select(0.7, 1.25, i < 4u);
+            let spatial_w = select(WATER_BLEND_OUTER_WEIGHT, WATER_BLEND_INNER_WEIGHT, i < 8u);
             sum_c = sum_c + n_t * spatial_w;
             sum_w = sum_w + spatial_w;
         }
