@@ -14,7 +14,7 @@ use crate::model_bakery::{
     AIR_MODEL_ID, FACE_BIT_CAN_BE_OCCLUDED, FACE_BIT_CUTOUT_IF_MERGED, FACE_BIT_EXISTS,
     FACE_BIT_OCCLUDES, FACE_BIT_SELF_LIGHT, GpuBlockModel, MODEL_FACE_COUNT, MODEL_FLAG_CULLS_SAME,
     MODEL_FLAG_DOUBLE_SIDED, MODEL_FLAG_FLUID_MODEL_SHIFT, MODEL_FLAG_FULL_OCCLUDING,
-    MODEL_FLAG_IS_FLUID, MODEL_FLAG_IS_TRANSLUCENT, MODEL_FLAG_LIGHT_SHIFT,
+    MODEL_FLAG_IS_FLUID, MODEL_FLAG_IS_ICE_FAMILY, MODEL_FLAG_IS_TRANSLUCENT, MODEL_FLAG_LIGHT_SHIFT,
     MODEL_FLAG_USES_BIOME_LUT, ModelBakery,
 };
 use crate::voxel::{OpacityClass, PackedVoxel, ShapeHint};
@@ -788,6 +788,7 @@ const META_DOUBLE_SIDED: u8 = 1 << 3;
 const META_CULLS_SAME: u8 = 1 << 4;
 const META_USES_BIOME_LUT: u8 = 1 << 5;
 const META_NON_EMPTY: u8 = 1 << 6;
+const META_IS_ICE_FAMILY: u8 = 1 << 7;
 
 impl ModelMetaEntry {
     /// Empty air entry.
@@ -851,6 +852,9 @@ impl ModelMetaEntry {
         }
         if (gpu.flags & MODEL_FLAG_USES_BIOME_LUT) != 0 {
             flags |= META_USES_BIOME_LUT;
+        }
+        if (gpu.flags & MODEL_FLAG_IS_ICE_FAMILY) != 0 {
+            flags |= META_IS_ICE_FAMILY;
         }
         Self {
             face_exists,
@@ -926,6 +930,10 @@ impl ModelMetaEntry {
     #[inline]
     pub const fn culls_same(self) -> bool {
         (self.flags & META_CULLS_SAME) != 0
+    }
+    #[inline]
+    pub const fn is_ice_family(self) -> bool {
+        (self.flags & META_IS_ICE_FAMILY) != 0
     }
     #[inline]
     pub const fn uses_biome_lut(self) -> bool {

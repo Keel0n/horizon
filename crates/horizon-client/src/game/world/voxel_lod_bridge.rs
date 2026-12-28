@@ -121,6 +121,53 @@ struct BackoffEntry {
     retries: u8,
 }
 
+/// Glass-like translucent materials for the voxel LOD opacity/tint class.
+///
+/// Only regular ice and the cracking ice variants are `HalfTransparentBlock`s
+/// that should render like glass. `packed_ice`, `blue_ice`, the
+/// `packed_ice_bricks` family and `ice_crystal` merely contain the substring
+/// `ice`; treating them as glass gave ordinary opaque builders (and the
+/// `ice_crystal` cross plant) the translucent flag and a 0.55 alpha tint.
+/// Keeping opaque ice variants out of this class also matters for settled LOD
+/// surface shells: classifying them as translucent blurred their faces into
+/// distant terrain ghosting instead of preserving solid sky-lit volumes.
+#[inline]
+fn is_glass_lod_block(name: &str) -> bool {
+    name.contains("glass")
+        || matches!(
+            name,
+            "minecraft:ice" | "minecraft:frosted_ice" | "minecraft:brittle_ice"
+        )
+}
+
+/// Voxel opacity/shape class for the material LUT.
+///
+/// Order matters: water/glass are translucent volumes, crosses are thin
+/// double-sided cutouts, leaves and other cutout sprites (flat ground cover,
+/// petals, torches) are transparent cutouts, everything else is an opaque cube.
+/// A diagonal cross such as `lilac` must be classified through
+/// [`is_cross_vegetation_block`] before the `any_cutout` fallback; its model has
+/// no planar sides, so the particle-derived `any_cutout` is not enough to keep
+/// it out of the opaque terrain class.
+#[inline]
+fn lod_opacity_shape(
+    is_cross: bool,
+    is_leaves: bool,
+    any_cutout: bool,
+    is_water: bool,
+    is_glass: bool,
+) -> (OpacityClass, ShapeHint) {
+    if is_water || is_glass {
+        (OpacityClass::Translucent, ShapeHint::FullCube)
+    } else if is_cross {
+        (OpacityClass::Transparent, ShapeHint::Cross)
+    } else if is_leaves || any_cutout {
+        (OpacityClass::Transparent, ShapeHint::FullCube)
+    } else {
+        (OpacityClass::Opaque, ShapeHint::FullCube)
+    }
+}
+
 /// Compact per-block-state classification cached once when the material LUT builds.
 #[derive(Clone, Copy, Default)]
 pub(super) struct BlockLodClass {
@@ -1039,7 +1086,7 @@ impl WorkerState {
                             self.clear_completed_ancestors(key);
                         }
                         // Only fulfill `key` itself when it was previously unmeshed, is L0,
-                        // or has all required children complete — never cancel an active
+                        // or has all required children complete вЂ” never cancel an active
                         // child-refinement request on a coarse parent during a neighbor re-mesh.
                         if key.level == 0
                             || !had_drawable
@@ -2681,7 +2728,43 @@ impl VoxelLodBridge {
         let mut grassy_surface_mat_ids: HashSet<u16> = HashSet::new();
         // Material index 0 is reserved for air/empty.
         let mut materials = vec![MaterialEntry::default()];
-        let mut key_to_mat: HashMap<(String, [u32; 6], u32, [u32; 4], bool), u16> = HashMap::new();
+        let mut key_to_mat: HashMap<(String, [u32; 6], u32, [u32; 4], bool, u64), u16> =
+            HashMap::new();
+        // Geometry fingerprint of the models a state bakes to. The material key
+        // below captures textures, flags and tint only, so states that share those
+        // but select different geometry (`leaf_litter[segment_amount]`,
+        // `pink_petals`/`wildflowers[flower_amount]`, rotated variants with
+        // identical sprites) used to collapse into one `mat_id`, and
+        // `mat_to_model` kept only the first state's baked model. Folding the
+        // fingerprint into the key gives each distinct geometry its own material
+        // id (bounded by the block-state count) so every state resolves to its
+        // own model in the 3D voxel LOD mesh.
+        let geometry_variant = |state_id: horizon_world::registry::BlockStateId| -> u64 {
+            let models = pack
+                .render
+                .model_catalog
+                .collect(state_id, horizon_core::position::BlockPos::new(0, 0, 0))
+                .unwrap_or_default();
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            let mut mix = |value: u64| {
+                hash ^= value;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            };
+            mix(models.len() as u64);
+            for (_, model) in &models {
+                mix(model.faces.len() as u64);
+                for face in &model.faces {
+                    mix(u64::from(face.layer));
+                    mix(u64::from(face.quad.tint_index as u32));
+                    for position in face.quad.positions {
+                        for coordinate in position {
+                            mix(u64::from(coordinate.to_bits()));
+                        }
+                    }
+                }
+            }
+            hash
+        };
 
         for raw_id in 0..state_count {
             let state_id = horizon_world::registry::BlockStateId(raw_id as u32);
@@ -2710,6 +2793,11 @@ impl VoxelLodBridge {
             }
             if !any_sprite {
                 if let Some(particle) = sprites.particle {
+                    // Diagonal/non-planar models (e.g. rotated crosses the name
+                    // rules do not know) expose only their particle sprite. A
+                    // cutout particle means the model is transparent, not an
+                    // opaque full cube.
+                    any_cutout |= particle.cutout;
                     let global_layer = particle.array * renderer.sprite_split() + particle.layer;
                     face_layers.fill(global_layer);
                 } else {
@@ -2735,40 +2823,16 @@ impl VoxelLodBridge {
                 || name == "minecraft:mushroom_stem"
                 || name == "minecraft:mangrove_roots"
                 || name == "minecraft:muddy_mangrove_roots";
-            let is_glass = name.contains("glass") || name.contains("ice");
+            let is_glass = is_glass_lod_block(name);
             let is_leaves = name.contains("leaves");
             let is_waterlogged = state
                 .properties
                 .get("waterlogged")
                 .is_some_and(|v| v == "true");
-            let is_cross = (name.contains("grass") && !name.contains("grass_block"))
-                || name == "minecraft:bamboo"
-                || name.contains("dead_bush")
-                || name.contains("bush")
-                || (name.contains("azalea") && !name.contains("leaves"))
-                || name.contains("flower")
-                || name.contains("dandelion")
-                || name.contains("poppy")
-                || name.contains("sapling")
-                || name.contains("fern")
-                || name.contains("tulip")
-                || name.contains("daisy")
-                || name.contains("orchid")
-                || name.contains("allium")
-                || name.contains("mushroom")
-                || name.contains("seagrass")
-                || name.contains("kelp")
-                || name.contains("cobweb")
-                || name == "minecraft:sea_pickle"
-                || name.contains("sugar_cane")
-                || name.contains("vine")
-                || (name.contains("roots") && !name.contains("mangrove_roots"))
-                || name.contains("sprouts")
-                || name.contains("dripleaf")
-                || name.contains("spore_blossom")
-                || name.contains("pink_petals")
-                || name.contains("wildflowers")
-                || name.contains("leaf_litter");
+            // Single source of truth shared with the model bakery: the voxel's
+            // opacity/shape class and `MODEL_FLAG_DOUBLE_SIDED` must agree, or a
+            // cross model gets baked as cardinal walls instead of an X.
+            let is_cross = horizon_client::gfx::voxel_lod_models::is_cross_vegetation_block(name);
             let is_emissive = name.contains("glowstone")
                 || is_lava
                 || name.contains("sea_lantern")
@@ -2777,15 +2841,8 @@ impl VoxelLodBridge {
                 || name.contains("lantern")
                 || name.contains("magma");
 
-            let (opacity, shape) = if is_water || is_glass {
-                (OpacityClass::Translucent, ShapeHint::FullCube)
-            } else if is_cross {
-                (OpacityClass::Transparent, ShapeHint::Cross)
-            } else if is_leaves || any_cutout {
-                (OpacityClass::Transparent, ShapeHint::FullCube)
-            } else {
-                (OpacityClass::Opaque, ShapeHint::FullCube)
-            };
+            let (opacity, shape) =
+                lod_opacity_shape(is_cross, is_leaves, any_cutout, is_water, is_glass);
 
             let mut flags = 0u32;
             if is_cross || is_leaves || (any_cutout && !is_water && !is_glass) {
@@ -2828,6 +2885,7 @@ impl VoxelLodBridge {
                 flags,
                 tint_bits,
                 is_waterlogged,
+                geometry_variant(state_id),
             );
             let mut mat_overflow = false;
             let mat_id = if let Some(&existing) = key_to_mat.get(&mat_key) {
@@ -3042,7 +3100,7 @@ impl VoxelLodBridge {
     }
 
     /// Enqueues at most 2 newly loaded chunks via non-blocking `try_send` and
-    /// drains ready worker outputs within a strict `500 µs` (`0.5 ms`) frame budget.
+    /// drains ready worker outputs within a strict `500 Вµs` (`0.5 ms`) frame budget.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn update(
         &mut self,
@@ -3193,7 +3251,7 @@ impl VoxelLodBridge {
             }
         }
 
-        // Drain ready GPU uploads within the strict 500 µs frame budget.
+        // Drain ready GPU uploads within the strict 500 Вµs frame budget.
         let active_epoch = self.generation.load(Ordering::Acquire);
         let upload_start = Instant::now();
         while upload_start.elapsed() < FRAME_BUDGET && frame_start.elapsed() < FRAME_BUDGET {
@@ -3759,5 +3817,64 @@ mod tests {
         assert!(state.node_manager.is_children_complete(far_l1));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glass_lod_class_keeps_regular_ice_but_excludes_opaque_ice_blocks() {
+        for name in [
+            "minecraft:glass",
+            "minecraft:white_stained_glass",
+            "minecraft:ice",
+            "minecraft:frosted_ice",
+            "minecraft:brittle_ice",
+        ] {
+            assert!(is_glass_lod_block(name), "{name} stays glass-like");
+        }
+        for name in [
+            "minecraft:packed_ice",
+            "minecraft:blue_ice",
+            "minecraft:packed_ice_bricks",
+            "minecraft:packed_ice_brick_slab",
+            "minecraft:packed_ice_brick_stairs",
+            "minecraft:chiseled_packed_ice",
+            "minecraft:ice_crystal",
+        ] {
+            assert!(!is_glass_lod_block(name), "{name} is not glass-like");
+        }
+        // Opaque ice builders must take the ordinary opaque-cube class.
+        assert_eq!(
+            lod_opacity_shape(false, false, false, false, false),
+            (OpacityClass::Opaque, ShapeHint::FullCube)
+        );
+    }
+
+    #[test]
+    fn leaf_litter_is_a_flat_cutout_while_lilac_is_a_transparent_cross() {
+        use horizon_client::gfx::voxel_lod_models::is_cross_vegetation_block;
+
+        for name in [
+            "minecraft:leaf_litter",
+            "minecraft:pink_petals",
+            "minecraft:wildflowers",
+        ] {
+            let is_cross = is_cross_vegetation_block(name);
+            assert!(!is_cross, "{name} must render as ordinary faces");
+            // Cutout sprites and no cross hint -> transparent full-cube class.
+            assert_eq!(
+                lod_opacity_shape(is_cross, false, true, false, false),
+                (OpacityClass::Transparent, ShapeHint::FullCube)
+            );
+        }
+
+        for name in ["minecraft:lilac", "minecraft:peony"] {
+            let is_cross = is_cross_vegetation_block(name);
+            assert!(is_cross, "{name} must render as CrossA/CrossB quads");
+            // Even though the diagonal model has no planar sides (any_cutout
+            // false), the cross branch wins: transparent + Cross shape.
+            assert_eq!(
+                lod_opacity_shape(is_cross, false, false, false, false),
+                (OpacityClass::Transparent, ShapeHint::Cross)
+            );
+        }
     }
 }

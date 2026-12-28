@@ -22,30 +22,6 @@ struct CompositeUniforms {
     debug_params: vec4<u32>,
 }
 
-// Bilateral filtering keeps the low-frequency biome/tint field smooth, but its
-// wide near-water kernel also attenuates the 16x16 water sprite's wave detail.
-// Restore microtexture at vanilla-parity amplitude so LOD water keeps the same
-// crisp surface as real water instead of reading as a matte boundary.
-//
-// The detail source is a local 4-neighbour high-pass of the raw translucent
-// buffer, NOT raw minus the wide bilateral result: the wide residual still
-// contains low-frequency tint steps at coarse voxel boundaries, and boosting
-// it sharpens those into artificial staircases. A one-pixel high-pass isolates
-// the water sprite's waves. The pass band is per-channel premultiplied linear
-// RGB: |detail| <= START passes fully, fades smoothly through smoothstep, and is
-// rejected above END. A large one-pixel jump is a tint/biome boundary, not a
-// water wave, so it gets no boost and the smooth low-frequency field keeps the
-// soft gradient of the bilateral base.
-const WATER_DETAIL_GAIN: f32 = 1.8;
-const WATER_DETAIL_PASS_START: vec3<f32> = vec3<f32>(0.0059, 0.0118, 0.0157);
-const WATER_DETAIL_PASS_END: vec3<f32> = vec3<f32>(0.0157, 0.0353, 0.0451);
-// Restore contrast in the foreground where the bilateral kernel reaches its
-// widest radius around the real-chunk boundary. Beyond it, keep the smooth
-// low-frequency field: minified LOD water needs no extra grain on mid-distance
-// shallows. `dist_world` is the opaque seabed behind the translucent water.
-const WATER_DETAIL_NEAR_FULL: f32 = 128.0;
-const WATER_DETAIL_NEAR_END: f32 = 148.0;
-
 @group(0) @binding(0) var<uniform> u: CompositeUniforms;
 @group(0) @binding(1) var lod_color: texture_2d<f32>;
 @group(0) @binding(2) var lod_depth: texture_depth_2d;
@@ -113,14 +89,12 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
 
     var fade = 1.0;
     var env_f = 0.0;
-    var dist_world = 64.0;
     let debug_level_colors = u.debug_params.x != 0u;
     if eff_d > 0.0 && !debug_level_colors {
         let uv = (vec2<f32>(px) + 0.5) / max(u.misc.yz, vec2<f32>(1.0));
         let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, eff_d, 1.0);
         let world_h = u.inv_view_proj * ndc;
         let world_rel = world_h.xyz / max(world_h.w, 1e-6);
-        dist_world = max(length(world_rel), 1.0);
         // Horizontal XZ distance matches voxel_lod_traverse.wgsl so high-altitude
         // views (e.g. Y = 10000) never fade out or haze-wash terrain directly underfoot.
         let dist_xz = length(world_rel.xz);
@@ -139,102 +113,12 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
         u.misc.w > 0.5,
     );
 
-    // Depth-aware bilateral screen-space blur on translucent LOD water so sharp
-    // per-voxel biome boundaries smoothly blend like vanilla Biome Blend.
-    var blurred_trans = trans_c;
-    if has_trans && !debug_level_colors && eff_d > 0.0 {
-        let r_px = clamp(2.5 * (u.misc.z * 0.65) / dist_world, 1.5, 14.0);
-        let max_px = dim - vec2<i32>(1);
-        let d_tol = eff_d * 0.14;
-        var sum_c = trans_c * 2.0;
-        var sum_w = 2.0;
-        let offsets = array<vec2<f32>, 12>(
-            vec2<f32>(0.5, 0.0),
-            vec2<f32>(-0.5, 0.0),
-            vec2<f32>(0.0, 0.5),
-            vec2<f32>(0.0, -0.5),
-            vec2<f32>(1.0, 0.0),
-            vec2<f32>(-1.0, 0.0),
-            vec2<f32>(0.0, 1.0),
-            vec2<f32>(0.0, -1.0),
-            vec2<f32>(0.707, 0.707),
-            vec2<f32>(-0.707, 0.707),
-            vec2<f32>(0.707, -0.707),
-            vec2<f32>(-0.707, -0.707),
-        );
-        for (var i = 0u; i < 12u; i = i + 1u) {
-            let n_px = clamp(px + vec2<i32>(round(offsets[i] * r_px)), vec2<i32>(0), max_px);
-            let n_t = textureLoad(lod_trans, n_px, 0);
-            if n_t.a <= 0.01 || abs(n_t.a - trans_c.a) > 0.25 {
-                continue;
-            }
-            let n_d = textureLoad(lod_depth, n_px, 0);
-            if n_d <= 0.0 || abs(n_d - eff_d) > d_tol {
-                continue;
-            }
-            let spatial_w = select(0.7, 1.25, i < 4u);
-            sum_c = sum_c + n_t * spatial_w;
-            sum_w = sum_w + spatial_w;
-        }
-        blurred_trans = sum_c / max(sum_w, 1e-4);
-    }
-
-    // Keep the smoothed colour/alpha field for smooth biome blending, then add
-    // back bounded microtexture measured against the local 4-neighbour mean.
-    var blended_trans = blurred_trans;
-    if has_trans && !debug_level_colors && eff_d > 0.0 {
-        let hi_px = dim - vec2<i32>(1);
-        let p_l = clamp(px + vec2<i32>(-1, 0), vec2<i32>(0), hi_px);
-        let p_r = clamp(px + vec2<i32>(1, 0), vec2<i32>(0), hi_px);
-        let p_u = clamp(px + vec2<i32>(0, -1), vec2<i32>(0), hi_px);
-        let p_d = clamp(px + vec2<i32>(0, 1), vec2<i32>(0), hi_px);
-        let t_l = textureLoad(lod_trans, p_l, 0);
-        let t_r = textureLoad(lod_trans, p_r, 0);
-        let t_u = textureLoad(lod_trans, p_u, 0);
-        let t_d = textureLoad(lod_trans, p_d, 0);
-        let a_min = min(min(t_l.a, t_r.a), min(min(t_u.a, t_d.a), trans_c.a));
-        let a_max = max(max(t_l.a, t_r.a), max(max(t_u.a, t_d.a), trans_c.a));
-        let d_tol = eff_d * 0.14;
-        let d_l = textureLoad(lod_depth, p_l, 0);
-        let d_r = textureLoad(lod_depth, p_r, 0);
-        let d_u = textureLoad(lod_depth, p_u, 0);
-        let d_d = textureLoad(lod_depth, p_d, 0);
-        let same_layer = a_min > 0.01
-            && a_max - a_min <= 0.25
-            && abs(d_l - eff_d) <= d_tol
-            && abs(d_r - eff_d) <= d_tol
-            && abs(d_u - eff_d) <= d_tol
-            && abs(d_d - eff_d) <= d_tol;
-        // Never take a high-pass across a water edge: mixed water/land/sky
-        // neighbours would darken the shore silhouette (undershoot fringe).
-        // Only interior texels of one translucent water surface are eligible.
-        let near_weight = select(
-            0.0,
-            1.0 - smoothstep(WATER_DETAIL_NEAR_FULL, WATER_DETAIL_NEAR_END, dist_world),
-            same_layer,
-        );
-        if near_weight > 0.001 {
-            let local_mean = (t_l.rgb + t_r.rgb + t_u.rgb + t_d.rgb) * 0.25;
-            let local_detail = trans_c.rgb - local_mean;
-            let keep = vec3<f32>(1.0) - smoothstep(
-                WATER_DETAIL_PASS_START,
-                WATER_DETAIL_PASS_END,
-                abs(local_detail),
-            );
-            let detail = local_detail * keep * near_weight;
-            // Bound the restored wave contrast around the smoothed base. On
-            // shallow water over bright sand an unbounded negative high-pass
-            // excursion could darken a whole stroke to near black along the
-            // shoreline; vanilla waves modulate the surface, they never turn
-            // it into an opaque black fringe.
-            let restored_rgb = clamp(
-                blurred_trans.rgb + detail * WATER_DETAIL_GAIN,
-                blurred_trans.rgb * 0.75,
-                blurred_trans.rgb * 1.35,
-            );
-            blended_trans = vec4<f32>(restored_rgb, clamp(blurred_trans.a, 0.0, 1.0));
-        }
-    }
+    // Composite the translucent LOD buffer verbatim. Its baked sprite already is
+    // the static vanilla texture (first `water_still` frame for fluids) tinted by
+    // biome and light; screen-space blurring that RGB erases the 16x16 wave
+    // pattern, and any sharpening meant to undo it also sharpened ice layers and
+    // tint boundaries. Keep the texture crisp and unanimated in the LOD itself.
+    let blended_trans = trans_c;
 
     // Premultiplied-alpha composition: output (rgb * alpha, alpha).
     var acc_rgb = vec3<f32>(0.0);

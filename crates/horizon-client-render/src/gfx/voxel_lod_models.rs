@@ -361,8 +361,23 @@ pub fn biome_rgb_table_from_biomes(biomes: &Biomes) -> Vec<[u32; 4]> {
     table
 }
 
+/// `true` for blocks whose baked model is a diagonal X cross and must therefore
+/// render as the two double-sided `CrossA`/`CrossB` quads instead of cardinal faces.
+///
+/// Shared with `voxel_lod_bridge`, which derives the voxel opacity/shape class from
+/// it; keeping one predicate guarantees the `PackedVoxel` hints and the baked
+/// `MODEL_FLAG_DOUBLE_SIDED` bit agree.
 #[inline]
-fn is_cross_vegetation_block(name: &str) -> bool {
+pub fn is_cross_vegetation_block(name: &str) -> bool {
+    // Flat ground cover (`block/flowerbed_*` and `block/template_leaf_litter_*`)
+    // bakes to ordinary up/down quads. `wildflowers` would also match the
+    // `flower` substring below, so exclude the family before the generic checks.
+    if matches!(
+        name,
+        "minecraft:leaf_litter" | "minecraft:pink_petals" | "minecraft:wildflowers"
+    ) {
+        return false;
+    }
     (name.contains("grass") && !name.contains("grass_block"))
         || name == "minecraft:bamboo"
         || name.contains("dead_bush")
@@ -381,15 +396,30 @@ fn is_cross_vegetation_block(name: &str) -> bool {
         || name.contains("seagrass")
         || name.contains("kelp")
         || name.contains("cobweb")
+        || name == "minecraft:sea_pickle"
         || name.contains("sugar_cane")
         || name.contains("vine")
         || (name.contains("roots") && !name.contains("mangrove_roots"))
         || name.contains("sprouts")
         || name.contains("dripleaf")
         || name.contains("spore_blossom")
-        || name.contains("pink_petals")
-        || name.contains("wildflowers")
-        || name.contains("leaf_litter")
+        // `block/cross`, `block/tinted_cross` and `block/cross_emissive` flowers
+        // the substring checks above do not reach (two-block lilac/peony, small
+        // vanilla blossoms, nether fungi, eyeblossoms, hanging moss, red shrub).
+        || matches!(
+            name,
+            "minecraft:lilac"
+                | "minecraft:peony"
+                | "minecraft:azure_bluet"
+                | "minecraft:lily_of_the_valley"
+                | "minecraft:wither_rose"
+                | "minecraft:crimson_fungus"
+                | "minecraft:warped_fungus"
+                | "minecraft:open_eyeblossom"
+                | "minecraft:closed_eyeblossom"
+                | "minecraft:pale_hanging_moss"
+                | "minecraft:red_shrub"
+        )
 }
 
 /// Bakes all block states into a deduplicated [`ModelBakery`] using CPU-resident
@@ -526,6 +556,10 @@ pub fn bake_models_from_render_assets(
             || name.ends_with("_carpet")
             || name == "minecraft:moss_carpet"
             || name == "minecraft:pale_moss_carpet";
+        let is_ice_family = name == "minecraft:ice"
+            || name == "minecraft:packed_ice"
+            || name == "minecraft:blue_ice"
+            || name == "minecraft:frosted_ice";
 
         let id = bakery.bake_model(
             &ModelBakeInput {
@@ -538,6 +572,7 @@ pub fn bake_models_from_render_assets(
                 light_emission,
                 has_ao,
                 culls_same,
+                is_ice_family,
                 ..Default::default()
             },
             &sprites,
@@ -551,5 +586,102 @@ pub fn bake_models_from_render_assets(
     BakedModelCatalog {
         bakery,
         state_to_model,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_cross_vegetation_block;
+
+    #[test]
+    fn flat_ground_cover_is_not_cross_vegetation() {
+        // These bake to ordinary up/down quads; treating them as crosses routed
+        // them through the empty North tile and discarded them entirely.
+        for name in [
+            "minecraft:leaf_litter",
+            "minecraft:pink_petals",
+            "minecraft:wildflowers",
+        ] {
+            assert!(
+                !is_cross_vegetation_block(name),
+                "{name} is flat ground cover, not a cross"
+            );
+        }
+    }
+
+    #[test]
+    fn two_block_and_previously_missed_cross_plants_are_cross_vegetation() {
+        for name in [
+            "minecraft:lilac",
+            "minecraft:peony",
+            "minecraft:azure_bluet",
+            "minecraft:lily_of_the_valley",
+            "minecraft:wither_rose",
+            "minecraft:crimson_fungus",
+            "minecraft:warped_fungus",
+            "minecraft:open_eyeblossom",
+            "minecraft:closed_eyeblossom",
+            "minecraft:pale_hanging_moss",
+            "minecraft:red_shrub",
+        ] {
+            assert!(
+                is_cross_vegetation_block(name),
+                "{name} bakes from block/cross and needs double-sided quads"
+            );
+        }
+    }
+
+    #[test]
+    fn classic_cross_plants_stay_cross_vegetation() {
+        for name in [
+            "minecraft:poppy",
+            "minecraft:dandelion",
+            "minecraft:allium",
+            "minecraft:red_tulip",
+            "minecraft:oxeye_daisy",
+            "minecraft:blue_orchid",
+            "minecraft:short_grass",
+            "minecraft:tall_grass",
+            "minecraft:fern",
+            "minecraft:large_fern",
+            "minecraft:dead_bush",
+            "minecraft:brown_mushroom",
+            "minecraft:red_mushroom",
+            "minecraft:sweet_berry_bush",
+            "minecraft:firefly_bush",
+            "minecraft:sea_pickle",
+            "minecraft:kelp",
+            "minecraft:cobweb",
+            "minecraft:sugar_cane",
+            "minecraft:crimson_roots",
+            "minecraft:nether_sprouts",
+            "minecraft:small_dripleaf",
+            "minecraft:spore_blossom",
+        ] {
+            assert!(is_cross_vegetation_block(name), "{name} must stay a cross");
+        }
+    }
+
+    #[test]
+    fn solid_and_ice_family_blocks_are_not_cross_vegetation() {
+        for name in [
+            "minecraft:grass_block",
+            "minecraft:oak_leaves",
+            "minecraft:azalea_leaves",
+            "minecraft:mangrove_roots",
+            "minecraft:packed_ice",
+            "minecraft:blue_ice",
+            "minecraft:packed_ice_bricks",
+            "minecraft:packed_ice_brick_slab",
+            "minecraft:ice",
+            "minecraft:ice_crystal",
+            "minecraft:oak_log",
+            "minecraft:bamboo_block",
+        ] {
+            assert!(
+                !is_cross_vegetation_block(name),
+                "{name} must not be treated as cross vegetation"
+            );
+        }
     }
 }

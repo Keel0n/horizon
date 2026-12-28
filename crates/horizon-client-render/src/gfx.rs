@@ -12573,11 +12573,41 @@ impl Renderer {
                 // GreaterEqual) instead of coarse 16x16x16 chunk boxes so air gaps
                 // between trees and unbuilt/border RD chunks never carve sky moats.
                 let resident_columns: &[[i32; 4]] = &[];
-                // Build exact 2D bitmask of chunks whose entire column has uploaded
-                // near-world sections (including empty ones) so partial/unbuilt chunks
-                // during startup or RD changes never carve 16x16 sky-blue holes in LOD.
-                let chunk_cutout =
-                    voxel_lod_pipeline::build_chunk_mask(self.lod_detail_columns());
+                // Build the 2D cutout masks from the near-world sections this frame's
+                // visibility walk actually draws. `lod_detail_columns()` is a superset:
+                // columns that left the render distance stay resident and meshed until
+                // the streamer unloads them (`Ranges::chunk_kept` = radius + up to 3),
+                // while the near pass only draws `in_view_distance(.., radius, ..)`
+                // (plus fading/leaving `beyond` columns). Masking LOD there would leave
+                // a hole over those held columns — missing LOD water/ice/terrain — until
+                // the chunk finally unloads. Translucent LOD is cut only in columns whose
+                // visible near sections have translucent quads (`SectionGpu::translucent`);
+                // opaque LOD is cut only in the eroded interior of visible near opaque
+                // columns (`SectionGpu::solid`), with in-view complete columns added on
+                // GPU-culled frames, where pure-solid sections are drawn from GPU records
+                // and omitted from `visible` (`SectionGpu::listed`).
+                let chunk_cutout = {
+                    let from = resident::camera_column(camera);
+                    let gpu_opaque = if gpu_frame {
+                        self.lod_detail_columns()
+                            .filter(|&(x, z)| {
+                                crate::streaming::in_view_distance(from, radius, x, z)
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
+                    let drawn = visible.iter().map(|v| {
+                        let s = self.sections.get(v.slot);
+                        voxel_lod_pipeline::NearDrawnSection {
+                            column: (v.key.0, v.key.2),
+                            opaque: s.solid > 0,
+                            translucent: s.translucent > 0,
+                        }
+                    });
+                    let columns = voxel_lod_pipeline::drawn_near_columns(drawn, gpu_opaque);
+                    voxel_lod_pipeline::build_chunk_mask_for_drawn(&columns)
+                };
                 let (mut fog_color, fog_params) = fog_uniform(frame);
                 let has_far_2d_lod = !self.lods.is_empty();
                 let lod_dist = self.voxel_lod_distance_blocks;

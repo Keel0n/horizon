@@ -130,17 +130,99 @@ pub struct ChunkCutoutMask {
     /// four cardinal neighbours are also resident, so outer boundary chunks
     /// cannot carve sky-void chasms behind foreground cliffs, trees, and sand.
     pub solid_words: Vec<u32>,
-    /// Every complete resident column. Translucent LOD water is suppressed
-    /// here as well: a water surface is nearer than the real seabed depth that
-    /// opaque depth testing compares against, so without the outer ring the
-    /// LOD water blends over real water and leaves a visible transition frame.
+    /// Every column whose near translucent quads are drawn this frame (not
+    /// eroded). Translucent LOD water is suppressed here too: a water surface is
+    /// nearer than the real seabed depth that opaque depth testing compares
+    /// against, so without it the LOD water blends over real water and leaves a
+    /// visible transition frame. Columns merely resident/meshed past the render
+    /// distance are absent, so LOD water/ice stays visible there.
     pub translucent_words: Vec<u32>,
 }
 
-/// Packs complete near-world chunk columns `(cx, cz)` into the dual cutout mask.
+/// One near-world section listed by the frame's visibility walk, as far as the
+/// LOD cutout masks need it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NearDrawnSection {
+    /// Chunk column `(cx, cz)` the section belongs to.
+    pub column: (i32, i32),
+    /// Its near opaque quads are drawn this frame (`SectionGpu::solid > 0`).
+    pub opaque: bool,
+    /// Its near translucent quads are drawn this frame
+    /// (`SectionGpu::translucent > 0`): water, ice, glass.
+    pub translucent: bool,
+}
+
+/// Columns the near-world passes actually draw this frame; the input of
+/// [`build_chunk_mask_for_drawn`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrawnNearColumns {
+    /// Columns with near opaque quads drawn this frame (eroded into `solid_words`).
+    pub opaque: Vec<(i32, i32)>,
+    /// Columns with near translucent quads drawn this frame (raw `translucent_words`).
+    pub translucent: Vec<(i32, i32)>,
+}
+
+/// Selects the near-world columns actually drawn this frame from the visibility
+/// walk's `visible` sections and, on GPU-culled frames, from the columns whose
+/// opaque sections GPU culling draws without listing (`gpu_opaque_columns`,
+/// `SectionGpu::listed`). Pass an empty `gpu_opaque_columns` on CPU frames.
+///
+/// Columns that are only resident/meshed — held beyond the render distance
+/// while streaming keeps them loaded (`Ranges::chunk_kept`) — are in neither
+/// list: the near pass does not draw them, so they must not cut LOD out.
+pub fn drawn_near_columns(
+    drawn: impl IntoIterator<Item = NearDrawnSection>,
+    gpu_opaque_columns: impl IntoIterator<Item = (i32, i32)>,
+) -> DrawnNearColumns {
+    let mut out = DrawnNearColumns::default();
+    for section in drawn {
+        if section.opaque {
+            out.opaque.push(section.column);
+        }
+        if section.translucent {
+            out.translucent.push(section.column);
+        }
+    }
+    out.opaque.extend(gpu_opaque_columns);
+    out
+}
+
+/// Packs near-world chunk columns `(cx, cz)` into the dual cutout mask.
+///
+/// Shorthand for [`build_chunk_mask_for_drawn`] with one column list used for
+/// both masks (every listed column counts as opaque and translucent).
 pub fn build_chunk_mask(columns: impl IntoIterator<Item = (i32, i32)>) -> ChunkCutoutMask {
     let cols: Vec<(i32, i32)> = columns.into_iter().collect();
-    if cols.is_empty() {
+    build_chunk_mask_impl(
+        &DrawnNearColumns {
+            opaque: cols.clone(),
+            translucent: cols,
+        },
+        false,
+        true,
+    )
+}
+
+/// Builds the dual cutout mask from the near-world columns actually drawn this
+/// frame.
+///
+/// `opaque` columns are eroded by one column in all four cardinal directions,
+/// so only interior opaque columns suppress opaque LOD and it keeps filling
+/// behind real silhouettes on the outer boundary. `translucent` columns are
+/// used raw only for the translucent mask: LOD water/ice is suppressed where
+/// the near pass draws translucent quads. Masking opaque LOD there as well
+/// removed legitimate fill behind near ice and exposed ghost 2.5D overlays.
+/// `bounds` covers both sets.
+pub fn build_chunk_mask_for_drawn(drawn: &DrawnNearColumns) -> ChunkCutoutMask {
+    build_chunk_mask_impl(drawn, false, true)
+}
+
+fn build_chunk_mask_impl(
+    drawn: &DrawnNearColumns,
+    translucent_cuts_opaque: bool,
+    erode_opaque: bool,
+) -> ChunkCutoutMask {
+    if drawn.opaque.is_empty() && drawn.translucent.is_empty() {
         return ChunkCutoutMask {
             bounds: [0, 0, 0, 0],
             solid_words: vec![0],
@@ -151,7 +233,7 @@ pub fn build_chunk_mask(columns: impl IntoIterator<Item = (i32, i32)>) -> ChunkC
     let mut max_cx = i32::MIN;
     let mut min_cz = i32::MAX;
     let mut max_cz = i32::MIN;
-    for &(cx, cz) in &cols {
+    for &(cx, cz) in drawn.opaque.iter().chain(&drawn.translucent) {
         min_cx = min_cx.min(cx);
         max_cx = max_cx.max(cx);
         min_cz = min_cz.min(cz);
@@ -170,33 +252,60 @@ pub fn build_chunk_mask(columns: impl IntoIterator<Item = (i32, i32)>) -> ChunkC
     let width = width_i64 as usize;
     let height = height_i64 as usize;
     let word_count = (width * height).div_ceil(32);
-    let mut raw = vec![false; width * height];
-    for (cx, cz) in cols {
+    let cell = |cx: i32, cz: i32| -> usize {
         let lx = (i64::from(cx) - i64::from(min_cx)) as usize;
         let lz = (i64::from(cz) - i64::from(min_cz)) as usize;
-        raw[lz * width + lx] = true;
+        lz * width + lx
+    };
+    // Drawn opaque columns. The legacy general-purpose helper erodes these by
+    // one column; the frame path masks them raw because its input already is
+    // the exact set of visible near sections (not a coarse complete-column
+    // superset), and any LOD under real translucent geometry must stay out.
+    let mut raw_opaque = vec![false; width * height];
+    for &(cx, cz) in &drawn.opaque {
+        raw_opaque[cell(cx, cz)] = true;
     }
-    // Raw resident coverage: used to suppress every LOD fragment, including
-    // translucent water, inside real near-world columns.
+    // Raw drawn translucent coverage: suppresses LOD translucent fragments
+    // (water, ice) in every near column whose translucent quads are drawn.
     let mut translucent_words = vec![0u32; word_count.max(1)];
-    for (idx, &present) in raw.iter().enumerate() {
-        if present {
-            translucent_words[idx >> 5] |= 1u32 << (idx & 31);
-        }
+    for &(cx, cz) in &drawn.translucent {
+        let idx = cell(cx, cz);
+        translucent_words[idx >> 5] |= 1u32 << (idx & 31);
     }
-    // Eroded coverage: opaque LOD remains available on the outer boundary to
-    // fill behind real silhouettes, but is cut out inside complete columns.
+    // Frame path: raw drawn opaque coverage. Legacy helper: eroded coverage.
     let mut solid_words = vec![0u32; word_count.max(1)];
-    if width >= 3 && height >= 3 {
+    if erode_opaque && width >= 3 && height >= 3 {
         for lz in 1..(height - 1) {
             let row = lz * width;
             for lx in 1..(width - 1) {
                 let idx = row + lx;
-                if raw[idx] && raw[idx - 1] && raw[idx + 1] && raw[idx - width] && raw[idx + width]
+                if raw_opaque[idx]
+                    && raw_opaque[idx - 1]
+                    && raw_opaque[idx + 1]
+                    && raw_opaque[idx - width]
+                    && raw_opaque[idx + width]
                 {
                     solid_words[idx >> 5] |= 1u32 << (idx & 31);
                 }
             }
+        }
+    } else {
+        for &(cx, cz) in &drawn.opaque {
+            let idx = cell(cx, cz);
+            solid_words[idx >> 5] |= 1u32 << (idx & 31);
+        }
+    }
+    // Opaque LOD must also stay out of columns where the near pass draws
+    // translucent geometry (water/ice/glass). The LOD composite runs before
+    // real translucent terrain and writes its depth into the shared depth
+    // target; an opaque LOD face behind real semi-transparent ice would win
+    // that depth test and hide the lit near-world ice, leaving dark patches.
+    // Near translucent columns are therefore masked raw for opaque LOD too
+    // (no erosion: a translucent silhouette has no opaque depth to rely on).
+    if translucent_cuts_opaque {
+        for &(cx, cz) in &drawn.translucent {
+            let idx = cell(cx, cz);
+            solid_words[idx >> 5] |= 1u32 << (idx & 31);
         }
     }
     ChunkCutoutMask {
@@ -2517,6 +2626,185 @@ mod tests {
         assert_eq!(plus_mask.solid_words, vec![1u32 << 4]);
         let set_bits: u32 = plus_mask.translucent_words.iter().map(|w| w.count_ones()).sum();
         assert_eq!(set_bits, plus.len() as u32);
+    }
+
+    /// RD=2 regression: columns that were real and meshed, then left the render
+    /// distance while the streamer still holds them, are not drawn by the near
+    /// pass. They must not cut out translucent LOD water/ice (or opaque LOD), or
+    /// the held ring behind the player loses its water and ice until unloaded.
+    #[test]
+    fn drawn_near_columns_exclude_held_ring_but_keep_visible_layers() {
+        let from = (0, 0);
+        let radius = 2;
+        // The near view at RD=2 is the 5x5 block [-2..=2]^2 (one column of slack
+        // per axis, `in_view_distance`). Interior columns carry opaque and
+        // translucent quads; the outer ring is opaque only.
+        let mut visible = Vec::new();
+        for cz in -2..=2 {
+            for cx in -2..=2 {
+                assert!(
+                    crate::streaming::in_view_distance(from, radius, cx, cz),
+                    "({cx},{cz}) must be in the RD=2 view"
+                );
+                visible.push(NearDrawnSection {
+                    column: (cx, cz),
+                    opaque: true,
+                    translucent: cx.abs() < 2 && cz.abs() < 2,
+                });
+            }
+        }
+        // Held columns: they were in view and stay resident/meshed out to
+        // radius+3 (`Ranges::chunk_kept`), but the near pass no longer draws
+        // them, so the walk does not list them. (3,-2)..(3,2) are inside the
+        // mask bounds below, so their absent bits are actually checked.
+        let held = [(3, -2), (3, -1), (3, 0), (3, 1), (3, 2), (0, 3), (-3, 0)];
+        for &(cx, cz) in &held {
+            assert!(
+                !crate::streaming::in_view_distance(from, radius, cx, cz),
+                "({cx},{cz}) must be outside the near view"
+            );
+        }
+        // A column leaving over far terrain (`beyond`: lod_cutout / lod_leaving)
+        // IS drawn faded by the near pass, so its translucent LOD must be cut.
+        let beyond = (4, 0);
+        visible.push(NearDrawnSection {
+            column: beyond,
+            opaque: true,
+            translucent: true,
+        });
+        // Empty sections (both flags false) select no column.
+        visible.push(NearDrawnSection {
+            column: (-4, -4),
+            opaque: false,
+            translucent: false,
+        });
+
+        // CPU frame: `visible` is the whole near draw list.
+        let cpu = drawn_near_columns(visible.iter().copied(), std::iter::empty());
+        assert_eq!(cpu.translucent.len(), 3 * 3 + 1, "interior 3x3 + beyond");
+        assert!(cpu.translucent.contains(&beyond));
+        for &col in &held {
+            assert!(
+                !cpu.translucent.contains(&col),
+                "held {col:?} cuts translucent LOD"
+            );
+            assert!(!cpu.opaque.contains(&col), "held {col:?} cuts opaque LOD");
+        }
+        assert!(!cpu.opaque.contains(&(-4, -4)));
+        for cz in -2..=2 {
+            for cx in -2..=2 {
+                assert!(cpu.opaque.contains(&(cx, cz)));
+            }
+        }
+
+        // GPU-culled frame: pure-solid near sections are drawn from GPU records
+        // and omitted from `visible`; the walk lists only sections with
+        // translucent quads or without a GPU record. The in-view complete near
+        // columns are supplied separately so opaque LOD stays cut under them.
+        let mut gpu_visible: Vec<NearDrawnSection> =
+            visible.iter().copied().filter(|s| s.translucent).collect();
+        gpu_visible.push(NearDrawnSection {
+            column: (2, 0),
+            opaque: true,
+            translucent: false,
+        });
+        let gpu_opaque: Vec<(i32, i32)> = (-2..=2)
+            .flat_map(|cz| (-2..=2).map(move |cx| (cx, cz)))
+            .collect();
+        let gpu = drawn_near_columns(gpu_visible, gpu_opaque);
+        assert_eq!(gpu.translucent, cpu.translucent);
+        for cz in -2..=2 {
+            for cx in -2..=2 {
+                assert!(
+                    gpu.opaque.contains(&(cx, cz)),
+                    "({cx},{cz}) opaque near must cut LOD"
+                );
+            }
+        }
+        for &col in &held {
+            assert!(
+                !gpu.opaque.contains(&col),
+                "held {col:?} cuts opaque LOD on GPU frames"
+            );
+            assert!(!gpu.translucent.contains(&col));
+        }
+        assert!(
+            gpu.opaque.contains(&beyond),
+            "past-distance fading section is still drawn"
+        );
+
+        // Masks: translucent bits are raw drawn coverage; opaque bits are the
+        // eroded interior of the drawn opaque set.
+        for cols in [&cpu, &gpu] {
+            let mask = build_chunk_mask_for_drawn(cols);
+            let is_set = |words: &[u32], cx: i32, cz: i32| -> bool {
+                let [min_cx, min_cz, w, h] = mask.bounds;
+                let lx = cx - min_cx;
+                let lz = cz - min_cz;
+                if lx < 0 || lz < 0 || lx >= w || lz >= h {
+                    return false;
+                }
+                let bit = (lz * w + lx) as usize;
+                (words[bit >> 5] & (1u32 << (bit & 31))) != 0
+            };
+            for cz in -2..=2 {
+                for cx in -2..=2 {
+                    assert_eq!(
+                        is_set(&mask.translucent_words, cx, cz),
+                        cx.abs() < 2 && cz.abs() < 2,
+                        "translucent bits for ({cx},{cz}) must be exactly the drawn translucent columns"
+                    );
+                    assert_eq!(
+                        is_set(&mask.solid_words, cx, cz),
+                        cx.abs() < 2 && cz.abs() < 2,
+                        "solid bits for ({cx},{cz}) must be the eroded interior of the drawn opaque columns"
+                    );
+                }
+            }
+            // The fading column at (4,0) is drawn translucent, so its LOD
+            // translucent is cut; it has no opaque neighbours inside the drawn
+            // set, so erosion leaves opaque LOD filling behind it.
+            assert!(is_set(&mask.translucent_words, beyond.0, beyond.1));
+            assert!(!is_set(&mask.solid_words, beyond.0, beyond.1));
+            for &(cx, cz) in &held {
+                assert!(
+                    !is_set(&mask.translucent_words, cx, cz),
+                    "held column ({cx},{cz}) must not suppress LOD water/ice"
+                );
+                assert!(
+                    !is_set(&mask.solid_words, cx, cz),
+                    "held column ({cx},{cz}) must not suppress opaque LOD"
+                );
+            }
+        }
+
+        // No drawn columns: both masks stay empty and cut nothing.
+        let none = build_chunk_mask_for_drawn(&DrawnNearColumns::default());
+        assert_eq!(none.bounds, [0, 0, 0, 0]);
+        assert_eq!(none.solid_words, vec![0]);
+        assert_eq!(none.translucent_words, vec![0]);
+    }
+
+    /// GPU-only opaque columns (no translucent near geometry at all) still
+    /// produce an eroded opaque mask and an empty translucent mask.
+    #[test]
+    fn drawn_mask_handles_gpu_only_opaque_columns() {
+        let gpu_opaque: Vec<(i32, i32)> = (-2..=2)
+            .flat_map(|cz| (-2..=2).map(move |cx| (cx, cz)))
+            .collect();
+        let cols = drawn_near_columns(std::iter::empty(), gpu_opaque);
+        assert!(cols.translucent.is_empty());
+        let mask = build_chunk_mask_for_drawn(&cols);
+        assert_eq!(mask.bounds, [-2, -2, 5, 5]);
+        assert!(mask.translucent_words.iter().all(|&w| w == 0));
+        // The interior 3x3 of the 5x5 block has all four cardinal neighbours.
+        let set_bits: u32 = mask.solid_words.iter().map(|w| w.count_ones()).sum();
+        assert_eq!(set_bits, 9);
+        let expected: u32 = [6, 7, 8, 11, 12, 13, 16, 17, 18]
+            .iter()
+            .map(|&b| 1u32 << b)
+            .sum();
+        assert_eq!(mask.solid_words, vec![expected]);
     }
 
     #[test]

@@ -428,8 +428,72 @@ impl Default for ColumnCell {
     }
 }
 
+/// Vertical voxel band (`lo..=hi`, inclusive) occupied by synthetic canopy leaves
+/// in one column, or `None` when this column places no canopy. Shared by placement
+/// and sky grading so both always agree on the crown shape.
+#[inline]
+fn synthetic_canopy_band(level: u8, top_g: i32, c: &ColumnCell) -> Option<(i32, i32)> {
+    if c.canopy_voxel.is_empty() {
+        return None;
+    }
+    let scale = 1i32 << level;
+    if level <= 1 && (c.tree_trunk_h > 0 || c.tree_crown_hi > 0) {
+        if c.tree_crown_hi <= 0 {
+            return None;
+        }
+        let lo = ((c.tree_crown_lo + scale - 1) / scale).max(1);
+        let hi = ((c.tree_crown_hi + scale - 1) / scale).max(lo);
+        Some((top_g + lo, top_g + hi))
+    } else if c.canopy_extra_h > 0 {
+        if level <= 3 {
+            let extra = ((c.canopy_extra_h + scale - 1) / scale).clamp(1, 2);
+            Some((top_g + 1, top_g + extra))
+        } else {
+            // L4 has a single-layer surface cap: replace only the top surface voxel.
+            Some((top_g, top_g))
+        }
+    } else {
+        None
+    }
+}
+
+/// Sky light for one synthetic canopy voxel. A leaf on top of its column is fully
+/// exposed (`15`); every voxel below it loses one level, and a layer enclosed by
+/// canopy on all four horizontal sides loses one more. Thus crown tops and outer
+/// edges stay bright while inner/lower layers darken without any ambient floor.
+#[inline]
+fn synthetic_canopy_sky(
+    bands: &[Option<(i32, i32)>; BRICK_SIZE * BRICK_SIZE],
+    lx: usize,
+    lz: usize,
+    vy: i32,
+) -> u8 {
+    let idx = lz * BRICK_SIZE + lx;
+    let Some((_, hi)) = bands[idx] else {
+        return 15;
+    };
+    let mut covered_sides = 0u8;
+    for (dx, dz) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+        let nx = lx as isize + dx;
+        let nz = lz as isize + dz;
+        if !(0..BRICK_SIZE as isize).contains(&nx) || !(0..BRICK_SIZE as isize).contains(&nz) {
+            continue;
+        }
+        let nidx = nz as usize * BRICK_SIZE + nx as usize;
+        if bands[nidx].is_some_and(|(lo, nhi)| vy >= lo && vy <= nhi) {
+            covered_sides += 1;
+        }
+    }
+    let depth_from_top = hi.saturating_sub(vy).max(0) as u8;
+    // The top layer is exposed to the sky even when surrounded horizontally;
+    // enclosure only shades leaves that already sit below a covering layer.
+    let enclosed = u8::from(depth_from_top > 0 && covered_sides == 4);
+    15u8.saturating_sub(depth_from_top).saturating_sub(enclosed)
+}
+
 /// Assembles a `32x32` grid of [`ColumnCell`]s at `level` into one or more
-/// compact [`Brick32`]s with watertight cliff/seabed skirts and open-sky light `15`.
+/// compact [`Brick32`]s with watertight cliff/seabed skirts. Ground, water and
+/// ice use depth-graded sky; synthetic canopies grade sky from their top/edges.
 pub(super) fn build_bricks_from_columns(
     level: u8,
     bx: i32,
@@ -461,6 +525,13 @@ pub(super) fn build_bricks_from_columns(
             ground_vy[i] = g.min(w - 1);
         } else {
             ground_vy[i] = g;
+        }
+    }
+    let mut canopy_bands: [Option<(i32, i32)>; BRICK_SIZE * BRICK_SIZE] =
+        [None; BRICK_SIZE * BRICK_SIZE];
+    for i in 0..(BRICK_SIZE * BRICK_SIZE) {
+        if cells[i].present && water_vy[i] <= ground_vy[i] {
+            canopy_bands[i] = synthetic_canopy_band(level, ground_vy[i], &cells[i]);
         }
     }
 
@@ -586,11 +657,15 @@ pub(super) fn build_bricks_from_columns(
                         set_world_vy(lx, top_g, lz, c.snow_voxel);
                     }
                 }
-                if c.tree_crown_hi > 0 && c.canopy_voxel.is_non_empty() {
-                    let lo_v = ((c.tree_crown_lo + scale - 1) / scale).max(1);
-                    let hi_v = ((c.tree_crown_hi + scale - 1) / scale).max(lo_v);
-                    for dv in lo_v..=hi_v {
-                        set_world_vy(lx, top_g + dv, lz, c.canopy_voxel);
+                if let Some((lo_vy, hi_vy)) = canopy_bands[idx] {
+                    for vy in lo_vy..=hi_vy {
+                        let leaf = c.canopy_voxel.with_sky_light(synthetic_canopy_sky(
+                            &canopy_bands,
+                            lx,
+                            lz,
+                            vy,
+                        ));
+                        set_world_vy(lx, vy, lz, leaf);
                     }
                 }
             } else {
@@ -601,23 +676,17 @@ pub(super) fn build_bricks_from_columns(
                         set_world_vy(lx, top_g, lz, c.snow_voxel);
                     }
                 }
-                if c.canopy_voxel.is_non_empty() && c.canopy_extra_h > 0 {
-                    // Deterministic biome canopy crown hint on dry land only (never over water).
-                    // At L2/L3 this gives organic dappled crowns with varied heights; at L4 it
-                    // adds subtle forest tint variation without inflating flat slabs.
-                    let extra_voxels = if level <= 3 {
-                        ((c.canopy_extra_h + scale - 1) / scale).clamp(1, 2)
-                    } else {
-                        1
-                    };
-                    if level <= 3 {
-                        for dv in 1..=extra_voxels {
-                            set_world_vy(lx, top_g + dv, lz, c.canopy_voxel);
-                        }
-                    } else {
-                        // At L4 (16-block cells), replace only the top surface voxel so distant
-                        // forests keep their biome canopy color without raising hills by 16 blocks.
-                        set_world_vy(lx, top_g, lz, c.canopy_voxel);
+                // Deterministic biome canopy hint on dry land only (never over water):
+                // raised layers at L2/L3, top-surface replacement at L4.
+                if let Some((lo_vy, hi_vy)) = canopy_bands[idx] {
+                    for vy in lo_vy..=hi_vy {
+                        let leaf = c.canopy_voxel.with_sky_light(synthetic_canopy_sky(
+                            &canopy_bands,
+                            lx,
+                            lz,
+                            vy,
+                        ));
+                        set_world_vy(lx, vy, lz, leaf);
                     }
                 }
             }
@@ -661,6 +730,13 @@ fn compute_block_6x6_skylight(
     // open: 0 = opaque, 1 = air, 2 = water, 3 = transparent (foliage), 4 = translucent
     let mut open = vec![1u8; total];
     let mut sky = vec![0u8; total];
+    // Vanilla snow layers (1..7) have zero light dampening and propagate sky
+    // straight down, but MaterialLut's geometry-only OpacityClass marks them
+    // Opaque. Pass them through the light grid as air-like; geometry conversion
+    // below still sees their real block class/state and emits them normally.
+    let snow_layer_mat = (ctx.winter.snow_layer.mat_id != 0
+        && ctx.winter.snow_layer.mat_id != ctx.winter.snow_block.mat_id)
+        .then_some(ctx.winter.snow_layer.mat_id);
 
     #[inline(always)]
     fn idx3(x: usize, y: usize, z: usize) -> usize {
@@ -688,20 +764,16 @@ fn compute_block_6x6_skylight(
                         let lz_off = ly_off | (lz << 4);
                         for lx in 0..SECTION_SIZE {
                             let state_id = sec.get(lz_off | lx).map_or(0, |s| s.0 as usize);
-                            let class =
-                                ctx.state_to_class.get(state_id).copied().unwrap_or_default();
-                            if class.mat_id == 0 || class.opacity == OpacityClass::Air {
-                                continue;
-                            }
-                            let code = if ctx.lut.is_water_mat(u32::from(class.mat_id)) {
-                                2u8
-                            } else if class.opacity == OpacityClass::Transparent {
-                                3u8
-                            } else if class.opacity == OpacityClass::Translucent {
-                                4u8
-                            } else {
-                                0u8
-                            };
+                            let class = ctx
+                                .state_to_class
+                                .get(state_id)
+                                .copied()
+                                .unwrap_or_default();
+                            let code = pregen_skylight_open_code(
+                                class,
+                                ctx.lut.is_water_mat(u32::from(class.mat_id)),
+                                snow_layer_mat,
+                            );
                             open[idx3(ox + lx, y, z)] = code;
                         }
                     }
@@ -710,13 +782,53 @@ fn compute_block_6x6_skylight(
         }
     }
 
-    // 2. Top-down vertical sky-light columns (exact vanilla rules: air preserves 15,
-    //    water/leaves/translucent attenuate by 1 per block, opaque stops vertical beam).
-    for z in 0..W {
-        for x in 0..W {
+    // 2. Top-down vertical columns, then 3D BFS sideways/downward into overhangs,
+    //    arches, cliffs, and cave entrances across section & chunk boundaries.
+    seed_vertical_skylight(&open, &mut sky, W, height);
+    flood_skylight_3d(&open, &mut sky, W, height);
+
+    Some((min_y, height, open, sky))
+}
+
+/// Light-grid opacity code for one pregen block state: `1` air-like, `2` water,
+/// `3` foliage/cutout, `4` translucent glass/ice, `0` opaque.
+///
+/// Snow layers override their coarse `Opaque` geometry class: their real
+/// dampening is 0 and skylight passes through, so they must not reset the sky
+/// column to 0 above ice/terrain.
+#[inline]
+fn pregen_skylight_open_code(
+    class: BlockLodClass,
+    is_water: bool,
+    snow_layer_mat: Option<u16>,
+) -> u8 {
+    if class.mat_id == 0 || class.opacity == OpacityClass::Air {
+        1
+    } else if is_water {
+        2
+    } else if snow_layer_mat == Some(class.mat_id) {
+        1
+    } else if class.opacity == OpacityClass::Transparent {
+        3
+    } else if class.opacity == OpacityClass::Translucent {
+        4
+    } else {
+        0
+    }
+}
+
+/// Seeds direct vertical sky columns: open air preserves the current level,
+/// water/foliage/translucent blocks lose one per block, and opaque blocks stop
+/// the beam (`0`). Sideways spill from neighbouring columns is added by
+/// [`flood_skylight_3d`].
+fn seed_vertical_skylight(open: &[u8], sky: &mut [u8], width: usize, height: usize) {
+    debug_assert_eq!(open.len(), width * width * height);
+    debug_assert_eq!(sky.len(), open.len());
+    for z in 0..width {
+        for x in 0..width {
             let mut cur = 15u8;
             for y in (0..height).rev() {
-                let i = idx3(x, y, z);
+                let i = (y * width + z) * width + x;
                 match open[i] {
                     1 => {
                         sky[i] = cur;
@@ -732,25 +844,31 @@ fn compute_block_6x6_skylight(
             }
         }
     }
+}
 
-    // 3. Exact 16-bucket 3D BFS skylight propagation into overhangs, arches, cliffs,
-    //    and cave entrances across all vertical section & chunk boundaries.
+/// Exact 16-bucket 3D BFS skylight propagation over an arbitrary `width × height ×
+/// width` volume. Open cells only (`open != 0`); each step loses one level.
+fn flood_skylight_3d(open: &[u8], sky: &mut [u8], width: usize, height: usize) {
+    debug_assert_eq!(open.len(), width * width * height);
+    debug_assert_eq!(sky.len(), open.len());
     let mut buckets: [Vec<(u8, u16, u8)>; 16] = Default::default();
     for y in 0..height {
-        for z in 0..W {
-            for x in 0..W {
-                let i = idx3(x, y, z);
+        for z in 0..width {
+            for x in 0..width {
+                let i = (y * width + z) * width + x;
                 let s = sky[i];
                 if s < 2 || open[i] == 0 {
                     continue;
                 }
                 let next_s = s - 1;
                 let needs_prop = (x > 0 && open[i - 1] != 0 && sky[i - 1] < next_s)
-                    || (x + 1 < W && open[i + 1] != 0 && sky[i + 1] < next_s)
-                    || (z > 0 && open[i - W] != 0 && sky[i - W] < next_s)
-                    || (z + 1 < W && open[i + W] != 0 && sky[i + W] < next_s)
-                    || (y > 0 && open[i - plane] != 0 && sky[i - plane] < next_s)
-                    || (y + 1 < height && open[i + plane] != 0 && sky[i + plane] < next_s);
+                    || (x + 1 < width && open[i + 1] != 0 && sky[i + 1] < next_s)
+                    || (z > 0 && open[i - width] != 0 && sky[i - width] < next_s)
+                    || (z + 1 < width && open[i + width] != 0 && sky[i + width] < next_s)
+                    || (y > 0 && open[i - width * width] != 0 && sky[i - width * width] < next_s)
+                    || (y + 1 < height
+                        && open[i + width * width] != 0
+                        && sky[i + width * width] < next_s);
                 if needs_prop {
                     buckets[s as usize].push((x as u8, y as u16, z as u8));
                 }
@@ -764,15 +882,15 @@ fn compute_block_6x6_skylight(
             let x = xb as usize;
             let y = yb as usize;
             let z = zb as usize;
-            let i = idx3(x, y, z);
+            let i = (y * width + z) * width + x;
             if sky[i] != level as u8 {
                 continue;
             }
             let nbrs: [(usize, usize, usize, bool); 6] = [
                 (x.wrapping_sub(1), y, z, x > 0),
-                (x + 1, y, z, x + 1 < W),
+                (x + 1, y, z, x + 1 < width),
                 (x, y, z.wrapping_sub(1), z > 0),
-                (x, y, z + 1, z + 1 < W),
+                (x, y, z + 1, z + 1 < width),
                 (x, y.wrapping_sub(1), z, y > 0),
                 (x, y + 1, z, y + 1 < height),
             ];
@@ -780,7 +898,7 @@ fn compute_block_6x6_skylight(
                 if !ok {
                     continue;
                 }
-                let ni = idx3(nx, ny, nz);
+                let ni = (ny * width + nz) * width + nx;
                 if open[ni] == 0 {
                     continue;
                 }
@@ -793,8 +911,63 @@ fn compute_block_6x6_skylight(
             }
         }
     }
+}
 
-    Some((min_y, height, open, sky))
+/// Effective baked sky light for a non-air voxel. Opaque blocks inherit the
+/// brightest 6-adjacent open-cell skylight (their own column is blocked).
+/// Translucent glass/ice additionally take adjacent sunlit air/water light:
+/// their baked models use self-lighting, so relying only on the attenuated
+/// column value turned exposed ice walls black deep below a snow layer. Water
+/// and foliage keep their own BFS light (crown interiors retain their shading).
+#[inline]
+fn effective_non_air_sky(
+    open: &[u8],
+    sky: &[u8],
+    width: usize,
+    x: usize,
+    y: usize,
+    z: usize,
+) -> u8 {
+    let i = (y * width + z) * width + x;
+    let code = open[i];
+    let mut eff_sky = sky[i];
+    // Water keeps depth attenuation; foliage keeps its own BFS shading from (a).
+    if code == 2 || code == 3 || code == 1 {
+        return eff_sky;
+    }
+    let opaque = code == 0;
+    let plane = width * width;
+    let height = open.len() / plane;
+    // Opaque blocks inherit any open neighbour. Translucent ice/glass only
+    // inherit *air or water* light, not the +1 internal step of an adjacent
+    // translucent cell (which BFS already accounts for).
+    let inherits = |neighbor: usize| {
+        let ncode = open[neighbor];
+        if opaque {
+            ncode != 0
+        } else {
+            ncode == 1 || ncode == 2
+        }
+    };
+    if x > 0 && inherits(i - 1) {
+        eff_sky = eff_sky.max(sky[i - 1]);
+    }
+    if x + 1 < width && inherits(i + 1) {
+        eff_sky = eff_sky.max(sky[i + 1]);
+    }
+    if z > 0 && inherits(i - width) {
+        eff_sky = eff_sky.max(sky[i - width]);
+    }
+    if z + 1 < width && inherits(i + width) {
+        eff_sky = eff_sky.max(sky[i + width]);
+    }
+    if y + 1 < height && inherits(i + plane) {
+        eff_sky = eff_sky.max(sky[i + plane]);
+    }
+    if y > 0 && inherits(i - plane) {
+        eff_sky = eff_sky.max(sky[i - plane]);
+    }
+    eff_sky
 }
 
 /// Converts one decorated real [`ProtoChunk`] inside the `6x6` grid (`gx, gz in 1..=4`)
@@ -810,7 +983,6 @@ fn proto_chunk_to_dense_sections_bfs(
     ctx: &PregenContext,
 ) -> Vec<(i32, DenseSection)> {
     const W: usize = 6 * SECTION_SIZE;
-    let plane = W * W;
     let section_count = height / SECTION_SIZE;
     let base_sy = min_y.div_euclid(SECTION_SIZE as i32);
     let biomes = chunk.biomes();
@@ -844,7 +1016,11 @@ fn proto_chunk_to_dense_sections_bfs(
                     let x = ox + lx;
                     let gi = idx3(x, y, z);
                     let state_id = sec.get(lz_off | lx).map_or(0, |s| s.0 as usize);
-                    let class = ctx.state_to_class.get(state_id).copied().unwrap_or_default();
+                    let class = ctx
+                        .state_to_class
+                        .get(state_id)
+                        .copied()
+                        .unwrap_or_default();
 
                     if class.mat_id == 0 || class.opacity == OpacityClass::Air {
                         let s = sky[gi];
@@ -855,29 +1031,10 @@ fn proto_chunk_to_dense_sections_bfs(
                     }
 
                     any_non_air = true;
-                    let mut eff_sky = sky[gi];
-                    if open[gi] == 0 || open[gi] == 3 {
-                        // Opaque blocks (and foliage) inherit the brightest 6-adjacent
-                        // open-cell skylight from the full 96xHx96 BFS volume.
-                        if x > 0 && open[gi - 1] != 0 {
-                            eff_sky = eff_sky.max(sky[gi - 1]);
-                        }
-                        if x + 1 < W && open[gi + 1] != 0 {
-                            eff_sky = eff_sky.max(sky[gi + 1]);
-                        }
-                        if z > 0 && open[gi - W] != 0 {
-                            eff_sky = eff_sky.max(sky[gi - W]);
-                        }
-                        if z + 1 < W && open[gi + W] != 0 {
-                            eff_sky = eff_sky.max(sky[gi + W]);
-                        }
-                        if y + 1 < height && open[gi + plane] != 0 {
-                            eff_sky = eff_sky.max(sky[gi + plane]);
-                        }
-                        if y > 0 && open[gi - plane] != 0 {
-                            eff_sky = eff_sky.max(sky[gi - plane]);
-                        }
-                    }
+                    // Opaque blocks inherit the brightest adjacent open-cell skylight;
+                    // foliage keeps its own BFS value so inner/lower canopy layers
+                    // stay darker instead of flattening to the sunlit exterior.
+                    let eff_sky = effective_non_air_sky(open, sky, W, x, y, z);
 
                     let biome = biome_sec
                         .and_then(|bs| {
@@ -2515,5 +2672,251 @@ mod tests {
         let canopy = CanopyPalette { oak: leaf_cls, ..Default::default() };
         assert!(biome_canopy_spec("terralith:autumn_forest", &canopy).is_some());
         assert!(biome_canopy_spec("biomesoplenty:maple_woods", &canopy).is_some());
+    }
+
+    fn skylight_volume(width: usize, height: usize) -> (Vec<u8>, Vec<u8>) {
+        (
+            vec![1u8; width * width * height],
+            vec![0u8; width * width * height],
+        )
+    }
+
+    #[inline]
+    fn volume_index(width: usize, x: usize, y: usize, z: usize) -> usize {
+        (y * width + z) * width + x
+    }
+
+    #[test]
+    fn dense_canopy_foliage_keeps_its_bfs_shade_instead_of_flat_exterior_light() {
+        const W: usize = 7;
+        const H: usize = 8;
+        let (mut open, mut sky) = skylight_volume(W, H);
+        // 5x5x3 solid leaf block: open sky reaches the top, while the lower layers
+        // are hemmed in by surrounding leaves and receive progressively less light.
+        for y in 3..=5 {
+            for z in 1..=5 {
+                for x in 1..=5 {
+                    open[volume_index(W, x, y, z)] = 3;
+                }
+            }
+        }
+        seed_vertical_skylight(&open, &mut sky, W, H);
+        flood_skylight_3d(&open, &mut sky, W, H);
+
+        let top = effective_non_air_sky(&open, &sky, W, 3, 5, 3);
+        let middle = effective_non_air_sky(&open, &sky, W, 3, 4, 3);
+        let bottom = effective_non_air_sky(&open, &sky, W, 3, 3, 3);
+        let side_exposed_lower = effective_non_air_sky(&open, &sky, W, 1, 4, 3);
+        let open_air = sky[volume_index(W, 0, 4, 3)];
+
+        assert_eq!(open_air, 15, "open exterior air keeps full skylight");
+        assert_eq!(top, 14, "leaf cell directly under open sky loses one level");
+        assert_eq!(
+            middle, 13,
+            "second leaf layer must stay darker than the top"
+        );
+        assert_eq!(bottom, 12, "deepest interior layer is darkest");
+        assert!(bottom < middle && middle < top && top < open_air);
+        assert_eq!(
+            side_exposed_lower, 14,
+            "lower leaf beside open air gets side light but stays below open air"
+        );
+        assert!(
+            side_exposed_lower > middle,
+            "crown edge must remain brighter than its enclosed interior"
+        );
+    }
+
+    #[test]
+    fn ice_water_and_exposed_opaque_keep_their_skylight_contracts() {
+        const W: usize = 7;
+        const H: usize = 8;
+        let (mut open, mut sky) = skylight_volume(W, H);
+        // Translucent ice roof over water; adjacent open air is full sky.
+        for z in 1..=5 {
+            for x in 1..=5 {
+                open[volume_index(W, x, 5, z)] = 4;
+                open[volume_index(W, x, 4, z)] = 4;
+                open[volume_index(W, x, 3, z)] = 2;
+                open[volume_index(W, x, 2, z)] = 2;
+            }
+        }
+        // Opaque snow-layer/block stand-in exposed from above and the side.
+        open[volume_index(W, 0, 4, 0)] = 0;
+        seed_vertical_skylight(&open, &mut sky, W, H);
+        flood_skylight_3d(&open, &mut sky, W, H);
+
+        let ice_top = effective_non_air_sky(&open, &sky, W, 3, 5, 3);
+        let ice_lower = effective_non_air_sky(&open, &sky, W, 3, 4, 3);
+        let water_upper = effective_non_air_sky(&open, &sky, W, 3, 3, 3);
+        let water_deep = effective_non_air_sky(&open, &sky, W, 3, 2, 3);
+        let exposed_opaque = effective_non_air_sky(&open, &sky, W, 0, 4, 0);
+
+        assert_eq!(
+            ice_top, 15,
+            "surface ice inherits the sunlit air directly above it"
+        );
+        assert_eq!(
+            ice_lower, 13,
+            "ice below the surface keeps depth attenuation"
+        );
+        assert_eq!(water_upper, 12, "water under ice keeps its BFS sky");
+        assert_eq!(
+            water_deep, 12,
+            "deep water is lit sideways, never zeroed by this change"
+        );
+        assert!(ice_lower > 0 && water_upper > 0 && water_deep > 0);
+        assert_eq!(
+            exposed_opaque, 15,
+            "opaque blocks still inherit the brightest open neighbour"
+        );
+    }
+
+    #[test]
+    fn snow_layer_passes_sky_to_exposed_ice_and_opaque_ice_below() {
+        let snow = BlockLodClass {
+            mat_id: 77,
+            opacity: OpacityClass::Opaque,
+            shape: ShapeHint::FullCube,
+            is_lava: false,
+        };
+        let ice = BlockLodClass {
+            mat_id: 89,
+            opacity: OpacityClass::Translucent,
+            shape: ShapeHint::FullCube,
+            is_lava: false,
+        };
+        let packed_ice = BlockLodClass {
+            mat_id: 88,
+            opacity: OpacityClass::Opaque,
+            shape: ShapeHint::FullCube,
+            is_lava: false,
+        };
+        // Coarse material classes: snow/packed ice are Opaque, regular ice is
+        // Translucent. Only the light grid knows snow layers pass skylight.
+        assert_eq!(pregen_skylight_open_code(snow, false, Some(77)), 1);
+        assert_eq!(pregen_skylight_open_code(ice, false, Some(77)), 4);
+        assert_eq!(pregen_skylight_open_code(packed_ice, false, Some(77)), 0);
+
+        const W: usize = 5;
+        const H: usize = 7;
+        let (mut open, mut sky) = skylight_volume(W, H);
+        for z in 1..=3 {
+            for x in 1..=3 {
+                open[volume_index(W, x, 6, z)] = pregen_skylight_open_code(snow, false, Some(77));
+                open[volume_index(W, x, 5, z)] = pregen_skylight_open_code(ice, false, Some(77));
+                open[volume_index(W, x, 4, z)] =
+                    pregen_skylight_open_code(packed_ice, false, Some(77));
+            }
+        }
+        seed_vertical_skylight(&open, &mut sky, W, H);
+        flood_skylight_3d(&open, &mut sky, W, H);
+
+        let snow_sky = effective_non_air_sky(&open, &sky, W, 2, 6, 2);
+        let ice_sky = effective_non_air_sky(&open, &sky, W, 2, 5, 2);
+        let packed_sky = effective_non_air_sky(&open, &sky, W, 2, 4, 2);
+        assert_eq!(
+            sky[volume_index(W, 2, 6, 2)],
+            15,
+            "snow layer does not block the sky column"
+        );
+        assert_eq!(snow_sky, 15, "snow layer itself stays fully sky-lit");
+        assert_eq!(
+            ice_sky, 15,
+            "regular ice under snow samples sunlit air through the snow layer"
+        );
+        assert_eq!(
+            packed_sky, 14,
+            "opaque ice below the exposed regular ice inherits its lit neighbour"
+        );
+        assert!(
+            ice_sky > 0 && packed_sky > 0,
+            "snow-covered ice must not bake to black"
+        );
+    }
+
+    #[test]
+    fn synthetic_canopies_grade_sky_by_depth_and_horizontal_enclosure() {
+        let grass = test_grass();
+        let stone = test_stone();
+        let log = PackedVoxel::new(13, 1, 15, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let leaf = PackedVoxel::new(42, 1, 15, 0, OpacityClass::Transparent, ShapeHint::FullCube);
+
+        // L2 (4-block voxels): a 5x5x2 crown patch. The top layer is sunlit; on
+        // the lower layer, an interior column enclosed on all four sides is darker
+        // than an outer-edge column.
+        let mut cells = [ColumnCell::default(); BRICK_SIZE * BRICK_SIZE];
+        for lz in 0..5 {
+            for lx in 0..5 {
+                cells[lz * BRICK_SIZE + lx] = ColumnCell {
+                    ground_top_y: 70,
+                    ground_voxel: grass,
+                    skirt_voxel: stone,
+                    canopy_voxel: leaf,
+                    canopy_extra_h: 8,
+                    present: true,
+                    ..ColumnCell::default()
+                };
+            }
+        }
+        let bricks = build_bricks_from_columns(2, 0, 0, 63, &cells);
+        let (_, brick) = bricks
+            .iter()
+            .find(|(key, _)| *key == BrickKey::new(2, 0, 0, 0))
+            .expect("L2 canopy brick");
+        // ground_vy = (70 - 1) / 4 = 17; leaves occupy voxel rows 18 (lower) and 19 (top).
+        let top_interior = brick.get(2, 19, 2);
+        let top_edge = brick.get(0, 19, 0);
+        let lower_interior = brick.get(2, 18, 2);
+        let lower_edge = brick.get(0, 18, 0);
+        assert_eq!(top_interior.block_id(), 42);
+        assert_eq!(lower_interior.block_id(), 42);
+        assert_eq!(
+            top_interior.sky_light(),
+            15,
+            "exposed top layer stays fully sky-lit"
+        );
+        assert_eq!(top_edge.sky_light(), 15);
+        assert_eq!(
+            lower_edge.sky_light(),
+            14,
+            "outer lower layer keeps side light"
+        );
+        assert_eq!(
+            lower_interior.sky_light(),
+            13,
+            "enclosed lower layer loses one level for depth and one for enclosure"
+        );
+        assert!(lower_interior.sky_light() < lower_edge.sky_light());
+        assert!(lower_edge.sky_light() < top_interior.sky_light());
+
+        // L1 (2-block voxels): the 3D tree crown has no flat-15 lower layers.
+        let mut tree = [ColumnCell::default(); BRICK_SIZE * BRICK_SIZE];
+        tree[2 * BRICK_SIZE + 2] = ColumnCell {
+            ground_top_y: 70,
+            ground_voxel: grass,
+            skirt_voxel: stone,
+            canopy_voxel: leaf,
+            tree_trunk_voxel: log,
+            tree_trunk_h: 4,
+            tree_crown_lo: 5,
+            tree_crown_hi: 9,
+            present: true,
+            ..ColumnCell::default()
+        };
+        let bricks = build_bricks_from_columns(1, 0, 0, 63, &tree);
+        let (_, brick) = bricks
+            .iter()
+            .find(|(key, _)| *key == BrickKey::new(1, 0, 1, 0))
+            .expect("L1 tree brick");
+        // top_g = 34; trunk rows 35..=36, crown rows 37..=39 -> local y 5..=7.
+        assert_eq!(brick.get(2, 7, 2).block_id(), 42);
+        assert_eq!(brick.get(2, 7, 2).sky_light(), 15);
+        assert_eq!(brick.get(2, 6, 2).sky_light(), 14);
+        assert_eq!(brick.get(2, 5, 2).sky_light(), 13);
+        assert!(
+            brick.get(2, 5, 2).sky_light() < brick.get(2, 7, 2).sky_light(),
+            "L1 crown underside must be darker than its top"
+        );
     }
 }

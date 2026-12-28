@@ -118,6 +118,10 @@ pub const MODEL_FLAG_DOUBLE_SIDED: u32 = 1 << 6;
 pub const MODEL_FLAG_CULLS_SAME: u32 = 1 << 7;
 /// Shift of 4-bit light emission (`0..=15`) inside `GpuBlockModel::flags`.
 pub const MODEL_FLAG_LIGHT_SHIFT: u32 = 8;
+/// `GpuBlockModel::flags` bit: this is an ice-family full cube. Adjacent ice
+/// variants (ice, packed_ice, blue_ice, frosted_ice) must cull each other's
+/// internal faces even though their sprites resolve to distinct model IDs.
+pub const MODEL_FLAG_IS_ICE_FAMILY: u32 = 1 << 12;
 /// Shift of 16-bit `fluid_model_id` (for waterlogged blocks) inside `GpuBlockModel::flags`.
 pub const MODEL_FLAG_FLUID_MODEL_SHIFT: u32 = 16;
 
@@ -329,6 +333,9 @@ pub struct ModelBakeInput {
     pub has_ao: bool,
     /// Whether adjacent faces of the same model cull each other (glass, water, ice).
     pub culls_same: bool,
+    /// Whether this model belongs to the translucent ice family whose members
+    /// cull each other's internal faces across adjacent blocks.
+    pub is_ice_family: bool,
     /// Optional custom material ID for shader-pack integration.
     pub custom_material_id: u32,
 }
@@ -345,6 +352,7 @@ impl Default for ModelBakeInput {
             light_emission: 0,
             has_ao: true,
             culls_same: false,
+            is_ice_family: false,
             custom_material_id: 0,
         }
     }
@@ -850,7 +858,14 @@ impl ModelBakery {
             let occludes_face =
                 !is_translucent && !alpha_cutout && indentation < 0.1 && coverage > 0.90;
             let can_be_occluded = indentation < 0.3;
-            let uses_self_lighting = indentation > 0.01 || is_translucent;
+            // Ice is alpha-blended only so the sprite keeps its vanilla
+            // translucency; its faces are still lit by the adjacent air/water,
+            // like any opaque terrain cube. Self-lighting would instead take
+            // the ice voxel's own skylight, which has already lost one level per
+            // voxel of ice depth and reaches zero inside tall/stacked icebergs,
+            // turning exposed ice walls into near-black holes.
+            let uses_self_lighting =
+                indentation > 0.01 || (is_translucent && !input.is_ice_family);
 
             let tint_state = if tinted_count == 0 {
                 TINT_STATE_NONE
@@ -942,6 +957,9 @@ impl ModelBakery {
         }
         if input.culls_same || input.is_fluid {
             flags |= MODEL_FLAG_CULLS_SAME;
+        }
+        if input.is_ice_family {
+            flags |= MODEL_FLAG_IS_ICE_FAMILY;
         }
         flags |= (u32::from(input.light_emission) & 0xF) << MODEL_FLAG_LIGHT_SHIFT;
         flags |= u32::from(input.fluid_model_id) << MODEL_FLAG_FLUID_MODEL_SHIFT;
