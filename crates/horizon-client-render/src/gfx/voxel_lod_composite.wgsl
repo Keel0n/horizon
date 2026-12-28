@@ -20,12 +20,6 @@ struct CompositeUniforms {
     // x: 1 when LOD-level debug colours are active; fog and far fade are
     // bypassed so each level keeps its exact flat colour out to the LOD edge.
     debug_params: vec4<u32>,
-    // Forward camera-relative Reverse-Z view-projection for projecting
-    // world-space contact-shadow probe samples back to screen.
-    view_proj: mat4x4<f32>,
-    // xyz: camera world position (f64 -> f32). Used to place the camera-relative
-    // sea-level ice ground plane Y = 63.
-    cam_world: vec4<f32>,
 }
 
 // WATER-ONLY restoration of the pre-aac21d3707 water smoothing (8366c506d6 /
@@ -101,23 +95,6 @@ const WATER_TAG_EPS: f32 = 0.75 / 255.0;
 fn is_water_tag(a: f32) -> bool {
     return abs(a - WATER_TAG_ALPHA) <= WATER_TAG_EPS;
 }
-
-// World-space contact AO for translucent ice ground around opaque icebergs.
-// The earlier screen-space radial probe darkened every ground pixel projecting
-// below a wall, producing long vertical streaks. Here the ground point G is
-// reconstructed on the world plane Y=63 and short horizontal probes G + dir*r
-// (r <= 0.55 block) are projected back through the real camera VP; a probe is
-// blocked only when opaque lod_depth at its screen pixel is significantly
-// nearer than the probe itself, i.e. a wall actually occupies that world-space
-// footprint. The resulting factor depends only on world XZ distance to the
-// wall and cannot streak down-screen.
-const ICE_GROUND_WORLD_Y: f32 = 63.0;
-const ICE_CONTACT_MIN_ALPHA: f32 = 0.98;
-const ICE_CONTACT_WORLD_RADIUS: f32 = 0.55;
-const ICE_CONTACT_STRENGTH: f32 = 0.42;
-const ICE_CONTACT_FALLOFF: f32 = 1.2;
-const ICE_CONTACT_DEPTH_BIAS: f32 = 1.02;
-const ICE_CONTACT_DEPTH_EPS: f32 = 1e-6;
 
 @group(0) @binding(0) var<uniform> u: CompositeUniforms;
 @group(0) @binding(1) var lod_color: texture_2d<f32>;
@@ -342,116 +319,6 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
                 blurred_trans.rgb * 1.35,
             );
             blended_trans = vec4<f32>(restored_rgb, clamp(blurred_trans.a, 0.0, 1.0));
-        }
-    }
-
-    // Contact AO for translucent ice-over-water ground around opaque walls.
-    // Only the near-opaque ice stack is eligible: alpha after the 247 ice floor
-    // over the 180-tagged water is ~253/255 = 0.991, while pure water is 180,
-    // double water ~232 and triple water ~249 (0.975), all below 0.98.
-    // (1) Unproject the centre pixel ray, intersect the horizontal sea-level
-    //     ice plane y_world=63 (camera-relative plane_y = 63 - cam_world.y).
-    // (2) March 12 world-XZ directions x 8 radii up to 0.55 block. Project each
-    //     ground-plane sample with the forward VP and read opaque lod_depth.
-    // (3) A sample is blocked when actual opaque depth is >2% nearer than the
-    //     sample's own expected depth: the ray hits an iceberg wall standing on
-    //     that footprint, not the seabed/ground behind it.
-    // (4) Nearest blocked distance d gives the measured achromatic profile
-    //     factor = 1 - 0.42*(1-d/0.55)^1.2 (0.58 at contact -> 1.0 at 0.55
-    //     blocks), matching real r8h profile over its ~135 px screen extent.
-    if has_trans
-        && !is_pure_water
-        && !underwater_gap
-        && !debug_level_colors
-        && trans_c.a > ICE_CONTACT_MIN_ALPHA
-    {
-        let plane_y = ICE_GROUND_WORLD_Y - u.cam_world.y;
-        if plane_y < -0.001 {
-            let uv0 = (vec2<f32>(px) + 0.5) / max(u.misc.yz, vec2<f32>(1.0));
-            let ndc0 = vec4<f32>(uv0.x * 2.0 - 1.0, (1.0 - uv0.y) * 2.0 - 1.0, 0.5, 1.0);
-            let ray_h = u.inv_view_proj * ndc0;
-            let ray_raw = ray_h.xyz / max(ray_h.w, 1e-6);
-            let ray_dir = ray_raw / max(length(ray_raw), 1e-6);
-            if ray_dir.y < -1e-4 {
-                let hit_t = plane_y / ray_dir.y;
-                if hit_t > 0.0 {
-                    let ground_rel = ray_dir * hit_t;
-                    let ao_max_px = dim - vec2<i32>(1);
-                    let dim_f = vec2<f32>(dim);
-                    let step_blocks = ICE_CONTACT_WORLD_RADIUS / 8.0;
-                    var nearest_blocks = ICE_CONTACT_WORLD_RADIUS + 1.0;
-                    for (var di = 0u; di < 12u; di = di + 1u) {
-                        let ang = f32(di) * 0.52359878; // 2*pi/12
-                        let wdir = vec2<f32>(cos(ang), sin(ang));
-                        var prev_r = 0.0;
-                        for (var si = 1u; si <= 8u; si = si + 1u) {
-                            let r = f32(si) * step_blocks;
-                            if r >= nearest_blocks {
-                                break;
-                            }
-                            let sample_rel = ground_rel + vec3<f32>(wdir.x * r, 0.0, wdir.y * r);
-                            let clip = u.view_proj * vec4<f32>(sample_rel, 1.0);
-                            if clip.w <= 1e-5 {
-                                continue;
-                            }
-                            let inv_w = 1.0 / clip.w;
-                            let sample_ndc = clip.xyz * inv_w;
-                            let su = vec2<f32>(sample_ndc.x * 0.5 + 0.5, 0.5 - sample_ndc.y * 0.5);
-                            if su.x < 0.0 || su.x > 1.0 || su.y < 0.0 || su.y > 1.0 {
-                                continue;
-                            }
-                            let sp = clamp(vec2<i32>(floor(su * dim_f)), vec2<i32>(0), ao_max_px);
-                            let actual_d = textureLoad(lod_depth, sp, 0);
-                            let expected_d = sample_ndc.z;
-                            if actual_d > 0.0
-                                && expected_d > 0.0
-                                && actual_d > expected_d * ICE_CONTACT_DEPTH_BIAS + ICE_CONTACT_DEPTH_EPS
-                            {
-                                // First blocked ring: refine wall distance
-                                // between previous miss and hit with two
-                                // bisection samples (+2 taps only on hitting
-                                // rays) so the AO gradient has no ring bands.
-                                var lo_r = prev_r;
-                                var hi_r = r;
-                                for (var bi = 0u; bi < 2u; bi = bi + 1u) {
-                                    let mid_r = 0.5 * (lo_r + hi_r);
-                                    let mid_rel = ground_rel + vec3<f32>(wdir.x * mid_r, 0.0, wdir.y * mid_r);
-                                    let mid_clip = u.view_proj * vec4<f32>(mid_rel, 1.0);
-                                    var mid_blocked = false;
-                                    if mid_clip.w > 1e-5 {
-                                        let mid_inv_w = 1.0 / mid_clip.w;
-                                        let mid_ndc = mid_clip.xyz * mid_inv_w;
-                                        let mid_uv = vec2<f32>(mid_ndc.x * 0.5 + 0.5, 0.5 - mid_ndc.y * 0.5);
-                                        if mid_uv.x >= 0.0 && mid_uv.x <= 1.0 && mid_uv.y >= 0.0 && mid_uv.y <= 1.0 {
-                                            let mid_px = clamp(vec2<i32>(floor(mid_uv * dim_f)), vec2<i32>(0), ao_max_px);
-                                            let mid_actual = textureLoad(lod_depth, mid_px, 0);
-                                            if mid_actual > 0.0
-                                                && mid_ndc.z > 0.0
-                                                && mid_actual > mid_ndc.z * ICE_CONTACT_DEPTH_BIAS + ICE_CONTACT_DEPTH_EPS
-                                            {
-                                                mid_blocked = true;
-                                            }
-                                        }
-                                    }
-                                    if mid_blocked {
-                                        hi_r = mid_r;
-                                    } else {
-                                        lo_r = mid_r;
-                                    }
-                                }
-                                nearest_blocks = 0.5 * (lo_r + hi_r);
-                                break;
-                            }
-                            prev_r = r;
-                        }
-                    }
-                    if nearest_blocks <= ICE_CONTACT_WORLD_RADIUS {
-                        let t01 = clamp(1.0 - nearest_blocks / ICE_CONTACT_WORLD_RADIUS, 0.0, 1.0);
-                        let contact_factor = 1.0 - ICE_CONTACT_STRENGTH * pow(t01, ICE_CONTACT_FALLOFF);
-                        blended_trans = vec4<f32>(blended_trans.rgb * contact_factor, blended_trans.a);
-                    }
-                }
-            }
         }
     }
 
