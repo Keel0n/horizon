@@ -50,6 +50,13 @@ fn tune_ice_color(rgb: vec3<f32>, gain: f32, saturation: f32) -> vec3<f32> {
 // Every non-water translucent fragment is nudged off this value below, so the
 // tag cannot rely on other materials happening to use a different alpha.
 const WATER_TAG_ALPHA: f32 = 180.0 / 255.0;
+// Regular ice is authored at alpha 190/255. Over the dark LOD water top that
+// caps the composited blue channel at 190 + 65*(98/255) ~= 215, no straight
+// colour gain can reach the opaque-looking real ice albedo (B ~= 255). It also
+// lets 25.5% of the underlying water texture bleed through as pale diagonal
+// stripes. Keep ice-family translucency for non-fluid ice models but clamp its
+// floor near-opaque; the paired tune (1.115 / 0.974) then restores real R/G.
+const ICE_TRANSLUCENT_ALPHA_FLOOR: f32 = 247.0 / 255.0;
 
 struct SectionMeta {
     pos_lo: u32,
@@ -581,6 +588,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // emission (lava is emissive, glass/ice/portal are not fluids).
         let water_tagged = is_fluid && tint_state == 2u && !is_emissive;
         var out_alpha = select(max(texel.a, 0.05), WATER_TAG_ALPHA, water_tagged);
+        if is_ice_family && !is_fluid {
+            out_alpha = max(out_alpha, ICE_TRANSLUCENT_ALPHA_FLOOR);
+        }
         if !water_tagged {
             // Reserve the sentinel: an 8-bit alpha write rounds to WATER_TAG_ALPHA
             // anywhere within half a step, so move non-water values inside a
