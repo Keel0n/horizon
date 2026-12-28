@@ -1749,7 +1749,19 @@ fn mesh_brick_inner(
     // -------------------------------------------------------------------------
     // 1. Cardinal faces across all 3 layers (opaque, non-opaque, fluid/waterlogged)
     // -------------------------------------------------------------------------
-    for face in FaceDir::CARDINALS {
+    // Translucent bucket order is also draw order (no per-quad sort): draw
+    // vertical/bottom faces first, then the +Y water/ice tops, so water surfaces
+    // blend in front of submerged ice/water walls instead of the walls standing
+    // on top of the water. Opaque/directional buckets are unaffected (each holds
+    // a single face direction).
+    for face in [
+        FaceDir::NegY,
+        FaceDir::NegZ,
+        FaceDir::PosZ,
+        FaceDir::NegX,
+        FaceDir::PosX,
+        FaceDir::PosY,
+    ] {
         let fi = face as usize;
         let opp = face.opposite();
 
@@ -1956,6 +1968,22 @@ fn mesh_brick_inner(
                             if nb.is_none() && face != FaceDir::PosY {
                                 continue;
                             }
+                            // A water side wall pressed against translucent ice is
+                            // the "dark purple wall at the ice edge": from the ice
+                            // side it faces the camera while the ice's own outer face
+                            // is back-facing, so the pool wall reads as the sheet's
+                            // only visible side. The ice face already describes that
+                            // boundary; do not stand a water-textured panel on it.
+                            if matches!(
+                                face,
+                                FaceDir::NegZ | FaceDir::PosZ | FaceDir::NegX | FaceDir::PosX
+                            ) && let Some(nv) = nb
+                            {
+                                let (_, nmeta) = resolve_entry(nv, models);
+                                if nmeta.is_translucent() && nmeta.is_ice_family() {
+                                    continue;
+                                }
+                            }
                             if (fl_adj & (1u32 << x)) != 0
                                 && let Some(nv) = nb
                             {
@@ -1978,6 +2006,19 @@ fn mesh_brick_inner(
                         }
                     }
                 }
+                // On +Y, water surface draws before the higher ice top at the
+                // same slice, so an adjacent ice top occludes the water edge
+                // rather than being tinted over by it.
+                if fluid_touched && face == FaceDir::PosY {
+                    emit_scan_slice(
+                        &mut mesher,
+                        &fluid_slice_buf,
+                        face,
+                        slice,
+                        &mut buckets,
+                        &mut aabb,
+                    );
+                }
                 if solid_touched {
                     emit_scan_slice(
                         &mut mesher,
@@ -1988,7 +2029,7 @@ fn mesh_brick_inner(
                         &mut aabb,
                     );
                 }
-                if fluid_touched {
+                if fluid_touched && face != FaceDir::PosY {
                     emit_scan_slice(
                         &mut mesher,
                         &fluid_slice_buf,
@@ -2150,6 +2191,16 @@ fn mesh_brick_inner(
                             // Suppress vertical fluid walls against unloaded neighbor bricks.
                             if nb.is_none() {
                                 continue;
+                            }
+                            if matches!(
+                                face,
+                                FaceDir::NegZ | FaceDir::PosZ | FaceDir::NegX | FaceDir::PosX
+                            ) && let Some(nv) = nb
+                            {
+                                let (_, nmeta) = resolve_entry(nv, models);
+                                if nmeta.is_translucent() && nmeta.is_ice_family() {
+                                    continue;
+                                }
                             }
                             if (fl_adj & (1u32 << x)) != 0
                                 && let Some(nv) = nb
@@ -3194,5 +3245,52 @@ mod tests {
         }
         assert_eq!(mesh.tight_aabb.min, [5, 5, 5]);
         assert_eq!(mesh.tight_aabb.max, [5, 5, 5]);
+    }
+
+    #[test]
+    fn translucent_bucket_draws_walls_before_water_then_ice_tops() {
+        let models = ice_test_table();
+        // One ice block at the water's edge: both ice and water emit side faces
+        // on the shared boundary. The translucent bucket must draw those walls
+        // first, then the lower water top, then the higher ice top.
+        let mut brick = Brick32::empty();
+        brick.set(4, 5, 5, cube_voxel(ICE_MODEL, true));
+        brick.set(5, 5, 5, cube_voxel(WATER_MODEL, true));
+        let mesh = mesh_brick_with_models(&brick, BrickNeighbors::none(), &models);
+        let decoded: Vec<_> = mesh
+            .bucket(MeshBucket::Translucent)
+            .iter()
+            .map(|q| q.decode())
+            .collect();
+        let first_top = decoded
+            .iter()
+            .position(|d| d.face == FaceDir::PosY)
+            .expect("translucent +Y tops present");
+        assert!(
+            decoded[..first_top].iter().all(|d| d.face != FaceDir::PosY),
+            "all +Y tops must follow every wall/bottom face"
+        );
+        assert!(
+            decoded[first_top..].iter().all(|d| d.face == FaceDir::PosY),
+            "no wall may be drawn after the +Y tops"
+        );
+        let top_models: Vec<u16> = decoded[first_top..].iter().map(|d| d.model_id).collect();
+        assert_eq!(
+            top_models,
+            vec![WATER_MODEL, ICE_MODEL],
+            "lower water top draws before higher ice top"
+        );
+        assert!(
+            decoded
+                .iter()
+                .any(|d| d.model_id == ICE_MODEL && d.face == FaceDir::PosX),
+            "ice wall toward the water is still emitted, just drawn earlier"
+        );
+        assert!(
+            decoded
+                .iter()
+                .all(|d| !(d.model_id == WATER_MODEL && d.face == FaceDir::NegX)),
+            "water side wall pressed against translucent ice is not emitted"
+        );
     }
 }

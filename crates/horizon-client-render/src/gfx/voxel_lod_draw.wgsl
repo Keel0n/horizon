@@ -345,19 +345,27 @@ fn vs_main(
     var world_rel = local_p + vec3<f32>(base_sec * 32);
     // Coarse (L1..L4) sea-level water/translucent ice is stored in the voxel
     // whose top grid plane is world Y=64 (L1 base 62, L2 60, L3 56, L4 48),
-    // while the real/L0 surface is ice top 63.0 and water top 62.875. Without
-    // correction a coarse ocean layer sits 1.0 block above the fine L0 ice
-    // top and 0.875 above it for water, so L0 ice floes next to pending coarse
-    // parents read as sunken inside a raised water tray. Shift only that
-    // coarse sea-level layer of fluids and translucent ice-family models down
-    // one world block; opaque packed/blue ice, glass, terrain and all L0 stay.
+    // while the real/L0 ice slab is [62.0, 63.0] and water [62.0, 62.875].
+    // Merely shifting that coarse voxel down one block aligns its top but
+    // leaves sides 2..16 blocks tall (L1 [61,63], L2 [59,63], ...) hanging
+    // below the waterline as dark glass boxes. Compress only that coarse
+    // sea-level layer vertically onto the true one-block slab: bottom at 62,
+    // ice top at 63.0, water top at 62.875. Opaque packed/blue ice, glass,
+    // terrain and every L0 vertex are untouched.
     let coarse_sea_top_grid = (pos_lvl.y * 32 + i32(qy) + 1) * scale_i;
     let coarse_sea_layer = lvl > 0u
         && is_translucent
         && (is_fluid || is_ice_family)
         && coarse_sea_top_grid == 64;
     if coarse_sea_layer {
-        world_rel.y = world_rel.y - 1.0;
+        let top_raw_indent = extract_indent(model.face_data[1]);
+        let pre_top = 64.0 - top_raw_indent;
+        let target_top = 63.0 - top_raw_indent;
+        let base_world_y = (f32(pos_lvl.y * 32) + qy) * scale_f;
+        // Coarse fluid side walls use full bounds and reach Y=64 while the top
+        // face sits at 64-indent; clamp them onto the top plane before mapping.
+        let pre_y = min(world_rel.y, pre_top);
+        world_rel.y = 62.0 + (pre_y - base_world_y) * ((target_top - 62.0) / (pre_top - base_world_y));
     }
 
     var clip = u.view_proj * vec4<f32>(world_rel, 1.0);
