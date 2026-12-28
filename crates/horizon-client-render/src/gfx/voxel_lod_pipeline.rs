@@ -382,7 +382,7 @@ pub struct DrawStageUniforms {
 /// Defaults for the ice-family color recovery. These are overridable without a
 /// rebuild through `voxel-lod-ice-tune.txt` beside the executable; the file is
 /// re-read whenever its modification time changes.
-const ICE_TUNING_DEFAULTS: [f32; 4] = [1.16, 1.12, 1.115, 0.974];
+const ICE_TUNING_DEFAULTS: [f32; 4] = [1.05, 1.15, 1.115, 0.974];
 
 fn ice_tuning_runtime() -> [f32; 4] {
     static CACHE: OnceLock<Mutex<(Option<SystemTime>, [f32; 4])>> = OnceLock::new();
