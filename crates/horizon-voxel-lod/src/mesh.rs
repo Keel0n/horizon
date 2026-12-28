@@ -1567,22 +1567,53 @@ fn face_light(
     meta: ModelMetaEntry,
     face: FaceDir,
 ) -> (u8, u8) {
-    let (sky, mut blk) = if meta.face_self_light(face) {
+    let (mut sky, mut blk) = if meta.face_self_light(face) {
         (voxel.sky_light(), voxel.block_light())
     } else if let Some(n) = neighbor {
-        if n.is_empty() {
-            // Stripped/unlit air neighbor (raw == 0) carries no explicit light data;
+        if n.raw() == 0 {
+            // Stripped/unlit neighbor (raw == 0) carries no explicit light data;
             // fall back to the voxel's own stored sky/block light so Anvil-scanned
             // foliage, mushrooms, and cliffs stay properly sunlit.
             (voxel.sky_light(), voxel.block_light())
         } else {
-            (n.sky_light(), n.block_light())
+            // `is_empty()` means "air by block id", not "unlit". Air cells carry
+            // their sky/block light in raw bits (e.g. `air_with_light(15, 0)`),
+            // and are the normal source of light for an opaque surface face.
+            // Checking `is_empty()` here discarded that light and sampled the
+            // solid voxel's own value instead, which is often zero for opaque
+            // interior blocks (iceberg walls, stone under overhangs), turning
+            // exposed LOD faces almost black.
+            // A stored neighboring block may itself have no recorded light
+            // (opaque ice/stone cells in a live section, or a dark solid next
+            // to a partially exposed face). A zero channel is missing data,
+            // not a command to discard the voxel's positive fallback exposure.
+            (
+                if n.sky_light() > 0 {
+                    n.sky_light()
+                } else {
+                    voxel.sky_light()
+                },
+                if n.block_light() > 0 {
+                    n.block_light()
+                } else {
+                    voxel.block_light()
+                },
+            )
         }
     } else {
         (voxel.sky_light(), voxel.block_light())
     };
     if meta.light_emission > blk {
         blk = meta.light_emission;
+    }
+    // Exposed ice-family faces whose neighboring air was stripped (AIR sentinel
+    // or missing brick) have no usable neighbor light. Opaque ice/stone cells
+    // store zero internally, so sampling the stripped neighbor would render
+    // large L0 faces nearly black. Sample open-sky light like the vanilla
+    // lightmap at sky=15 instead (still dimmed at night). Retained non-empty
+    // neighbors, including dark passages and shaded canopy, keep their value.
+    if meta.is_ice_family() && neighbor.is_none_or(|n| n.raw() == 0) {
+        sky = 15;
     }
     (sky, blk)
 }
@@ -2244,6 +2275,50 @@ mod tests {
         assert_eq!(std::mem::align_of::<PackedQuad>(), 8);
         assert_eq!(std::mem::size_of::<SectionMeta>(), 32);
         assert_eq!(std::mem::align_of::<SectionMeta>(), 4);
+    }
+
+    #[test]
+    fn opaque_surface_takes_light_from_lit_air_neighbor_not_own_zero() {
+        let meta = ModelMetaEntry::from_gpu_model(solid_gpu_model(false, 0));
+        // Solid voxel stores no light of its own (common for opaque interior
+        // blocks and ice in ingested chunks), while the adjacent air cell is
+        // sky-lit and carries both sky and block light in its raw bits.
+        let voxel = PackedVoxel::new(7, 0, 0, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        let lit_air = PackedVoxel::air_with_light(15, 9);
+        assert!(lit_air.is_empty(), "air is empty by block id but still lit");
+        assert_ne!(lit_air.raw(), 0);
+        assert_eq!(
+            face_light(voxel, Some(lit_air), meta, FaceDir::PosY),
+            (15, 9)
+        );
+        // Only the truly stripped raw=0 sentinel falls back to the voxel light.
+        let unlit_air = PackedVoxel::AIR;
+        let glowing = voxel.with_sky_light(7);
+        assert_eq!(face_light(glowing, Some(unlit_air), meta, FaceDir::PosY).0, 7);
+        // A real neighboring voxel with zero recorded sky/block light must not
+        // erase positive fallback light already promoted into this voxel.
+        let dark_solid = PackedVoxel::new(8, 0, 0, 0, OpacityClass::Opaque, ShapeHint::FullCube);
+        assert_ne!(dark_solid.raw() & 0xffff, 0);
+        let glowing_lit = glowing.with_block_light(6);
+        assert_eq!(
+            face_light(glowing_lit, Some(dark_solid), meta, FaceDir::PosX),
+            (7, 6)
+        );
+        // Exterior opaque ice with a stripped-air neighbor and no stored light
+        // anywhere falls back to open-sky light rather than the AIR zeroes.
+        let ice_gpu = GpuBlockModel {
+            flags: solid_gpu_model(false, 0).flags | (1u32 << 12),
+            ..solid_gpu_model(false, 0)
+        };
+        let ice_meta = ModelMetaEntry::from_gpu_model(ice_gpu);
+        assert!(ice_meta.is_ice_family());
+        assert_eq!(face_light(voxel, Some(unlit_air), ice_meta, FaceDir::PosY), (15, 0));
+        assert_eq!(face_light(voxel, None, ice_meta, FaceDir::PosY), (15, 0));
+        // Attenuated stored light must not band faces next to stripped air.
+        let dim_ice = voxel.with_sky_light(8);
+        assert_eq!(face_light(dim_ice, Some(unlit_air), ice_meta, FaceDir::PosY), (15, 0));
+        // A retained but unlit neighbor is real data and must stay dark.
+        assert_eq!(face_light(dim_ice, Some(dark_solid), ice_meta, FaceDir::PosX), (8, 0));
     }
 
     #[test]

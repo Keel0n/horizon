@@ -949,10 +949,72 @@ where
         }
     }
 
+    promote_opaque_fallback_light(&mut out_sections, &grid);
+
     stats.kept_surface = kept_non_air;
     let mut ordered: Vec<(i32, DenseSection)> = out_sections.into_iter().collect();
     ordered.sort_by_key(|(sy, _)| *sy);
     (ordered, stats, edge_profile)
+}
+
+/// Opaque surface voxels normally receive light from their air/translucent
+/// neighbors, but a face whose neighbor cell was stripped from the shell has
+/// to fall back to `face_light`'s own-voxel values. Live chunks store zero
+/// light inside opaque blocks, so an exposed ice/stone wall would otherwise
+/// fall back to `sky=0, block=0` and render almost black. Before the shell is
+/// finalized, copy the strongest neighboring non-opaque light into each kept
+/// opaque voxel. This is only a fallback: faces whose lit neighbor is retained
+/// continue to sample that neighbor directly (and in shadow take its dimmer
+/// value), matching the effective-light rule used by dense pre-generation.
+fn promote_opaque_fallback_light(
+    out_sections: &mut HashMap<i32, DenseSection>,
+    grid: &ChunkGrid<'_>,
+) {
+    for (sy, sec) in out_sections.iter_mut() {
+        let base_y = *sy * SECTION_SIZE as i32;
+        for ly in 0..SECTION_SIZE {
+            let y = base_y + ly as i32;
+            for z in 0..SECTION_SIZE {
+                for x in 0..SECTION_SIZE {
+                    let v = sec.get(x, ly, z);
+                    if !v.is_opaque() {
+                        continue;
+                    }
+                    // Synthetic dark cave caps replace a dark-air cell; they are
+                    // deliberately unlit sentinels, not visible opaque surfaces.
+                    if !grid.get(x, y, z).is_opaque() {
+                        continue;
+                    }
+                    let mut sky = v.sky_light();
+                    let mut blk = v.block_light();
+                    for (dx, dy, dz) in [
+                        (0i32, -1i32, 0i32),
+                        (0, 1, 0),
+                        (0, 0, -1),
+                        (0, 0, 1),
+                        (-1, 0, 0),
+                        (1, 0, 0),
+                    ] {
+                        let nx = x as i32 + dx;
+                        let nz = z as i32 + dz;
+                        if !(0..SECTION_SIZE as i32).contains(&nx)
+                            || !(0..SECTION_SIZE as i32).contains(&nz)
+                        {
+                            continue;
+                        }
+                        let n = grid.get(nx as usize, y + dy, nz as usize);
+                        if n.raw() != 0 && !n.is_opaque() {
+                            sky = sky.max(n.sky_light());
+                            blk = blk.max(n.block_light());
+                        }
+                    }
+                    if sky != v.sky_light() || blk != v.block_light() {
+                        sec.set(x, ly, z, v.with_sky_light(sky).with_block_light(blk));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Computes the lowest Y stratum to keep beneath a solid or seabed surface block
@@ -1671,6 +1733,36 @@ mod tests {
                 "deep cliff interior not stripped"
             );
         }
+    }
+
+    #[test]
+    fn stripped_shell_wall_retains_neighbor_air_light_as_fallback() {
+        let mut world = HashMap::new();
+        // Same cliff layout as above: stone() carries sky=0/block=0, like live
+        // opaque ice or rock. Explicitly lit air exists beside the high wall.
+        for z in 0..16 {
+            for x in 0..16 {
+                let top_y = if x < 8 { 40 } else { 33 };
+                for y in 32..=top_y {
+                    set_block(&mut world, x, y, z, stone());
+                }
+            }
+        }
+        set_block(&mut world, 8, 36, 8, PackedVoxel::air_with_light(15, 11));
+
+        let (out, stats) = extract_chunk_surface(
+            &to_vec(world),
+            ChunkSurfaceConfig::default(),
+            |_| false,
+            |_| false,
+            |_| false,
+        );
+        assert_eq!(stats.cave_openings_inpainted, 0);
+        // The side wall's adjacent air cell is stripped from the shell, but the
+        // opaque stone must remember its exposure for the missing-neighbor fallback.
+        let wall = get_block(&out, 7, 36, 8);
+        assert_eq!(wall.block_id(), ID_STONE);
+        assert_eq!((wall.sky_light(), wall.block_light()), (15, 11));
     }
 
     #[test]
