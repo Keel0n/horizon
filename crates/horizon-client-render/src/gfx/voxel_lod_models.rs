@@ -766,11 +766,10 @@ mod tests {
         AIR_MODEL_ID, Direction, ModelBakeInput, ModelBakery, ModelFace, ProxyFace, QuadTint,
         full_cube_proxy_quads, multi_plane_opaque_proxy,
     };
-    use horizon_voxel_lod::VecSpriteSource;
     use super::{
-        biome_rgb_table_from_biomes, is_always_submerged_aquatic_plant,
-        is_cross_vegetation_block,
+        biome_rgb_table_from_biomes, is_always_submerged_aquatic_plant, is_cross_vegetation_block,
     };
+    use horizon_voxel_lod::VecSpriteSource;
 
     #[test]
     fn biome_tint_table_applies_the_grass_color_modifier() {
