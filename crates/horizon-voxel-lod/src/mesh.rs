@@ -1606,13 +1606,17 @@ fn face_light(
     if meta.light_emission > blk {
         blk = meta.light_emission;
     }
-    // Exposed ice-family faces whose neighboring air was stripped (AIR sentinel
-    // or missing brick) have no usable neighbor light. Opaque ice/stone cells
-    // store zero internally, so sampling the stripped neighbor would render
-    // large L0 faces nearly black. Sample open-sky light like the vanilla
-    // lightmap at sky=15 instead (still dimmed at night). Retained non-empty
-    // neighbors, including dark passages and shaded canopy, keep their value.
-    if meta.is_ice_family() && neighbor.is_none_or(|n| n.raw() == 0) {
+    // Exposed *opaque* ice-family faces (packed/blue ice) whose neighboring air
+    // was stripped (AIR sentinel or missing brick) have no usable neighbor
+    // light. Opaque ice cells store zero internally, so sampling the stripped
+    // neighbor would render large L0 faces nearly black. Sample open-sky light
+    // instead (still dimmed at night).
+    //
+    // Translucent regular/frosted ice keeps its own stored/aerial value: it is
+    // rendered with alpha over the water it borders, and forcing every such
+    // face to sky=15 made shoreline ice read as flat over-bright cyan slabs.
+    // Retained non-empty neighbors still supply direct light above.
+    if meta.is_ice_family() && !meta.is_translucent() && neighbor.is_none_or(|n| n.raw() == 0) {
         sky = 15;
     }
     (sky, blk)
@@ -2319,6 +2323,18 @@ mod tests {
         assert_eq!(face_light(dim_ice, Some(unlit_air), ice_meta, FaceDir::PosY), (15, 0));
         // A retained but unlit neighbor is real data and must stay dark.
         assert_eq!(face_light(dim_ice, Some(dark_solid), ice_meta, FaceDir::PosX), (8, 0));
+        // Translucent regular ice over water keeps its own aerial light instead
+        // of being promoted to opaque open-sky ice at stripped shorelines.
+        let glass_ice_gpu = GpuBlockModel {
+            flags: ice_gpu.flags | (1u32 << 12) | (1u32 << 2),
+            ..ice_gpu
+        };
+        let glass_ice_meta = ModelMetaEntry::from_gpu_model(glass_ice_gpu);
+        assert!(glass_ice_meta.is_ice_family() && glass_ice_meta.is_translucent());
+        assert_eq!(
+            face_light(dim_ice, Some(unlit_air), glass_ice_meta, FaceDir::PosY),
+            (8, 0)
+        );
     }
 
     #[test]
