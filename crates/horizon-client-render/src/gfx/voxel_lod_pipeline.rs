@@ -459,6 +459,12 @@ pub struct CompositeUniforms {
     pub misc: [f32; 4],
     /// x: `1` when LOD-level debug colours bypass fog/fade; other lanes reserved.
     pub debug_params: [u32; 4],
+    /// Forward camera-relative Reverse-Z view-projection, used to project
+    /// world-space contact-shadow probe samples back to screen.
+    pub view_proj: [[f32; 4]; 4],
+    /// Exact camera world position (f64 -> f32); xyz used to place the
+    /// camera-relative sea-level ice ground plane Y=63.
+    pub cam_world: [f32; 4],
 }
 
 /// Per-frame parameters passed into [`VoxelLodNinePhase::execute`].
@@ -2136,6 +2142,13 @@ impl VoxelLodNinePhase {
                     f32::from(u8::from(frame.has_far_2d_lod)),
                 ],
                 debug_params: [u32::from(frame.debug_level_colors), 0, 0, 0],
+                view_proj: frame.view_proj.to_cols_array_2d(),
+                cam_world: [
+                    frame.cam_world[0] as f32,
+                    frame.cam_world[1] as f32,
+                    frame.cam_world[2] as f32,
+                    0.0,
+                ],
             };
             queue.write_buffer(&self.composite_uniform_buf, 0, bytemuck::bytes_of(&cu));
             let cg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2602,7 +2615,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<CmdGenUniforms>(), 144);
         assert_eq!(std::mem::size_of::<DrawStageUniforms>(), 160);
         assert_eq!(std::mem::size_of::<SsaoUniforms>(), 160);
-        assert_eq!(std::mem::size_of::<CompositeUniforms>(), 128);
+        assert_eq!(std::mem::size_of::<CompositeUniforms>(), 208);
     }
 
     #[test]
