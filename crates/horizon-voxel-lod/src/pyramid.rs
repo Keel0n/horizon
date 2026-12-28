@@ -90,11 +90,19 @@ fn merge_2x2x2(samples: &[PackedVoxel; 8]) -> PackedVoxel {
     });
     let prefer_top_translucent = top_has_translucent && !top_has_solid_or_cutout;
 
+    // Snow layers are thin transparent overlays, not leaves: they must neither
+    // count as canopy nor outvote the foliage they sit on when merging a cell.
+    let is_foliage = |v: PackedVoxel| {
+        !v.is_air()
+            && matches!(v.opacity_class(), OpacityClass::Transparent)
+            && matches!(v.shape_hint(), ShapeHint::FullCube)
+    };
+
     // Preserve organic tree canopies:
-    // 1. If the upper layer contains >= 2 non-cross transparent foliage voxels and
-    //    no opaque/translucent blocks, keep the canopy top instead of letting buried
-    //    ground/log voxels below turn forests into bare dirt at L1+.
-    // 2. If a 2x2x2 cell contains only air and a single stray transparent leaf voxel
+    // 1. If the upper layer contains >= 2 foliage voxels and no opaque/translucent
+    //    blocks, keep the canopy top instead of letting buried ground/log voxels
+    //    below turn forests into bare dirt at L1+.
+    // 2. If a 2x2x2 cell contains only air and a single stray foliage voxel
     //    (with no opaque/translucent neighbors), drop it to air so outer crown tips
     //    keep organic silhouettes instead of inflating into flat slabs.
     let top_has_opaque_or_translucent = samples[4..].iter().any(|&v| {
@@ -105,14 +113,7 @@ fn merge_2x2x2(samples: &[PackedVoxel; 8]) -> PackedVoxel {
                 OpacityClass::Opaque | OpacityClass::Translucent
             )
     });
-    let top_leaf_count = samples[4..]
-        .iter()
-        .filter(|&&v| {
-            !v.is_air()
-                && v.shape_hint() != ShapeHint::Cross
-                && matches!(v.opacity_class(), OpacityClass::Transparent)
-        })
-        .count();
+    let top_leaf_count = samples[4..].iter().filter(|&&v| is_foliage(v)).count();
     let any_opaque_or_translucent = samples.iter().any(|&v| {
         !v.is_air()
             && v.shape_hint() != ShapeHint::Cross
@@ -121,14 +122,7 @@ fn merge_2x2x2(samples: &[PackedVoxel; 8]) -> PackedVoxel {
                 OpacityClass::Opaque | OpacityClass::Translucent
             )
     });
-    let total_leaf_count = samples
-        .iter()
-        .filter(|&&v| {
-            !v.is_air()
-                && v.shape_hint() != ShapeHint::Cross
-                && matches!(v.opacity_class(), OpacityClass::Transparent)
-        })
-        .count();
+    let total_leaf_count = samples.iter().filter(|&&v| is_foliage(v)).count();
     let prefer_top_foliage = !top_has_opaque_or_translucent && top_leaf_count >= 2;
     let drop_lone_leaf_tip = !any_opaque_or_translucent && total_leaf_count == 1;
 
@@ -179,7 +173,7 @@ fn merge_2x2x2(samples: &[PackedVoxel; 8]) -> PackedVoxel {
         }
 
         if prefer_top_foliage {
-            if i < 4 || !matches!(opacity, OpacityClass::Transparent) {
+            if i < 4 || !is_foliage(v) {
                 continue;
             }
             let mut freq = 1u32;
@@ -197,7 +191,12 @@ fn merge_2x2x2(samples: &[PackedVoxel; 8]) -> PackedVoxel {
             continue;
         }
 
-        let weight = opacity.mip_weight().max(1);
+        // Ground and full foliage outweigh thin transparent overlays such as a
+        // snow layer capping a spruce crown, so the green voxel survives at L1+.
+        let weight = match (opacity, v.shape_hint()) {
+            (OpacityClass::Transparent, ShapeHint::Slab | ShapeHint::Custom) => 1,
+            _ => opacity.mip_weight().max(1),
+        };
         let mut freq = 1u32;
         for &other in &samples[i + 1..] {
             if other.block_id() == v.block_id() && other.opacity_class() == opacity {
@@ -487,5 +486,30 @@ mod tests {
         let merged_twig = merge_2x2x2(&twig_samples);
         assert!(merged_twig.is_air());
         assert_eq!(merged_twig.sky_light(), 15);
+    }
+
+    #[test]
+    fn snow_layer_over_canopy_keeps_leaves_at_coarser_levels() {
+        let leaves = PackedVoxel::new(
+            50,
+            7,
+            14,
+            0,
+            OpacityClass::Transparent,
+            ShapeHint::FullCube,
+        );
+        let snow_layer =
+            PackedVoxel::new(20, 7, 15, 0, OpacityClass::Transparent, ShapeHint::Slab);
+
+        // A 2x2x2 cell whose lower half is spruce leaves and upper half is the
+        // snow layer lying on those leaves. The thin cap must not replace the
+        // canopy with a white slab at L1+.
+        let samples = [
+            leaves, leaves, leaves, leaves, snow_layer, snow_layer, snow_layer, snow_layer,
+        ];
+        let merged = merge_2x2x2(&samples);
+        assert_eq!(merged.block_id(), 50);
+        assert_eq!(merged.opacity_class(), OpacityClass::Transparent);
+        assert_eq!(merged.shape_hint(), ShapeHint::FullCube);
     }
 }

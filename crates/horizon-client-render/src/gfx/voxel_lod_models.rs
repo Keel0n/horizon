@@ -352,7 +352,11 @@ pub fn biome_rgb_table_from_biomes(biomes: &Biomes) -> Vec<[u32; 4]> {
     for id in 0..512usize {
         let info = biomes.get(id as u16);
         table.push([
-            info.grass & 0x00FF_FFFF,
+            // Grass uses the same lookup as the near-chunk mesher (`Biomes::grass`),
+            // which applies the biome's `grass_color_modifier` (DarkForest darkens
+            // the raw colormap sample). Swamp's noise is position-dependent; the
+            // flat biome-ID LUT can only hold its tint at the origin.
+            biomes.grass(id as u16, 0.0, 0.0) & 0x00FF_FFFF,
             info.foliage & 0x00FF_FFFF,
             info.dry_foliage & 0x00FF_FFFF,
             info.water & 0x00FF_FFFF,
@@ -420,6 +424,146 @@ pub fn is_cross_vegetation_block(name: &str) -> bool {
                 | "minecraft:pale_hanging_moss"
                 | "minecraft:red_shrub"
         )
+}
+
+/// `true` for vanilla's always-submerged plants: states that have no
+/// `waterlogged` property but occupy a water cell wherever they generate.
+///
+/// Their baked model must carry `fluid_model_id = water` just like a
+/// waterlogged cross. The mesher then emits the enclosing water surface from
+/// the plant cell through its fluid pass and culls the surrounding water faces
+/// against it, while the cross itself still renders from the double-sided
+/// pass. Without the fluid link, water next to every kelp/seagrass voxel emits
+/// extra translucent walls (the old cyan-speckle workaround replaced the plant
+/// with water instead, which erased underwater vegetation from LOD).
+#[inline]
+pub fn is_always_submerged_aquatic_plant(name: &str) -> bool {
+    matches!(
+        name,
+        "minecraft:seagrass"
+            | "minecraft:tall_seagrass"
+            | "minecraft:kelp"
+            | "minecraft:kelp_plant"
+    )
+}
+
+/// One opaque solid face of a baked model, reduced to what the LOD impostor
+/// check needs. Multi-depth opaque geometry (stairs, fences, walls, ...) cannot
+/// be represented by the single average-indent plane per face that the 6-face
+/// bakery produces, so it is replaced by a full-cube proxy instead.
+#[derive(Clone, Copy)]
+struct ProxyFace {
+    facing: Direction,
+    positions: [[f32; 3]; 4],
+    layer: u32,
+    tint_index: i32,
+    color: Option<i32>,
+    is_solid_opaque: bool,
+}
+
+/// Returns the per-direction sprite (layer, tint index, constant colour) when
+/// the model is fully opaque solid geometry spanning more than one depth plane
+/// on at least one face direction. Returns `None` for ordinary full cubes and
+/// single-plane boxes such as slabs, which keep their exact baked impostor.
+fn multi_plane_opaque_proxy(
+    faces: impl IntoIterator<Item = ProxyFace>,
+) -> Option<[(u32, i32, Option<i32>); 6]> {
+    const EPS: f32 = 1.0e-4;
+    let mut plane = [None::<f32>; 6];
+    let mut sprite: [Option<(u32, i32, Option<i32>)>; 6] = [None; 6];
+    let mut any = false;
+    let mut multi_plane = false;
+    for face in faces {
+        any = true;
+        if !face.is_solid_opaque {
+            // Cutout/translucent/mixed models keep their existing handling.
+            return None;
+        }
+        let dir = face.facing as usize;
+        let axis = match face.facing {
+            Direction::Down | Direction::Up => 1,
+            Direction::North | Direction::South => 2,
+            Direction::West | Direction::East => 0,
+        };
+        let depth = face.positions[0][axis];
+        if face.positions.iter().any(|p| (p[axis] - depth).abs() > EPS) {
+            // Tilted or diagonal faces are not a plane perpendicular to `facing`.
+            multi_plane = true;
+        }
+        match plane[dir] {
+            None => {
+                plane[dir] = Some(depth);
+                sprite[dir] = Some((face.layer, face.tint_index, face.color));
+            }
+            Some(first) if (first - depth).abs() > EPS => multi_plane = true,
+            Some(_) => {}
+        }
+    }
+    if !any || !multi_plane {
+        return None;
+    }
+    let mut out = [(0u32, 0i32, None); 6];
+    for (slot, chosen) in out.iter_mut().zip(sprite) {
+        *slot = chosen?;
+    }
+    Some(out)
+}
+
+/// Canonical full-cube quads, same outward winding as the fluid baker.
+const PROXY_CUBE_POSITIONS: [[[f32; 3]; 4]; 6] = [
+    [
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 0.0, 1.0],
+    ],
+    [
+        [0.0, 1.0, 0.0],
+        [0.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [1.0, 1.0, 0.0],
+    ],
+    [
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+    ],
+    [
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ],
+    [
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0],
+        [0.0, 1.0, 0.0],
+    ],
+    [
+        [1.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [1.0, 1.0, 1.0],
+    ],
+];
+const PROXY_CUBE_UVS: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+
+fn full_cube_proxy_quads(faces: [(u32, QuadTint); 6]) -> Vec<ModelQuadInput> {
+    faces
+        .into_iter()
+        .enumerate()
+        .map(|(i, (sprite_id, tint))| ModelQuadInput {
+            positions: PROXY_CUBE_POSITIONS[i],
+            uvs: PROXY_CUBE_UVS,
+            sprite_id,
+            layer: QuadLayer::Solid,
+            tint,
+            double_sided: false,
+            cull_face: Some(ModelFace::ALL[i]),
+        })
+        .collect()
 }
 
 /// Bakes all block states into a deduplicated [`ModelBakery`] using CPU-resident
@@ -504,6 +648,17 @@ pub fn bake_models_from_render_assets(
             continue;
         }
 
+        let opaque_proxy = multi_plane_opaque_proxy(models.iter().flat_map(|(_, baked)| {
+            baked.faces.iter().map(|face| ProxyFace {
+                facing: face.quad.facing,
+                positions: face.quad.positions,
+                layer: face.layer,
+                tint_index: face.quad.tint_index,
+                color: face.quad.color,
+                is_solid_opaque: face.opaque && !face.translucent,
+            })
+        }));
+
         let mut quads = Vec::new();
         let mut light_emission = 0u8;
         let mut has_ao = true;
@@ -542,6 +697,21 @@ pub fn bake_models_from_render_assets(
                 });
             }
         }
+        if let Some(proxy) = opaque_proxy {
+            // Stairs/fences/walls etc. cannot be represented by one average-depth
+            // rectangle per face: the average plane lands between real surfaces
+            // and greedy-merged masks stretch over a whole run of blocks. Draw
+            // them as solid full cubes textured with their own per-face sprites.
+            let proxy = proxy.map(|(sprite_id, tint_index, color)| {
+                let tint = if let Some(color) = color {
+                    QuadTint::Constant((color as u32) & 0x00FF_FFFF)
+                } else {
+                    tint_source_to_quad_tint(tables.tint_source(state_id, tint_index))
+                };
+                (sprite_id, tint)
+            });
+            quads = full_cube_proxy_quads(proxy);
+        }
         if quads.is_empty() {
             continue;
         }
@@ -550,6 +720,7 @@ pub fn bake_models_from_render_assets(
             .properties
             .get("waterlogged")
             .is_some_and(|v| v == "true");
+        let fills_with_water = is_waterlogged || is_always_submerged_aquatic_plant(name);
         let culls_same = name.contains("glass")
             || name.contains("ice")
             || name == "minecraft:snow"
@@ -564,7 +735,7 @@ pub fn bake_models_from_render_assets(
         let id = bakery.bake_model(
             &ModelBakeInput {
                 quads,
-                fluid_model_id: if is_waterlogged {
+                fluid_model_id: if fills_with_water {
                     water_model_id
                 } else {
                     AIR_MODEL_ID
@@ -591,7 +762,54 @@ pub fn bake_models_from_render_assets(
 
 #[cfg(test)]
 mod tests {
-    use super::is_cross_vegetation_block;
+    use super::{
+        AIR_MODEL_ID, Direction, ModelBakeInput, ModelBakery, ModelFace, ProxyFace, QuadTint,
+        full_cube_proxy_quads, multi_plane_opaque_proxy,
+    };
+    use horizon_voxel_lod::VecSpriteSource;
+    use super::{
+        biome_rgb_table_from_biomes, is_always_submerged_aquatic_plant,
+        is_cross_vegetation_block,
+    };
+
+    #[test]
+    fn biome_tint_table_applies_the_grass_color_modifier() {
+        use crate::biome::Biomes;
+        use serde_json::json;
+
+        let biomes = Biomes::from_jsons(&[
+            (
+                "minecraft:plains",
+                json!({"effects": {
+                    "grass_color": 0x91BD59,
+                    "foliage_color": 0x77AB2F,
+                    "dry_foliage_color": 0x797554,
+                    "water_color": 0x3F76E4
+                }}),
+            ),
+            (
+                "minecraft:dark_forest",
+                json!({"effects": {
+                    "grass_color": 0x79C05A,
+                    "foliage_color": 0x59AE30,
+                    "dry_foliage_color": 0x797554,
+                    "water_color": 0x3F76E4,
+                    "grass_color_modifier": "dark_forest"
+                }}),
+            ),
+        ]);
+        let table = biome_rgb_table_from_biomes(&biomes);
+        let plains = usize::from(biomes.id("minecraft:plains"));
+        let dark = usize::from(biomes.id("minecraft:dark_forest"));
+        assert_eq!(table[plains][0], 0x91BD59);
+        // Vanilla's dark_forest modifier: ((0x79C05A & 0xFEFEFE) + 0x28340A) >> 1.
+        // The LUT must use the near mesher's grass tint, not the raw colormap
+        // sample, or dark-forest LOD ground renders bright green.
+        assert_eq!(table[dark][0], 0x507A32);
+        assert_eq!(table[dark][0], biomes.grass(dark as u16, 0.0, 0.0));
+        // Only grass is modified; dark oak foliage keeps its raw foliage colour.
+        assert_eq!(table[dark][1], 0x59AE30);
+    }
 
     #[test]
     fn flat_ground_cover_is_not_cross_vegetation() {
@@ -663,6 +881,40 @@ mod tests {
     }
 
     #[test]
+    fn submerged_aquatic_plants_bake_as_water_filled_crosses() {
+        // These states have no `waterlogged` property, yet they occupy a water
+        // cell. They must be cross models AND link to the water fluid model so
+        // the mesher draws their enclosing water without internal walls.
+        for name in [
+            "minecraft:seagrass",
+            "minecraft:tall_seagrass",
+            "minecraft:kelp",
+            "minecraft:kelp_plant",
+        ] {
+            assert!(
+                is_always_submerged_aquatic_plant(name),
+                "{name} is always submerged and must carry the water fluid model"
+            );
+            assert!(
+                is_cross_vegetation_block(name),
+                "{name} must still bake as a double-sided cross"
+            );
+        }
+        for name in [
+            "minecraft:short_grass",
+            "minecraft:sea_pickle",
+            "minecraft:lily_pad",
+            "minecraft:water",
+            "minecraft:bubble_column",
+        ] {
+            assert!(
+                !is_always_submerged_aquatic_plant(name),
+                "{name} must keep its existing fluid/waterlogged handling"
+            );
+        }
+    }
+
+    #[test]
     fn solid_and_ice_family_blocks_are_not_cross_vegetation() {
         for name in [
             "minecraft:grass_block",
@@ -682,6 +934,97 @@ mod tests {
                 !is_cross_vegetation_block(name),
                 "{name} must not be treated as cross vegetation"
             );
+        }
+    }
+
+    fn proxy_face(facing: Direction, depth: f32, layer: u32, is_solid_opaque: bool) -> ProxyFace {
+        let axis = match facing {
+            Direction::Down | Direction::Up => 1,
+            Direction::North | Direction::South => 2,
+            Direction::West | Direction::East => 0,
+        };
+        let mut positions = [[0.25f32; 3]; 4];
+        for p in &mut positions {
+            p[axis] = depth;
+        }
+        ProxyFace {
+            facing,
+            positions,
+            layer,
+            tint_index: -1,
+            color: None,
+            is_solid_opaque,
+        }
+    }
+
+    #[test]
+    fn multi_plane_stairs_fall_back_to_full_cube_proxy() {
+        let mut faces = Vec::new();
+        // Lower full slab [0,0,0]..[1,0.5,1].
+        for (facing, depth) in [
+            (Direction::Down, 0.0),
+            (Direction::Up, 0.5),
+            (Direction::North, 0.0),
+            (Direction::South, 1.0),
+            (Direction::West, 0.0),
+            (Direction::East, 1.0),
+        ] {
+            faces.push(proxy_face(facing, depth, 7, true));
+        }
+        // Upper step [0.5,0.5,0]..[1,1,1] adds a second plane on Up and West.
+        faces.push(proxy_face(Direction::Up, 1.0, 7, true));
+        faces.push(proxy_face(Direction::West, 0.5, 7, true));
+        let proxy = multi_plane_opaque_proxy(faces).expect("stairs need the full-cube proxy");
+        assert_eq!(proxy, [(7, -1, None); 6]);
+    }
+
+    #[test]
+    fn single_plane_slab_keeps_its_exact_impostor() {
+        let faces = [
+            (Direction::Down, 0.0),
+            (Direction::Up, 0.5),
+            (Direction::North, 0.0),
+            (Direction::South, 1.0),
+            (Direction::West, 0.0),
+            (Direction::East, 1.0),
+        ]
+        .into_iter()
+        .map(|(facing, depth)| proxy_face(facing, depth, 3, true));
+        assert_eq!(multi_plane_opaque_proxy(faces), None);
+    }
+
+    #[test]
+    fn cutout_multi_plane_model_is_not_replaced_by_an_opaque_cube() {
+        let mut faces = Vec::new();
+        for facing in Direction::ALL {
+            faces.push(proxy_face(facing, 0.0, 9, true));
+        }
+        faces.push(proxy_face(Direction::Up, 0.5, 9, false));
+        assert_eq!(multi_plane_opaque_proxy(faces), None);
+    }
+
+    #[test]
+    fn proxy_quads_bake_to_a_full_occluding_cube() {
+        let mut sprites = VecSpriteSource::new();
+        let layer = sprites.add(16, 16, [190u8, 110, 70, 255].repeat(256));
+        let mut bakery = ModelBakery::new();
+        let id = bakery.bake_model(
+            &ModelBakeInput {
+                quads: full_cube_proxy_quads([(layer, QuadTint::None); 6]),
+                ..Default::default()
+            },
+            &sprites,
+        );
+        assert_ne!(id, AIR_MODEL_ID);
+        let model = bakery.model(id).expect("baked proxy model");
+        assert!(model.gpu.is_full_occluding());
+        for face in ModelFace::ALL {
+            let meta = model.gpu.face(face);
+            assert!(meta.exists);
+            assert_eq!(meta.bounds, [0, 15, 0, 15]);
+            assert_eq!(meta.indent_64, 0);
+            assert!(!meta.alpha_cutout);
+            assert!(meta.occludes_face);
         }
     }
 }

@@ -357,6 +357,10 @@ where
     let mut columns = [SurfaceColumn::default(); CHUNK_AREA];
     let mut above_veg: Vec<Vec<(i32, PackedVoxel)>> = vec![Vec::new(); CHUNK_AREA];
     let mut water_spans: Vec<Vec<(i32, PackedVoxel)>> = vec![Vec::new(); CHUNK_AREA];
+    // Cross plants rooted inside the water volume (seagrass, kelp). They are
+    // real cutout voxels, not water: keep them and fill the enclosing water
+    // from the neighbouring water cells + their own water-linked model.
+    let mut aquatic_veg: Vec<Vec<(i32, PackedVoxel)>> = vec![Vec::new(); CHUNK_AREA];
 
     for z in 0..SECTION_SIZE {
         for x in 0..SECTION_SIZE {
@@ -415,14 +419,15 @@ where
                         continue;
                     }
 
-                    // Replace submerged aquatic cross-plants (seagrass, kelp, sea_pickle)
-                    // with the enclosing water voxel so oceans stay clean and watertight
-                    // without dark underwater stick silhouettes.
+                    // Keep submerged aquatic cross-plants (seagrass, kelp, sea_pickle)
+                    // as their real cutout voxels. Their baked model carries the water
+                    // fluid model, so the mesher fills the cell with water and culls the
+                    // surrounding water faces; the cross renders from the double-sided
+                    // pass. Replacing them with water made every underwater plant vanish
+                    // from L0 bricks.
                     if in_water && !v.is_opaque() {
                         if v.shape_hint() == ShapeHint::Cross {
-                            if let Some(&(_, wv)) = water_spans[idx].first() {
-                                water_spans[idx].push((y, wv));
-                            }
+                            aquatic_veg[idx].push((y, v));
                         } else {
                             water_spans[idx].push((y, v));
                         }
@@ -571,6 +576,9 @@ where
                     // height steps and chunk edges never expose void slits.
                     for &(wy, wv) in &water_spans[idx] {
                         set_out(&mut out_sections, &mut kept_non_air, x, wy, z, wv);
+                    }
+                    for &(vy, vv) in &aquatic_veg[idx] {
+                        set_out(&mut out_sections, &mut kept_non_air, x, vy, z, vv);
                     }
                     if col.surface_voxel.is_non_empty() {
                         let gy = col.surface_y;
@@ -1524,6 +1532,7 @@ mod tests {
     const ID_LOG: u32 = 8;
     const ID_FLOWER: u32 = 9;
     const ID_SAND: u32 = 10;
+    const ID_SNOW: u32 = 11;
 
     fn stone() -> PackedVoxel {
         PackedVoxel::new(ID_STONE, 0, 0, 0, OpacityClass::Opaque, ShapeHint::FullCube)
@@ -1597,6 +1606,17 @@ mod tests {
             0,
             OpacityClass::Transparent,
             ShapeHint::Cross,
+        )
+    }
+
+    fn snow_layer() -> PackedVoxel {
+        PackedVoxel::new(
+            ID_SNOW,
+            1,
+            15,
+            0,
+            OpacityClass::Transparent,
+            ShapeHint::Slab,
         )
     }
 
@@ -1819,7 +1839,7 @@ mod tests {
     }
 
     #[test]
-    fn submerged_cross_plants_replaced_with_water_while_surface_flowers_kept() {
+    fn submerged_cross_plants_kept_in_water_column_while_surface_flowers_kept() {
         let mut world = HashMap::new();
         for z in 0..16 {
             for x in 0..16 {
@@ -1845,8 +1865,20 @@ mod tests {
             |v| v.block_id() == ID_LOG,
         );
 
-        assert_eq!(get_block(&out, 4, 46, 4).block_id(), ID_WATER);
-        assert_eq!(get_block(&out, 4, 47, 4).block_id(), ID_WATER);
+        // The submerged kelp/seagrass voxels must survive as their own cutout
+        // material instead of being overwritten with water.
+        assert_eq!(get_block(&out, 4, 46, 4).block_id(), ID_FLOWER);
+        assert_eq!(get_block(&out, 4, 47, 4).block_id(), ID_FLOWER);
+        assert_eq!(
+            get_block(&out, 4, 46, 4).shape_hint(),
+            ShapeHint::Cross,
+            "submerged plants keep their cross model hint"
+        );
+        // The enclosing water column stays complete around and above them.
+        assert_eq!(get_block(&out, 4, 48, 4).block_id(), ID_WATER);
+        assert_eq!(get_block(&out, 3, 46, 4).block_id(), ID_WATER);
+        assert_eq!(get_block(&out, 4, 46, 5).block_id(), ID_WATER);
+        assert_eq!(get_block(&out, 4, 45, 4).block_id(), ID_SAND);
         assert_eq!(get_block(&out, 10, 65, 10).block_id(), flower().block_id());
     }
 
@@ -1984,6 +2016,56 @@ mod tests {
         assert_eq!(get_block(&out, 6, 71, 6).block_id(), ID_LEAVES);
         assert_eq!(get_block(&out, 3, 65, 3).block_id(), ID_FLOWER);
         assert!(get_block(&out, 8, 60, 8).is_air());
+    }
+
+    #[test]
+    fn snow_layer_over_canopy_is_preserved_without_replacing_leaves() {
+        let mut world = HashMap::new();
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in 50..=64 {
+                    set_block(&mut world, x, y, z, if y == 64 { grass() } else { dirt() });
+                }
+            }
+        }
+        // Snow-covered spruce crown: leaves occupy Y=69..=72 and snow caps only
+        // the top leaf layer at Y=73, as vanilla snowy-taiga decoration emits it.
+        for y in 69..=72 {
+            for z in 6..=9 {
+                for x in 6..=9 {
+                    set_block(&mut world, x, y, z, leaves());
+                }
+            }
+        }
+        for z in 6..=9 {
+            for x in 6..=9 {
+                set_block(&mut world, x, 73, z, snow_layer());
+            }
+        }
+
+        let input = to_vec(world);
+        let (out, _) = extract_chunk_surface(
+            &input,
+            ChunkSurfaceConfig::default(),
+            |v| v.block_id() == ID_WATER,
+            |v| v.block_id() == ID_LAVA,
+            |v| v.block_id() == ID_LOG,
+        );
+
+        // The thin snow cap and all leaves under it must survive. Before the LUT
+        // classified snow layers as overlays, Y=73 was treated as opaque ground:
+        // the leaves were replaced by snow voxels and a false snow skirt dropped
+        // toward the terrain.
+        assert_eq!(get_block(&out, 6, 73, 6).block_id(), ID_SNOW);
+        for y in 69..=72 {
+            assert_eq!(
+                get_block(&out, 6, y, 6).block_id(),
+                ID_LEAVES,
+                "leaf at Y={y}"
+            );
+        }
+        assert!(get_block(&out, 6, 68, 6).is_air());
+        assert_eq!(get_block(&out, 0, 64, 0).block_id(), ID_GRASS);
     }
 
     #[test]

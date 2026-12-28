@@ -793,9 +793,10 @@ fn compute_block_6x6_skylight(
 /// Light-grid opacity code for one pregen block state: `1` air-like, `2` water,
 /// `3` foliage/cutout, `4` translucent glass/ice, `0` opaque.
 ///
-/// Snow layers override their coarse `Opaque` geometry class: their real
-/// dampening is 0 and skylight passes through, so they must not reset the sky
-/// column to 0 above ice/terrain.
+/// Snow layers are thin `Transparent`/`Slab` overlays in the material LUT: their
+/// real dampening is 0 and skylight passes straight through, so they must not
+/// reset the sky column or attenuate it. Older synthetic/test classes may still
+/// mark the layer `Opaque`; `snow_layer_mat` keeps those air-like too.
 #[inline]
 fn pregen_skylight_open_code(
     class: BlockLodClass,
@@ -806,7 +807,9 @@ fn pregen_skylight_open_code(
         1
     } else if is_water {
         2
-    } else if snow_layer_mat == Some(class.mat_id) {
+    } else if snow_layer_mat == Some(class.mat_id)
+        || (class.opacity == OpacityClass::Transparent && class.shape == ShapeHint::Slab)
+    {
         1
     } else if class.opacity == OpacityClass::Transparent {
         3
@@ -2792,9 +2795,16 @@ mod tests {
             shape: ShapeHint::FullCube,
             is_lava: false,
         };
-        // Coarse material classes: snow/packed ice are Opaque, regular ice is
-        // Translucent. Only the light grid knows snow layers pass skylight.
+        let snow_overlay = BlockLodClass {
+            mat_id: 78,
+            opacity: OpacityClass::Transparent,
+            shape: ShapeHint::Slab,
+            is_lava: false,
+        };
+        // Classified snow layers (every `layers` state, not just the default
+        // material id) and legacy Opaque snow both pass skylight unchanged.
         assert_eq!(pregen_skylight_open_code(snow, false, Some(77)), 1);
+        assert_eq!(pregen_skylight_open_code(snow_overlay, false, Some(77)), 1);
         assert_eq!(pregen_skylight_open_code(ice, false, Some(77)), 4);
         assert_eq!(pregen_skylight_open_code(packed_ice, false, Some(77)), 0);
 

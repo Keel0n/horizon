@@ -143,8 +143,9 @@ fn is_glass_lod_block(name: &str) -> bool {
 /// Voxel opacity/shape class for the material LUT.
 ///
 /// Order matters: water/glass are translucent volumes, crosses are thin
-/// double-sided cutouts, leaves and other cutout sprites (flat ground cover,
-/// petals, torches) are transparent cutouts, everything else is an opaque cube.
+/// double-sided cutouts, snow layers are non-solid slab overlays, leaves and
+/// other cutout sprites (flat ground cover, petals, torches) are transparent
+/// cutouts, everything else is an opaque cube.
 /// A diagonal cross such as `lilac` must be classified through
 /// [`is_cross_vegetation_block`] before the `any_cutout` fallback; its model has
 /// no planar sides, so the particle-derived `any_cutout` is not enough to keep
@@ -153,6 +154,7 @@ fn is_glass_lod_block(name: &str) -> bool {
 fn lod_opacity_shape(
     is_cross: bool,
     is_leaves: bool,
+    is_snow_layer: bool,
     any_cutout: bool,
     is_water: bool,
     is_glass: bool,
@@ -161,6 +163,12 @@ fn lod_opacity_shape(
         (OpacityClass::Translucent, ShapeHint::FullCube)
     } else if is_cross {
         (OpacityClass::Transparent, ShapeHint::Cross)
+    } else if is_snow_layer {
+        // A snow layer is a thin walk-through overlay, not opaque terrain.
+        // Keeping it `Transparent` stops surface-shell extraction from treating
+        // it as ground and dropping/replacing the leaves underneath; `Slab`
+        // also keeps it from outvoting real foliage during mip merging.
+        (OpacityClass::Transparent, ShapeHint::Slab)
     } else if is_leaves || any_cutout {
         (OpacityClass::Transparent, ShapeHint::FullCube)
     } else {
@@ -2825,6 +2833,11 @@ impl VoxelLodBridge {
                 || name == "minecraft:muddy_mangrove_roots";
             let is_glass = is_glass_lod_block(name);
             let is_leaves = name.contains("leaves");
+            let is_snow_layer = name == "minecraft:snow"
+                && state
+                    .properties
+                    .get("layers")
+                    .is_none_or(|layers| layers != "8");
             let is_waterlogged = state
                 .properties
                 .get("waterlogged")
@@ -2841,8 +2854,14 @@ impl VoxelLodBridge {
                 || name.contains("lantern")
                 || name.contains("magma");
 
-            let (opacity, shape) =
-                lod_opacity_shape(is_cross, is_leaves, any_cutout, is_water, is_glass);
+            let (opacity, shape) = lod_opacity_shape(
+                is_cross,
+                is_leaves,
+                is_snow_layer,
+                any_cutout,
+                is_water,
+                is_glass,
+            );
 
             let mut flags = 0u32;
             if is_cross || is_leaves || (any_cutout && !is_water && !is_glass) {
@@ -3019,24 +3038,11 @@ impl VoxelLodBridge {
                 })
             })
             .unwrap_or_default();
-        // Treat always-submerged underwater plants (seagrass/kelp) as water in LOD
-        // so the mesher never emits 5 extra translucent water faces around every
-        // submerged stem (which caused bright cyan speckles on deep ocean floors).
-        if default_water_class.mat_id != 0 {
-            for (sid, class) in classes.iter_mut().enumerate() {
-                if let Some(state) = registry.state(horizon_world::registry::BlockStateId(sid as u32))
-                    && matches!(
-                        state.name.as_str(),
-                        "minecraft:seagrass"
-                            | "minecraft:tall_seagrass"
-                            | "minecraft:kelp"
-                            | "minecraft:kelp_plant"
-                    )
-                {
-                    *class = default_water_class;
-                }
-            }
-        }
+        // Always-submerged plants (seagrass/kelp) keep their real Transparent/Cross
+        // class: classifying them as water erased them from every LOD brick. Their
+        // baked models link to the water fluid model (is_always_submerged_aquatic_plant
+        // in voxel_lod_models), so the mesher still fills water through the plant
+        // cell and culls surrounding water faces instead of emitting cyan walls.
         let dirt_mat_id = name_to_class.get("minecraft:dirt").map(|c| c.mat_id);
         let lut = Arc::new(MaterialLut {
             name_to_class,
@@ -3089,7 +3095,7 @@ impl VoxelLodBridge {
         for (id, slot) in table.iter_mut().enumerate() {
             let info = biomes.get(id as u16);
             *slot = BiomeTintEntry {
-                grass: info.grass & 0x00FF_FFFF,
+                grass: biomes.grass(id as u16, 0.0, 0.0) & 0x00FF_FFFF,
                 foliage: info.foliage & 0x00FF_FFFF,
                 water: info.water & 0x00FF_FFFF,
                 _pad: 0,
@@ -3843,7 +3849,7 @@ mod tests {
         }
         // Opaque ice builders must take the ordinary opaque-cube class.
         assert_eq!(
-            lod_opacity_shape(false, false, false, false, false),
+            lod_opacity_shape(false, false, false, false, false, false),
             (OpacityClass::Opaque, ShapeHint::FullCube)
         );
     }
@@ -3861,7 +3867,7 @@ mod tests {
             assert!(!is_cross, "{name} must render as ordinary faces");
             // Cutout sprites and no cross hint -> transparent full-cube class.
             assert_eq!(
-                lod_opacity_shape(is_cross, false, true, false, false),
+                lod_opacity_shape(is_cross, false, false, true, false, false),
                 (OpacityClass::Transparent, ShapeHint::FullCube)
             );
         }
@@ -3872,9 +3878,22 @@ mod tests {
             // Even though the diagonal model has no planar sides (any_cutout
             // false), the cross branch wins: transparent + Cross shape.
             assert_eq!(
-                lod_opacity_shape(is_cross, false, false, false, false),
+                lod_opacity_shape(is_cross, false, false, false, false, false),
                 (OpacityClass::Transparent, ShapeHint::Cross)
             );
         }
+    }
+
+    #[test]
+    fn snow_layer_is_a_thin_non_solid_overlay_while_snow_block_stays_opaque() {
+        assert_eq!(
+            lod_opacity_shape(false, false, true, false, false, false),
+            (OpacityClass::Transparent, ShapeHint::Slab)
+        );
+        // `snow_block` is not a snow layer, so it stays ordinary opaque terrain.
+        assert_eq!(
+            lod_opacity_shape(false, false, false, false, false, false),
+            (OpacityClass::Opaque, ShapeHint::FullCube)
+        );
     }
 }

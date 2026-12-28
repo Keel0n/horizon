@@ -1825,12 +1825,25 @@ fn mesh_brick_inner(
                                 continue;
                             }
                             let nb = sample_neighbor(brick, neighbors, face, x, y, z);
+                            // Suppress vertical/bottom translucent ice/glass walls against
+                            // unloaded neighbor bricks, like the fluid pass below: a missing
+                            // neighbor is unknown data, not an exposed face, and emitting it
+                            // turns every streaming brick seam into a floating glass pane.
+                            if nb.is_none() && meta.is_translucent() && face != FaceDir::PosY {
+                                continue;
+                            }
                             if let Some(nv) = nb {
                                 let (nid, nmeta) = resolve_entry(nv, models);
                                 if meta.face_can_be_occluded(face) && nmeta.face_occludes(opp) {
                                     continue;
                                 }
-                                if meta.culls_same() && nid == model_id {
+                                if meta.culls_same()
+                                    && (nid == model_id
+                                        || (meta.is_ice_family()
+                                            && nmeta.is_ice_family()
+                                            && meta.is_translucent()
+                                            && nmeta.is_translucent()))
+                                {
                                     continue;
                                 }
                             }
@@ -2008,12 +2021,23 @@ fn mesh_brick_inner(
                                 continue;
                             }
                             let nb = sample_neighbor(brick, neighbors, face, x, y, z);
+                            // See the Y/Z non-opaque branch: a missing neighbor brick is
+                            // unknown, not an exposed translucent wall.
+                            if nb.is_none() && meta.is_translucent() && face != FaceDir::PosY {
+                                continue;
+                            }
                             if let Some(nv) = nb {
                                 let (nid, nmeta) = resolve_entry(nv, models);
                                 if meta.face_can_be_occluded(face) && nmeta.face_occludes(opp) {
                                     continue;
                                 }
-                                if meta.culls_same() && nid == model_id {
+                                if meta.culls_same()
+                                    && (nid == model_id
+                                        || (meta.is_ice_family()
+                                            && nmeta.is_ice_family()
+                                            && meta.is_translucent()
+                                            && nmeta.is_translucent()))
+                                {
                                     continue;
                                 }
                             }
@@ -2817,5 +2841,181 @@ mod tests {
             "voxel-lod Stage 2 single 32^3 terrain section mesh: {elapsed_ms:.3} ms ({} quads)",
             total_quads / iters
         );
+    }
+
+    /// Full-cube metadata for ice-family culling tests.
+    fn ice_cube_model(translucent: bool, is_ice_family: bool) -> GpuBlockModel {
+        const FLAG_SHADED_AND_AO: u32 = 1 << 3;
+        let face = if translucent {
+            (15u32 << 4) | (15u32 << 12) | FACE_BIT_EXISTS | FACE_BIT_CAN_BE_OCCLUDED
+        } else {
+            (15u32 << 4)
+                | (15u32 << 12)
+                | FACE_BIT_EXISTS
+                | FACE_BIT_OCCLUDES
+                | FACE_BIT_CAN_BE_OCCLUDED
+        };
+        let mut flags = MODEL_FLAG_CULLS_SAME | FLAG_SHADED_AND_AO;
+        if translucent {
+            flags |= MODEL_FLAG_IS_TRANSLUCENT;
+        } else {
+            flags |= MODEL_FLAG_FULL_OCCLUDING;
+        }
+        if is_ice_family {
+            flags |= MODEL_FLAG_IS_ICE_FAMILY;
+        }
+        GpuBlockModel {
+            face_data: [face; MODEL_FACE_COUNT],
+            flags,
+            ..Default::default()
+        }
+    }
+
+    fn fluid_cube_for_ice_tests() -> GpuBlockModel {
+        const FLAG_SHADED_AND_AO: u32 = 1 << 3;
+        let face = (15u32 << 4)
+            | (15u32 << 12)
+            | FACE_BIT_EXISTS
+            | FACE_BIT_CAN_BE_OCCLUDED
+            | FACE_BIT_SELF_LIGHT;
+        GpuBlockModel {
+            face_data: [face; MODEL_FACE_COUNT],
+            flags: MODEL_FLAG_IS_FLUID
+                | MODEL_FLAG_IS_TRANSLUCENT
+                | MODEL_FLAG_CULLS_SAME
+                | FLAG_SHADED_AND_AO,
+            ..Default::default()
+        }
+    }
+
+    const ICE_MODEL: u16 = 1;
+    const FROSTED_MODEL: u16 = 2;
+    const PACKED_MODEL: u16 = 3;
+    const WATER_MODEL: u16 = 4;
+    const GLASS_MODEL: u16 = 6;
+
+    fn ice_test_table() -> ModelMetadataTable {
+        let mut models = ModelMetadataTable::new();
+        models.set_gpu_model(ICE_MODEL, ice_cube_model(true, true));
+        models.set_gpu_model(FROSTED_MODEL, ice_cube_model(true, true));
+        models.set_gpu_model(PACKED_MODEL, ice_cube_model(false, true));
+        models.set_gpu_model(WATER_MODEL, fluid_cube_for_ice_tests());
+        models.set_gpu_model(GLASS_MODEL, ice_cube_model(true, false));
+        models
+    }
+
+    fn cube_voxel(model: u16, translucent: bool) -> PackedVoxel {
+        let opacity = if translucent {
+            OpacityClass::Translucent
+        } else {
+            OpacityClass::Opaque
+        };
+        PackedVoxel::new(u32::from(model), 0, 15, 0, opacity, ShapeHint::FullCube)
+    }
+
+    fn faces_of(mesh: &BrickMesh, model: u16, face: FaceDir) -> usize {
+        mesh.bucket(MeshBucket::Translucent)
+            .iter()
+            .map(|q| q.decode())
+            .filter(|d| d.model_id == model && d.face == face)
+            .count()
+    }
+
+    #[test]
+    fn translucent_ice_against_unloaded_neighbor_brick_emits_no_wall() {
+        let models = ice_test_table();
+        // Ice filling the +X border column of brick A, with its +X neighbor brick
+        // absent from RAM (evicted or not ingested yet).
+        let mut a = Brick32::empty();
+        for z in 5..8 {
+            a.set(31, 5, z, cube_voxel(ICE_MODEL, true));
+        }
+        let alone = mesh_brick_with_models(&a, BrickNeighbors::none(), &models);
+        assert_eq!(faces_of(&alone, ICE_MODEL, FaceDir::PosX), 0);
+        assert_eq!(faces_of(&alone, ICE_MODEL, FaceDir::PosY), 1);
+        assert_eq!(faces_of(&alone, ICE_MODEL, FaceDir::NegZ), 1);
+        assert_eq!(faces_of(&alone, ICE_MODEL, FaceDir::PosZ), 1);
+        assert_eq!(faces_of(&alone, ICE_MODEL, FaceDir::NegX), 1);
+        assert_eq!(faces_of(&alone, ICE_MODEL, FaceDir::NegY), 1);
+
+        // With the neighbor brick resident (even all air) the border is real data,
+        // so the same face is still emitted (not culled like same-ice adjacency).
+        let mut air = Brick32::empty();
+        air.set(0, 5, 5, PackedVoxel::air_with_light(15, 0));
+        let with_air = mesh_brick_with_models(
+            &a,
+            BrickNeighbors {
+                pos_x: Some(&air),
+                ..BrickNeighbors::none()
+            },
+            &models,
+        );
+        assert_eq!(faces_of(&with_air, ICE_MODEL, FaceDir::PosX), 1);
+
+        // Water already suppresses its missing-neighbor wall; ice/glass must
+        // obey the same contract so a streaming seam never becomes a glass pane.
+        let mut w = Brick32::empty();
+        w.set(31, 5, 5, cube_voxel(WATER_MODEL, true));
+        let water = mesh_brick_with_models(&w, BrickNeighbors::none(), &models);
+        assert!(
+            water
+                .bucket(MeshBucket::Translucent)
+                .iter()
+                .map(|q| q.decode())
+                .all(|d| d.face != FaceDir::PosX)
+        );
+        let mut g = Brick32::empty();
+        g.set(31, 5, 5, cube_voxel(GLASS_MODEL, true));
+        let glass = mesh_brick_with_models(&g, BrickNeighbors::none(), &models);
+        assert_eq!(faces_of(&glass, GLASS_MODEL, FaceDir::PosX), 0);
+    }
+
+    #[test]
+    fn ice_family_translucent_variants_cull_each_other_but_not_opaque_ice() {
+        let models = ice_test_table();
+        // Different models in the same translucent ice family: minecraft:ice and
+        // frosted_ice (or two frosted stages) have distinct model IDs, yet vanilla
+        // skip_rendering(Ice) hides both faces on the shared plane.
+        let mut brick = Brick32::empty();
+        brick.set(4, 5, 5, cube_voxel(ICE_MODEL, true));
+        brick.set(5, 5, 5, cube_voxel(FROSTED_MODEL, true));
+        let mesh = mesh_brick_with_models(&brick, BrickNeighbors::none(), &models);
+        assert_eq!(faces_of(&mesh, ICE_MODEL, FaceDir::PosX), 0);
+        assert_eq!(faces_of(&mesh, FROSTED_MODEL, FaceDir::NegX), 0);
+        assert_eq!(mesh.bucket(MeshBucket::Translucent).len(), 10);
+
+        // ice next to opaque packed_ice: ice's face is hidden (neighbor full
+        // occluding face), packed_ice's face toward ice stays visible in the
+        // opaque buckets, exactly as in the live chunk mesher.
+        for (ice_x, packed_x, ice_face, packed_face) in [
+            (4, 5, FaceDir::PosX, FaceDir::NegX),
+            (5, 4, FaceDir::NegX, FaceDir::PosX),
+        ] {
+            let mut brick = Brick32::empty();
+            brick.set(ice_x, 5, 5, cube_voxel(ICE_MODEL, true));
+            brick.set(packed_x, 5, 5, cube_voxel(PACKED_MODEL, false));
+            let mesh = mesh_brick_with_models(&brick, BrickNeighbors::none(), &models);
+            assert_eq!(faces_of(&mesh, ICE_MODEL, ice_face), 0);
+            assert_eq!(
+                faces_of(&mesh, PACKED_MODEL, packed_face),
+                0,
+                "packed ice face is opaque, not in the translucent bucket"
+            );
+            let packed_bucket = packed_face.solid_bucket();
+            assert!(mesh.bucket(packed_bucket).iter().any(|q| {
+                let d = q.decode();
+                d.model_id == PACKED_MODEL && d.face == packed_face
+            }));
+        }
+
+        // Glass is translucent but not ice family: ice and glass still keep both
+        // faces, matching vanilla's ice rule (only face_occluding_ice_tag or the
+        // same block hides an ice face).
+        let mut brick = Brick32::empty();
+        brick.set(4, 5, 5, cube_voxel(ICE_MODEL, true));
+        brick.set(5, 5, 5, cube_voxel(GLASS_MODEL, true));
+        let mesh = mesh_brick_with_models(&brick, BrickNeighbors::none(), &models);
+        assert_eq!(faces_of(&mesh, ICE_MODEL, FaceDir::PosX), 1);
+        assert_eq!(faces_of(&mesh, GLASS_MODEL, FaceDir::NegX), 1);
     }
 }
