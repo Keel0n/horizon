@@ -22,20 +22,32 @@ struct CompositeUniforms {
     debug_params: vec4<u32>,
 }
 
-// Bilateral filtering keeps the low-frequency biome/tint field smooth, but its
-// wide near-water kernel also attenuates the 16x16 water sprite's wave detail.
-// Restore microtexture at vanilla-parity amplitude so LOD water keeps the same
-// crisp surface as real water instead of reading as a matte boundary.
+// WATER-ONLY restoration of the pre-aac21d3707 water smoothing (8366c506d6 /
+// e10c3bd0de), with the regressions of that version gated out.
 //
-// The detail source is a local 4-neighbour high-pass of the raw translucent
-// buffer, NOT raw minus the wide bilateral result: the wide residual still
-// contains low-frequency tint steps at coarse voxel boundaries, and boosting
-// it sharpens those into artificial staircases. A one-pixel high-pass isolates
-// the water sprite's waves. The pass band is per-channel premultiplied linear
-// RGB: |detail| <= START passes fully, fades smoothly through smoothstep, and is
-// rejected above END. A large one-pixel jump is a tint/biome boundary, not a
-// water wave, so it gets no boost and the smooth low-frequency field keeps the
-// soft gradient of the bilateral base.
+// The former screen-space filter ran on every translucent pixel, so it also
+// smeared ice/glass and sharpened their layer edges. LOD water is now tagged
+// explicitly by `voxel_lod_draw.wgsl` with a fixed alpha sentinel
+// (WATER_TAG_ALPHA), and the same shader nudges every non-water translucent
+// fragment at least one 8-bit step away from that sentinel. This lets the
+// composite recognise a pure, single-layer water surface from the existing
+// `lod_trans` buffer alone: no new render target or binding is required.
+//
+// 1. Bilateral filtering keeps the low-frequency biome/tint field smooth
+//    (matching vanilla Biome Blend) while preserving depth edges. Only water
+//    pixels can be a centre or a tap, so ice, glass, lava and land pass
+//    through unchanged.
+// 2. Its wide near-water kernel attenuates the 16x16 water sprite's wave
+//    detail, so restore microtexture at vanilla-parity amplitude for water
+//    only. The detail is a local 4-neighbour high-pass of the raw translucent
+//    buffer, not raw minus the wide bilateral result: the wide residual still
+//    contains low-frequency tint steps at coarse voxel boundaries, and
+//    boosting it sharpens those into artificial staircases. The pass band is
+//    per-channel premultiplied linear RGB: |detail| <= START passes fully,
+//    fades smoothly through smoothstep, and is rejected above END. Large
+//    one-pixel jumps are tint/biome boundaries, not waves, and get no boost.
+//    All four neighbours must be water-tagged at the same depth, so a
+//    water/ice or water/land edge is never high-passed.
 const WATER_DETAIL_GAIN: f32 = 1.8;
 const WATER_DETAIL_PASS_START: vec3<f32> = vec3<f32>(0.0059, 0.0118, 0.0157);
 const WATER_DETAIL_PASS_END: vec3<f32> = vec3<f32>(0.0157, 0.0353, 0.0451);
@@ -45,6 +57,20 @@ const WATER_DETAIL_PASS_END: vec3<f32> = vec3<f32>(0.0157, 0.0353, 0.0451);
 // shallows. `dist_world` is the opaque seabed behind the translucent water.
 const WATER_DETAIL_NEAR_FULL: f32 = 128.0;
 const WATER_DETAIL_NEAR_END: f32 = 148.0;
+// Pure single-layer water is written with exactly 180/255 alpha by
+// `voxel_lod_draw.wgsl` (the vanilla water_still sprite alpha, so opacity is
+// unchanged). Every other translucent fragment is moved off this value before
+// blending, so ice (190/255 and other texel alphas), glass, lava, nether portal
+// and modded translucents can never match. Mixed layers (water over ice or
+// stacked water) blend to an alpha above the sentinel and are deliberately not
+// filtered. The epsilon only covers RGBA8 quantization of the premultiplied
+// `lod_trans` target; even the nudged values are a full 1/255 away.
+const WATER_TAG_ALPHA: f32 = 180.0 / 255.0;
+const WATER_TAG_EPS: f32 = 0.75 / 255.0;
+
+fn is_water_tag(a: f32) -> bool {
+    return abs(a - WATER_TAG_ALPHA) <= WATER_TAG_EPS;
+}
 
 @group(0) @binding(0) var<uniform> u: CompositeUniforms;
 @group(0) @binding(1) var lod_color: texture_2d<f32>;
@@ -115,6 +141,13 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
     var env_f = 0.0;
     var dist_world = 64.0;
     let debug_level_colors = u.debug_params.x != 0u;
+    // Pure single-layer water only. Everything else (ice, glass, lava, mixed
+    // translucent stacks, debug output, underwater gap fill) keeps the raw
+    // composite path of HEAD.
+    let is_pure_water = has_trans
+        && is_water_tag(trans_c.a)
+        && !underwater_gap
+        && !debug_level_colors;
     if eff_d > 0.0 && !debug_level_colors {
         let uv = (vec2<f32>(px) + 0.5) / max(u.misc.yz, vec2<f32>(1.0));
         let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, eff_d, 1.0);
@@ -140,9 +173,11 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
     );
 
     // Depth-aware bilateral screen-space blur on translucent LOD water so sharp
-    // per-voxel biome boundaries smoothly blend like vanilla Biome Blend.
+    // per-voxel biome boundaries smoothly blend like vanilla Biome Blend. Only
+    // water-tagged texels can be averaged or contribute taps; the opaque-seabed
+    // depth gate still rejects taps across seabed steps and water edges.
     var blurred_trans = trans_c;
-    if has_trans && !debug_level_colors && eff_d > 0.0 {
+    if is_pure_water && eff_d > 0.0 {
         let r_px = clamp(2.5 * (u.misc.z * 0.65) / dist_world, 1.5, 14.0);
         let max_px = dim - vec2<i32>(1);
         let d_tol = eff_d * 0.14;
@@ -165,7 +200,7 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
         for (var i = 0u; i < 12u; i = i + 1u) {
             let n_px = clamp(px + vec2<i32>(round(offsets[i] * r_px)), vec2<i32>(0), max_px);
             let n_t = textureLoad(lod_trans, n_px, 0);
-            if n_t.a <= 0.01 || abs(n_t.a - trans_c.a) > 0.25 {
+            if !is_water_tag(n_t.a) {
                 continue;
             }
             let n_d = textureLoad(lod_depth, n_px, 0);
@@ -181,8 +216,10 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
 
     // Keep the smoothed colour/alpha field for smooth biome blending, then add
     // back bounded microtexture measured against the local 4-neighbour mean.
+    // Water only: ice/glass never enter this high-pass, so its edges cannot be
+    // sharpened into halos and its layers are never smeared.
     var blended_trans = blurred_trans;
-    if has_trans && !debug_level_colors && eff_d > 0.0 {
+    if is_pure_water && eff_d > 0.0 {
         let hi_px = dim - vec2<i32>(1);
         let p_l = clamp(px + vec2<i32>(-1, 0), vec2<i32>(0), hi_px);
         let p_r = clamp(px + vec2<i32>(1, 0), vec2<i32>(0), hi_px);
@@ -192,15 +229,16 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
         let t_r = textureLoad(lod_trans, p_r, 0);
         let t_u = textureLoad(lod_trans, p_u, 0);
         let t_d = textureLoad(lod_trans, p_d, 0);
-        let a_min = min(min(t_l.a, t_r.a), min(min(t_u.a, t_d.a), trans_c.a));
-        let a_max = max(max(t_l.a, t_r.a), max(max(t_u.a, t_d.a), trans_c.a));
+        let all_water = is_water_tag(t_l.a)
+            && is_water_tag(t_r.a)
+            && is_water_tag(t_u.a)
+            && is_water_tag(t_d.a);
         let d_tol = eff_d * 0.14;
         let d_l = textureLoad(lod_depth, p_l, 0);
         let d_r = textureLoad(lod_depth, p_r, 0);
         let d_u = textureLoad(lod_depth, p_u, 0);
         let d_d = textureLoad(lod_depth, p_d, 0);
-        let same_layer = a_min > 0.01
-            && a_max - a_min <= 0.25
+        let same_layer = all_water
             && abs(d_l - eff_d) <= d_tol
             && abs(d_r - eff_d) <= d_tol
             && abs(d_u - eff_d) <= d_tol

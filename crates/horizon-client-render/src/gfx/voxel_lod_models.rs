@@ -448,7 +448,7 @@ pub fn is_always_submerged_aquatic_plant(name: &str) -> bool {
 }
 
 /// One opaque solid face of a baked model, reduced to what the LOD impostor
-/// check needs. Multi-depth opaque geometry (stairs, fences, walls, ...) cannot
+/// check needs. Multi-depth opaque geometry of stairs, fences, and walls cannot
 /// be represented by the single average-indent plane per face that the 6-face
 /// bakery produces, so it is replaced by a full-cube proxy instead.
 #[derive(Clone, Copy)]
@@ -461,13 +461,33 @@ struct ProxyFace {
     is_solid_opaque: bool,
 }
 
+/// Explicit block-name whitelist for the full-cube proxy.
+///
+/// Stairs, fences, and walls are built from opaque boxes sharing one texture
+/// family, so a textured cube is a faithful coarse stand-in. Other opaque
+/// multi-plane models (fence gates, anvils, cauldrons, bells, pistons, shelves,
+/// hoppers, composters, brewing stands, ...) are sparse or have several
+/// unrelated sprites; filling their whole cell would invent geometry and pick
+/// an arbitrary sprite, so they keep the existing handling.
+#[inline]
+fn is_full_cube_proxy_block(name: &str) -> bool {
+    // Exact suffixes: `*_fence` excludes `*_fence_gate`; `*_wall` excludes
+    // wall signs, torches, banners, and other wall-mounted blocks.
+    name.ends_with("_stairs") || name.ends_with("_fence") || name.ends_with("_wall")
+}
+
 /// Returns the per-direction sprite (layer, tint index, constant colour) when
-/// the model is fully opaque solid geometry spanning more than one depth plane
-/// on at least one face direction. Returns `None` for ordinary full cubes and
-/// single-plane boxes such as slabs, which keep their exact baked impostor.
+/// `name` is whitelisted and its model is fully opaque solid geometry spanning
+/// more than one depth plane on at least one face direction. Returns `None` for
+/// non-whitelisted blocks, ordinary full cubes, and single-plane boxes such as
+/// slabs, which keep their exact baked impostor.
 fn multi_plane_opaque_proxy(
+    name: &str,
     faces: impl IntoIterator<Item = ProxyFace>,
 ) -> Option<[(u32, i32, Option<i32>); 6]> {
+    if !is_full_cube_proxy_block(name) {
+        return None;
+    }
     const EPS: f32 = 1.0e-4;
     let mut plane = [None::<f32>; 6];
     let mut sprite: [Option<(u32, i32, Option<i32>)>; 6] = [None; 6];
@@ -648,16 +668,19 @@ pub fn bake_models_from_render_assets(
             continue;
         }
 
-        let opaque_proxy = multi_plane_opaque_proxy(models.iter().flat_map(|(_, baked)| {
-            baked.faces.iter().map(|face| ProxyFace {
-                facing: face.quad.facing,
-                positions: face.quad.positions,
-                layer: face.layer,
-                tint_index: face.quad.tint_index,
-                color: face.quad.color,
-                is_solid_opaque: face.opaque && !face.translucent,
-            })
-        }));
+        let opaque_proxy = multi_plane_opaque_proxy(
+            name,
+            models.iter().flat_map(|(_, baked)| {
+                baked.faces.iter().map(|face| ProxyFace {
+                    facing: face.quad.facing,
+                    positions: face.quad.positions,
+                    layer: face.layer,
+                    tint_index: face.quad.tint_index,
+                    color: face.quad.color,
+                    is_solid_opaque: face.opaque && !face.translucent,
+                })
+            }),
+        );
 
         let mut quads = Vec::new();
         let mut light_emission = 0u8;
@@ -698,10 +721,11 @@ pub fn bake_models_from_render_assets(
             }
         }
         if let Some(proxy) = opaque_proxy {
-            // Stairs/fences/walls etc. cannot be represented by one average-depth
-            // rectangle per face: the average plane lands between real surfaces
-            // and greedy-merged masks stretch over a whole run of blocks. Draw
-            // them as solid full cubes textured with their own per-face sprites.
+            // Whitelisted stairs/fences/walls cannot be represented by one
+            // average-depth rectangle per face: the average plane lands between
+            // real surfaces and greedy-merged masks stretch over a whole run of
+            // blocks. Draw them as solid full cubes textured with their own
+            // per-face sprites.
             let proxy = proxy.map(|(sprite_id, tint_index, color)| {
                 let tint = if let Some(color) = color {
                     QuadTint::Constant((color as u32) & 0x00FF_FFFF)
@@ -730,7 +754,8 @@ pub fn bake_models_from_render_assets(
         let is_ice_family = name == "minecraft:ice"
             || name == "minecraft:packed_ice"
             || name == "minecraft:blue_ice"
-            || name == "minecraft:frosted_ice";
+            || name == "minecraft:frosted_ice"
+            || name == "minecraft:brittle_ice";
 
         let id = bakery.bake_model(
             &ModelBakeInput {
@@ -764,7 +789,7 @@ pub fn bake_models_from_render_assets(
 mod tests {
     use super::{
         AIR_MODEL_ID, Direction, ModelBakeInput, ModelBakery, ModelFace, ProxyFace, QuadTint,
-        full_cube_proxy_quads, multi_plane_opaque_proxy,
+        full_cube_proxy_quads, is_full_cube_proxy_block, multi_plane_opaque_proxy,
     };
     use super::{
         biome_rgb_table_from_biomes, is_always_submerged_aquatic_plant, is_cross_vegetation_block,
@@ -973,7 +998,8 @@ mod tests {
         // Upper step [0.5,0.5,0]..[1,1,1] adds a second plane on Up and West.
         faces.push(proxy_face(Direction::Up, 1.0, 7, true));
         faces.push(proxy_face(Direction::West, 0.5, 7, true));
-        let proxy = multi_plane_opaque_proxy(faces).expect("stairs need the full-cube proxy");
+        let proxy = multi_plane_opaque_proxy("minecraft:oak_stairs", faces)
+            .expect("stairs need the full-cube proxy");
         assert_eq!(proxy, [(7, -1, None); 6]);
     }
 
@@ -989,7 +1015,15 @@ mod tests {
         ]
         .into_iter()
         .map(|(facing, depth)| proxy_face(facing, depth, 3, true));
-        assert_eq!(multi_plane_opaque_proxy(faces), None);
+        assert_eq!(
+            multi_plane_opaque_proxy("minecraft:stone_slab", faces.clone()),
+            None
+        );
+        // Even a whitelisted family keeps its baked impostor when single-plane.
+        assert_eq!(
+            multi_plane_opaque_proxy("minecraft:oak_stairs", faces),
+            None
+        );
     }
 
     #[test]
@@ -999,7 +1033,97 @@ mod tests {
             faces.push(proxy_face(facing, 0.0, 9, true));
         }
         faces.push(proxy_face(Direction::Up, 0.5, 9, false));
-        assert_eq!(multi_plane_opaque_proxy(faces), None);
+        assert_eq!(
+            multi_plane_opaque_proxy("minecraft:oak_stairs", faces),
+            None
+        );
+    }
+
+    #[test]
+    fn proxy_whitelist_allows_only_stairs_fences_and_walls() {
+        for name in [
+            "minecraft:oak_stairs",
+            "minecraft:dark_oak_stairs",
+            "minecraft:oak_fence",
+            "minecraft:crimson_fence",
+            "minecraft:cobblestone_wall",
+            "minecraft:polished_tuff_wall",
+        ] {
+            assert!(is_full_cube_proxy_block(name), "{name} should be proxied");
+        }
+        for name in [
+            "minecraft:oak_fence_gate",
+            "minecraft:anvil",
+            "minecraft:cauldron",
+            "minecraft:piston",
+            "minecraft:sticky_piston",
+            "minecraft:bookshelf",
+            "minecraft:chiseled_bookshelf",
+            "minecraft:hopper",
+            "minecraft:composter",
+            "minecraft:brewing_stand",
+            "minecraft:bell",
+            "minecraft:powder_snow",
+            "minecraft:wall_torch",
+            "minecraft:oak_wall_sign",
+            "minecraft:oak_wall_hanging_sign",
+            "minecraft:stone_slab",
+            "minecraft:oak_door",
+            "minecraft:stonecutter",
+        ] {
+            assert!(
+                !is_full_cube_proxy_block(name),
+                "{name} must not be proxied"
+            );
+        }
+    }
+
+    #[test]
+    fn non_whitelisted_multi_plane_models_never_get_proxy() {
+        // Stair-like opaque multi-plane geometry would pass the geometry check;
+        // the block-name whitelist must reject these before inspecting faces.
+        let mut faces = Vec::new();
+        for (facing, depth) in [
+            (Direction::Down, 0.0),
+            (Direction::Up, 0.5),
+            (Direction::North, 0.0),
+            (Direction::South, 1.0),
+            (Direction::West, 0.0),
+            (Direction::East, 1.0),
+        ] {
+            faces.push(proxy_face(facing, depth, 7, true));
+        }
+        faces.push(proxy_face(Direction::Up, 1.0, 7, true));
+        faces.push(proxy_face(Direction::West, 0.5, 7, true));
+        for name in [
+            "minecraft:oak_fence_gate",
+            "minecraft:anvil",
+            "minecraft:cauldron",
+            "minecraft:piston",
+            "minecraft:bookshelf",
+            "minecraft:powder_snow",
+            "minecraft:hopper",
+            "minecraft:composter",
+            "minecraft:brewing_stand",
+            "minecraft:bell",
+        ] {
+            assert_eq!(
+                multi_plane_opaque_proxy(name, faces.clone()),
+                None,
+                "{name} must not receive the full-cube proxy"
+            );
+        }
+        for name in [
+            "minecraft:oak_stairs",
+            "minecraft:oak_fence",
+            "minecraft:cobblestone_wall",
+        ] {
+            assert_eq!(
+                multi_plane_opaque_proxy(name, faces.clone()),
+                Some([(7, -1, None); 6]),
+                "{name} should receive the full-cube proxy"
+            );
+        }
     }
 
     #[test]

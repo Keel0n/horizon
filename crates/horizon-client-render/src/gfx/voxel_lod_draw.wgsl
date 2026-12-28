@@ -28,6 +28,12 @@ const MODEL_FLAG_IS_FLUID: u32 = 1u << 4u;
 // RD boundary. Match the mean luminance of the real surface so the residual
 // LOD ocean continues seamlessly instead of outlining the real-chunk square.
 const WATER_SHADING_GAIN: f32 = 1.065;
+// Explicit material tag for pure water, consumed by `voxel_lod_composite.wgsl`
+// to restrict the low-frequency tint blend and microtexture restore to water.
+// 180/255 is the vanilla water_still alpha, so water opacity is unchanged.
+// Every non-water translucent fragment is nudged off this value below, so the
+// tag cannot rely on other materials happening to use a different alpha.
+const WATER_TAG_ALPHA: f32 = 180.0 / 255.0;
 
 struct SectionMeta {
     pos_lo: u32,
@@ -403,6 +409,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let max_u_tile = f32((flags >> 6u) & 0x0Fu);
     let max_v_tile = f32((flags >> 10u) & 0x0Fu);
     let is_translucent = ((flags >> 14u) & 1u) != 0u;
+    let is_emissive = ((flags >> 15u) & 1u) != 0u;
     let is_fluid = ((flags >> 20u) & 1u) != 0u;
     let model_id = in.inter_data.y;
 
@@ -518,7 +525,27 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     if is_translucent {
         let water_rgb = select(lit_rgb, lit_rgb * WATER_SHADING_GAIN, is_fluid);
-        return vec4<f32>(water_rgb, max(texel.a, 0.05));
+        // Water is the only translucent fluid with a full biome tint and no
+        // emission (lava is emissive, glass/ice/portal are not fluids).
+        let water_tagged = is_fluid && tint_state == 2u && !is_emissive;
+        var out_alpha = select(max(texel.a, 0.05), WATER_TAG_ALPHA, water_tagged);
+        if !water_tagged {
+            // Reserve the sentinel: an 8-bit alpha write rounds to WATER_TAG_ALPHA
+            // anywhere within half a step, so move non-water values inside a
+            // full step to the next 8-bit bucket away from it. Vanilla ice
+            // (190/255), stained glass, portal and modded translucents thus
+            // never enter the water filter, at a cost of at most 1/255 opacity
+            // for a non-water colour already within one step of the sentinel.
+            let tag_dist = abs(out_alpha - WATER_TAG_ALPHA);
+            if tag_dist < 1.0 / 255.0 {
+                out_alpha = WATER_TAG_ALPHA + select(
+                    1.0 / 255.0,
+                    -1.0 / 255.0,
+                    out_alpha >= WATER_TAG_ALPHA,
+                );
+            }
+        }
+        return vec4<f32>(water_rgb, out_alpha);
     }
     // Opaque pass writes SSAO metadata into alpha for Phase 7 compute SSAO.
     return vec4<f32>(lit_rgb, f32(ssao_meta) / 255.0);
