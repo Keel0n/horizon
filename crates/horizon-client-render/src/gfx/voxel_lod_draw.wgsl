@@ -36,10 +36,10 @@ const WATER_SHADING_GAIN: f32 = 1.065;
 // untouched (no flat-shaded overbright bug), snow/water/glass/terrain keep
 // their exact current output. Luma Rec.709 weights are applied in display space
 // to match the sRGB-ish Rgba8 LOD targets.
-const ICE_OPAQUE_GAIN: f32 = 1.06;
-const ICE_OPAQUE_SATURATION: f32 = 1.15;
-const ICE_TRANSLUCENT_GAIN: f32 = 1.08;
-const ICE_TRANSLUCENT_SATURATION: f32 = 1.04;
+const ICE_OPAQUE_GAIN: f32 = 1.03;
+const ICE_OPAQUE_SATURATION: f32 = 1.32;
+const ICE_TRANSLUCENT_GAIN: f32 = 1.06;
+const ICE_TRANSLUCENT_SATURATION: f32 = 1.12;
 
 fn tune_ice_color(rgb: vec3<f32>, gain: f32, saturation: f32) -> vec3<f32> {
     let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
