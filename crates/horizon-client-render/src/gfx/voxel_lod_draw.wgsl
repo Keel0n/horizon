@@ -29,6 +29,23 @@ const MODEL_FLAG_IS_ICE_FAMILY: u32 = 1u << 12u;
 // RD boundary. Match the mean luminance of the real surface so the residual
 // LOD ocean continues seamlessly instead of outlining the real-chunk square.
 const WATER_SHADING_GAIN: f32 = 1.065;
+// Ice-family colour recovery. LOD ice loses saturation in the baked atlas mips
+// and misses the near-world ambient/AO lift, so packed/blue-ice spires read
+// washed-out grey-blue and translucent ice sheets read ~8% dark against real
+// chunks. Tune only the final ice-family colour: cardinal face shading stays
+// untouched (no flat-shaded overbright bug), snow/water/glass/terrain keep
+// their exact current output. Luma Rec.709 weights are applied in display space
+// to match the sRGB-ish Rgba8 LOD targets.
+const ICE_OPAQUE_GAIN: f32 = 1.06;
+const ICE_OPAQUE_SATURATION: f32 = 1.15;
+const ICE_TRANSLUCENT_GAIN: f32 = 1.08;
+const ICE_TRANSLUCENT_SATURATION: f32 = 1.04;
+
+fn tune_ice_color(rgb: vec3<f32>, gain: f32, saturation: f32) -> vec3<f32> {
+    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let saturated = vec3<f32>(luma) + (rgb - vec3<f32>(luma)) * saturation;
+    return clamp(saturated * gain, vec3<f32>(0.0), vec3<f32>(1.0));
+}
 // Explicit material tag for pure water, consumed by `voxel_lod_composite.wgsl`
 // to restrict the low-frequency tint blend and microtexture restore to water.
 // 180/255 is the vanilla water_still alpha, so water opacity is unchanged.
@@ -411,7 +428,8 @@ fn vs_main(
         | (select(0u, 1u, is_emissive) << 15u)
         | (select(0u, 1u, has_ao) << 16u)
         | (lvl << 17u)
-        | (select(0u, 1u, is_fluid) << 20u);
+        | (select(0u, 1u, is_fluid) << 20u)
+        | (select(0u, 1u, is_ice_family) << 21u);
 
     var out: VsOut;
     out.clip_pos = clip;
@@ -437,6 +455,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let is_translucent = ((flags >> 14u) & 1u) != 0u;
     let is_emissive = ((flags >> 15u) & 1u) != 0u;
     let is_fluid = ((flags >> 20u) & 1u) != 0u;
+    let is_ice_family = ((flags >> 21u) & 1u) != 0u;
     let model_id = in.inter_data.y;
 
     // 1. Derivatives MUST be computed BEFORE any discard or fract() for strict
@@ -549,8 +568,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(debug_rgb, 128.0 / 255.0);
     }
 
+    let ice_lit_rgb = select(
+        select(lit_rgb, tune_ice_color(lit_rgb, ICE_OPAQUE_GAIN, ICE_OPAQUE_SATURATION), !is_translucent),
+        tune_ice_color(lit_rgb, ICE_TRANSLUCENT_GAIN, ICE_TRANSLUCENT_SATURATION),
+        is_ice_family,
+    );
+
     if is_translucent {
-        let water_rgb = select(lit_rgb, lit_rgb * WATER_SHADING_GAIN, is_fluid);
+        let water_rgb = select(ice_lit_rgb, ice_lit_rgb * WATER_SHADING_GAIN, is_fluid);
         // Water is the only translucent fluid with a full biome tint and no
         // emission (lava is emissive, glass/ice/portal are not fluids).
         let water_tagged = is_fluid && tint_state == 2u && !is_emissive;
@@ -574,5 +599,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(water_rgb, out_alpha);
     }
     // Opaque pass writes SSAO metadata into alpha for Phase 7 compute SSAO.
-    return vec4<f32>(lit_rgb, f32(ssao_meta) / 255.0);
+    return vec4<f32>(ice_lit_rgb, f32(ssao_meta) / 255.0);
 }
