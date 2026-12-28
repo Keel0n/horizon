@@ -36,10 +36,8 @@ const WATER_SHADING_GAIN: f32 = 1.065;
 // untouched (no flat-shaded overbright bug), snow/water/glass/terrain keep
 // their exact current output. Luma Rec.709 weights are applied in display space
 // to match the sRGB-ish Rgba8 LOD targets.
-const ICE_OPAQUE_GAIN: f32 = 1.03;
-const ICE_OPAQUE_SATURATION: f32 = 1.32;
-const ICE_TRANSLUCENT_GAIN: f32 = 1.06;
-const ICE_TRANSLUCENT_SATURATION: f32 = 1.12;
+// Defaults live in voxel_lod_pipeline.rs and can be overridden at runtime via
+// `voxel-lod-ice-tune.txt` beside the executable (hot-reloaded, no rebuild).
 
 fn tune_ice_color(rgb: vec3<f32>, gain: f32, saturation: f32) -> vec3<f32> {
     let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -90,6 +88,9 @@ struct DrawUniforms {
     mask_bounds: vec4<i32>,
     // x: 1 when LOD geometry is tinted by its level for debugging; 0 normally.
     debug_params: vec4<u32>,
+    // Runtime ice color recovery from voxel-lod-ice-tune.txt:
+    // x opaque gain, y opaque saturation, z translucent gain, w translucent saturation.
+    ice_tuning: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: DrawUniforms;
@@ -569,8 +570,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let ice_lit_rgb = select(
-        select(lit_rgb, tune_ice_color(lit_rgb, ICE_OPAQUE_GAIN, ICE_OPAQUE_SATURATION), !is_translucent),
-        tune_ice_color(lit_rgb, ICE_TRANSLUCENT_GAIN, ICE_TRANSLUCENT_SATURATION),
+        select(lit_rgb, tune_ice_color(lit_rgb, u.ice_tuning.x, u.ice_tuning.y), !is_translucent),
+        tune_ice_color(lit_rgb, u.ice_tuning.z, u.ice_tuning.w),
         is_ice_family,
     );
 

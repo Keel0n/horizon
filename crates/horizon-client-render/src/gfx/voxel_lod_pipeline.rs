@@ -32,6 +32,8 @@
 //!   `world_depth` with `WorldLook` fog and smooth `90%..100%` distance fade.
 
 use std::num::NonZeroU64;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -373,6 +375,69 @@ pub struct DrawStageUniforms {
     pub mask_bounds: [i32; 4],
     /// x: `1` when flat per-level debug colours are enabled; other lanes reserved.
     pub debug_params: [u32; 4],
+    /// Runtime ice tone recovery: opaque gain/saturation, translucent gain/saturation.
+    pub ice_tuning: [f32; 4],
+}
+
+/// Defaults for the ice-family color recovery. These are overridable without a
+/// rebuild through `voxel-lod-ice-tune.txt` beside the executable; the file is
+/// re-read whenever its modification time changes.
+const ICE_TUNING_DEFAULTS: [f32; 4] = [1.16, 1.12, 1.38, 0.92];
+
+fn ice_tuning_runtime() -> [f32; 4] {
+    static CACHE: OnceLock<Mutex<(Option<SystemTime>, [f32; 4])>> = OnceLock::new();
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("voxel-lod-ice-tune.txt")));
+    let modified = path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
+    let cache = CACHE.get_or_init(|| Mutex::new((None, ICE_TUNING_DEFAULTS)));
+    let Ok(mut guard) = cache.lock() else {
+        return ICE_TUNING_DEFAULTS;
+    };
+    if modified.is_none() {
+        guard.0 = None;
+        guard.1 = ICE_TUNING_DEFAULTS;
+        return guard.1;
+    }
+    if guard.0 == modified {
+        return guard.1;
+    }
+    let mut values = ICE_TUNING_DEFAULTS;
+    if let Some(path) = path
+        && let Ok(text) = std::fs::read_to_string(path)
+    {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, raw)) = line.split_once('=') else {
+                continue;
+            };
+            let Ok(value) = raw.trim().parse::<f32>() else {
+                continue;
+            };
+            if !value.is_finite() {
+                continue;
+            }
+            let slot = match key.trim() {
+                "opaque_gain" => Some(0),
+                "opaque_saturation" => Some(1),
+                "translucent_gain" => Some(2),
+                "translucent_saturation" => Some(3),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                values[slot] = value.clamp(0.25, 3.0);
+            }
+        }
+    }
+    guard.0 = modified;
+    guard.1 = values;
+    values
 }
 
 #[repr(C)]
@@ -1676,6 +1741,7 @@ impl VoxelLodNinePhase {
             ],
             mask_bounds: frame.resident_mask_bounds,
             debug_params: [u32::from(frame.debug_level_colors), 0, 0, 0],
+            ice_tuning: ice_tuning_runtime(),
         };
         queue.write_buffer(&self.draw_uniform_buf, 0, bytemuck::bytes_of(&draw_u));
 
@@ -2534,7 +2600,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuBlockModel>(), 64);
         assert_eq!(std::mem::size_of::<BoundUniforms>(), 96);
         assert_eq!(std::mem::size_of::<CmdGenUniforms>(), 144);
-        assert_eq!(std::mem::size_of::<DrawStageUniforms>(), 144);
+        assert_eq!(std::mem::size_of::<DrawStageUniforms>(), 160);
         assert_eq!(std::mem::size_of::<SsaoUniforms>(), 160);
         assert_eq!(std::mem::size_of::<CompositeUniforms>(), 128);
     }
