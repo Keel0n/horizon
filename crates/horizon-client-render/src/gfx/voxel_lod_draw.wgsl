@@ -23,6 +23,7 @@ const MODEL_FLAG_USES_BIOME_LUT: u32 = 1u << 1u;
 const MODEL_FLAG_IS_TRANSLUCENT: u32 = 1u << 2u;
 const MODEL_FLAG_SHADED_AND_AO: u32 = 1u << 3u;
 const MODEL_FLAG_IS_FLUID: u32 = 1u << 4u;
+const MODEL_FLAG_IS_ICE_FAMILY: u32 = 1u << 12u;
 // Real vanilla water receives sky/specular lift from the animated surface;
 // the static baked water impostor lacks that term and reads ~6.5% low at the
 // RD boundary. Match the mean luminance of the real surface so the residual
@@ -293,6 +294,14 @@ fn vs_main(
     let tint_state = (face_data >> 24u) & 0x03u;
     let is_translucent = (model.flags & MODEL_FLAG_IS_TRANSLUCENT) != 0u;
     let is_fluid = (model.flags & MODEL_FLAG_IS_FLUID) != 0u;
+    // Opaque packed/blue ice is rendered from coarse merged faces at several LOD
+    // scales. Per-face cardinal shading turns its jagged distant spires into
+    // alternating bright/dark stripes even with uniform skylight and a smooth
+    // baked texture. Keep directional shading for translucent shoreline ice
+    // (which is alpha blended over water) and all non-ice blocks, but light
+    // opaque ice as a uniformly sunlit frozen surface.
+    let is_opaque_ice = (model.flags & MODEL_FLAG_IS_ICE_FAMILY) != 0u
+        && (model.flags & MODEL_FLAG_IS_TRANSLUCENT) == 0u;
     let has_ao = (model.flags & MODEL_FLAG_SHADED_AND_AO) != 0u;
     let emission = f32((model.flags >> 8u) & 0x0Fu);
     let is_emissive = emission >= 14.0;
@@ -356,7 +365,7 @@ fn vs_main(
         vec3<f32>(1.0),
         is_emissive,
     );
-    let lit_rgb = raw_light * cardinal_shade(face);
+    let lit_rgb = raw_light * select(cardinal_shade(face), 1.0, is_opaque_ice);
 
     // Resolve biome or constant tint color.
     var tint_rgb = vec3<f32>(1.0);
