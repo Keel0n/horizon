@@ -96,20 +96,6 @@ fn is_water_tag(a: f32) -> bool {
     return abs(a - WATER_TAG_ALPHA) <= WATER_TAG_EPS;
 }
 
-// Ice-ground contact AO. Real chunks darken translucent ice around opaque
-// iceberg bases (measured r8h: RGB x0.58 at the wall contact, recovering to
-// 1.0 over ~135 px at 2560 wide, achromatic, only around the footprint).
-// LOD SSAO runs on the opaque buffer only, so the translucent ground never
-// receives it. Here an ice-over-water stack (alpha ~253/255 after the 247 ice
-// floor; pure water is 180, double water ~232, triple water ~249) is gated by
-// high stack alpha, and nearby opaque geometry is found as depth much nearer
-// than the opaque seabed behind the ground pixel. No new binding/target.
-const ICE_CONTACT_MIN_ALPHA: f32 = 0.98;
-const ICE_CONTACT_REACH_FRAC: f32 = 0.05273; // 135 px / 2560 px
-const ICE_CONTACT_STRENGTH: f32 = 0.42; // contact factor = 1 - 0.42 = 0.58
-const ICE_CONTACT_FALLOFF: f32 = 1.2; // measured darkening: ~ (1-t)^1.2
-const ICE_CONTACT_DEPTH_RATIO: f32 = 1.6; // opaque neighbour is this much nearer than seabed
-
 @group(0) @binding(0) var<uniform> u: CompositeUniforms;
 @group(0) @binding(1) var lod_color: texture_2d<f32>;
 @group(0) @binding(2) var lod_depth: texture_depth_2d;
@@ -333,67 +319,6 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> FsOut {
                 blurred_trans.rgb * 1.35,
             );
             blended_trans = vec4<f32>(restored_rgb, clamp(blurred_trans.a, 0.0, 1.0));
-        }
-    }
-
-    // Contact AO for translucent ice ground around opaque walls. Only the
-    // near-opaque ice stack is eligible; pure water (180 tag), double water
-    // (~232), glass and debug output keep their exact previous output. Reaching
-    // opaque geometry is measured with the existing opaque depth texture:
-    // reverse-Z is larger for nearer surfaces, while the opaque seabed behind
-    // an ocean ground pixel is far away. A 16-ray radial distance probe up to
-    // ~135 px at 2560 wide finds the nearest opaque neighbour; the measured
-    // profile is factor = 1 - 0.42 * (1 - d/R)^1.2. No hit => bit-identical.
-    if has_trans
-        && !is_pure_water
-        && !underwater_gap
-        && !debug_level_colors
-        && trans_c.a > ICE_CONTACT_MIN_ALPHA
-        && d > 0.0
-        && !in_resident_shell
-    {
-        let ao_max_px = dim - vec2<i32>(1);
-        let ao_radius = max(ICE_CONTACT_REACH_FRAC * f32(dim.x), 1.0);
-        let ao_steps = array<f32, 9>(0.03, 0.075, 0.14, 0.23, 0.34, 0.47, 0.62, 0.79, 1.0);
-        var hit_t = 2.0;
-        for (var ai = 0u; ai < 16u; ai = ai + 1u) {
-            let angle = f32(ai) * 0.39269908; // 2*pi/16
-            let dir = vec2<f32>(cos(angle), sin(angle));
-            var prev_t = 0.0;
-            for (var si = 0u; si < 9u; si = si + 1u) {
-                let st = ao_steps[si];
-                if st >= hit_t {
-                    break;
-                }
-                let off = vec2<i32>(round(dir * (ao_radius * st)));
-                let np = clamp(px + off, vec2<i32>(0), ao_max_px);
-                let nd = textureLoad(lod_depth, np, 0);
-                if nd > 0.0 && nd > d * ICE_CONTACT_DEPTH_RATIO {
-                    // The wall silhouette lies between the previous miss and
-                    // this hit. Three bisection samples give a continuous
-                    // distance (no concentric AO banding) at +3 taps only on
-                    // rays that actually hit opaque geometry.
-                    var lo = prev_t;
-                    var hi = st;
-                    for (var ri = 0u; ri < 3u; ri = ri + 1u) {
-                        let mid = 0.5 * (lo + hi);
-                        let mp = clamp(px + vec2<i32>(round(dir * (ao_radius * mid))), vec2<i32>(0), ao_max_px);
-                        let md = textureLoad(lod_depth, mp, 0);
-                        if md > 0.0 && md > d * ICE_CONTACT_DEPTH_RATIO {
-                            hi = mid;
-                        } else {
-                            lo = mid;
-                        }
-                    }
-                    hit_t = 0.5 * (lo + hi);
-                    break;
-                }
-                prev_t = st;
-            }
-        }
-        if hit_t <= 1.0 {
-            let contact_factor = 1.0 - ICE_CONTACT_STRENGTH * pow(1.0 - hit_t, ICE_CONTACT_FALLOFF);
-            blended_trans = vec4<f32>(blended_trans.rgb * contact_factor, blended_trans.a);
         }
     }
 
