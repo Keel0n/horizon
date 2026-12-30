@@ -63,6 +63,7 @@ These belong to `horizon-server`, not to the game:
 | `server.toml` | Meaning |
 |---|---|
 | `[engine] path`, `resources`, `restart_on_crash` | Which game program and prepared files to run, and whether to restart it after a crash. |
+| `[launch] before`, `wrapper`, `after`, `env` | Your own commands around the game ([hosting.md](hosting.md#your-own-start-commands-launch)). |
 | `[backups] path`, `every`, `keep`, `replaced_keep` | Where backups and replaced worlds go (`"backups"` beside the server by default, or an absolute path on another drive), automatic backups (`"6h"`, `"0"` turns them off), how many to keep, and how many `replaced-<time>/` worlds to keep (`0` keeps all). |
 | `[updates] keep` | Other releases kept besides the one in use and the one rollback goes to. |
 | `[panel] bind`, `allow_public` | The web panel's address (`""` turns it off); `allow_public` is legacy and ignored — the panel (plain HTTP) never listens beyond loopback/tailnet. |
@@ -82,16 +83,3 @@ flag wins); the server started by `horizon-server start` inherits it. For a serv
   `max_players`, `view_distance`, `simulation_distance` and the `[backups]` and `[updates]` settings at once,
   and says which settings wait for the next start. There is no full live reload yet.
 
-## Planned: limiting a server to Horizon clients
-
-The design ([server-next.md](server-next.md#6-who-can-join), section 6) adds one more setting. It is not in
-`server.toml` yet.
-
-```toml
-[clients]
-allow = "any"        # "any" (vanilla Java and Horizon) or "horizon" (Horizon clients only)
-```
-
-With `"horizon"` the server refuses a client that does not identify as Horizon. This is a convenience filter,
-not security: Horizon's client is open source, so a modified client can claim to be Horizon. The real gate
-stays `online_mode`, plus the whitelist and bans on top of it.

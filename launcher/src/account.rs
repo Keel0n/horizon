@@ -1,7 +1,7 @@
 //! Microsoft account sign-in (docs/microsoft-account.md): the OAuth device-code flow, then Xbox
 //! Live, XSTS and the Minecraft services, the game ownership check and the profile. Secrets (the
 //! Microsoft refresh token, the Minecraft access token, the last ownership answer) live in the OS
-//! keychain, or in a file only the player can read where there is none; accounts.json keeps only
+//! keychain or a private file (macOS and systems without a keychain); accounts.json keeps only
 //! names and UUIDs. The game gets the session in a file it
 //! reads once (`--session-file`), never on its command line. Tokens never reach logs, errors or
 //! output.
@@ -13,6 +13,7 @@
 //! The Azure app (client ID) is Horizon's own and is configuration: `HORIZON_MSA_CLIENT_ID` at
 //! build time, or at run time to override it. Without one, sign-in says it is not configured.
 pub mod session;
+mod storage;
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The keychain service name every secret is stored under.
+/// The service name for credentials in the system keychain.
 pub const SERVICE: &str = "dev.playhorizon.launcher";
 const SCOPE: &str = "XboxLive.signin offline_access";
 pub const NOT_CONFIGURED: &str = "This build of the launcher has no Microsoft sign-in (HORIZON_MSA_CLIENT_ID), so it can't start the game.";
@@ -29,8 +30,6 @@ pub const NOT_CONFIGURED: &str = "This build of the launcher has no Microsoft si
 pub const NEEDS_OWNER: &str =
     "Sign in with a Microsoft account that owns Minecraft: Java Edition to play";
 const DOES_NOT_OWN: &str = "This account doesn't own Minecraft: Java Edition.";
-const NO_PROFILE: &str =
-    "This account has no Minecraft profile yet. Create one at minecraft.net, then sign in again.";
 const OTHER_PROFILE: &str =
     "The Microsoft account now has another Minecraft profile. Sign in again.";
 const SIGN_IN_AGAIN: &str = "Your Microsoft sign-in expired. Sign in again.";
@@ -582,14 +581,20 @@ pub fn wait_for_sign_in(
     let mut failed = None;
     loop {
         let until = std::time::Instant::now() + Duration::from_secs(interval);
-        while std::time::Instant::now() < until {
+        loop {
             if cancelled() {
                 return Err("Sign-in cancelled.".into());
             }
+            // Don't leave a spent code on screen through a long poll backoff or a sleep.
+            if now() >= code.expires_at {
+                return Err(
+                    failed.unwrap_or_else(|| "The sign-in code expired. Start again.".into())
+                );
+            }
+            if std::time::Instant::now() >= until {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(100));
-        }
-        if now() > code.expires_at {
-            return Err(failed.unwrap_or_else(|| "The sign-in code expired. Start again.".into()));
         }
         match poll(ep, client_id, code)? {
             Poll::Pending => {
@@ -823,7 +828,7 @@ pub struct Account {
     pub cape: Option<String>,
 }
 
-/// The profile; none when the account has none (it doesn't own the game, or never made one).
+/// The Minecraft profile, or none if the service returned HTTP 404 for this sign-in.
 fn profile(ep: &Endpoints, token: &str) -> Result<Option<Account>, ServiceError> {
     let (status, v) = send(
         bearer(
@@ -839,9 +844,9 @@ fn profile(ep: &Endpoints, token: &str) -> Result<Option<Account>, ServiceError>
     if status == 404 {
         return Ok(None);
     }
-    let (Some(uuid), Some(name)) = (str_field(&v, "id"), str_field(&v, "name")) else {
+    let (200, Some(uuid), Some(name)) = (status, str_field(&v, "id"), str_field(&v, "name")) else {
         return Err(ServiceError::Other(
-            "Could not read the Minecraft profile.".into(),
+            crate::i18n::tr("Could not read the Minecraft profile.").into(),
         ));
     };
     let active = |key: &str| {
@@ -868,7 +873,7 @@ fn profile(ep: &Endpoints, token: &str) -> Result<Option<Account>, ServiceError>
     }))
 }
 
-/// What the keychain keeps for one account.
+/// What the launcher saves for one account.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Secrets {
     refresh_token: String,
@@ -915,9 +920,16 @@ pub fn finish_sign_in_with_progress(
         return Err(DOES_NOT_OWN.into());
     }
     progress(session::Phase::Profile);
-    let account = profile(ep, &mc.token)
-        .map_err(|e| e.into_message("Could not read the Minecraft profile."))?
-        .ok_or(NO_PROFILE)?;
+    // Ownership succeeded. Give a missing profile one more read before asking the
+    // player to check their account. Keep the same sign-in and require a real profile.
+    let read = || {
+        profile(ep, &mc.token)
+            .map_err(|e| e.into_message(crate::i18n::tr("Could not read the Minecraft profile.")))
+    };
+    let account = match read()? {
+        Some(account) => account,
+        None => read()?.ok_or_else(|| crate::i18n::tr("Minecraft returned no Java profile for this sign-in (HTTP 404). Choose the Microsoft account you use in the official launcher or check your profile at minecraft.net."))?,
+    };
     Ok((account, Secrets::new(ms.refresh, mc)))
 }
 
@@ -1076,18 +1088,32 @@ fn check_with(
 
 // ----- The keychain --------------------------------------------------------------------------------
 
-/// Where secrets are kept: the OS keychain, a file of the launcher's own when there is none, or
-/// memory in tests.
+/// Credential storage in the system keychain, the encrypted file or memory.
 pub trait SecretStore: Send + Sync {
     fn get(&self, key: &str) -> Result<Option<String>, String>;
+    /// Reads several secrets, in order, from one snapshot where the store can. The default asks
+    /// [`Self::get`] for each key; one key's error doesn't stop the others.
+    fn get_many(&self, keys: &[&str]) -> Vec<Result<Option<String>, String>> {
+        keys.iter().map(|key| self.get(key)).collect()
+    }
+    /// Whether any of `keys` holds a secret `matches` accepts, reading in order and asking for no
+    /// later key once it does: a keychain read can wait on an unlock prompt. Stores that batch
+    /// reads override this to read one snapshot without making later keychain reads eager.
+    fn any_matching(&self, keys: &[&str], matches: &mut dyn FnMut(&str) -> bool) -> bool {
+        keys.iter().any(|key| match self.get(key) {
+            Ok(Some(secret)) => matches(&secret),
+            _ => false,
+        })
+    }
     fn set(&self, key: &str, secret: &str) -> Result<(), String>;
     fn delete(&self, key: &str) -> Result<(), String>;
+    /// Only the layered Linux store can move a saved sign-in across sessions.
+    #[cfg(target_os = "linux")]
+    fn keep_for_game_mode(&self, _uuid: &str, _keep: bool) -> Result<(), String> {
+        Err(crate::i18n::tr("Sign-in storage is unavailable in this launcher.").into())
+    }
     /// False for memory: secrets are gone when the launcher closes.
     fn persistent(&self) -> bool;
-    /// Whether what [`Self::set`] last took for `key` outlasts the launcher.
-    fn keeps(&self, _key: &str) -> bool {
-        self.persistent()
-    }
     /// Whether `error`, from a call here, only says the answer is still to come (an unlock prompt
     /// left open), not that the store refused.
     fn still_waiting(&self, _error: &str) -> bool {
@@ -1318,11 +1344,11 @@ impl SecretStore for Bounded {
     }
 }
 
-/// The secrets file in the launcher's data folder, when no keychain answers (#5095): many Linux
+/// The secrets file in the launcher's data folder on macOS and when no wallet answers (#5095): many Linux
 /// systems run no Secret Service, and sign-ins would otherwise last one run. One JSON object, key
 /// to secret, encrypted with a key of this computer's ([`seal`]), readable and writable by the
 /// player only (0600 on Unix), replaced whole on every write. A lock file beside it keeps each read-modify-replace whole across every launcher and CLI
-/// process. The keychain takes its secrets back at the first start it answers ([`Layered`]).
+/// process. On Linux and FreeBSD the wallet takes its secrets back when available ([`Layered`]).
 pub struct FileStore {
     path: PathBuf,
 }
@@ -1367,40 +1393,55 @@ impl FileStore {
 
     /// Whether the file holds a sign-in: not only sign-out marks, and readable.
     fn holds_secrets(&self) -> bool {
-        self.entries()
-            .is_ok_and(|secrets| secrets.values().any(|secret| secret != SIGNED_OUT))
+        if !self.path.exists() {
+            return false;
+        }
+        self.locked(|| {
+            Ok(self.read_snapshot()?.iter().any(|(key, secret)| {
+                secret != SIGNED_OUT
+                    && (!cfg!(target_os = "macos") || key != crate::tailscale::TOKEN_KEY)
+            }))
+        })
+        .unwrap_or(false)
     }
 
-    fn read(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
-        match std::fs::read(&self.path) {
-            // Only where the file breaks: serde's own message can quote what the file holds.
-            Ok(bytes) => {
-                let (json, old) = self.unseal(&bytes)?.ok_or_else(|| {
-                    format!(
-                        "{} can't be read on this computer: it was written on another one, or changed. \
-                         Remove it and sign in again.",
-                        self.path.display()
-                    )
-                })?;
-                let secrets = serde_json::from_slice(&json).map_err(|e| {
-                    format!(
-                        "{} can't be read ({:?} error at line {}, column {}).",
-                        self.path.display(),
-                        e.classify(),
-                        e.line(),
-                        e.column()
-                    )
-                })?;
-                // Sealed under the old key: sealed again under this install's. Every read runs
-                // under the lock; a write that fails leaves the old file, read again next time.
-                if old {
-                    let _ = self.write(&secrets);
-                }
-                Ok(secrets)
+    /// The file's decrypted and parsed entries, read, decrypted and parsed on every call so an
+    /// external change is always seen. Caller holds the lock.
+    fn read_snapshot(
+        &self,
+    ) -> Result<std::sync::Arc<std::collections::BTreeMap<String, String>>, String> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(std::sync::Arc::new(Default::default()));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
-            Err(e) => Err(self.shown(e)),
+            Err(e) => return Err(self.shown(e)),
+        };
+        // Only where the file breaks: serde's own message can quote what the file holds.
+        let (json, old) = self.unseal(&bytes)?.ok_or_else(|| {
+            format!(
+                "{} can't be read on this computer: it was written on another one, or changed. \
+                 Remove it and sign in again.",
+                self.path.display()
+            )
+        })?;
+        let secrets: std::collections::BTreeMap<String, String> = serde_json::from_slice(&json)
+            .map_err(|e| {
+                format!(
+                    "{} can't be read ({:?} error at line {}, column {}).",
+                    self.path.display(),
+                    e.classify(),
+                    e.line(),
+                    e.column()
+                )
+            })?;
+        let entries = std::sync::Arc::new(secrets);
+        // Sealed under the old key: sealed again under this install's. Every read runs under the
+        // lock; a write that fails leaves the old file, read again next time.
+        if old {
+            let _ = self.write(&entries);
         }
+        Ok(entries)
     }
 
     /// Replaces the file with `secrets` through a temporary file of this write's own beside it, so
@@ -1439,7 +1480,7 @@ impl FileStore {
         if !self.path.exists() {
             return Ok(None);
         }
-        self.locked(|| Ok(self.read()?.remove(key)))
+        self.locked(|| Ok(self.read_snapshot()?.get(key).cloned()))
     }
 
     /// Everything the file holds, if it is there.
@@ -1447,13 +1488,29 @@ impl FileStore {
         if !self.path.exists() {
             return Ok(Default::default());
         }
-        self.locked(|| self.read())
+        self.locked(|| Ok((*self.read_snapshot()?).clone()))
+    }
+
+    fn snapshot(
+        &self,
+    ) -> Result<std::sync::Arc<std::collections::BTreeMap<String, String>>, String> {
+        if !self.path.exists() {
+            return Ok(std::sync::Arc::new(std::collections::BTreeMap::new()));
+        }
+        self.locked(|| self.read_snapshot())
     }
 
     fn put(&self, key: &str, value: &str) -> Result<(), String> {
         self.locked(|| {
-            let mut secrets = self.read()?;
-            secrets.insert(key.into(), value.into());
+            let mut secrets = (*self.read_snapshot()?).clone();
+            // Refresh can also come from a run whose wallet is already away.
+            let value = if value != SIGNED_OUT && secrets.get(key).is_some_and(|s| storage::kept(s))
+            {
+                storage::marked(value, true)?
+            } else {
+                value.into()
+            };
+            secrets.insert(key.into(), value);
             self.write(&secrets)
         })
     }
@@ -1466,13 +1523,43 @@ impl FileStore {
             return Ok(false);
         }
         self.locked(|| {
-            let mut secrets = self.read()?;
+            let secrets = self.read_snapshot()?;
             if before.is_some() && secrets.get(key).map(String::as_str) == before {
+                let mut secrets = (*secrets).clone();
                 secrets.remove(key);
                 self.write(&secrets)?;
                 return Ok(false);
             }
             Ok(secrets.contains_key(key))
+        })
+    }
+
+    /// [`Self::settle`] for several keys the keychain took, from one read and at most one rewrite.
+    /// Each returned bool says whether its key is still in the file.
+    fn settle_many(&self, handed: &[(String, String)]) -> Result<Vec<(String, bool)>, String> {
+        if handed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.path.exists() {
+            return Ok(handed.iter().map(|(key, _)| (key.clone(), false)).collect());
+        }
+        self.locked(|| {
+            let entries = self.read_snapshot()?;
+            let mut updated = None;
+            let mut still_there = Vec::with_capacity(handed.len());
+            for (key, before) in handed {
+                if entries.get(key).map(String::as_str) == Some(before.as_str()) {
+                    let secrets = updated.get_or_insert_with(|| (*entries).clone());
+                    secrets.remove(key);
+                    still_there.push((key.clone(), false));
+                } else {
+                    still_there.push((key.clone(), entries.contains_key(key)));
+                }
+            }
+            if let Some(secrets) = updated {
+                self.write(&secrets)?;
+            }
+            Ok(still_there)
         })
     }
 
@@ -1601,26 +1688,55 @@ const SIGNED_OUT: &str = "";
 
 impl SecretStore for FileStore {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
-        self.locked(|| Ok(self.read()?.remove(key)))
+        self.locked(|| Ok(self.read_snapshot()?.get(key).cloned()))
+    }
+    fn get_many(&self, keys: &[&str]) -> Vec<Result<Option<String>, String>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        match self.locked(|| self.read_snapshot()) {
+            Ok(entries) => keys
+                .iter()
+                .map(|key| Ok(entries.get(*key).cloned()))
+                .collect(),
+            Err(e) => (0..keys.len()).map(|_| Err(e.clone())).collect(),
+        }
+    }
+    fn any_matching(&self, keys: &[&str], matches: &mut dyn FnMut(&str) -> bool) -> bool {
+        if keys.is_empty() {
+            return false;
+        }
+        match self.snapshot() {
+            Ok(entries) => keys
+                .iter()
+                .any(|key| entries.get(*key).is_some_and(|secret| matches(secret))),
+            Err(_) => false,
+        }
     }
     fn set(&self, key: &str, secret: &str) -> Result<(), String> {
         self.locked(|| {
-            let mut secrets = self.read()?;
+            let mut secrets = (*self.read_snapshot()?).clone();
             secrets.insert(key.into(), secret.into());
             self.write(&secrets)
         })
     }
     fn delete(&self, key: &str) -> Result<(), String> {
         self.locked(|| {
-            let mut secrets = self.read()?;
-            if secrets.remove(key).is_none() {
+            let secrets = self.read_snapshot()?;
+            if !secrets.contains_key(key) {
                 return Ok(());
             }
+            let mut secrets = (*secrets).clone();
+            secrets.remove(key);
             self.write(&secrets)
         })
     }
     fn persistent(&self) -> bool {
         true
+    }
+    // Serialize the entire renewal on Mac, including the network call between reads and writes.
+    fn lock_file(&self) -> Option<PathBuf> {
+        Some(self.path.with_file_name("account-session.lock"))
     }
 }
 
@@ -1702,20 +1818,16 @@ impl SecretStore for SystemStore {
     }
 }
 
-/// Keychain on macOS, Credential Manager on Windows (the keyring crate). Credential Manager takes at
-/// most 2560 bytes of UTF-16 per item and a sign-in's secrets are longer, so on Windows a secret is
-/// kept in pieces: the first under the account's key, the rest under `key.1`, `key.2`... The
-/// Keychain has no such limit, and every item is a consent prompt for a launcher signature it
-/// doesn't know yet — pieces meant several prompts after every self-update (#4912) — so on macOS a
-/// secret is one item, and pieces an older launcher left fold into it as they are read.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+/// Windows Credential Manager takes at most 2560 bytes of UTF-16 per item. Longer
+/// secrets use the account key for the first piece, then `key.1`, `key.2`, ...
+#[cfg(target_os = "windows")]
 pub struct SystemStore;
 
 /// Bytes of UTF-8 per keychain item: at most twice as many in UTF-16, well under 2560.
 #[cfg(any(target_os = "windows", test))]
 const PIECE: usize = 1000;
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "windows", test))]
 fn piece_key(key: &str, n: usize) -> String {
     if n == 0 {
         key.to_string()
@@ -1742,7 +1854,7 @@ fn split_secret(mut secret: &str) -> Vec<&str> {
 }
 
 /// One keychain item per key: what a secret's pieces are kept in.
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "windows", test))]
 trait Items {
     fn read(&self, key: &str) -> Result<Option<String>, String>;
     fn write(&self, key: &str, piece: &str) -> Result<(), String>;
@@ -1750,17 +1862,9 @@ trait Items {
     fn remove(&self, key: &str) -> Result<bool, String>;
 }
 
-/// Items that can be looked for without opening them: no consent prompt, and an answer also for an
-/// item this launcher may not read.
-#[cfg(any(target_os = "macos", test))]
-trait SeenItems: Items {
-    fn holds(&self, key: &str) -> Result<bool, String>;
-}
-
 /// Held for the whole of each read, write and removal of a secret, which take several items: a read
-/// beside another thread's write would otherwise find some of the old pieces, or, on macOS, put
-/// them back over the new secret. It is this process's; for another launcher see [`fold`].
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+/// beside another thread's write would otherwise find some of the old pieces.
+#[cfg(any(target_os = "windows", test))]
 fn lock_items() -> std::sync::MutexGuard<'static, ()> {
     static ITEMS: Mutex<()> = Mutex::new(());
     ITEMS.lock().unwrap_or_else(|e| e.into_inner())
@@ -1843,112 +1947,6 @@ fn remove_pieces(items: &dyn Items, key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Where a secret waits while its item is made anew ([`set_item`]).
-#[cfg(any(target_os = "macos", test))]
-fn spare_key(key: &str) -> String {
-    format!("{key}.new")
-}
-
-/// One item per key, the whole secret in it (macOS). A secret an older launcher split over `key.1`,
-/// `key.2`, ... reads whole and folds into the one item, so a read touches a single item — and asks
-/// once — from then on. A merged item also reads fine as "piece 0" to launchers that still split.
-/// With no item, the spare [`set_item`] left is the secret.
-#[cfg(any(target_os = "macos", test))]
-fn get_item(items: &dyn SeenItems, key: &str) -> Result<Option<String>, String> {
-    let _items = lock_items();
-    let Some(mut secret) = items.read(key)? else {
-        return match items.read(&spare_key(key))? {
-            Some(secret) => Ok(Some(secret)),
-            // Another launcher may have finished making the item between the two reads.
-            None => items.read(key),
-        };
-    };
-    let mut split = false;
-    for n in 1.. {
-        match items.read(&piece_key(key, n))? {
-            Some(piece) => {
-                secret.push_str(&piece);
-                split = true;
-            }
-            None => break,
-        }
-    }
-    if split {
-        fold(items, key, &secret);
-    }
-    Ok(Some(secret))
-}
-
-/// Puts a secret read from pieces into the one item. Not when it isn't whole: another launcher
-/// process may have removed the last pieces between two reads. Only sign-ins were ever long enough
-/// to split, and they are JSON objects, which don't parse with their end missing.
-#[cfg(any(target_os = "macos", test))]
-fn fold(items: &dyn SeenItems, key: &str, secret: &str) {
-    if serde_json::from_str::<serde::de::IgnoredAny>(secret).is_ok() {
-        let _ = remake_item(items, key, secret);
-    }
-}
-
-/// Makes `key`'s item anew with `secret`, without the `key.1`, `key.2`, ... pieces an older, split
-/// secret left: they would read back as part of this one.
-///
-/// The old item is never read. Another build of the launcher may have written it, and macOS then
-/// refuses the read (every ad hoc signed update is a new app to it): a read before each write made
-/// every new sign-in fail with the same error as the old one (#26207). Nor is it written over, which
-/// macOS allows but which leaves an item neither build can read.
-///
-/// The new secret is stored as the spare before the old item goes, so at every step one of the two
-/// is whole and [`get_item`] finds it. An error means the old secret is still the one kept.
-#[cfg(any(target_os = "macos", test))]
-fn set_item(items: &dyn SeenItems, key: &str, secret: &str) -> Result<(), String> {
-    let _items = lock_items();
-    remake_item(items, key, secret)
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn remake_item(items: &dyn SeenItems, key: &str, secret: &str) -> Result<(), String> {
-    let spare = spare_key(key);
-    let held = items.holds(key)?;
-    if held {
-        items.remove(&spare)?;
-        items.write(&spare, secret)?;
-        if let Err(e) = items.remove(key) {
-            let _ = items.remove(&spare);
-            return Err(e);
-        }
-    }
-    match remove_rest(items, key).and_then(|()| items.write(key, secret)) {
-        Ok(()) => {
-            // Left behind it does no harm: the item is read first, and the next write removes it.
-            let _ = items.remove(&spare);
-            Ok(())
-        }
-        // The spare keeps the new secret until the next write.
-        Err(_) if held => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-/// Removes `key.1`, `key.2`, ...
-#[cfg(any(target_os = "macos", test))]
-fn remove_rest(items: &dyn SeenItems, key: &str) -> Result<(), String> {
-    for n in 1.. {
-        if !items.remove(&piece_key(key, n))? {
-            break;
-        }
-    }
-    Ok(())
-}
-
-/// Removes `key`'s secret. The spare first: with the item gone it would be read as the secret.
-#[cfg(any(target_os = "macos", test))]
-fn delete_item(items: &dyn SeenItems, key: &str) -> Result<(), String> {
-    let _items = lock_items();
-    items.remove(&spare_key(key))?;
-    items.remove(key)?;
-    remove_rest(items, key)
-}
-
 /// Credential Manager's error 8 (`ERROR_NOT_ENOUGH_MEMORY`) on a write: not the computer's memory,
 /// the player's credential store is full (an undocumented limit of its total size). The Xbox app
 /// and the Minecraft Launcher are known to leave hundreds of items there (#4313, #4366).
@@ -1967,58 +1965,21 @@ fn credential_manager_says(code: u32) -> Option<&'static str> {
     (code == ERROR_NOT_ENOUGH_MEMORY).then_some(CREDENTIAL_MANAGER_FULL)
 }
 
-/// A launcher whose files were replaced or removed while it runs can't create Keychain
-/// credentials. The window shows a restart button beside it ([`needs_launcher_restart`]).
-/// In English, translated where it is shown: the launcher tells it by its text, and the language can
-/// change while it is on screen.
+/// The running launcher was replaced by another build. Offer to restart before sign-in.
 pub const MACOS_LAUNCHER_RESTART: &str = "The launcher was updated while it was running. Restart the launcher, then sign in with Microsoft again.";
-
-/// macOS can't match the running launcher to its signature and refuses to keep a sign-in for it.
-/// What [`ThisRun`] keeps instead, and what the player can do.
-/// In English, as [`MACOS_LAUNCHER_RESTART`].
-pub const MACOS_LAUNCHER_UNVERIFIED: &str = "macOS couldn't verify the launcher, so your sign-in lasts only until you close it. To keep it, restart your Mac and sign in again.";
 
 /// Whether a failed sign-in works again only once the launcher is restarted.
 pub fn needs_launcher_restart(error: &str) -> bool {
     error == MACOS_LAUNCHER_RESTART
 }
 
-/// The saved sign-in is another build's: macOS knows an app without a Developer ID by its exact
-/// build, so each update asks, and a dismissed or wrong password refuses the read (#26207).
-pub fn macos_keychain_refused() -> &'static str {
-    crate::i18n::tr(
-        "macOS didn't let the launcher read your saved sign-in, which can happen after a launcher update. Try again, enter the password that unlocks your Mac (not your Microsoft password) and choose Always Allow. Or sign in with Microsoft again.",
-    )
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn macos_keychain_says(code: i32) -> Option<&'static str> {
-    match code {
-        // CSSM's Unix ENOENT and errSecCSStaticCodeNotFound: the executable is gone.
-        100002 | -67068 => Some(MACOS_LAUNCHER_RESTART),
-        // errSecCSStaticCodeChanged and errSecCSInfoPlistFailed: what macOS finds at the running
-        // launcher's path isn't one whole launcher. Opening it again didn't help the player of
-        // #27130, whose app on disk verified; restarting the Mac did.
-        -67034 | -67030 => Some(MACOS_LAUNCHER_UNVERIFIED),
-        // errSecAuthFailed, whose own text blames a user name or passphrase nobody entered.
-        -25293 => Some(macos_keychain_refused()),
-        _ => None,
-    }
+fn mac_sign_in_again() -> &'static str {
+    crate::i18n::tr("Sign in again because the launcher now saves sign-ins differently on Mac.")
 }
 
 /// The keyring crate's error as the player reads it.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn keyring_error(e: keyring::Error) -> String {
-    #[cfg(target_os = "macos")]
-    if let keyring::Error::PlatformFailure(inner) = &e {
-        if let Some(said) = inner
-            .downcast_ref::<security_framework::base::Error>()
-            .and_then(|error| macos_keychain_says(error.code()))
-        {
-            return said.to_string();
-        }
-    }
-    #[cfg(target_os = "windows")]
     if let keyring::Error::PlatformFailure(inner) = &e {
         if let Some(said) = inner
             .downcast_ref::<keyring::windows::Error>()
@@ -2031,10 +1992,10 @@ fn keyring_error(e: keyring::Error) -> String {
 }
 
 /// The OS keychain's items, under [`SERVICE`].
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 struct KeyringItems;
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 impl Items for KeyringItems {
     fn read(&self, key: &str) -> Result<Option<String>, String> {
         match keyring::Entry::new(SERVICE, key).and_then(|e| e.get_password()) {
@@ -2043,22 +2004,11 @@ impl Items for KeyringItems {
             Err(e) => Err(keyring_error(e)),
         }
     }
-    #[cfg(target_os = "windows")]
     fn write(&self, key: &str, piece: &str) -> Result<(), String> {
         keyring::Entry::new(SERVICE, key)
             .and_then(|e| e.set_password(piece))
             .map_err(keyring_error)
     }
-    /// Adds an item, for a key that has none ([`set_item`]). Not through the keyring crate, which
-    /// reads a key's item before it writes or removes one: macOS refuses that read, or asks for the
-    /// player's password, when another build of the launcher made the item (#26207).
-    #[cfg(target_os = "macos")]
-    fn write(&self, key: &str, piece: &str) -> Result<(), String> {
-        user_keychain()
-            .and_then(|keychain| keychain.add_generic_password(SERVICE, key, piece.as_bytes()))
-            .map_err(keychain_error)
-    }
-    #[cfg(target_os = "windows")]
     fn remove(&self, key: &str) -> Result<bool, String> {
         match keyring::Entry::new(SERVICE, key).and_then(|e| e.delete_credential()) {
             Ok(()) => Ok(true),
@@ -2066,84 +2016,16 @@ impl Items for KeyringItems {
             Err(e) => Err(e.to_string()),
         }
     }
-    #[cfg(target_os = "macos")]
-    fn remove(&self, key: &str) -> Result<bool, String> {
-        found(item_search(key).and_then(|search| search.delete()))
-    }
 }
 
-#[cfg(target_os = "macos")]
-impl SeenItems for KeyringItems {
-    fn holds(&self, key: &str) -> Result<bool, String> {
-        found(item_search(key).and_then(|mut search| search.load_attributes(true).search()))
-    }
-}
-
-/// The one keychain every operation here works in, the player's default one: what the keyring crate
-/// reads from. Without naming it, a search or a removal goes through every keychain in the
-/// player's search list, and could reach a copy in another one.
-#[cfg(target_os = "macos")]
-fn user_keychain(
-) -> security_framework::base::Result<security_framework::os::macos::keychain::SecKeychain> {
-    use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
-    SecKeychain::default_for_domain(SecPreferencesDomain::User)
-}
-
-/// `key`'s item in [`user_keychain`].
-#[cfg(target_os = "macos")]
-fn item_search(
-    key: &str,
-) -> security_framework::base::Result<security_framework::item::ItemSearchOptions> {
-    use security_framework::item::{ItemClass, ItemSearchOptions};
-    let mut search = ItemSearchOptions::new();
-    search
-        .keychains(&[user_keychain()?])
-        .class(ItemClass::generic_password())
-        .service(SERVICE)
-        .account(key);
-    Ok(search)
-}
-
-/// Whether there was an item to act on.
-#[cfg(target_os = "macos")]
-fn found<T>(answer: security_framework::base::Result<T>) -> Result<bool, String> {
-    const ITEM_NOT_FOUND: i32 = -25300;
-    match answer {
-        Ok(_) => Ok(true),
-        Err(e) if e.code() == ITEM_NOT_FOUND => Ok(false),
-        Err(e) => Err(keychain_error(e)),
-    }
-}
-
-/// A Keychain error as the player reads it.
-#[cfg(target_os = "macos")]
-fn keychain_error(e: security_framework::base::Error) -> String {
-    macos_keychain_says(e.code()).map_or_else(|| e.to_string(), str::to_owned)
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 impl SecretStore for SystemStore {
-    #[cfg(target_os = "macos")]
-    fn get(&self, key: &str) -> Result<Option<String>, String> {
-        get_item(&KeyringItems, key)
-    }
-    #[cfg(target_os = "windows")]
     fn get(&self, key: &str) -> Result<Option<String>, String> {
         get_pieces(&KeyringItems, key)
     }
-    #[cfg(target_os = "macos")]
-    fn set(&self, key: &str, secret: &str) -> Result<(), String> {
-        set_item(&KeyringItems, key, secret)
-    }
-    #[cfg(target_os = "windows")]
     fn set(&self, key: &str, secret: &str) -> Result<(), String> {
         set_pieces(&KeyringItems, key, secret)
     }
-    #[cfg(target_os = "macos")]
-    fn delete(&self, key: &str) -> Result<(), String> {
-        delete_item(&KeyringItems, key)
-    }
-    #[cfg(target_os = "windows")]
     fn delete(&self, key: &str) -> Result<(), String> {
         delete_pieces(&KeyringItems, key)
     }
@@ -2160,100 +2042,15 @@ pub const NO_KEYCHAIN: &str = "No keychain available: you are signed in until th
 /// What the keychain answered when [`store`] fell back to memory.
 static NO_KEYCHAIN_WHY: OnceLock<String> = OnceLock::new();
 
-/// What the window and the CLI say when the sign-ins of `accounts` last only this run:
-/// [`NO_KEYCHAIN`] and why, or that macOS refused some of them ([`ThisRun`]). None while the
-/// keychain keeps them.
-pub fn no_keychain(accounts: &[Account]) -> Option<String> {
+/// Why sign-ins last only this run, if the store is in memory.
+pub fn no_keychain(_accounts: &[Account]) -> Option<String> {
     if store().persistent() {
-        return this_run_only(store(), accounts);
+        return None;
     }
     Some(match NO_KEYCHAIN_WHY.get() {
         Some(why) => format!("{NO_KEYCHAIN} The keychain said: {why}"),
         None => NO_KEYCHAIN.into(),
     })
-}
-
-/// [`MACOS_LAUNCHER_UNVERIFIED`] when `store` has a sign-in of `accounts` only for this run, after
-/// the names it is about if there are others.
-fn this_run_only(store: &dyn SecretStore, accounts: &[Account]) -> Option<String> {
-    let names: Vec<&str> = accounts
-        .iter()
-        .filter(|a| !store.keeps(&a.uuid))
-        .map(|a| a.name.as_str())
-        .collect();
-    let said = crate::i18n::tr(MACOS_LAUNCHER_UNVERIFIED);
-    match names.len() {
-        0 => None,
-        _ if accounts.len() == 1 => Some(said.into()),
-        _ => Some(format!("{}: {said}", names.join(", "))),
-    }
-}
-
-/// The Keychain, with memory for the sign-ins macOS refuses to keep because it can't verify the
-/// launcher ([`MACOS_LAUNCHER_UNVERIFIED`], #27130): they last until the launcher closes, as
-/// without a keychain, and are never written to disk. Every other refusal stays an error.
-#[cfg(any(target_os = "macos", test))]
-struct ThisRun {
-    keychain: Box<dyn SecretStore>,
-    kept: Mutex<HashMap<String, String>>,
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl ThisRun {
-    fn new(keychain: Box<dyn SecretStore>) -> Self {
-        Self {
-            keychain,
-            kept: Mutex::default(),
-        }
-    }
-    fn kept(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
-        self.kept.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl SecretStore for ThisRun {
-    /// The copy kept here first: the Keychain may still hold the one before it.
-    fn get(&self, key: &str) -> Result<Option<String>, String> {
-        let kept = self.kept().get(key).cloned();
-        match kept {
-            Some(secret) => Ok(Some(secret)),
-            None => self.keychain.get(key),
-        }
-    }
-    fn set(&self, key: &str, secret: &str) -> Result<(), String> {
-        match self.keychain.set(key, secret) {
-            Ok(()) => {
-                self.kept().remove(key);
-                Ok(())
-            }
-            Err(why) if why == MACOS_LAUNCHER_UNVERIFIED => {
-                self.kept().insert(key.into(), secret.into());
-                Ok(())
-            }
-            Err(why) => Err(why),
-        }
-    }
-    fn delete(&self, key: &str) -> Result<(), String> {
-        self.keychain.delete(key)?;
-        self.kept().remove(key);
-        Ok(())
-    }
-    fn persistent(&self) -> bool {
-        self.keychain.persistent()
-    }
-    fn keeps(&self, key: &str) -> bool {
-        !self.kept().contains_key(key)
-    }
-    fn still_waiting(&self, error: &str) -> bool {
-        self.keychain.still_waiting(error)
-    }
-    fn lock_file(&self) -> Option<PathBuf> {
-        self.keychain.lock_file()
-    }
-    fn operations(&self) -> &Mutex<()> {
-        self.keychain.operations()
-    }
 }
 
 /// What a keychain this run stopped asking answers.
@@ -2286,8 +2083,9 @@ pub struct Layered {
 
 impl Layered {
     /// Starts by handing the keychain what the file kept while it was away, one secret at a time,
-    /// up to the first it refuses; sign-outs it missed are done there too. Each is read again under
-    /// the keychain's lock: one another process renewed or signed out meanwhile isn't handed over.
+    /// up to the first it refuses; sign-outs it missed are done there too. The file is read once
+    /// under the keychain's lock for the whole batch: one another process renewed or signed out
+    /// meanwhile isn't handed over.
     pub fn new(keychain: Box<dyn SecretStore>, file: FileStore) -> Self {
         let layered = Self {
             keychain,
@@ -2308,22 +2106,56 @@ impl Layered {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .extend(keys.iter().cloned());
-        for key in keys {
-            let handed = layered.keychain_writes(|| {
-                let Some(secret) = layered.file.entry(&key)? else {
-                    return Ok(());
+        if keys.is_empty() {
+            return layered;
+        }
+        let mut handed = Vec::new();
+        // One keychain lock and one file snapshot for the batch: another launcher's renewal or
+        // sign-out waits for it, and no key is handed over from a stale read. Settlement happens
+        // under the same lock, so no process can write a new sign-out marker with the handed
+        // value between the keychain taking the secret and the file settling it.
+        let _ = layered.keychain_writes(|| {
+            let entries = layered.file.snapshot()?;
+            for key in &keys {
+                let Some(secret) = entries.get(key) else {
+                    continue;
                 };
-                layered.ask(|keychain| match secret.as_str() {
-                    SIGNED_OUT => keychain.delete(&key),
-                    _ => keychain.set(&key, &secret),
-                })?;
-                layered.unpark(&key, Some(secret))
-            });
-            if handed.is_err() {
-                break;
+                if storage::kept(secret) {
+                    continue;
+                }
+                let outcome = layered.ask(|keychain| match secret.as_str() {
+                    SIGNED_OUT => keychain.delete(key),
+                    _ => keychain.set(key, secret),
+                });
+                match outcome {
+                    Ok(()) => handed.push((key.clone(), secret.clone())),
+                    Err(_) => break,
+                }
+            }
+            // One full-file read and at most one rewrite for every secret handed over, instead of
+            // one per key; a key another process renewed or signed out meanwhile is kept by
+            // `settle_many`.
+            if !handed.is_empty() {
+                let _ = layered.settle_handed(&handed);
+            }
+            Ok(())
+        });
+        layered
+    }
+
+    /// Settles all keys handed to the keychain in one file operation, updating [`Self::parked`]
+    /// for each.
+    fn settle_handed(&self, handed: &[(String, String)]) -> Result<(), String> {
+        let still = self.file.settle_many(handed)?;
+        let mut parked = self.parked.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, still_there) in still {
+            if still_there {
+                parked.insert(key);
+            } else {
+                parked.remove(&key);
             }
         }
-        layered
+        Ok(())
     }
 
     /// Runs `f`, a write to the keychain and what it reads first, holding the keychain's lock.
@@ -2375,21 +2207,10 @@ impl Layered {
     }
 }
 
-impl SecretStore for Layered {
-    fn get(&self, key: &str) -> Result<Option<String>, String> {
-        match self.file.entry(key)? {
-            Some(secret) if secret == SIGNED_OUT => return Ok(None),
-            Some(secret) => {
-                self.parked
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(key.into());
-                return Ok(Some(secret));
-            }
-            None => {}
-        }
-        // Seen in the file and gone from it: another process handed it to the keychain, which
-        // answers again.
+impl Layered {
+    /// A key the file no longer has: another process may have handed it to the keychain, which
+    /// answers again.
+    fn get_from_keychain(&self, key: &str) -> Result<Option<String>, String> {
         if self.is_away()
             && self
                 .parked
@@ -2401,12 +2222,79 @@ impl SecretStore for Layered {
         }
         self.ask(|keychain| keychain.get(key))
     }
+}
+
+impl SecretStore for Layered {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        match self.file.entry(key)? {
+            Some(secret) if secret == SIGNED_OUT => Ok(None),
+            Some(secret) => {
+                self.parked
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.into());
+                Ok(Some(secret))
+            }
+            None => self.get_from_keychain(key),
+        }
+    }
+    fn get_many(&self, keys: &[&str]) -> Vec<Result<Option<String>, String>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let entries = match self.file.snapshot() {
+            Ok(entries) => entries,
+            Err(e) => return (0..keys.len()).map(|_| Err(e.clone())).collect(),
+        };
+        keys.iter()
+            .map(|key| match entries.get(*key) {
+                Some(secret) if secret == SIGNED_OUT => Ok(None),
+                Some(secret) => {
+                    self.parked
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((*key).into());
+                    Ok(Some(secret.clone()))
+                }
+                None => self.get_from_keychain(key),
+            })
+            .collect()
+    }
+    fn any_matching(&self, keys: &[&str], matches: &mut dyn FnMut(&str) -> bool) -> bool {
+        let entries = match self.file.snapshot() {
+            Ok(entries) => entries,
+            Err(_) => return false,
+        };
+        for key in keys {
+            let secret = match entries.get(*key) {
+                Some(secret) if secret == SIGNED_OUT => continue,
+                Some(secret) => {
+                    self.parked
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((*key).into());
+                    secret.clone()
+                }
+                None => match self.get_from_keychain(key) {
+                    Ok(Some(secret)) => secret,
+                    _ => continue,
+                },
+            };
+            if matches(&secret) {
+                return true;
+            }
+        }
+        false
+    }
     fn set(&self, key: &str, secret: &str) -> Result<(), String> {
         if self.is_away() {
             return self.park(key, secret);
         }
         self.keychain_writes(|| {
             let before = self.file.entry(key)?;
+            if before.as_deref().is_some_and(storage::kept) {
+                return self.park(key, secret);
+            }
             match self.ask(|keychain| keychain.set(key, secret)) {
                 Ok(()) => self.unpark(key, before),
                 Err(_) => self.park(key, secret),
@@ -2429,9 +2317,17 @@ impl SecretStore for Layered {
     fn persistent(&self) -> bool {
         true
     }
-    // The keyring's: without it, two launcher processes on Linux both renew one sign-in.
+    #[cfg(target_os = "linux")]
+    fn keep_for_game_mode(&self, uuid: &str, keep: bool) -> Result<(), String> {
+        self.choose(uuid, keep, &Accounts::path())
+    }
+    // Both halves of the operation lock belong to the wrapped keychain.
+    // All handles to the system keychain still share one process lock.
     fn lock_file(&self) -> Option<PathBuf> {
         self.keychain.lock_file()
+    }
+    fn operations(&self) -> &Mutex<()> {
+        self.keychain.operations()
     }
 }
 
@@ -2440,12 +2336,7 @@ fn keychain_or_why() -> Result<Box<dyn SecretStore>, String> {
     // Unit tests never reach the player's keychain.
     #[cfg(all(
         not(test),
-        any(
-            target_os = "linux",
-            target_os = "freebsd",
-            target_os = "macos",
-            target_os = "windows"
-        )
+        any(target_os = "linux", target_os = "freebsd", target_os = "windows")
     ))]
     {
         if std::env::var_os("HORIZON_NO_KEYCHAIN").is_some() {
@@ -2453,25 +2344,18 @@ fn keychain_or_why() -> Result<Box<dyn SecretStore>, String> {
         }
         let keychain = Bounded::new(SystemStore, KEYCHAIN_WAIT);
         keychain.get("probe")?;
-        #[cfg(target_os = "macos")]
-        let keychain = ThisRun::new(Box::new(keychain));
         Ok(Box::new(keychain))
     }
     #[cfg(not(all(
         not(test),
-        any(
-            target_os = "linux",
-            target_os = "freebsd",
-            target_os = "macos",
-            target_os = "windows"
-        )
+        any(target_os = "linux", target_os = "freebsd", target_os = "windows")
     )))]
     Err("This system has no keychain.".into())
 }
 
 /// Microsoft sign-ins. Linux and FreeBSD: the Secret Service with the secrets file beside it
-/// ([`Layered`], #5095). macOS and Windows: the keychain if it answers. Memory with
-/// `HORIZON_NO_KEYCHAIN` (the launcher's own tests) or no keychain on macOS and Windows (said in the
+/// ([`Layered`], #5095). macOS uses only the file. Memory with
+/// `HORIZON_NO_KEYCHAIN` (the launcher's own tests) or no keychain on Windows (said in the
 /// UI with [`no_keychain`]).
 pub fn store() -> &'static dyn SecretStore {
     static STORE: OnceLock<Box<dyn SecretStore>> = OnceLock::new();
@@ -2488,6 +2372,10 @@ pub fn store() -> &'static dyn SecretStore {
                     FileStore::launcher(),
                 ));
             }
+            #[cfg(all(not(test), target_os = "macos"))]
+            if std::env::var_os("HORIZON_NO_KEYCHAIN").is_none() {
+                return Box::new(FileStore::launcher());
+            }
             keychain_or_why().unwrap_or_else(|why| {
                 let _ = NO_KEYCHAIN_WHY.set(why);
                 Box::<MemoryStore>::default()
@@ -2496,9 +2384,8 @@ pub fn store() -> &'static dyn SecretStore {
         .as_ref()
 }
 
-/// Secrets never written to a file of the launcher's own, the Tailscale access token (it
-/// administers the player's whole tailnet): the keychain if it answers, else memory for this run.
-/// [`store`] itself on macOS and Windows, where that is what it is.
+/// Tailscale access token. Linux and FreeBSD keep it out of the fallback file.
+/// On macOS and Windows it uses the same store as sign-ins.
 pub fn keychain() -> &'static dyn SecretStore {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
@@ -2511,11 +2398,13 @@ pub fn keychain() -> &'static dyn SecretStore {
     store()
 }
 
-/// Whether sign-ins sit in the secrets file now, the keychain having refused them (#5095): sign-out
-/// marks alone, or a file that can't be read, don't count.
+/// Whether the file holds sign-ins. Sign-out marks and the Tailscale token don't count.
 pub fn in_secrets_file() -> bool {
-    cfg!(any(target_os = "linux", target_os = "freebsd"))
-        && store().persistent()
+    cfg!(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd"
+    )) && store().persistent()
         && FileStore::launcher().holds_secrets()
 }
 
@@ -2556,10 +2445,15 @@ impl Accounts {
         self.save_to(&Self::path())
     }
     pub(crate) fn load_from(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        Self::read_from(path).unwrap_or_default()
+    }
+    /// The list in `path` (none yet is an empty one), or why it can't be read.
+    fn read_from(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
     }
     pub(crate) fn save_to(&self, path: &Path) -> Result<(), String> {
         if let Some(dir) = path.parent() {
@@ -2674,11 +2568,27 @@ impl Accounts {
     /// request): what Play needs.
     pub fn has_owner(&self, store: &dyn SecretStore) -> bool {
         // The selected account first: it owning the game ends the search after one account's
-        // item — every account's item read can ask for the keychain (macOS, #4912).
-        self.selected()
-            .into_iter()
-            .chain(self.accounts.iter().filter(|a| Some(*a) != self.selected()))
-            .any(|a| secrets_in(store, &a.uuid).is_some_and(|s| s.owns))
+        // item, without waiting for any other keychain reads.
+        let selected = self.selected();
+        if let Some(account) = selected {
+            if secrets_in(store, &account.uuid).is_some_and(|s| s.owns) {
+                return true;
+            }
+        }
+        let rest: Vec<&str> = self
+            .accounts
+            .iter()
+            .filter(|a| Some(*a) != selected)
+            .map(|a| a.uuid.as_str())
+            .collect();
+        if rest.is_empty() {
+            return false;
+        }
+        // The rest from one snapshot where the store can (one file decrypt/parse, no per-account
+        // lock), stopping at the first owner and keeping keychain reads lazy: only reached when
+        // the selected account doesn't own it.
+        let mut owns = |text: &str| serde_json::from_str::<Secrets>(text).is_ok_and(|s| s.owns);
+        store.any_matching(&rest, &mut owns)
     }
 
     /// Plays as the signed-in account `uuid`.
@@ -2697,13 +2607,32 @@ impl Accounts {
         }
     }
 
-    /// Sign out: the secrets leave the keychain, the account the list.
-    pub fn remove(&mut self, store: &dyn SecretStore, uuid: &str) -> Result<(), String> {
+    /// Sign out: the secrets leave the keychain, the account `accounts.json` as it is once the
+    /// accounts' lock is ours, so a sign-in or sign-out made during the wait stays. Returns the
+    /// list as saved. Waits for the lock: call off the UI thread.
+    pub fn sign_out(store: &dyn SecretStore, uuid: &str) -> Result<Self, String> {
+        Self::sign_out_from(store, uuid, &Self::path())
+    }
+    pub(crate) fn sign_out_from(
+        store: &dyn SecretStore,
+        uuid: &str,
+        path: &Path,
+    ) -> Result<Self, String> {
         let _operation = session::lock(store)?;
+        // Not `load_from`: a list that can't be read would be saved back as an empty one.
+        let mut accounts = Self::read_from(path)?;
+        accounts.remove(store, uuid)?;
+        accounts.save_to(path)?;
+        Ok(accounts)
+    }
+
+    /// [`Self::sign_out`]'s change to the list; the caller holds the accounts' lock.
+    fn remove(&mut self, store: &dyn SecretStore, uuid: &str) -> Result<(), String> {
         store.delete(uuid)?;
         self.accounts.retain(|a| a.uuid != uuid);
         if self.selected.as_deref() == Some(uuid) {
-            self.selected = None;
+            // Whom Play would start as ([`launch_for_game`]), so that the window shows them.
+            self.selected = self.accounts.first().map(|a| a.uuid.clone());
         }
         Ok(())
     }
@@ -2786,27 +2715,14 @@ fn note_unsaved(said: String) {
     }
 }
 
-/// Keeps a renewed sign-in. One the keychain kept until now and `store` has only for this run from
-/// here on is said once ([`take_unsaved`]), with the account's `name`.
-fn keep_renewed(
-    store: &dyn SecretStore,
-    uuid: &str,
-    name: &str,
-    secrets: &str,
-) -> Result<(), String> {
-    let kept = store.keeps(uuid);
-    store.set(uuid, secrets)?;
-    if kept && !store.keeps(uuid) {
-        let said = crate::i18n::tr(MACOS_LAUNCHER_UNVERIFIED);
-        note_unsaved(format!("{name}: {said}"));
-    }
-    Ok(())
-}
-
 fn unsaved_notice(name: &str, error: &str) -> String {
     crate::i18n::trf(
-        "{account}'s renewed sign-in couldn't be saved in the keychain ({error}): you may \
-         have to sign in again next time.",
+        if cfg!(target_os = "macos") {
+            "{account}'s renewed sign-in couldn't be saved in the secrets file ({error}). You may have to sign in again next time."
+        } else {
+            "{account}'s renewed sign-in couldn't be saved in the keychain ({error}): you may \
+         have to sign in again next time."
+        },
         &[("account", name), ("error", error)],
     )
 }
@@ -2880,6 +2796,13 @@ fn launch_inner(
         // Another operation holds the keychain: what this gate learns isn't saved over its own.
         let beside = busy(&operation);
         let read = match kept {
+            // Neither game may fall back to another owner while the selected Mac
+            // account awaits sign-in. Downloads (fresh) may still use any owner.
+            Ok(None) if cfg!(target_os = "macos") && plays && !fresh && store.persistent() => {
+                return Err(NoOwner {
+                    keyring: Some(mac_sign_in_again().into()),
+                });
+            }
             Ok(text) => text.and_then(|s| serde_json::from_str::<Secrets>(&s).ok()),
             Err(why) => {
                 // Not "signed out": the keyring didn't say (#12179). With no owner, the refusal
@@ -2943,7 +2866,7 @@ fn launch_inner(
         if after != before && !beside {
             if let Some(text) = after {
                 // The game still starts; the player hears why the next launch may ask again.
-                if let Err(e) = keep_renewed(store, &account.uuid, &account.name, &text) {
+                if let Err(e) = store.set(&account.uuid, &text) {
                     let said = unsaved_notice(&account.name, &e.to_string());
                     note_unsaved(said.clone());
                     pass.unsaved = Some(said);
@@ -2994,13 +2917,20 @@ pub fn launch_for_game(
     }
 }
 
-/// Write the session for the game, readable by this user only, in a fresh file it deletes
-/// when it reads it.
-pub fn write_session_file(
+/// Write a session immediately for tests of the file format and cleanup.
+#[cfg(test)]
+fn write_session_file(dir: &Path, account: &Account, secrets: &Secrets) -> Result<PathBuf, String> {
+    let (path, body) = new_session_file(dir, account, secrets)?;
+    write_private(&path, &body).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// Prepare a private session folder and return the file's path and contents without writing it.
+fn new_session_file(
     dir: &Path,
     account: &Account,
     secrets: &Secrets,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, String), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // The folder too is this user's only (the files already are).
     #[cfg(unix)]
@@ -3026,11 +2956,6 @@ pub fn write_session_file(
         "session-{}.json",
         name.iter().map(|b| format!("{b:02x}")).collect::<String>()
     ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&path).map_err(|e| e.to_string())?;
     let body = json!({
         "name": account.name,
         "uuid": account.uuid,
@@ -3038,8 +2963,16 @@ pub fn write_session_file(
         "user_type": "msa",
         "xuid": secrets.xuid,
     });
-    std::io::Write::write_all(&mut file, body.to_string().as_bytes()).map_err(|e| e.to_string())?;
-    Ok(path)
+    Ok((path, body.to_string()))
+}
+
+/// Creates `path` with `body`, readable by this user only.
+fn write_private(path: &Path, body: &str) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(path)?, body.as_bytes())
 }
 
 /// How long a game takes a session file: it refuses one older than this (the game's
@@ -3052,13 +2985,42 @@ const SESSION_FILE_LIFE: Duration = Duration::from_secs(120);
 /// ([`discard_unread_sessions`]). Nothing with a token stays on disk.
 static UNREAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// [`write_session_file`] for a game this launcher is about to start (see [`UNREAD`]).
-fn write_launch_session_file(
+/// The path and text of the session files for games being prepared. Preparing one (building its
+/// mods) can take longer than [`SESSION_FILE_LIFE`], so [`write_sessions`] writes them as it starts.
+static UNWRITTEN: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// The session file for a game this launcher prepares (see [`UNWRITTEN`]).
+fn launch_session_file(
     dir: &Path,
     account: &Account,
     secrets: &Secrets,
 ) -> Result<PathBuf, String> {
-    let path = write_session_file(dir, account, secrets)?;
+    let session = new_session_file(dir, account, secrets)?;
+    let path = session.0.clone();
+    let mut unwritten = UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    unwritten.push(session);
+    Ok(path)
+}
+
+/// Writes the session files `cmd` was given, just before it starts. After an error it must not:
+/// its game would find no session.
+pub(crate) fn write_sessions(cmd: &std::process::Command) -> Result<(), String> {
+    // By their random names: `HORIZON_ACCOUNT_SESSIONS` holds the paths as JSON.
+    let given = |path: &Path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        cmd.get_args()
+            .chain(cmd.get_envs().filter_map(|(_, value)| value))
+            .any(|word| word.to_string_lossy().contains(&*name))
+    };
+    let mut unwritten = UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    for (path, body) in unwritten.extract_if(.., |(path, _)| given(path)) {
+        write_launch_session_file(path, &body)?;
+    }
+    Ok(())
+}
+
+/// Writes a session file for a game that starts now (see [`UNREAD`]).
+fn write_launch_session_file(path: PathBuf, body: &str) -> Result<(), String> {
     let mut unread = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
     if unread.is_empty() {
         // One reaper while files wait; it ends with the list (under its lock, so a file added
@@ -3074,8 +3036,18 @@ fn write_launch_session_file(
                 }
             });
     }
-    unread.push(path.clone());
-    Ok(path)
+    let written = write_private(&path, body).map_err(|e| {
+        crate::i18n::trf(
+            "Could not write {path}: {error}",
+            &[
+                ("path", &path.display().to_string()),
+                ("error", &e.to_string()),
+            ],
+        )
+    });
+    // Also when only a part was written.
+    unread.push(path);
+    written
 }
 
 /// Deletes the files of `unread` older than `life` (the game would refuse them) and forgets
@@ -3095,6 +3067,7 @@ fn reap(unread: &mut Vec<PathBuf>, life: Duration) {
 /// Deletes the session files written for a launch whose game didn't start, or has ended: any it
 /// didn't read is left over (a game deletes those it reads).
 pub fn discard_unread_sessions() {
+    UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let files = std::mem::take(&mut *UNREAD.lock().unwrap_or_else(|e| e.into_inner()));
     for path in files {
         let _ = std::fs::remove_file(path);
@@ -3300,7 +3273,7 @@ fn session_file(game_home: &Path, pass: Launch, env: Vec<(&'static str, String)>
         ..GameSession::default()
     };
     if let Some((account, secrets)) = pass.session {
-        match write_launch_session_file(&game_home.join("sessions"), &account, &secrets) {
+        match launch_session_file(&game_home.join("sessions"), &account, &secrets) {
             Ok(file) => out.file = Some(file),
             Err(e) => out.offline = Some(e),
         }
@@ -3431,7 +3404,7 @@ fn account_sessions_until(
         // silently stop being offered next launch.
         let after = serde_json::to_string(&secrets).ok();
         if let (true, Some(text)) = (after != before, after) {
-            if let Err(e) = keep_renewed(store, &uuid, &partner_name, &text) {
+            if let Err(e) = store.set(&uuid, &text) {
                 let said = unsaved_notice(&partner_name, &e.to_string());
                 log_line(format_args!("Horizon: {said}"));
                 note_unsaved(said);
@@ -3444,7 +3417,7 @@ fn account_sessions_until(
             });
             continue;
         };
-        match write_launch_session_file(dir, &account, &secrets) {
+        match launch_session_file(dir, &account, &secrets) {
             Ok(file) => {
                 list.push(json!({ "name": account.name, "uuid": account.uuid, "file": file }))
             }

@@ -93,3 +93,19 @@ fn marker_common_fields_default_and_keep_explicit_values() {
     fill_common_defaults(&mut plain);
     assert_eq!(plain, Tag::String("x".into()));
 }
+
+#[test]
+fn a_stand_saves_only_positive_frozen_ticks() {
+    for ticks in [-1, 0, 3] {
+        let input = Tag::compound([
+            ("Pos", doubles(&[4.5, 205.0, 4.5])),
+            ("TicksFrozen", Tag::Int(ticks)),
+        ]);
+        let stand = armor_stand_from_nbt(&input, 1).unwrap();
+        let saved = armor_stand_to_nbt(&stand, [0; 4], Some(&input));
+        assert_eq!(
+            saved.get("TicksFrozen"),
+            (ticks > 0).then_some(&Tag::Int(ticks))
+        );
+    }
+}

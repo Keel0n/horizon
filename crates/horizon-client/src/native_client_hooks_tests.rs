@@ -175,6 +175,13 @@ pub(crate) fn install() {
             living_jump_power: |context, _, _, _, power| {
                 *power += context.setting("rules_mod", "stack").map_or(0.0, |_| 1.0);
             },
+            ridden_travel: |context, _, _, rider, _, input, rotation| {
+                if context.setting("rules_mod", "ridden").is_some() {
+                    input[0] = rider as f32;
+                    input[2] = -input[2];
+                    rotation[0] = 90.0;
+                }
+            },
             living_speed: |context, _, _, _, speed| {
                 *speed += context.setting("rules_mod", "stack").map_or(0.0, |_| 2.0);
             },
@@ -208,6 +215,15 @@ pub(crate) fn install() {
             },
             player_stays_on_ground_surface: |context, _, staying| {
                 *staying |= context.setting("rules_mod", "stack").is_some();
+            },
+            powder_snow_walkable: |context, entity, pos, can_walk| match context
+                .setting("rules_mod", "snow")
+                .as_deref()
+            {
+                Some("walk") => *can_walk = true,
+                Some("sink") => *can_walk = false,
+                Some("edge") => *can_walk = entity.id() == u32::MAX && pos.x == 20,
+                _ => {}
             },
             ender_entity_teleport: |context, _, _, _, target, cancel| {
                 if context.setting("rules_mod", "stack").is_some() {

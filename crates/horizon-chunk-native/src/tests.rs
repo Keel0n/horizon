@@ -98,7 +98,7 @@ fn change(chunk: &mut Chunk, time: i64) {
     let first = chunk.min_y();
     let old = chunk.block(0, first, 0).0;
     chunk.set(0, first, 0, old ^ 1);
-    Arc::make_mut(chunk.saved.get_or_insert_with(Default::default)).last_update = time;
+    Arc::make_mut(chunk.saved.get_or_insert_default()).last_update = time;
 }
 
 fn open(vfs: Arc<dyn Vfs>) -> NativeBackend {
@@ -141,6 +141,8 @@ fn proto(chunk: Chunk) -> NamedTag {
             entities: Vec::new(),
             noise_biomes: None,
             retrogen: None,
+            terrain_pending: false,
+            item_registry: None,
         },
         context.registry,
         context.biomes,
@@ -340,6 +342,15 @@ fn native_world_savedir_round_trip_and_simultaneous_open() {
             .save_later(&[Arc::clone(&expected)], context.registry, &biomes)
             .unwrap();
         first.flush().unwrap();
+        assert_eq!(other.saved_chunk_modified(second.x, second.z), None);
+        let modified = fs::metadata(root.join(STORE_DIR).join("r.-1.0.sr"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let stamp = other.saved_chunk_modified(expected.x, expected.z).unwrap();
+        assert!(stamp >= modified.as_secs() as i64);
         load(&other, &expected);
         other
             .save_later(&[Arc::clone(&second)], context.registry, &biomes)
@@ -358,6 +369,7 @@ fn native_world_savedir_round_trip_and_simultaneous_open() {
     let reopened = SaveDir::for_world(&world, dimension, SHAPE).unwrap();
     load(&reopened, &expected);
     load(&reopened, &second);
+    assert!(reopened.saved_chunk_modified(second.x, second.z).is_some());
     assert_eq!(fs::read(world.join("level.dat")).unwrap(), guard);
     assert!(!world.join("level.dat_old").exists());
     drop(reopened);
@@ -440,7 +452,6 @@ fn a_rejected_native_chunk_keeps_its_delta_and_only_it_needs_another_save() {
     };
     let context = context();
     let biomes = Arc::new(context.biomes.clone());
-    use horizon_chunk_store::vfs::{RealVfs, SyncMode};
     let backend = Arc::new(
         NativeBackend::open(
             Arc::new(RealVfs::new(SyncMode::Full)),
@@ -780,7 +791,7 @@ fn persistent(save: Arc<SaveDir>) -> Persistent<StartsProbe> {
         inner: Arc::default(),
         save,
         registry: Arc::new(Assets {
-            registry: context.registry,
+            registry: context.registry.clone(),
             properties: Properties::for_tests(&[
                 (true, false, false, false),
                 (false, false, true, true),
@@ -946,7 +957,7 @@ fn failed_entity_read_cannot_delete_the_record_during_autosave_or_close() {
 }
 
 #[test]
-fn clearing_per_chunk_read_errors_does_not_resume_native_saves_after_a_bad_entity_list() {
+fn a_bad_entity_list_stops_native_saves_even_after_a_good_read() {
     let backend = Arc::new(open(Arc::new(SimVfs::new())));
     let save = SaveDir::with_backend("world".into(), SHAPE, backend.clone());
     assert!(save.load_entities(TARGET.0, TARGET.1).is_empty());
@@ -969,7 +980,7 @@ fn clearing_per_chunk_read_errors_does_not_resume_native_saves_after_a_bad_entit
             .unwrap()
             .contains("invalid saved entity list")
     );
-    save.clear_failed_entity_reads();
+    assert!(save.load_entities(ANCHOR.0, ANCHOR.1).is_empty());
     assert!(save.save_entities(vec![(TARGET, Vec::new())]).is_err());
     assert!(write_chunk(backend.as_ref(), &chunk(ANCHOR, 7)).is_err());
     assert_eq!(backend.store.read(key).unwrap(), Some(original));
@@ -2011,7 +2022,6 @@ fn power_cut_never_leaves_native_chunk_without_its_registry_map() {
 #[cfg(unix)]
 #[test]
 fn registry_store_refuses_symlinks_and_reads_read_only_maps() {
-    use horizon_chunk_store::vfs::{RealVfs, SyncMode};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     let dir = tempfile::tempdir().unwrap();
@@ -2134,7 +2144,7 @@ fn carrier_recovery_round_trips_assemble_disassemble_and_write_failure_on_native
 
     let ctx = conversion::tables();
     let tables = Arc::new(SaveTables::new(&Assets {
-        registry: ctx.registry,
+        registry: ctx.registry.clone(),
         properties: Properties::for_tests(&[
             (true, false, false, false),
             (false, false, true, true),
@@ -2471,7 +2481,7 @@ fn carrier_recovery_preserves_mixed_block_biomes_and_provenance_stack_ids() {
 
     let (registry, _) = fixture_tables();
     let tables = Arc::new(SaveTables::new(&Assets {
-        registry,
+        registry: registry.clone(),
         properties: Properties::for_tests(&[
             (true, false, false, false),
             (false, false, true, true),
@@ -2502,7 +2512,7 @@ fn carrier_recovery_preserves_mixed_block_biomes_and_provenance_stack_ids() {
     original.set_revised_block_entities(vec![(kept_pos, provenance_chest(tracked_id))], [None]);
     let blending_tag =
         Tag::compound([("min_section", Tag::Int(-4)), ("max_section", Tag::Int(20))]);
-    Arc::make_mut(original.saved.get_or_insert_with(Default::default))
+    Arc::make_mut(original.saved.get_or_insert_default())
         .root
         .insert("blending_data".into(), blending_tag.clone());
 
@@ -2606,7 +2616,7 @@ fn carrier_recovery_preserves_mixed_block_biomes_and_provenance_stack_ids() {
     // A native record carrying legacy inline entities must be strictly refused before rewriting.
     let mut bad_chunk = chunk(ANCHOR, 44);
     bad_chunk.set(0, y, 0, 1);
-    Arc::make_mut(bad_chunk.saved.get_or_insert_with(Default::default))
+    Arc::make_mut(bad_chunk.saved.get_or_insert_default())
         .root
         .insert(
             "entities".into(),

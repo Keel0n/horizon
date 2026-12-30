@@ -46,6 +46,17 @@ pub(super) struct StoredItems {
 }
 
 impl StoredItems {
+    /// This level's old record must be rewritten by one of the source
+    /// columns. A third column (or region) would be outside the exchange.
+    pub(super) fn can_exchange(&self, id: u32, owns: impl FnOnce(ChunkKey) -> bool) -> bool {
+        !self.crossed.contains(&id)
+            && self.again.is_none()
+            && self
+                .entities
+                .get(&id)
+                .is_none_or(|stored| owns(stored.chunk))
+    }
+
     pub(super) fn move_to(&mut self, id: u32, to: &mut Self) {
         if let Some(stored) = self.entities.remove(&id) {
             to.entities.insert(id, stored);
@@ -124,10 +135,7 @@ impl Game<'_> {
 
     /// [`Game::item_holders_indexed`], with the save index so that the vehicles of many are found at once.
     fn item_holders(&mut self, pick: impl Fn(&Self, u32, ChunkKey) -> bool) -> Vec<Holder> {
-        let indexed = self.begin_save_index();
-        let out = self.item_holders_indexed(pick);
-        self.end_save_index(indexed);
-        out
+        self.with_save_index(|game| game.item_holders_indexed(pick))
     }
 
     /// The entities that are or hold items, of those `pick` wants by ID and chunk. A mob that was emptied stays one
@@ -138,7 +146,7 @@ impl Game<'_> {
         let mut out = Vec::new();
         let mut add = |id: u32, x: f64, z: f64, holds: bool| {
             let mut chunk = chunk_at(x, z);
-            let root = persist::root_vehicle(id, |v| self.save_vehicle_of(v));
+            let root = self.save_root(id);
             if root != id
                 && let Some(at) =
                     (self.level_entity(root as i32)).and_then(|t| self.target_position(t))
@@ -150,7 +158,8 @@ impl Game<'_> {
                 out.push(Holder { id, chunk, holds });
             }
         };
-        let middle = |(lo, hi): ([f64; 3], [f64; 3])| ((lo[0] + hi[0]) / 2.0, (lo[2] + hi[2]) / 2.0);
+        let middle =
+            |(lo, hi): ([f64; 3], [f64; 3])| ((lo[0] + hi[0]) / 2.0, (lo[2] + hi[2]) / 2.0);
         for d in &self.dropped {
             if d.stack.count > 0 && (d.pickup_delay != 32767 || d.age != 5999) {
                 add(d.id, d.position.x, d.position.z, true);
@@ -270,7 +279,15 @@ impl Game<'_> {
             done: Some(Box::new(move |result| drop(tell.send(result)))),
         };
         // Refused, nothing has changed: the next save finds the same.
-        if (self.save.save_together(job, self.regions.abandoned.as_deref())).is_ok() {
+        if self
+            .save
+            .save_together_with_data(
+                job,
+                self.regions.abandoned.as_deref(),
+                self.persist.custom_snapshot(),
+            )
+            .is_ok()
+        {
             let stored = &mut self.persist.stored_items;
             stored.entities.extend(now);
             stored.writing.push_back(done);
@@ -320,3 +337,7 @@ mod tests {
         assert!(from.crossed.contains(&2) && !to.crossed.contains(&2));
     }
 }
+
+#[cfg(test)]
+#[path = "save_together/mob_riders.rs"]
+mod mob_riders;

@@ -114,6 +114,14 @@ impl Endpoint {
     }
     /// Consumes the sole listener: no second client can ever be accepted.
     pub fn accept(&mut self, deadline: Instant) -> io::Result<Stream> {
+        self.accept_while(deadline, || Ok(()))
+    }
+    /// [`Self::accept`], which also gives up with `waiting`'s error, asked while nobody connects.
+    pub fn accept_while(
+        &mut self,
+        deadline: Instant,
+        mut waiting: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<Stream> {
         let listener = self.listener.take().ok_or(io::ErrorKind::NotConnected)?;
         loop {
             check_deadline(deadline)?;
@@ -131,7 +139,10 @@ impl Endpoint {
                     directory.remove_file("control")?;
                     return Ok(stream);
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => pause(deadline)?,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    waiting()?;
+                    pause(deadline)?;
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
             }

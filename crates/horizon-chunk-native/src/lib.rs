@@ -8,13 +8,14 @@ mod structure_frontier;
 
 use horizon_chunk_codec::{
     ChunkCodec, Codec, DeltaCodec, DurableLoad, PreparedSave, SavePlan, SaveRecord, TableResolver,
-    encode_tag, is_native_record, read_tag, read_tag_with_delta,
+    encode_entity_tag, encode_tag, is_native_record, read_tag, read_tag_with_delta,
 };
 use horizon_chunk_store::{
     KIND_CHUNK, KIND_ENTITIES, KIND_PART, KIND_POI, Key, RecordStore, Write,
-    sector::{SectorOptions, SectorStore},
+    sector::{SectorOptions, SectorStore, region::BufferedRecord},
     vfs::Vfs,
 };
+use horizon_client_lib::entity_nbt::EntityData;
 use horizon_client_lib::{
     Result,
     save::{Backend, BackendChunk, BackendContext, BackendRecord, LevelShape},
@@ -24,7 +25,7 @@ use horizon_threads::sizing::{self, Pool};
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 use registries::RegistryStore;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
@@ -34,7 +35,7 @@ pub use factory::{STORE_DIR, factory, install};
 
 type Position = (i32, i32);
 type RecordAt<'a> = (Position, BackendRecord<'a>);
-type Pair = (Vec<u8>, Option<Vec<u8>>);
+type Pair = (BufferedRecord, Option<BufferedRecord>);
 const MIN_PARALLEL_RECORDS: usize = 4;
 const MAINTENANCE_BYTES: u64 = 1 << 20;
 
@@ -108,6 +109,7 @@ struct WorldHealth {
 enum Planned<'a> {
     Chunk(SavePlan<'a>),
     Tag(&'a NamedTag),
+    Entities(&'a NamedTag, Option<&'a EntityData>),
     Delete,
 }
 
@@ -122,6 +124,10 @@ impl Planned<'_> {
         Ok(match self {
             Self::Chunk(plan) => Staged::Chunk(plan.encode()?),
             Self::Tag(tag) => Staged::Tag(encode_tag(tag, Codec::default())?),
+            Self::Entities(tag, None) => Staged::Tag(encode_entity_tag(tag, Codec::default())?),
+            Self::Entities(tag, Some(data)) => Staged::Tag(
+                horizon_chunk_codec::encode_entity_tag_with_data(tag, data, Codec::default())?,
+            ),
             Self::Delete => Staged::Delete,
         })
     }
@@ -229,11 +235,11 @@ impl NativeBackend {
     }
 
     fn pair(&self, x: i32, z: i32) -> io::Result<Option<Pair>> {
-        let Some(base) = self.store.read(Key::chunk(x, z))? else {
+        let Some(base) = self.store.read_buffered(Key::chunk(x, z))? else {
             return Ok(None);
         };
         let delta = if is_native_record(&base) {
-            self.store.read(Key::new(KIND_PART, x, z))?
+            self.store.read_buffered(Key::new(KIND_PART, x, z))?
         } else {
             None
         };
@@ -244,6 +250,7 @@ impl NativeBackend {
         &self,
         kind: u8,
         records: &BTreeMap<Position, &BackendRecord<'_>>,
+        data: &HashMap<Position, EntityData>,
     ) -> Vec<io::Result<Staged>> {
         let plans = {
             let mut tracker = self.tracker.lock().unwrap();
@@ -260,6 +267,9 @@ impl NativeBackend {
                                 ));
                             }
                             Planned::Chunk(tracker.plan(chunk, *blending, context)?)
+                        }
+                        BackendRecord::Tag(tag) if kind == KIND_ENTITIES => {
+                            Planned::Entities(tag, data.get(&position))
                         }
                         BackendRecord::Tag(tag) => {
                             if kind == KIND_CHUNK {
@@ -328,6 +338,75 @@ fn kind(folder: &str) -> io::Result<u8> {
             io::ErrorKind::InvalidInput,
             format!("unknown save folder: {folder}"),
         )),
+    }
+}
+
+impl NativeBackend {
+    fn write_records(
+        &self,
+        folder: &str,
+        data: &HashMap<Position, EntityData>,
+        records: &[RecordAt<'_>],
+        reject: &mut dyn FnMut(Position, &io::Error),
+    ) -> Result<()> {
+        let kind = kind(folder)?;
+        let _writer = self.writer.lock().unwrap();
+        self.check_failure()?;
+        if records.is_empty() {
+            return Ok(());
+        }
+        let records: BTreeMap<_, _> = records
+            .iter()
+            .map(|(position, record)| (*position, record))
+            .collect();
+        let _write = self.positions.write(records.keys().copied());
+        let staged = self.stage(kind, &records, data);
+        let writes: Vec<_> = records
+            .keys()
+            .zip(&staged)
+            .filter_map(|(&(x, z), record)| match record {
+                Ok(record) => Some(record.write(Key::new(kind, x, z))),
+                Err(error) => {
+                    reject((x, z), error);
+                    None
+                }
+            })
+            .collect();
+        let published = !writes.is_empty();
+        if published {
+            let _publishing = self.health.publishing.lock().unwrap();
+            self.check_failure()?;
+            if kind == KIND_CHUNK {
+                for (record, result) in records.values().zip(&staged) {
+                    if result.is_ok()
+                        && let BackendRecord::Chunk(_, context, _) = record
+                        && let Err(err) = self.registries.ensure_saved(&self.decoder, context)
+                    {
+                        self.latch_failure(&format!("write {folder} registries"), &err);
+                        return Err(err.into());
+                    }
+                }
+            }
+            if let Err(err) = self.publish(writes) {
+                self.latch_failure(&format!("write {folder}"), &err);
+                return Err(err.into());
+            }
+            if let Err(error) = self.store.maintain(MAINTENANCE_BYTES) {
+                self.latch_failure("post-commit maintenance", &error);
+                return Ok(());
+            }
+        }
+        if kind == KIND_CHUNK {
+            let mut tracker = self.tracker.lock().unwrap();
+            for (&position, record) in records.keys().zip(staged) {
+                match record {
+                    Ok(Staged::Chunk(prepared)) => tracker.confirm_durable(prepared),
+                    Ok(Staged::Tag(_) | Staged::Delete) | Err(_) => tracker.forget(position),
+                }
+            }
+            tracker.writes_drained();
+        }
+        Ok(())
     }
 }
 
@@ -429,70 +508,51 @@ impl Backend for NativeBackend {
         )
     }
 
+    fn read_entities(&self, x: i32, z: i32, data: &mut EntityData) -> Result<Option<NamedTag>> {
+        let _read = self.positions.read((x, z));
+        self.read(
+            || format!("read entities {x},{z}"),
+            || {
+                Ok(self
+                    .store
+                    .read(Key::new(KIND_ENTITIES, x, z))?
+                    .as_deref()
+                    .map(|bytes| horizon_chunk_codec::read_entity_tag(bytes, data))
+                    .transpose()?)
+            },
+        )
+    }
+
+    fn write_entity_batch(
+        &self,
+        records: &[RecordAt<'_>],
+        data: &HashMap<Position, EntityData>,
+        reject: &mut dyn FnMut(Position, &io::Error),
+    ) -> Result<()> {
+        self.write_records("entities", data, records, reject)
+    }
+
     fn write_batch(
         &self,
         folder: &str,
         records: &[RecordAt<'_>],
         reject: &mut dyn FnMut(Position, &io::Error),
     ) -> Result<()> {
-        let kind = kind(folder)?;
-        let _writer = self.writer.lock().unwrap();
-        self.check_failure()?;
-        if records.is_empty() {
-            return Ok(());
-        }
-        let records: BTreeMap<_, _> = records
-            .iter()
-            .map(|(position, record)| (*position, record))
-            .collect();
-        let _write = self.positions.write(records.keys().copied());
-        let staged = self.stage(kind, &records);
-        let writes: Vec<_> = records
-            .keys()
-            .zip(&staged)
-            .filter_map(|(&(x, z), record)| match record {
-                Ok(record) => Some(record.write(Key::new(kind, x, z))),
-                Err(error) => {
-                    reject((x, z), error);
-                    None
-                }
-            })
-            .collect();
-        let published = !writes.is_empty();
-        if published {
-            let _publishing = self.health.publishing.lock().unwrap();
-            self.check_failure()?;
-            if kind == KIND_CHUNK {
-                for (record, result) in records.values().zip(&staged) {
-                    if result.is_ok()
-                        && let BackendRecord::Chunk(_, context, _) = record
-                        && let Err(err) = self.registries.ensure_saved(&self.decoder, context)
-                    {
-                        self.latch_failure(&format!("write {folder} registries"), &err);
-                        return Err(err.into());
-                    }
-                }
-            }
-            if let Err(err) = self.publish(writes) {
-                self.latch_failure(&format!("write {folder}"), &err);
-                return Err(err.into());
-            }
-            if let Err(error) = self.store.maintain(MAINTENANCE_BYTES) {
-                self.latch_failure("post-commit maintenance", &error);
-                return Ok(());
-            }
-        }
-        if kind == KIND_CHUNK {
-            let mut tracker = self.tracker.lock().unwrap();
-            for (&position, record) in records.keys().zip(staged) {
-                match record {
-                    Ok(Staged::Chunk(prepared)) => tracker.confirm_durable(prepared),
-                    Ok(Staged::Tag(_) | Staged::Delete) | Err(_) => tracker.forget(position),
-                }
-            }
-            tracker.writes_drained();
-        }
-        Ok(())
+        self.write_records(folder, &HashMap::new(), records, reject)
+    }
+
+    fn saved_chunk_modified(&self, x: i32, z: i32) -> Option<i64> {
+        let _read = self.positions.read((x, z));
+        let modified = self
+            .read(
+                || format!("stat chunk {x},{z}"),
+                || Ok(self.store.record_modified(Key::chunk(x, z))?),
+            )
+            .ok()??;
+        let since_epoch = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Some(since_epoch.as_secs() as i64)
     }
 
     fn region_chunks(&self, rx: i32, rz: i32) -> Result<Vec<Position>> {

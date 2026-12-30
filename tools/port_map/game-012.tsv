@@ -30,7 +30,7 @@ Fox.FoxFollowParentGoal.canContinueToUse	inline	crates/horizon-client/src/mobs/f
 Fox.FoxLookAtPlayerGoal.canContinueToUse	inline	crates/horizon-client/src/mobs/fox.rs::Wrap::can_continue	Wrap with the faceplanted or interested test on both can_use and can_continue
 Fox.FoxMeleeAttackGoal.checkAndPerformAttack	inline	crates/horizon-client/src/mobs/goals.rs::MeleeAttack::tick	the generic melee strike, then the fox bite at entity.fox.bite 1.0/1.0 (MeleeAttack::bite, set in fox.rs::register)
 Fox.FoxPanicGoal.shouldPanic	inline	crates/horizon-client/src/mobs/fox.rs::register	Panic(2.2); the not-defending test is moot because defending is never set
-Fox.FoxPounceGoal.canContinueToUse	inline	crates/horizon-client/src/mobs/fox.rs::Pounce::can_continue	target alive, still in the air or tilted 15 degrees, not faceplanted
+Fox.FoxPounceGoal.canContinueToUse	inline	crates/horizon-client/src/mobs/fox/hunt.rs::Pounce::can_continue	target alive, still in the air or tilted 15 degrees, not faceplanted
 Fox.FoxStrollThroughVillageGoal.canFoxMove	port	crates/horizon-client/src/mobs/fox.rs::can_fox_move	not sleeping, sitting or defending, and no target; fox.rs::can_move is Fox.canMove, a different test
 Frog.defineSynchedData	port	crates/horizon-client/src/game/network/lan/mod.rs::mob_meta	variant holder and tongue target id
 Frog.getTongueTarget	inline	crates/horizon-client/src/mobs/frog.rs::ShootTongue::tick	gap: minor: the target lives in Frog.State; FrogLookControl.resetXRotOnTick has no frog case, so the head pitch is zeroed while the tongue is out
@@ -104,7 +104,7 @@ IronGolem.registerGoals	port	crates/horizon-client/src/mobs/golem.rs::register_i
 IronGolem.decreaseAirSupply	port	crates/horizon-client/src/mobs/ai.rs::keeps_its_air	iload_1; ireturn: the air is handed back unchanged, so a golem under water never loses a bubble and never reaches the -20 that drowns (moved from ai/air.rs)
 IronGolem.createAttributes	skip:data		attributes come from entity-types.json
 IronGolem.doPush	port	crates/horizon-client/src/mobs/ai.rs::push_entities	a monster that is not a creeper becomes the target one time in 20, drawn only for those, then the push
-IronGolem.canSpawnSprintParticle	port	crates/horizon-client/src/mobs/ai.rs::base_tick	ticked in #3512; `IronGolem.canSpawnSprintParticle` is cited at crates/horizon-client/src/mobs/ai.rs:862 (in a comment, so `where` names the enclosing fn)
+IronGolem.canSpawnSprintParticle	port	crates/horizon-client/src/mobs/ai.rs::base_tick_until_breathing	ticked in #3512; `IronGolem.canSpawnSprintParticle` is cited at crates/horizon-client/src/mobs/ai.rs:862 (in a comment, so `where` names the enclosing fn)
 IronGolem.canAttack	port	crates/horizon-client/src/mobs/goals.rs::Mob::spares_players	the creator rule: player_created makes every player-target path skip players; gap: minor: the creeper refusal is only golem_prey's nearest-target filter, so HurtByTarget can still target a creeper that hits the golem
 IronGolem.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	PlayerCreated in the iron golem arm; persistent anger writes anger_end_time and angry_at
 IronGolem.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt/mob_load.rs::mob_from_nbt	PlayerCreated (absent is false); persistent anger reads anger_end_time and angry_at, IronGolem being a persistent_anger species

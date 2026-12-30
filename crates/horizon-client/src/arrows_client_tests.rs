@@ -199,6 +199,7 @@ fn run_in_tree(
         owners: rules.owners,
         can_harm_player: &(),
         border: rules.border,
+        portals: None,
     };
     let mut p = Projectile::new(
         ProjectileKind::Arrow {
@@ -314,6 +315,35 @@ fn a_server_arrow_syncs_its_fire_flag_in_flight_and_stuck() {
     let steps = run_with(&[], 1, false, stuck);
     let a = steps[0].arrow.as_ref().unwrap();
     assert_eq!((a.fire_ticks, a.synced_fire), (5, false));
+}
+
+/// `Arrow.tick`: a tipped arrow stuck for 600 ticks becomes a plain one, which has no effect left.
+#[test]
+fn a_tipped_arrow_loses_its_effect_after_600_ticks_in_a_block() {
+    let rules = Rules {
+        server: true,
+        ..CLIENT
+    };
+    let steps = run_in(&[], 2, false, rules, |p| {
+        let item = crate::items::ItemStack::new("minecraft:tipped_arrow", 1);
+        let item = item.with_potion("minecraft:poison");
+        if let ProjectileKind::Arrow { effect, .. } = &mut p.kind {
+            *effect = Some(("minecraft:poison", 112));
+        }
+        let a = p.arrow.as_mut().unwrap();
+        a.set_item(&item);
+        a.in_ground = true;
+        a.last_state = Some(BlockStateId(0));
+        a.in_ground_time = 598;
+    });
+    let poisoned = |p: &Projectile| {
+        let ProjectileKind::Arrow { effect, .. } = p.kind else {
+            unreachable!()
+        };
+        effect.is_some()
+    };
+    assert_eq!([&steps[0], &steps[1]].map(poisoned), [true, false]);
+    assert_eq!(steps[1].arrow_effect_color(), -1);
 }
 
 struct ArmorStand;

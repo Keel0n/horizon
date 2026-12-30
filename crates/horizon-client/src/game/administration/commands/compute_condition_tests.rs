@@ -100,7 +100,7 @@ fn only(said: &[horizon_client::text::Text]) -> (String, String) {
 /// `ComputeCommand`'s message for an exact `value` of an inline provider.
 fn exact(value: &str) -> (String, String) {
     (
-        "command.compute.result.unnamed.exact".to_owned(),
+        "commands.compute.result.unnamed.exact".to_owned(),
         value.to_owned(),
     )
 }
@@ -170,7 +170,7 @@ fn a_non_finite_binomial_probability_fails_the_command() {
     assert_eq!(
         only(&said),
         (
-            "command.compute.result.unnamed.invalid".to_owned(),
+            "commands.compute.result.unnamed.invalid".to_owned(),
             "Invalid value: Infinity".to_owned()
         )
     );

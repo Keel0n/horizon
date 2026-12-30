@@ -295,6 +295,25 @@ fn a_sign_lets_its_editor_go_when_they_walk_away_or_leave() {
     assert!(w.opened(B), "the sign stayed A's after A left the world");
 }
 
+/// With a chunk alias the sign is stored once, and its editor stands at any alias of the place:
+/// they keep the sign there, and lose it past the same distance.
+#[test]
+#[ignore = "daily"]
+fn a_sign_keeps_its_editor_at_another_alias() {
+    let mut resources = None;
+    let mut w = Edits::new(&[oak_sign()], &mut resources);
+    w.click(A, SIGN);
+    assert!(w.opened(A));
+    crate::game::block_entity_anims::repeat_every_4_chunks(&mut w.game.world);
+    let key = (SIGN[0], SIGN[1], SIGN[2]);
+    w.move_to(A, [64.0 + 6.5, 100.0, 4.5]);
+    w.game.tick_sign_editors();
+    assert_eq!(w.game.world.block_entities.sign_editor(&key), Some(A_UUID));
+    w.move_to(A, [64.0 + 16.5, 100.0, 4.5]);
+    w.game.tick_sign_editors();
+    assert_eq!(w.game.world.block_entities.sign_editor(&key), None);
+}
+
 /// `SignBlock.useItemOn`: `otherPlayerIsEditingSign` refuses a dye while
 /// somebody edits the sign, so nothing is coloured and no dye is used up.
 #[test]
@@ -394,6 +413,25 @@ fn a_placed_sign_with_a_translated_line_opens_no_editor() {
     assert!(w.opened(A), "a plain placed sign opened no editor");
 }
 
+/// With a chunk alias the editor's screen stays open for a player at another alias of the sign,
+/// and closes past the same distance.
+#[test]
+#[ignore = "daily"]
+fn the_sign_editor_stays_open_at_another_alias() {
+    let mut resources = None;
+    let mut w = Edits::new(&[oak_sign()], &mut resources);
+    crate::game::block_entity_anims::repeat_every_4_chunks(&mut w.game.world);
+    let at = |x: f64| horizon_core::geometry::Vec3::new(x, 100.0, 4.5);
+    let player = horizon_client::motion::PlayerMotion::new(w.game.motion, at(64.0 + 6.5));
+    w.game.player = Some(player.unwrap());
+    w.game.open_sign_editor((SIGN[0], SIGN[1], SIGN[2]), true);
+    w.game.tick_sign_editor();
+    assert!(w.game.sign_edit.is_some(), "the editor closed at once");
+    w.game.player.as_mut().unwrap().position = at(64.0 + 16.5);
+    w.game.tick_sign_editor();
+    assert!(w.game.sign_edit.is_none(), "the editor stayed open");
+}
+
 /// The control tool's `close` on the sign editor closes the editor, which keeps the typed line,
 /// rather than closing a container and leaving the editor open (#19359).
 #[test]
@@ -414,4 +452,87 @@ fn the_control_close_closes_the_sign_editor() {
         "abc",
         "the typed line was lost"
     );
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_refused_sign_edit_grants_no_write_and_leaves_the_sign_free_for_staff() {
+    use mod_api::{Authority, Flow, Hooks, ModEntry, PlayerOpenSignPreEvent, ServerHost};
+
+    struct Town;
+    #[mod_api::__subscriptions]
+    impl Hooks for Town {
+        fn player_open_sign_pre(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut PlayerOpenSignPreEvent,
+        ) -> Flow {
+            if !event.placed
+                && host.player(A_UUID) == Some(event.player)
+                && event.sign.position(host) == Some(SIGN)
+            {
+                return Flow::Cancel;
+            }
+            Flow::Continue
+        }
+    }
+
+    let town = ModEntry::new("town", Box::new(Town));
+    mod_platform::testing::with_mods(vec![town].into(), || {
+        let mut resources = None;
+        let mut w = Edits::new(&[oak_sign()], &mut resources);
+        w.game
+            .native_lifecycle
+            .begin_open(Authority::IntegratedServer);
+        w.click(A, SIGN);
+        assert!(!w.opened(A));
+        w.write(A, SIGN, ["visitor", "", "", ""]);
+        assert_eq!(w.sign(SIGN).front.lines[0], "");
+
+        w.click(B, SIGN);
+        assert!(w.opened(B));
+        w.write(B, SIGN, ["staff", "", "", ""]);
+        assert_eq!(w.sign(SIGN).front.lines[0], "staff");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn refusing_the_placement_editor_keeps_the_sign_and_allows_a_later_edit() {
+    use mod_api::{Authority, Flow, Hooks, ModEntry, PlayerOpenSignPreEvent, ServerHost};
+
+    struct BlankSigns;
+    #[mod_api::__subscriptions]
+    impl Hooks for BlankSigns {
+        fn player_open_sign_pre(
+            &self,
+            _host: &mut dyn ServerHost,
+            event: &mut PlayerOpenSignPreEvent,
+        ) -> Flow {
+            if event.placed && event.front {
+                return Flow::Cancel;
+            }
+            Flow::Continue
+        }
+    }
+
+    let policy = ModEntry::new("blank_signs", Box::new(BlankSigns));
+    mod_platform::testing::with_mods(vec![policy].into(), || {
+        let mut resources = None;
+        let mut w = Edits::new(&["setblock 4 99 4 stone"], &mut resources);
+        w.game
+            .native_lifecycle
+            .begin_open(Authority::IntegratedServer);
+        w.hold(A, ItemStack::new("minecraft:oak_sign", 1));
+        w.click(A, [4, 99, 4]);
+        assert_eq!(w.held(A), 0);
+        assert!(!w.opened(A));
+        w.write(A, SIGN, ["early", "", "", ""]);
+        assert_eq!(w.sign(SIGN).front.lines[0], "");
+
+        w.click(A, SIGN);
+        assert!(w.opened(A));
+        w.write(A, SIGN, ["later", "", "", ""]);
+        assert_eq!(w.sign(SIGN).front.lines[0], "later");
+    });
 }

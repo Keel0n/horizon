@@ -1,0 +1,1 @@
+horizon-client game::boat_leads::tests::legacy_boat_lead_recovers_only_the_integrated_owner lib daily resources

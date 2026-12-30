@@ -35,6 +35,11 @@ impl UuidIndex {
         Some((owner.dimension, uuid))
     }
 
+    pub(super) fn trim(&mut self) {
+        horizon_core::room::map(&mut self.saved);
+        horizon_core::room::map(&mut self.residents);
+    }
+
     pub(super) fn admit(&mut self, id: NonZeroU32, row: ResidentRow) {
         if let Some(key) = self.key(id, row) {
             self.insert(key, id);

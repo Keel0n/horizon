@@ -69,7 +69,6 @@ class ScaffoldTest(unittest.TestCase):
         done = self.run_tool('--dry-run')
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(before, {p: p.read_text() for p in self.root.rglob('*.rs')})
-        self.assertEqual(len(list(self.root.rglob('*.rs'))), len(before))
 
     def test_existing_type_is_refused_and_nothing_is_written(self):
         self.write('crates/horizon-mod-vocab/src/other.rs', 'pub enum Dir {}\n')

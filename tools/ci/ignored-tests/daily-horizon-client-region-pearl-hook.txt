@@ -1,0 +1,1 @@
+horizon-client game::creatures::mob_pearl_hook_tests::the_throwers_region_honors_pearl_cancellation_and_redirect lib daily resources

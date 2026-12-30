@@ -121,6 +121,7 @@ fn standalone_picture_draw_order_and_screen_exit_release() {
         width: 1,
         height: 1,
         pixels: vec![255, 0, 0, 255],
+        pack_only: false,
         flags: TextureFlags::default(),
     });
     let weak = Arc::downgrade(&image);
@@ -223,7 +224,7 @@ impl Gpu {
             pixels,
         );
         let view = atlas.create_view(&Default::default());
-        let hud = HudRenderer::new(
+        let mut hud = HudRenderer::new(
             &device,
             hud_coverage::HUD_FORMAT,
             &view,
@@ -233,6 +234,7 @@ impl Gpu {
             true,
         )
         .unwrap();
+        hud.atlas_texture = Some(atlas);
         Some(Self { device, queue, hud })
     }
 
@@ -370,6 +372,79 @@ fn quad(batch: &mut HudBatch, blend: Blend, color: u32, x: f32, uv: f32) {
         color,
     );
     batch.blend_since(start, blend);
+}
+
+#[test]
+fn rejected_hud_growth_keeps_the_previous_buffer_for_smaller_frames() {
+    use crate::gfx::frame_targets;
+
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some(mut gpu) = Gpu::new() else {
+        return;
+    };
+    let old = gpu.hud.buffer.clone();
+    let capacity = old.size() as usize / std::mem::size_of::<HudVertex>();
+    let mut batch = HudBatch::scratch([4, 2]);
+    quad(&mut batch, Blend::Alpha, rgba(0, 255, 0, 255), 0.0, 0.25);
+    for scaled in [false, true] {
+        frame_targets::begin_frame();
+        frame_targets::NO_ROOM.set(1);
+        let mut grow = || gpu.hud.reserve_vertices(&gpu.device, capacity + 1);
+        let grew = if scaled {
+            frame_targets::in_screenshot(grow)
+        } else {
+            grow()
+        };
+        assert!(!grew);
+        assert_eq!(gpu.hud.buffer, old);
+        frame_targets::begin_frame();
+        gpu.prepare(&batch);
+        let (pixels, _) = gpu.draw(&batch, 0.0, 0.0, true);
+        assert_eq!(&pixels[..4], &[0, 255, 0, 255]);
+    }
+    assert!(gpu.hud.reserve_vertices(&gpu.device, capacity + 1));
+    assert!(gpu.hud.buffer.size() > old.size());
+}
+
+#[test]
+fn rejected_scaled_capture_replays_a_one_shot_atlas_patch_before_retry() {
+    use crate::gfx::frame_targets::finish_frame;
+
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some(mut gpu) = Gpu::new() else {
+        return;
+    };
+    let mut batch = HudBatch::scratch([4, 2]);
+    quad(&mut batch, Blend::Alpha, u32::MAX, 0.0, 0.25);
+    batch.patches.push(crate::font::Patch {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+        rgba: vec![255, 0, 0, 255],
+    });
+    // Record the patch with the capture, but discard that encoder as on rejection.
+    let mut uploads = crate::gfx::upload::Uploads::new(&gpu.device);
+    let mut capture = gpu.device.create_command_encoder(&Default::default());
+    assert!(gpu.hud.reserve_vertices(&gpu.device, batch.vertices.len()));
+    gpu.hud
+        .prepare(&gpu.device, &mut uploads, &mut capture, &batch, [4, 2]);
+    uploads.finish(&capture);
+    drop(capture);
+    let (presented, replay) = finish_frame(Ok(false), true, &batch.patches);
+    assert!(!presented.unwrap());
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    gpu.hud.upload_patches(&mut uploads, &mut encoder, replay);
+    uploads.finish(&encoder);
+    gpu.queue.submit([encoder.finish()]);
+
+    let (presented, replay) = finish_frame(Ok(true), true, &batch.patches);
+    assert!(!presented.unwrap());
+    assert!(replay.is_empty());
+    batch.patches.clear();
+    gpu.prepare(&batch);
+    let (pixels, _) = gpu.draw(&batch, 0.0, 0.0, true);
+    assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
 }
 
 #[test]
@@ -696,6 +771,66 @@ void main() {
 }
 
 #[test]
+fn pack_text_global_initializers_see_each_glyph_vertex_uv() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some(mut gpu) = Gpu::new() else { return };
+    let (dir, _) = crate::font::marker_font_atlas(true);
+    write_gui_fixture_shader(
+        dir.path(),
+        "text",
+        "#version 330\n\
+         layout(std140) uniform Projection { mat4 ProjMat; };\n\
+         in vec3 Position; in vec2 UV0;\n\
+         out vec2 fromGlobal; out vec2 fromMain;\n\
+         vec2 glyphUV = UV0;\n\
+         vec2 shiftedUV = glyphUV + vec2(0.25);\n\
+         void main() {\n\
+             gl_Position = ProjMat * vec4(Position, 1.0);\n\
+             fromGlobal = shiftedUV;\n\
+             fromMain = UV0 + vec2(0.25);\n\
+         }\n",
+        "#version 330\n\
+         in vec2 fromGlobal; in vec2 fromMain; out vec4 fragColor;\n\
+         vec2 pixel = gl_FragCoord.xy;\n\
+         void main() {\n\
+             bool matchesUV = distance(fromGlobal, fromMain) < 0.0001;\n\
+             fragColor = vec4(pixel * 64.0 / 255.0, matchesUV ? 1.0 : 0.0, 1);\n\
+         }\n",
+    );
+    let root = crate::resource_source::ResourceSource::directory(dir.path().to_owned());
+    let atlas = HudAtlas::build_over(&root, &Default::default()).unwrap();
+    gpu.hud.set_text_shaders(&gpu.device, &atlas.text_shaders);
+    assert!(gpu.hud.pack_text.is_some());
+    let mut batch = HudBatch::scratch([4, 2]);
+    batch.text_styled(
+        &atlas,
+        &crate::font::marker_text("one"),
+        0.0,
+        -5.0,
+        u32::MAX,
+        false,
+    );
+    gpu.hud
+        .font_pages()
+        .unwrap()
+        .upload(&gpu.device, &gpu.queue);
+    gpu.prepare(&batch);
+    let (pixels, _) = gpu.draw(&batch, 0.0, 0.0, true);
+    let clear = [0; 4];
+    // Red and green hold the global's `gl_FragCoord` in 64ths of a pixel, blue the UV match. GL
+    // counts pixel centres from the bottom left, so the top row of the 4x2 target is y = 1.5.
+    let at = |x: f32, y: f32| [(x * 64.0) as u8, (y * 64.0) as u8, 255, 255];
+    assert_eq!(
+        pixels.as_chunks::<4>().0,
+        [
+            [at(0.5, 1.5), at(1.5, 1.5), clear, clear],
+            [at(0.5, 0.5), at(1.5, 0.5), clear, clear],
+        ]
+        .concat(),
+    );
+}
+
+#[test]
 fn translated_gui_text_uses_each_fonts_page_and_stock_needs_no_page() {
     let _gpu = crate::gfx::test_gpu::lock();
     let Some(mut gpu) = Gpu::new() else { return };
@@ -831,6 +966,7 @@ fn a_pack_blit_replaces_its_native_tiles_only_with_the_packs_shader() {
         width: 1,
         height: 1,
         pixels: vec![255, 0, 0, 255],
+        pack_only: false,
         flags: TextureFlags::default(),
     });
     let mut batch = HudBatch::scratch([4, 2]);
@@ -1027,20 +1163,21 @@ void main() {
         true,
         &image,
         &atlas,
-        &layouts,
+        [&layouts, &HashMap::new()],
         [[glam::Vec3::Z; 2]; 2],
         (&light_view, &sampler),
     )
     .unwrap();
     gpu.hud.pack_item = Some(gui);
     let mut packed = HudBatch::scratch([4, 2]);
-    let r = installed["item/test"];
+    let (r, blocks) = installed["item/test"];
+    assert!(!blocks);
     packed.item_model_quad(
         points.map(|[x, y]| [x, y, 0.0]),
         [[(r.u0 + r.u1) * 0.5, 0.5]; 4],
         [0.0, 0.0, 1.0],
         tint,
-        false,
+        Default::default(),
     );
     let mut uploads = crate::gfx::upload::Uploads::new(&gpu.device);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -1070,6 +1207,170 @@ fn write_gui_fixture_shader(root: &Path, name: &str, vertex: &str, fragment: &st
 }
 
 #[test]
+fn oversized_item_blit_moves_a_picture_by_its_gl_origin_marker() {
+    use crate::gfx::core_models::{Gui, texture};
+    use crate::resource_source::ResourceSource;
+
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some(mut gpu) = Gpu::new() else { return };
+    let pack = tempfile::tempdir().unwrap();
+    let stock = tempfile::tempdir().unwrap();
+    write_gui_fixture_shader(
+        pack.path(),
+        "item",
+        "layout(std140) uniform Projection { mat4 ProjMat; };\n\
+         in vec3 Position; in vec2 UV0; out vec2 uv;\n\
+         void main() { uv = UV0; gl_Position = ProjMat * vec4(Position, 1.0); }",
+        "in vec2 uv; out vec4 fragColor; uniform sampler2D Sampler0;\n\
+         void main() {\n\
+             if (textureSize(Sampler0, 0) != ivec2(2, 1) || texture(Sampler0, uv).a != 1.0) discard;\n\
+             fragColor = ivec2(gl_FragCoord.xy) == ivec2(0, 0) ? vec4(1,0,1,1) : vec4(0,1,1,1);\n\
+         }",
+    );
+    write_gui_fixture_shader(
+        pack.path(),
+        "position_tex_color",
+        "layout(std140) uniform Projection { mat4 ProjMat; };\n\
+         layout(std140) uniform DynamicTransforms { mat4 ModelViewMat; };\n\
+         in vec3 Position; in vec2 UV0; out vec2 uv; uniform sampler2D Sampler0;\n\
+         void main() {\n\
+             bool move = textureSize(Sampler0, 0) == ivec2(2) &&\n\
+                         texelFetch(Sampler0, ivec2(0), 0).rb == vec2(1);\n\
+             gl_Position = ProjMat * ModelViewMat * vec4(Position + vec3(move ? 2.0 : 0.0, 0.0, 0.0), 1.0);\n\
+             uv = UV0;\n\
+         }",
+        "in vec2 uv; out vec4 fragColor; uniform sampler2D Sampler0;\n\
+         void main() { fragColor = texture(Sampler0, uv); }",
+    );
+    let root = ResourceSource::directory(pack.path().into());
+    let stock = ResourceSource::directory(stock.path().into());
+    let mut atlas = HudAtlas::build_over(&root, &stock).unwrap();
+    // `ui/button` is on the blocks atlas alone, as a pack's `atlases/blocks.json` can put it.
+    atlas.height = 1;
+    let full = Rect {
+        u0: 0.0,
+        v0: 0.0,
+        u1: 1.0,
+        v1: 1.0,
+        w: 1,
+        h: 1,
+    };
+    let half = Rect { u1: 0.5, ..full };
+    atlas.width = 2;
+    atlas.sprites.insert(MISSING_SPRITE.into(), half);
+    let button = Rect { u0: 0.5, ..full };
+    atlas.sprites.insert("test:ui/button".into(), button);
+    let image = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 2,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    gpu.queue.write_texture(
+        image.as_image_copy(),
+        &[255, 0, 0, 0, 0, 255, 0, 255],
+        wgpu::TexelCopyBufferLayout {
+            bytes_per_row: Some(8),
+            ..Default::default()
+        },
+        image.size(),
+    );
+    let light = texture(&gpu.device, "fixture lightmap", [16, 16]);
+    let light = light.create_view(&Default::default());
+    let sampler = gpu.device.create_sampler(&Default::default());
+    let (gui, installed) = Gui::new(
+        &gpu.device,
+        &gpu.queue,
+        hud_coverage::HUD_FORMAT,
+        true,
+        &image,
+        &atlas,
+        [
+            &HashMap::from([("missingno".into(), full)]),
+            &HashMap::from([
+                ("missingno".into(), half),
+                ("test:ui/button".into(), button),
+            ]),
+        ],
+        [[glam::Vec3::Z; 2]; 2],
+        (&light, &sampler),
+    )
+    .expect("item core pipeline");
+    gpu.hud.pack_item = Some(gui);
+    let mut batch = HudBatch::scratch([4, 2]);
+    // Deep enough that four times this is past the pictures' clip planes.
+    let points = [
+        [0.0, 0.0, 400.0],
+        [0.0, 2.0, 400.0],
+        [2.0, 2.0, 400.0],
+        [2.0, 0.0, 400.0],
+    ];
+    let (r, blocks) = installed["test:ui/button"];
+    assert!(blocks && !installed["missingno"].1);
+    let uv = [[(r.u0 + r.u1) * 0.5, 0.5]; 4];
+    let normal = [0.0, 0.0, 1.0];
+    let material = ItemMaterial {
+        block_light: false,
+        blocks,
+    };
+    batch.item_picture(
+        [0.0, 0.0, 2.0, 2.0],
+        None,
+        [(points, uv, normal, u32::MAX, material)].into_iter(),
+        |b| {
+            b.item_model_quad(points, uv, normal, u32::MAX, material);
+        },
+    );
+    let program = atlas.blit_shader.as_deref().expect("blit core program");
+    gpu.hud.set_blit_shader(&gpu.device, Some(program));
+    gpu.prepare(&batch);
+    let (pixels, mask) = gpu.draw(&batch, 0.0, 0.0, true);
+    let cyan = [0, 255, 255, 255];
+    let magenta = [255, 0, 255, 255];
+    assert_eq!(
+        pixels,
+        [[0; 4], [0; 4], cyan, cyan, [0; 4], [0; 4], magenta, cyan].concat()
+    );
+    assert_eq!(mask, [0, 0, 255, 255].repeat(2));
+
+    // A scaled screenshot captures the item at its own resolution.
+    assert_eq!(gpu.hud.item_pictures.sizes(), [[2, 2]]);
+    gpu.hud.zoom = 2.0;
+    gpu.prepare(&batch);
+    assert_eq!(gpu.hud.item_pictures.sizes(), [[4, 4]]);
+    // At 4x the item is still there: its depth stays inside the clip planes.
+    gpu.hud.zoom = 4.0;
+    gpu.prepare(&batch);
+    assert_eq!(gpu.hud.item_pictures.sizes(), [[8, 8]]);
+    let (pixels, _) = gpu.draw(&batch, 0.0, 0.0, true);
+    assert!(pixels.chunks(4).all(|pixel| pixel[3] == 255), "{pixels:?}");
+    // The capture over, the next window frame starts without its textures.
+    gpu.hud.end_capture();
+    assert_eq!(gpu.hud.zoom, 1.0);
+    assert!(gpu.hud.item_pictures.sizes().is_empty());
+    gpu.prepare(&batch);
+    assert_eq!(gpu.hud.item_pictures.sizes(), [[2, 2]]);
+    // Past the pixel budget at that resolution, the window's keeps the item's shaders.
+    gpu.hud.zoom = 2048.0;
+    gpu.prepare(&batch);
+    assert_eq!(gpu.hud.item_pictures.sizes(), [[2, 2]]);
+    // A frame given up gets the textures' memory back.
+    gpu.hud.release_item_pictures();
+    assert!(gpu.hud.item_pictures.sizes().is_empty());
+}
+
+#[test]
 fn loaded_core_gui_preserves_gradient_scissor_and_hdr_coverage() {
     let _gpu = crate::gfx::test_gpu::lock();
     let stock = tempfile::tempdir().unwrap();
@@ -1080,12 +1381,14 @@ fn loaded_core_gui_preserves_gradient_scissor_and_hdr_coverage() {
         pack.path(),
         "gui",
         "#version 330\n\
+         #extension GL_ARB_separate_shader_objects : require\n\
          layout(std140) uniform Projection { mat4 ProjMat; };\n\
          layout(std140) uniform DynamicTransforms { mat4 ModelViewMat; };\n\
-         in vec3 Position; in vec4 Color; out vec4 shade;\n\
+         layout(location = 0) in vec3 Position; layout(location = 1) in vec4 Color; layout(location = 0) out vec4 shade;\n\
          void main() { shade = Color; gl_Position = ProjMat * ModelViewMat * vec4(Position.xy + vec2(1.0, 0.0), 1.0, 1.0); }\n",
         "#version 330\n\
-         in vec4 shade; out vec4 frag;\n\
+         #extension GL_ARB_separate_shader_objects : require\n\
+         layout(location = 0) in vec4 shade; layout(location = 0) out vec4 frag;\n\
          void main() { frag = vec4(shade.bgr, 0.5); }\n",
     );
     let stock = HudAtlas::build(&stock_src).unwrap();
@@ -1154,12 +1457,14 @@ fn special_blend_fills_record_one_run_with_core_gui() {
         pack.path(),
         "gui",
         "#version 330\n\
+         #extension GL_ARB_separate_shader_objects : require\n\
          layout(std140) uniform Projection { mat4 ProjMat; };\n\
          layout(std140) uniform DynamicTransforms { mat4 ModelViewMat; };\n\
-         in vec3 Position; in vec4 Color; out vec4 shade;\n\
+         layout(location = 0) in vec3 Position; layout(location = 1) in vec4 Color; layout(location = 0) out vec4 shade;\n\
          void main() { shade = Color; gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0); }\n",
         "#version 330\n\
-         in vec4 shade; out vec4 frag;\n\
+         #extension GL_ARB_separate_shader_objects : require\n\
+         layout(location = 0) in vec4 shade; layout(location = 0) out vec4 frag;\n\
          void main() { frag = shade; }\n",
     );
     let atlas = HudAtlas::build_over(
@@ -1304,6 +1609,242 @@ fn loaded_gui_textured_blit_samples_and_rescales_the_original_inventory_texture(
     );
 }
 
+#[test]
+fn gui_atlas_sprite_runs_the_pack_shader_with_stitched_uvs_and_corner_texels() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let stock = tempfile::tempdir().unwrap();
+    let pack = tempfile::tempdir().unwrap();
+    let atlases = pack.path().join("assets/minecraft/atlases");
+    fs::create_dir_all(&atlases).unwrap();
+    fs::write(
+        atlases.join("gui.json"),
+        r#"{"sources":[{"type":"directory","source":"gui/sprites","prefix":""}]}"#,
+    )
+    .unwrap();
+    let gui = pack
+        .path()
+        .join("assets/minecraft/textures/gui/sprites/hud");
+    fs::create_dir_all(&gui).unwrap();
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let yellow = [255, 255, 0, 255];
+    let row = [red, red, green, green, blue, blue, yellow, yellow];
+    let mut png = png::Encoder::new(fs::File::create(gui.join("hotbar.png")).unwrap(), 8, 2);
+    png.set_color(png::ColorType::Rgba);
+    png.set_depth(png::BitDepth::Eight);
+    png.write_header()
+        .unwrap()
+        .write_image_data([row, row].as_flattened().as_flattened())
+        .unwrap();
+    write_gui_fixture_shader(
+        pack.path(),
+        "position_tex_color",
+        "#version 330\n\
+         layout(std140) uniform Projection { mat4 ProjMat; };\n\
+         layout(std140) uniform DynamicTransforms { mat4 ModelViewMat; };\n\
+         uniform sampler2D Sampler0;\n\
+         in vec3 Position; in vec4 Color; in vec2 UV0; out vec2 uv;\n\
+         void main() {\n\
+             int id = gl_VertexID % 4;\n\
+             vec2 corner = vec2(id >= 2 ? 1 : -1, id == 1 || id == 2 ? 1 : -1);\n\
+             ivec2 size = textureSize(Sampler0, 0);\n\
+             vec4 marker = texelFetch(Sampler0, ivec2(UV0 * vec2(size) - 0.25 * corner), 0);\n\
+             vec4 expected = vec4(1, id >= 2 ? 1 : 0, 0, 1);\n\
+             if (Color.r < 0.5 && id >= 2) { expected = vec4(0, 1, 0, 1); }\n\
+             vec2 p = Position.xy * 2.0;\n\
+             if (size != ivec2(32) || marker != expected) { p.x += 16.0; }\n\
+             uv = UV0; gl_Position = ProjMat * ModelViewMat * vec4(p, 0.0, 1.0);\n\
+         }\n",
+        "#version 330\n\
+         uniform sampler2D Sampler0; in vec2 uv; out vec4 frag;\n\
+         void main() { frag = texture(Sampler0, uv); }\n",
+    );
+    let atlas = HudAtlas::build_over(
+        &crate::resource_source::ResourceSource::directory(pack.path().to_owned()),
+        &crate::resource_source::ResourceSource::directory(stock.path().to_owned()),
+    )
+    .unwrap();
+    assert!(atlas.blit_shader.is_some());
+    let Some(mut gpu) = Gpu::with_pixels(atlas.width, atlas.height, &atlas.pixels()) else {
+        return;
+    };
+    gpu.hud.install_atlas(&gpu.device, &atlas);
+    assert!(gpu.hud.pack_blit.is_some());
+    let batch = |region, color| {
+        let mut batch = HudBatch::scratch([4, 2]);
+        crate::hud_layout::paint(
+            &mut batch,
+            &atlas,
+            &[crate::hud_layout::GuiDraw::Sprite {
+                sprite: "hud/hotbar".into(),
+                x: 0,
+                y: 0,
+                w: 2,
+                h: 1,
+                region,
+                color,
+                blend: crate::hud_layout::Blend::Textured,
+            }],
+        );
+        batch
+    };
+    let full = batch(None, u32::MAX);
+    gpu.prepare(&full);
+    assert_eq!(
+        gpu.draw(&full, 0.0, 0.0, true),
+        ([red, green, blue, yellow].repeat(2).concat(), vec![255; 8]),
+    );
+    let partial = batch(Some([4, 1, 0, 0]), 0xff00_ffff);
+    gpu.prepare(&partial);
+    assert_eq!(
+        gpu.draw(&partial, 0.0, 0.0, true),
+        ([red, red, green, green].repeat(2).concat(), vec![255; 8]),
+    );
+
+    // The same extracted batch must still draw natively when the atlas finds no video memory (and
+    // it isn't tried again each frame), or if compiling/installing the GPU program fails.
+    gpu.hud.install_atlas(&gpu.device, &atlas);
+    crate::gfx::frame_targets::NO_ROOM.set(1);
+    for shader in [true, true, false] {
+        if !shader {
+            gpu.hud.set_blit_shader(&gpu.device, None);
+        }
+        gpu.prepare(&full);
+        assert_eq!(crate::gfx::frame_targets::NO_ROOM.get(), 0);
+        let (rgba, mask) = gpu.draw(&full, 0.0, 0.0, true);
+        assert_eq!(mask, [255, 255, 0, 0, 0, 0, 0, 0]);
+        assert!(rgba[..8].iter().any(|&component| component != 0));
+    }
+}
+
+/// The shader's GUI atlas is uploaded when a sprite first draws, after the frame's animation
+/// step: that first frame must show the sprite's current animation frame, padding included.
+#[test]
+fn an_animated_gui_sprite_shows_its_current_frame_when_the_pack_atlas_first_draws() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let stock = tempfile::tempdir().unwrap();
+    let pack = tempfile::tempdir().unwrap();
+    let atlases = pack.path().join("assets/minecraft/atlases");
+    fs::create_dir_all(&atlases).unwrap();
+    fs::write(
+        atlases.join("gui.json"),
+        r#"{"sources":[{"type":"directory","source":"gui/sprites","prefix":""}]}"#,
+    )
+    .unwrap();
+    let gui = pack
+        .path()
+        .join("assets/minecraft/textures/gui/sprites/hud");
+    fs::create_dir_all(&gui).unwrap();
+    let (red, green) = ([255u8, 0, 0, 255], [0u8, 255, 0, 255]);
+    let mut png = png::Encoder::new(fs::File::create(gui.join("hotbar.png")).unwrap(), 4, 4);
+    png.set_color(png::ColorType::Rgba);
+    png.set_depth(png::BitDepth::Eight);
+    png.write_header()
+        .unwrap()
+        .write_image_data(&[[red; 8], [green; 8]].concat().concat())
+        .unwrap();
+    fs::write(
+        gui.join("hotbar.png.mcmeta"),
+        r#"{"animation":{"frametime":1,"width":4,"height":2}}"#,
+    )
+    .unwrap();
+    write_gui_fixture_shader(
+        pack.path(),
+        "position_tex_color",
+        "#version 330\n\
+         layout(std140) uniform Projection { mat4 ProjMat; };\n\
+         layout(std140) uniform DynamicTransforms { mat4 ModelViewMat; };\n\
+         in vec3 Position; in vec4 Color; in vec2 UV0; out vec2 uv;\n\
+         void main() { uv = UV0; gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0); }\n",
+        // One texel left of the sprite too: the padding must follow the animation.
+        "#version 330\n\
+         uniform sampler2D Sampler0; in vec2 uv; out vec4 frag;\n\
+         void main() {\n\
+             vec2 texel = 1.0 / vec2(textureSize(Sampler0, 0));\n\
+             frag = 0.5 * (texture(Sampler0, uv) + texture(Sampler0, uv - vec2(texel.x, 0.0)));\n\
+         }\n",
+    );
+    let atlas = HudAtlas::build_over(
+        &crate::resource_source::ResourceSource::directory(pack.path().to_owned()),
+        &crate::resource_source::ResourceSource::directory(stock.path().to_owned()),
+    )
+    .unwrap();
+    let Some(mut gpu) = Gpu::with_pixels(atlas.width, atlas.height, &atlas.pixels()) else {
+        return;
+    };
+    gpu.hud.install_atlas(&gpu.device, &atlas);
+    let mut batch = HudBatch::scratch([4, 2]);
+    crate::hud_layout::paint(
+        &mut batch,
+        &atlas,
+        &[crate::hud_layout::GuiDraw::Sprite {
+            sprite: "hud/hotbar".into(),
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 2,
+            region: None,
+            color: u32::MAX,
+            blend: crate::hud_layout::Blend::Textured,
+        }],
+    );
+    // The frame keeps its own shape, which the shared atlas squares.
+    let (rect, _) = &atlas.pack_sprite_atlas.as_ref().unwrap().animated[0];
+    assert_eq!(rect.texels((32, 32)), (4, 2));
+    for (tick, want) in [(1, green), (2, red), (3, green)] {
+        gpu.hud.pack_sprite_animation.as_mut().unwrap().clock = Some(pack_sprites::Clock {
+            tick,
+            day_time: 0,
+            screen_time: 0,
+            weather: 0.0,
+        });
+        gpu.prepare(&batch);
+        let (rgba, _) = gpu.draw(&batch, 0.0, 0.0, true);
+        assert_eq!(rgba, want.repeat(8), "tick {tick}");
+    }
+}
+
+/// #29971: vanilla can't compile a `core/gui` in an older version's style, one stage of it or both,
+/// so the boxes draw natively. `core/text` in the same style still runs.
+#[test]
+fn a_core_gui_vanilla_refuses_leaves_the_boxes_native() {
+    const OLD_VERTEX: &str = "#version 330\n\
+         in vec3 Position; in vec4 Color; out vec4 shade;\n\
+         void main() { shade = Color; gl_Position = vec4(Position, 1.0); }\n";
+    const OLD_FRAGMENT: &str = "#version 330\n\
+         in vec4 shade; out vec4 frag;\n\
+         void main() { frag = shade; }\n";
+    let stock = tempfile::tempdir().unwrap();
+    write_gui_fixture_shader(
+        stock.path(),
+        "gui",
+        "#version 330\n\
+         #extension GL_ARB_separate_shader_objects : require\n\
+         layout(location = 0) in vec3 Position; layout(location = 1) in vec4 Color;\n\
+         layout(location = 0) out vec4 shade;\n\
+         void main() { shade = Color; gl_Position = vec4(Position, 1.0); }\n",
+        "",
+    );
+    for both in [false, true] {
+        let pack = tempfile::tempdir().unwrap();
+        for name in ["gui", "text"] {
+            write_gui_fixture_shader(pack.path(), name, OLD_VERTEX, OLD_FRAGMENT);
+        }
+        if !both {
+            let vertex = "assets/minecraft/shaders/core/gui.vsh";
+            fs::remove_file(pack.path().join(vertex)).unwrap();
+        }
+        let atlas = HudAtlas::build_over(
+            &crate::resource_source::ResourceSource::directory(pack.path().to_owned()),
+            &crate::resource_source::ResourceSource::directory(stock.path().to_owned()),
+        )
+        .unwrap();
+        assert!(atlas.gui_shader.is_none(), "both stages: {both}");
+        assert!(atlas.text_shaders.gui.is_some());
+    }
+}
+
 /// Installing a `HudAtlas` wires its pack core GUI shaders (`position_tex_color`, `gui`, `text`)
 /// alongside its sprite animations so startup menus draw with the pack's shaders before the world
 /// renderer handoff.
@@ -1346,12 +1887,14 @@ fn installing_a_hud_atlas_enables_its_pack_core_gui_shaders() {
         pack.path(),
         "gui",
         "#version 330\n\
+         #extension GL_ARB_separate_shader_objects : require\n\
          layout(std140) uniform Projection { mat4 ProjMat; };\n\
          layout(std140) uniform DynamicTransforms { mat4 ModelViewMat; };\n\
-         in vec3 Position; in vec4 Color;\n\
+         layout(location = 0) in vec3 Position; layout(location = 1) in vec4 Color;\n\
          void main() { gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0); }\n",
         "#version 330\n\
-         out vec4 frag;\n\
+         #extension GL_ARB_separate_shader_objects : require\n\
+         layout(location = 0) out vec4 frag;\n\
          void main() { frag = vec4(0.0, 0.0, 1.0, 1.0); }\n",
     );
     write_gui_fixture_shader(

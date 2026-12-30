@@ -1,7 +1,7 @@
 //! Region codecs, including lz4-java's block framing (not the LZ4 frame format).
 use flate2::{Compress, Compression as Level, Decompress, FlushCompress, FlushDecompress, Status};
 use std::{
-    io::{self, Read, Write},
+    io::{self, Read},
     sync::atomic::{AtomicU8, Ordering},
 };
 
@@ -107,11 +107,7 @@ impl Compression {
     pub fn encode(self, bytes: &[u8]) -> io::Result<Vec<u8>> {
         match self {
             Self::None => Ok(bytes.to_vec()),
-            Self::Gzip => {
-                let mut encoder = flate2::write::GzEncoder::new(Vec::new(), Level::default());
-                encoder.write_all(bytes)?;
-                encoder.finish()
-            }
+            Self::Gzip => gzip_encode(bytes),
             Self::Zlib => zlib_encode(bytes),
             Self::Lz4 => Ok(encode_lz4(bytes)),
         }
@@ -125,6 +121,8 @@ thread_local! {
     /// This thread's zlib deflater, reset for each chunk instead of a new
     /// one (and its state) allocated every time.
     static DEFLATER: std::cell::RefCell<Option<Compress>> = const { std::cell::RefCell::new(None) };
+    // Gzip uses the default level and its own framing, unlike DEFLATER.
+    static GZIP_DEFLATER: std::cell::RefCell<Option<Compress>> = const { std::cell::RefCell::new(None) };
     /// This thread's LZ4 compressed-block scratch, retained between chunk reads.
     static LZ4_BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -133,14 +131,54 @@ fn reserve_more(output: &mut Vec<u8>) {
     output.reserve((output.len() / 2).max(8192));
 }
 
-/// `bytes` deflated as a zlib stream at the default level, on this thread's
+/// Start a fresh gzip member, including CRC and size, on each reset.
+fn gzip_encode(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    GZIP_DEFLATER.with_borrow_mut(|slot| {
+        let compressor = slot.get_or_insert_with(|| Compress::new_gzip(Level::default(), 15));
+        compressor.reset();
+        let mut output = Vec::with_capacity((bytes.len() / 4 + 64).min(8192));
+        loop {
+            if output.len() == output.capacity() {
+                reserve_more(&mut output);
+            }
+            let start = compressor.total_in() as usize;
+            let before = output.len();
+            if start < bytes.len() {
+                // Match GzEncoder's write_all errors and leave finishing errors intact.
+                compressor
+                    .compress_vec(&bytes[start..], &mut output, FlushCompress::None)
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "corrupt deflate stream")
+                    })?;
+                if compressor.total_in() as usize == start && output.len() == before {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+            } else if compressor.compress_vec(&[], &mut output, FlushCompress::Finish)?
+                == Status::StreamEnd
+            {
+                // GzEncoder writes OS_UNKNOWN instead of the backend's platform code.
+                // The default gzip header has no header checksum.
+                output[9] = 255;
+                return Ok(output);
+            } else if output.len() == before {
+                return Err(invalid("gzip compressor made no progress"));
+            }
+        }
+    })
+}
+
+/// The level chunks are deflated at. Vanilla's is 6, where zlib-rs works a quarter longer than at 5
+/// for chunks that are 0.6% smaller; any zlib reads both.
+const ZLIB_LEVEL: Level = Level::new(5);
+
+/// `bytes` deflated as a zlib stream at [`ZLIB_LEVEL`], on this thread's
 /// reused compressor. The input is fed with no flush and the stream then
 /// finished, as `ZlibEncoder`'s `write_all` and `finish` did, but straight
 /// into the output instead of through the encoder's own 32 KiB buffer (and
 /// its copy out), so the bytes are the ones that encoder produced.
 fn zlib_encode(bytes: &[u8]) -> io::Result<Vec<u8>> {
     DEFLATER.with_borrow_mut(|slot| {
-        let compressor = slot.get_or_insert_with(|| Compress::new(Level::default(), true));
+        let compressor = slot.get_or_insert_with(|| Compress::new(ZLIB_LEVEL, true));
         compressor.reset();
         // Capped: a highly compressible input's output is far smaller, and
         // callers may retain every encoded chunk (a region upgrade does), so
@@ -176,6 +214,11 @@ fn zlib_encode(bytes: &[u8]) -> io::Result<Vec<u8>> {
             }
         }
     })
+}
+
+/// Drop the idle worker's chunk compressor. Each chunk starts its own zlib stream.
+pub fn release_zlib_encoder() {
+    DEFLATER.set(None);
 }
 
 /// The zlib stream in `bytes` decoded onto `output`, at most `max_output`
@@ -500,11 +543,10 @@ mod tests {
             }
         }
     }
-    /// [`zlib_encode`] reuses one compressor and writes straight into the
-    /// output; it must still produce the stream the `ZlibEncoder` writer
-    /// produced, byte for byte, on every encode.
+    /// Reused compressors must match a fresh writer byte for byte, including
+    /// the gzip header, CRC and input size after each reset.
     #[test]
-    fn zlib_encode_matches_the_stream_encoder() {
+    fn deflate_encoders_match_fresh_stream_writers() {
         use std::io::Write as _;
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut random = move || {
@@ -513,7 +555,8 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        for n in [0usize, 1, 8192, 65536, 200_000] {
+        for n in [0usize, 1, 8192, 65536, 200_000, 0] {
+            release_zlib_encoder();
             for kind in 0..3 {
                 let bytes: Vec<u8> = (0..n)
                     .map(|i| match kind {
@@ -522,15 +565,21 @@ mod tests {
                         _ => (i * 37) as u8,
                     })
                     .collect();
-                let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Level::default());
-                encoder.write_all(&bytes).unwrap();
-                let expected = encoder.finish().unwrap();
-                for _ in 0..2 {
-                    assert_eq!(
-                        Compression::Zlib.encode(&bytes).unwrap(),
-                        expected,
-                        "{n} bytes, kind {kind}"
-                    );
+                let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), ZLIB_LEVEL);
+                zlib.write_all(&bytes).unwrap();
+                let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Level::default());
+                gzip.write_all(&bytes).unwrap();
+                for (codec, expected) in [
+                    (Compression::Zlib, zlib.finish().unwrap()),
+                    (Compression::Gzip, gzip.finish().unwrap()),
+                ] {
+                    for _ in 0..2 {
+                        assert_eq!(
+                            codec.encode(&bytes).unwrap(),
+                            expected,
+                            "{codec:?}, {n} bytes, kind {kind}"
+                        );
+                    }
                 }
             }
         }

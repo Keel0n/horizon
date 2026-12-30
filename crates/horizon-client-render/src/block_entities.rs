@@ -44,7 +44,8 @@ fn next_sign_revision() -> u64 {
     NEXT_SIGN_REVISION.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Monotonic sign-data revision owned by a [`BlockEntities`] store.
+/// Monotonic revision of the data signs and skulls draw from, owned by a [`BlockEntities`]
+/// store.
 /// Uses a process-wide counter so distinct worlds and dimension switches never collide.
 struct SignRevision(u64);
 
@@ -216,7 +217,8 @@ pub struct BlockEntities {
     /// The API snapshots a client's mod block entities are ticked with
     /// (`take_client_snapshots`), by position.
     client_snapshots: FxHashMap<Pos, ClientSnapshot>,
-    /// Bumped whenever any [`BlockEntity::Sign`] in `map` may have changed.
+    /// Bumped whenever any [`BlockEntity::Sign`] or [`BlockEntity::Skull`] in `map` may have
+    /// changed: what they show is drawn from their data.
     sign_revision: SignRevision,
 }
 
@@ -965,7 +967,7 @@ impl BlockEntities {
     /// its index entries: the root transaction opened, and only its commit publishes what it
     /// removed.
     pub fn defer_retirement(&mut self) {
-        self.retiring.get_or_insert_with(Vec::new);
+        self.retiring.get_or_insert_default();
     }
     /// Whether a transaction is open: between `defer_retirement` and `publish_retirement`.
     pub fn defers_retirement(&self) -> bool {
@@ -1055,6 +1057,21 @@ impl BlockEntities {
             .map(|(p, data)| (*p, data.clone()))
             .collect()
     }
+    /// Attachment maps in the given chunks, grouped by chunk for a save batch:
+    /// one pass over the map, keeping each chunk's map order.
+    pub fn chunk_attachments_by_chunk(
+        &self,
+        chunks: &FxHashSet<(i32, i32)>,
+    ) -> FxHashMap<(i32, i32), Vec<(Pos, horizon_mod_runtime::attachments::Attachments)>> {
+        let mut grouped: FxHashMap<(i32, i32), Vec<_>> = FxHashMap::default();
+        for (p, data) in &self.attachments {
+            let key = (p.0 >> 4, p.2 >> 4);
+            if chunks.contains(&key) {
+                grouped.entry(key).or_default().push((*p, data.clone()));
+            }
+        }
+        grouped
+    }
     /// Restore a loaded block entity's attachment map.
     pub fn restore_attachments(
         &mut self,
@@ -1129,7 +1146,7 @@ impl BlockEntities {
             _ => None,
         }
     }
-    /// Revision bumped whenever any [`BlockEntity::Sign`] in this store may have changed.
+    /// Revision bumped whenever any sign or skull in this store may have changed.
     pub fn sign_revision(&self) -> u64 {
         self.sign_revision.0
     }
@@ -1186,7 +1203,7 @@ impl BlockEntities {
         let pos = &self.stored(*pos);
         self.wake(pos);
         let entity = self.map.get_mut(pos)?;
-        if matches!(entity, BlockEntity::Sign(_)) {
+        if matches!(entity, BlockEntity::Sign(_) | BlockEntity::Skull(_)) {
             self.sign_revision.0 = next_sign_revision();
         }
         Some(entity)
@@ -1270,7 +1287,7 @@ impl BlockEntities {
         replace_identity: bool,
     ) -> Option<BlockEntity> {
         let new_is_mod = matches!(entity, BlockEntity::Mod(_));
-        let new_is_sign = matches!(entity, BlockEntity::Sign(_));
+        let new_has_text = matches!(entity, BlockEntity::Sign(_) | BlockEntity::Skull(_));
         let same_type = |old: &BlockEntity| match (old, &entity) {
             (BlockEntity::Mod(old), BlockEntity::Mod(new)) => old.id() == new.id(),
             (old, new) => std::mem::discriminant(old) == std::mem::discriminant(new),
@@ -1294,7 +1311,7 @@ impl BlockEntities {
             // chunk's replacement is (`replaced`).
             self.replaced.insert(pos);
         }
-        if new_is_sign || matches!(old, Some(BlockEntity::Sign(_))) {
+        if new_has_text || matches!(old, Some(BlockEntity::Sign(_) | BlockEntity::Skull(_))) {
             self.bump_sign_revision();
         }
         if self.on_load_enabled && new_identity && new_is_mod {
@@ -1347,7 +1364,7 @@ impl BlockEntities {
         if absent {
             note_listed(&mut self.listed, pos, Some(entity));
         }
-        if matches!(entity, BlockEntity::Sign(_)) {
+        if matches!(entity, BlockEntity::Sign(_) | BlockEntity::Skull(_)) {
             self.sign_revision.0 = next_sign_revision();
         }
         entity
@@ -1453,7 +1470,7 @@ impl BlockEntities {
         self.wake(pos);
         self.cancel(pos);
         let removed = self.map.remove(pos);
-        if matches!(removed, Some(BlockEntity::Sign(_))) {
+        if matches!(removed, Some(BlockEntity::Sign(_) | BlockEntity::Skull(_))) {
             self.bump_sign_revision();
         }
         unindex_chunk(&mut self.by_chunk, pos);
@@ -1469,7 +1486,7 @@ impl BlockEntities {
         let pos = &self.stored(*pos);
         self.wake(pos);
         let entity = self.map.remove(pos)?;
-        if matches!(entity, BlockEntity::Sign(_)) {
+        if matches!(entity, BlockEntity::Sign(_) | BlockEntity::Skull(_)) {
             self.bump_sign_revision();
         }
         unindex_chunk(&mut self.by_chunk, pos);
@@ -1515,10 +1532,10 @@ impl BlockEntities {
         self.note_box(pos, Some(&entity));
         note_listed(&mut self.listed, pos, Some(&entity));
         self.note_sign_editor(pos, &entity);
-        let is_sign = matches!(entity, BlockEntity::Sign(_));
+        let has_text = matches!(entity, BlockEntity::Sign(_) | BlockEntity::Skull(_));
         index_chunk(&mut self.by_chunk, pos);
         let old = self.map.insert(pos, entity);
-        if is_sign || matches!(old, Some(BlockEntity::Sign(_))) {
+        if has_text || matches!(old, Some(BlockEntity::Sign(_) | BlockEntity::Skull(_))) {
             self.bump_sign_revision();
         }
         if old.is_none() && !self.live.contains_key(&pos) && !self.pending.contains_key(&pos) {
@@ -1549,7 +1566,7 @@ impl BlockEntities {
         let sign_dropped = self
             .map
             .iter()
-            .any(|(p, e)| matches!(e, BlockEntity::Sign(_)) && gone(p));
+            .any(|(p, e)| matches!(e, BlockEntity::Sign(_) | BlockEntity::Skull(_)) && gone(p));
         let dropped = self.map.retain_keys(|p| !gone(p));
         self.forget_dropped(&dropped);
         if sign_dropped {
@@ -1583,12 +1600,12 @@ impl BlockEntities {
         let generations = &mut self.generations;
         let observer = self.attachment_observer.as_ref();
         let sign_editors = &mut self.sign_editors;
-        let mut sign_changed = false;
+        let mut text_changed = false;
         self.map.retain(|p, e| {
-            let was_sign = matches!(e, BlockEntity::Sign(_));
+            let had_text = matches!(e, BlockEntity::Sign(_) | BlockEntity::Skull(_));
             let kept = keep(p, e);
-            if was_sign && (!kept || may_mutate_kept) {
-                sign_changed = true;
+            if had_text && (!kept || may_mutate_kept) {
+                text_changed = true;
             }
             if !kept {
                 retire_attachments(attachments, observer, generations, p);
@@ -1600,12 +1617,12 @@ impl BlockEntities {
                 forget_listed(listed, p);
                 unindex_chunk(by_chunk, p);
                 sign_editors.remove(p);
-            } else if matches!(e, BlockEntity::Sign(_)) && may_mutate_kept {
-                sign_changed = true;
+            } else if matches!(e, BlockEntity::Sign(_) | BlockEntity::Skull(_)) && may_mutate_kept {
+                text_changed = true;
             }
             kept
         });
-        if sign_changed {
+        if text_changed {
             self.bump_sign_revision();
         }
     }
@@ -1641,12 +1658,12 @@ impl BlockEntities {
             .flatten()
             .copied()
             .collect();
-        let mut removed_sign = false;
+        let mut removed_text = false;
         for p in &positions {
             let Some(removed) = self.map.remove(p) else {
                 continue;
             };
-            removed_sign |= matches!(removed, BlockEntity::Sign(_));
+            removed_text |= matches!(removed, BlockEntity::Sign(_) | BlockEntity::Skull(_));
             retire_attachments(
                 &mut self.attachments,
                 self.attachment_observer.as_ref(),
@@ -1663,10 +1680,21 @@ impl BlockEntities {
             self.sign_editors.remove(p);
             self.wake(p);
         }
-        if removed_sign {
+        if removed_text {
             self.bump_sign_revision();
         }
         self.retire_taken(gone);
+    }
+    /// Gives back, table by table, room far above what each holds ([`horizon_core::room`]).
+    pub fn trim(&mut self) {
+        self.map.trim();
+        horizon_core::room::map(&mut self.generations);
+        horizon_core::room::map(&mut self.by_chunk);
+        // Not `live`: `take_back`'s fallback registers tickers in its iteration order.
+        let need = self.asleep.len();
+        horizon_core::room::set(&mut self.asleep, need);
+        let need = self.ticker_orders.len();
+        horizon_core::room::vec(&mut self.ticker_orders, need);
     }
     /// Gives back the room the tables kept from a larger view.
     pub fn shrink_to_fit(&mut self) {
@@ -1726,13 +1754,14 @@ impl BlockEntities {
             self.new_generation(p);
             self.wake(&p);
             let new_is_mod = matches!(e, BlockEntity::Mod(_));
-            let new_is_sign = matches!(e, BlockEntity::Sign(_));
+            let new_has_text = matches!(e, BlockEntity::Sign(_) | BlockEntity::Skull(_));
             self.note_box(p, Some(&e));
             note_listed(&mut self.listed, p, Some(&e));
             self.note_sign_editor(p, &e);
             index_chunk(&mut self.by_chunk, p);
             let old = self.map.insert(p, e);
-            touched_sign |= new_is_sign || matches!(old, Some(BlockEntity::Sign(_)));
+            touched_sign |=
+                new_has_text || matches!(old, Some(BlockEntity::Sign(_) | BlockEntity::Skull(_)));
             if old.is_some() {
                 self.replaced.insert(p);
             }
@@ -1896,9 +1925,18 @@ impl BlockEntities {
         let idx = self.tickers.iter().position(|slot| *slot == ticker)?;
         self.ticker_orders.get(idx).copied()
     }
+    /// The block entity still bound to a slot from [`Self::tickers`]. Its
+    /// position is already the stored one. A removed slot stays invalid even
+    /// if another block entity has since been placed at the same position.
+    pub fn live_entity(&self, (pos, slot): (Pos, u32)) -> Option<&BlockEntity> {
+        if self.live.get(&pos) != Some(&slot) {
+            return None;
+        }
+        self.map.get(&pos)
+    }
     /// Whether a slot from `tickers` still ticks.
-    pub fn is_live(&self, (pos, slot): (Pos, u32)) -> bool {
-        self.live.get(&pos) == Some(&slot) && self.map.contains_key(&pos)
+    pub fn is_live(&self, ticker: (Pos, u32)) -> bool {
+        self.live_entity(ticker).is_some()
     }
     /// Frees the slot at `pos` (the block entity stays).
     pub fn forget(&mut self, pos: &Pos) {
@@ -2640,13 +2678,18 @@ mod tests {
         }
         assert_eq!(order(&mut b, &s), [(0, 0, 0), (1, 0, 0), (2, 0, 0)]);
         // Replacing keeps the slot; removing and placing again appends.
+        let slots = b.ticker_slots();
         b.insert((0, 0, 0), hopper());
         b.remove(&(1, 0, 0));
         b.insert((1, 0, 0), hopper());
         assert_eq!(order(&mut b, &s), [(0, 0, 0), (2, 0, 0), (1, 0, 0)]);
+        assert!(b.live_entity(slots[0]).is_some());
+        assert!(b.live_entity(slots[1]).is_none());
         // Take and put keep it; an idle state frees it, ticking again appends.
         let (lease, e) = b.take(&(0, 0, 0)).unwrap();
+        assert!(b.live_entity(slots[0]).is_none());
         b.put(lease, e);
+        assert!(b.live_entity(slots[0]).is_some());
         assert_eq!(order(&mut b, &s), [(0, 0, 0), (2, 0, 0), (1, 0, 0)]);
         s.insert((2, 0, 0), 2);
         b.state_changed((2, 0, 0), 1, 2);

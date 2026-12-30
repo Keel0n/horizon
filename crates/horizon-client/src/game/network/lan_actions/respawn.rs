@@ -396,11 +396,14 @@ impl Game<'_> {
             return;
         };
         let dying = host.hub.guests[gi].health <= 0.0 && !host.hub.guests[gi].dead;
-        // The killing blow, for the death hooks.
-        let blow = (dying && !mod_api::__private::mods().is_empty())
-            .then(|| self.guest_damage_source(conn));
+        // The killing blow, read before the death takes `/kill`'s cause.
+        let fatal = dying.then(|| self.guest_damage_source(conn));
+        // The same, for the death hooks.
+        let blow = fatal
+            .clone()
+            .filter(|_| !mod_api::__private::mods().is_empty());
         // The hit `living_death` hears with it, for the drops too.
-        let hit = blow
+        let hit = fatal
             .as_ref()
             .and_then(|(damage_type, _)| self.guest_death_hit(gi, damage_type));
         if dying && self.guest_death_canceled(gi, conn) {
@@ -683,7 +686,7 @@ impl Game<'_> {
                     .guest_combat
                     .get(&conn)
                     .is_some_and(|c| c.recently_hit_by_player(self.world.game_time));
-            let dropping = crate::game::creatures::DyingDrops {
+            let mut dropping = crate::game::creatures::DyingDrops {
                 entity: id as u32,
                 kind: "minecraft:player",
                 player: Some(uuid),
@@ -722,6 +725,24 @@ impl Game<'_> {
             if consumed && catalyst_xp > 0 {
                 self.guest_catalyst_trigger(gi, conn, at);
             }
+            // `dropAllDeathLoot` rolls the loot table first, with the inventory still on.
+            let mut loot = Vec::new();
+            if drops.is_some()
+                && let Some((damage_type, causing)) = &fatal
+            {
+                let credit = self
+                    .guest_combat
+                    .get(&conn)
+                    .and_then(|c| c.player_credit(self.world.game_time));
+                let hurt = super::death_state::death_source(hit.as_deref(), damage_type, *causing);
+                let killer = credit.and_then(|credit| self.resolve_player_credit(credit));
+                let projectile = hit.as_ref().and_then(|hit| hit.projectile);
+                loot = self.guest_death_loot(conn, id, &hurt, projectile, killer);
+                if !loot.is_empty() && self.provenance_on() {
+                    let killer = self.provenance_player_actor(credit.map(|credit| credit.0));
+                    dropping.mint = Some(crate::game::creatures::MobMint::new(killer));
+                }
+            }
             // ServerPlayer.die: a spectator never reaches dropAllDeathLoot. The
             // experience hook runs before item drops so `living_experience_drop`
             // precedes `living_drops`; orbs still spawn after the items drop,
@@ -749,7 +770,9 @@ impl Game<'_> {
                 .flatten();
             self.as_guest(conn, |game| {
                 if let Some(eyes) = drops {
-                    game.drop_inventory(eyes, &dropping);
+                    // `Entity.spawnAtLocation`: at the feet.
+                    let loot = loot.into_iter().map(|stack| (stack, at, 0)).collect();
+                    game.drop_inventory(eyes, loot, &dropping);
                 }
                 game.score_player_died();
                 if let Some(kind) = &killer {

@@ -326,9 +326,9 @@ mod tests {
         assert!(outfit(vec![cap.clone()]) != outfit(Vec::new()));
         let slim = Outfit {
             slim: true,
-            ..outfit(vec![cap])
+            ..outfit(vec![cap.clone()])
         };
-        assert!(slim != outfit(vec![item("cap", false)]));
+        assert!(slim != outfit(vec![cap]));
     }
 
     #[test]

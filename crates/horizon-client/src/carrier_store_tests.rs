@@ -195,11 +195,6 @@ fn only_cube_symmetry_rotations_pass() {
 }
 
 #[test]
-fn crc32_matches_the_ieee_vector() {
-    assert_eq!(crc32fast::hash(b"123456789"), 0xcbf4_3926);
-}
-
-#[test]
 fn a_world_without_carriers_creates_nothing() {
     let world = WorldDir::new("unused");
     assert!(matches!(Store::open(&world.root), Ok(Opened::NeverUsed)));

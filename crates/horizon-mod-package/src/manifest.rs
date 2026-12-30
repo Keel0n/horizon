@@ -209,7 +209,7 @@ pub enum Rule {
 #[serde(deny_unknown_fields)]
 pub struct RuleDetails {
     /// Every version when left out.
-    #[serde(default = "any_version")]
+    #[serde(default)]
     pub version: semver::VersionReq,
     /// Why, shown when the rule fails.
     #[serde(default)]
@@ -224,10 +224,6 @@ pub struct RuleDetails {
 
 fn both_sides() -> Side {
     Side::Both
-}
-
-fn any_version() -> semver::VersionReq {
-    semver::VersionReq::STAR
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -279,6 +275,11 @@ pub struct Native {
     /// declaration grants it, so users and reviewers can see which mods talk beyond the game server.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub udp_socket: bool,
+    /// Whether the mod may read and change the player's saved servers (`saved_servers`, `add_saved_server`,
+    /// `remove_saved_server`); default off. Only this mod's own declaration grants it, so users and reviewers can
+    /// see which mods read the addresses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved_servers: bool,
 }
 
 /// One declared game internal, as listed in the pinned game's `internals.json`.
@@ -386,17 +387,25 @@ impl Internal {
     }
 }
 
-/// Reads a manifest stream up to [`MAX_MANIFEST`] bytes, checking byte length before UTF-8.
-fn read_manifest_text(reader: impl Read) -> Result<String, String> {
+/// Check the byte limit before decoding, so a valid prefix never stands in for the whole file.
+pub(crate) fn read_bounded_text(
+    reader: impl Read,
+    name: &str,
+    limit: u64,
+) -> Result<String, String> {
     let mut bytes = Vec::new();
     reader
-        .take(MAX_MANIFEST + 1)
+        .take(limit + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("{MANIFEST}: {e}"))?;
-    if bytes.len() as u64 > MAX_MANIFEST {
-        return Err(format!("{MANIFEST}: over {} MiB", MAX_MANIFEST >> 20));
+        .map_err(|e| format!("{name}: {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("{name}: over {} MiB", limit >> 20));
     }
-    String::from_utf8(bytes).map_err(|e| format!("{MANIFEST}: {e}"))
+    String::from_utf8(bytes).map_err(|e| format!("{name}: {e}"))
+}
+
+pub(crate) fn read_manifest_text(reader: impl Read) -> Result<String, String> {
+    read_bounded_text(reader, MANIFEST, MAX_MANIFEST)
 }
 
 impl Manifest {
@@ -742,22 +751,24 @@ impl Manifest {
     pub fn owned_namespaces(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.id.as_str()).chain(self.namespaces.iter().map(String::as_str))
     }
-    /// The refusal of a `side = "server"` mod whose code declares registry content (one of
-    /// `declared`, each its registry kind and id, in a namespace it owns), naming the mod, the
-    /// kind and the id: every client must have that content.
+    /// The refusal of a `side = "server"` or `side = "both_optional"` mod whose code declares
+    /// registry content (one of `declared`, each its registry kind and id, in a namespace it
+    /// owns), naming the mod, the kind and the id: every client must have that content.
     pub fn server_only_declaration<'a>(
         &self,
         mut declared: impl Iterator<Item = (&'a str, &'a str)>,
     ) -> Option<String> {
-        if self.side != Side::Server {
-            return None;
-        }
+        let label = match self.side {
+            Side::Server => "server",
+            Side::BothOptional => "both_optional",
+            _ => return None,
+        };
         let (kind, id) = declared.find(|(_, id)| {
             let ns = id.split_once(':').map_or("", |(ns, _)| ns);
             self.owned_namespaces().any(|owned| owned == ns)
         })?;
         Some(format!(
-            "{}: a side = \"server\" mod declares the {kind} {id}, which every client must have; \
+            "{}: a side = \"{label}\" mod declares the {kind} {id}, which every client must have; \
              declare side = \"both\"",
             self.id
         ))
@@ -1005,9 +1016,7 @@ impl Package {
             }
             check_folder_file(path, MANIFEST)?;
             has_wasm = std::fs::symlink_metadata(path.join(WASM)).is_ok();
-            for (name, _) in crate::content::folder_files(path)? {
-                check_folder_file(path, &name)?;
-            }
+            check_folder_contents(path, &crate::content::folder_files(path)?)?;
             read_manifest_text(
                 std::fs::File::open(path.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?,
             )?
@@ -1037,9 +1046,8 @@ impl Package {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("layouts.json: {e}")),
         }
-        if let Some(wasm) = &package.manifest.wasm {
-            let bytes = std::fs::read(path.join(WASM)).map_err(|e| format!("{WASM}: {e}"))?;
-            wasm.check(&bytes).map_err(|e| e.to_string())?;
+        if package.manifest.wasm.is_some() {
+            package.wasm(path)?;
         }
         Ok(package)
     }
@@ -1295,10 +1303,8 @@ impl Package {
         if let Some(icon) = &self.icon {
             files.insert("icon.png".to_string(), icon.bytes().to_vec());
         }
-        if let Some(wasm) = &self.manifest.wasm {
-            let bytes = std::fs::read(root.join(WASM)).map_err(|e| format!("{WASM}: {e}"))?;
-            wasm.check(&bytes).map_err(|e| e.to_string())?;
-            files.insert(WASM.to_owned(), bytes);
+        if self.manifest.wasm.is_some() {
+            files.insert(WASM.to_owned(), self.wasm(root)?);
         }
         if source {
             fn walk(
@@ -1348,10 +1354,9 @@ impl Package {
             let (mut source_bytes, mut source_count) = (0, 0);
             walk(root, root, &mut files, &mut source_bytes, &mut source_count)?
         }
-        files.insert(
-            MANIFEST.to_owned(),
-            std::fs::read(root.join(MANIFEST)).map_err(|e| e.to_string())?,
-        );
+        let file =
+            std::fs::File::open(root.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?;
+        files.insert(MANIFEST.to_owned(), read_manifest_text(file)?.into_bytes());
         Ok(files)
     }
 
@@ -1536,6 +1541,48 @@ pub(crate) fn check_file<R: Read>(
         return Err(ContentFileError::Executable(name.into()));
     }
     Ok(())
+}
+
+fn check_folder_contents(root: &Path, files: &[(String, u64)]) -> Result<(), String> {
+    // Opening thousands of freshly staged files serially can dominate Play on Windows.
+    if !cfg!(windows) || files.len() < 256 {
+        return files
+            .iter()
+            .try_for_each(|(name, _)| check_folder_file(root, name));
+    }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    check_folder_parallel(root, files, workers.min(16).min(files.len() / 128))
+}
+
+fn check_folder_parallel(
+    root: &Path,
+    files: &[(String, u64)],
+    readers: usize,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    // Claim files in walk order. Stop issuing work on refusal, but let in-flight
+    // checks finish: an earlier file can still determine the error we report.
+    let next = AtomicUsize::new(0);
+    let check = || loop {
+        let index = next.fetch_add(1, Relaxed);
+        let (name, _) = files.get(index)?;
+        if let Err(error) = check_folder_file(root, name) {
+            next.store(files.len(), Relaxed);
+            return Some((index, error));
+        }
+    };
+    std::thread::scope(|scope| {
+        // The caller drains the same queue even if no worker can start.
+        let jobs: Vec<_> = (1..readers)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, check).ok())
+            .collect();
+        check()
+            .into_iter()
+            .chain(jobs.into_iter().filter_map(|job| job.join().unwrap()))
+            .min_by_key(|(index, _)| *index)
+            .map_or(Ok(()), |(_, error)| Err(error))
+    })
 }
 
 /// Refuses the project folder's file `name` unless it is a regular file a package may carry.

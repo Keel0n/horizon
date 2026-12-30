@@ -68,6 +68,8 @@ pub struct Rider {
     /// A server's player whose own client moves the mount
     /// (`Entity.isClientAuthoritative`): here it only turns (`tickRidden`).
     pub client: bool,
+    /// The riding player's entity id, for `ridden_travel`.
+    pub entity: u32,
 }
 
 /// The coat and markings a horse's `Variant` int shows: `Horse.getVariant`
@@ -445,12 +447,12 @@ pub fn moved_by_client(m: &Mob) -> bool {
         s => moved_by_rider(s) && controlled(m),
     }
 }
-/// `ItemBasedSteering.boost`: 140 to 980 ticks of extra speed.
+/// `ItemBasedSteering.boost`: 140 to 700 ticks of extra speed.
 pub fn boost(m: &mut Mob) -> bool {
     if m.extra.counter2 > 0 {
         return false;
     }
-    m.extra.counter2 = m.random.next_int_bound(841).unwrap_or(0) + 140;
+    m.extra.counter2 = m.random.next_int_between_inclusive(140, 700).unwrap_or(140);
     m.extra.counter = 0;
     true
 }
@@ -613,9 +615,9 @@ pub fn make_mad(m: &mut Mob, events: &mut Vec<MobEvent>) {
     };
     m.voice(sound, events);
 }
-/// What `Horse`, `AbstractChestedHorse` (donkeys, mules, llamas) and
-/// `ZombieHorse.mobInteract` do with a held item before
-/// `AbstractHorse.mobInteract`.
+/// What `Horse`, `AbstractChestedHorse` (donkeys, mules, llamas),
+/// `ZombieHorse` and `Camel.mobInteract` do with a held item before the click
+/// goes on to the saddle, armour and seat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeldItem {
     /// `isFood`: `fedFood`, whether it eats or not.
@@ -626,7 +628,8 @@ pub enum HeldItem {
 /// That branch for a click with `item` (empty for none): no rider, not
 /// opening a tamed adult's inventory (`sneaking`), not a baby while the
 /// player holds a golden dandelion (`dandelion`; zombie horses skip that
-/// check). An untamed mount is made mad here.
+/// check). An untamed mount is made mad here. `Camel.mobInteract` checks
+/// neither the rider nor the dandelion, and refuses nothing.
 pub fn held_item(
     m: &mut Mob,
     item: &str,
@@ -634,15 +637,33 @@ pub fn held_item(
     dandelion: bool,
     events: &mut Vec<MobEvent>,
 ) -> Option<HeldItem> {
+    match hand_item(m, item, sneaking, dandelion) {
+        Some(HeldItem::Refused) => {
+            make_mad(m, events);
+            Some(HeldItem::Refused)
+        }
+        answer => answer,
+    }
+}
+
+/// Whether [`held_item`] answers [`HeldItem::Feed`] for the click: the hand
+/// holds the mount's food and nothing keeps the click from the food branch.
+pub fn offers_food(m: &Mob, item: &str, sneaking: bool, dandelion: bool) -> bool {
+    hand_item(m, item, sneaking, dandelion) == Some(HeldItem::Feed)
+}
+
+/// [`held_item`]'s answer, without the sound of a mount made mad.
+fn hand_item(m: &Mob, item: &str, sneaking: bool, dandelion: bool) -> Option<HeldItem> {
     let species = m.species();
+    let camel = matches!(species, Species::Camel | Species::CamelHusk);
     let checks_dandelion = match species {
         Species::Horse | Species::Donkey | Species::Mule => true,
         Species::Llama | Species::TraderLlama => true,
-        Species::ZombieHorse => false,
+        Species::ZombieHorse | Species::Camel | Species::CamelHusk => false,
         _ => return None,
     };
     let open_inventory = !m.is_baby() && m.extra.tame && sneaking;
-    if m.rider.is_some()
+    if (m.rider.is_some() && !camel)
         || open_inventory
         || (checks_dandelion && m.is_baby() && dandelion)
         || item.is_empty()
@@ -658,10 +679,9 @@ pub fn held_item(
     if food {
         return Some(HeldItem::Feed);
     }
-    if m.extra.tame {
+    if camel || m.extra.tame {
         return None;
     }
-    make_mad(m, events);
     Some(HeldItem::Refused)
 }
 /// `RandomStandGoal`.
@@ -862,21 +882,83 @@ pub fn set_jump_strength(m: &mut Mob, value: f64) {
     m.extra.vector[0] = value;
     set_base(m, Attr::JumpStrength, value);
 }
+/// The input as if each held key counted in full. The rider's own client scales its keys
+/// (0.98, sneaking, using an item) and the server does not, and a mod must see one value on both.
+pub(super) fn full_strength(input: [f32; 3], r: Rider, species: Species) -> [f32; 3] {
+    let [mut x, y, mut z] = input;
+    if r.strafe != 0.0 {
+        x /= r.strafe.abs();
+    }
+    // Only horses and camels travel on an amount of forward; the others on its direction.
+    let by_direction = matches!(
+        species,
+        Species::Pig
+            | Species::Strider
+            | Species::HappyGhast
+            | Species::Nautilus
+            | Species::ZombieNautilus
+    );
+    if r.forward != 0.0 && !by_direction {
+        z /= r.forward.abs();
+    }
+    [x, y, z]
+}
+/// `ridden_travel`: a mod may change the input the mount is about to travel on and the way it
+/// faces. `before` is its yaw and pitch from before this step.
+fn ask_mods(m: &mut Mob, context: &LoopContext, before: [f32; 2]) {
+    let Some(r) = m.rider else {
+        return;
+    };
+    let travels_on = [m.ai.xxa, m.ai.yya, m.ai.zza];
+    let asked = full_strength(travels_on, r, m.species());
+    let mut input = asked;
+    let turned = [m.yaw, m.head_pitch];
+    let mut rotation = turned;
+    crate::motion::native_ridden_travel(
+        context,
+        m.id,
+        &m.kind.id,
+        r.entity,
+        before,
+        &mut input,
+        &mut rotation,
+    );
+    if input.iter().all(|v| v.is_finite()) {
+        // What the mod left alone stays as vanilla has it.
+        let [x, y, z]: [f32; 3] = std::array::from_fn(|i| {
+            if input[i] == asked[i] {
+                travels_on[i]
+            } else {
+                input[i]
+            }
+        });
+        [m.ai.xxa, m.ai.yya, m.ai.zza] = [x, y, z];
+    }
+    if rotation != turned && rotation.iter().all(|v| v.is_finite()) {
+        [m.yaw, m.head_pitch] = rotation;
+        m.body_yaw = m.yaw;
+        m.head_yaw = m.yaw;
+    }
+}
 /// The mount takes its rider's input (`getRiddenInput`, `tickRidden`).
 pub fn ridden_step(m: &mut Mob, context: &LoopContext, w: Option<&MobWorld>) {
     let Some(r) = m.rider else {
         return;
     };
+    // A rider's client move has already turned the server's mount this tick.
+    let before = m.extra.turned_from.take().unwrap_or([m.yaw, m.head_pitch]);
     // AbstractHorse.tickRidden: not pressing forward ends the gallop.
     if hoof_steps(m.species()) && r.forward <= 0.0 {
         m.ai.steps.gallop = 0;
     }
     // AbstractNautilus.tickRidden turns half way toward the rider.
     if super::nautilus::is_nautilus(m.species()) {
-        return super::nautilus::ridden(m, w);
+        super::nautilus::ridden(m, w);
+        return ask_mods(m, context, before);
     }
     if m.species() == Species::HappyGhast {
-        return super::happy_ghast::ridden(m);
+        super::happy_ghast::ridden(m);
+        return ask_mods(m, context, before);
     }
     // AbstractHorse.tickRidden: setRot(getRiddenRotation), then the body and
     // head turn with it. A camel that refuses to move keeps its rotation
@@ -908,6 +990,7 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext, w: Option<&MobWorld>) {
         m.set_speed((m.movement_speed() * factor) as f32 * boost);
         m.ai.xxa = 0.0;
         m.ai.zza = 1.0;
+        ask_mods(m, context, before);
         return;
     }
     if super::camel::is_camel(m.species()) {
@@ -927,6 +1010,7 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext, w: Option<&MobWorld>) {
         if super::camel::refuse_to_move(m) {
             m.ai.xxa = 0.0;
             m.ai.zza = 0.0;
+            ask_mods(m, context, before);
             return;
         }
         let forward = if r.forward <= 0.0 {
@@ -942,6 +1026,7 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext, w: Option<&MobWorld>) {
         m.set_speed(m.movement_speed() as f32 + bonus);
         m.ai.xxa = r.strafe * 0.5;
         m.ai.zza = forward;
+        ask_mods(m, context, before);
         if r.jump > 0.0 {
             let mut ev = Vec::new();
             if super::camel::dash(m, context, r.jump, &mut ev, w)
@@ -958,6 +1043,7 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext, w: Option<&MobWorld>) {
     if m.on_ground && r.jump == 0.0 && standing && !m.extra.stand_sliding {
         m.ai.xxa = 0.0;
         m.ai.zza = 0.0;
+        ask_mods(m, context, before);
         return;
     }
     let forward = if r.forward <= 0.0 {
@@ -969,13 +1055,14 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext, w: Option<&MobWorld>) {
     m.set_speed(speed);
     m.ai.xxa = r.strafe * 0.5;
     m.ai.zza = forward;
+    ask_mods(m, context, before);
     if m.on_ground && r.jump > 0.0 {
         // executeRidersJump: getJumpPower(amount) up, a fifth of the input
         // forward along the yaw. The jump strength, the block's jump factor
         // and Jump Boost all go into the impulse.
         let impulse = m.jump_power_with_factor(r.jump, block_jump_factor(m, w));
         m.velocity.y = f64::from(impulse);
-        if forward > 0.0 {
+        if m.ai.zza > 0.0 {
             let (s, c) = (m.yaw.to_radians().msin(), m.yaw.to_radians().mcos());
             m.velocity.x += f64::from(-0.4 * s * r.jump);
             m.velocity.z += f64::from(0.4 * c * r.jump);
@@ -985,6 +1072,14 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext, w: Option<&MobWorld>) {
             rider.jump = 0.0;
         }
     }
+}
+/// After a ridden mount's travel: `travelRidden` hands the rider's input to `travel` and leaves the
+/// mob's own alone, save the forward one `Mob.setSpeed` sets. Kept, it went on moving the mount
+/// after its rider got off: the move control of a mob standing still clears the forward input only.
+pub(super) fn drop_ridden_input(m: &mut Mob) {
+    m.ai.xxa = 0.0;
+    m.ai.yya = 0.0;
+    m.ai.zza = m.ai.speed;
 }
 /// `AbstractHorse.aiStep`'s `moveTail` (one in 200 ticks) and the counter's
 /// step in `tick` (it runs to 8, then stops). A client runs it on its own
@@ -1375,7 +1470,7 @@ mod bolt_pos_tests;
 mod goal_timing_tests {
     use super::*;
     use crate::mobs::sensor_scan_tests::kind;
-    use horizon_core::random::{EntityRandom, LegacyRandom, RandomSource};
+    use horizon_core::random::{EntityRandom, LegacyRandom};
 
     /// `RunAroundLikeCrazyGoal` has no `requiresUpdateEveryTick`, so its `tick`
     /// runs on the full selector updates only, and the roll there is

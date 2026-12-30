@@ -494,3 +494,71 @@ fn a_heart_bound_creaking_ignores_an_evokers_fangs() {
         "no resin spread: {events:?}"
     );
 }
+
+/// `CreakingHeartBlockEntity.creakingHurt` sends the players 20 gray trails from the
+/// creaking to its heart, then `serverTick` one orange and one gray a tick; each is
+/// `sendParticles(trail, true, true, .., 1, 0, 0, 0, 0)`. `Creaking.tearDown` sends 100
+/// pale oak wood and 10 awake heart crumbs around its middle.
+#[test]
+#[ignore = "daily"]
+fn a_hurt_creaking_sends_its_trails_and_a_torn_down_one_its_crumbs() {
+    use horizon_client::particles::ParticleType;
+
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    game.options.dedicated = Some(Vec::new());
+    let (id, at) = heart_with_a_creaking(&mut game);
+    let index = game.mobs.iter().position(|m| m.id == id).unwrap();
+    // How many trails start in the heart's block, and how many elsewhere (the creaking).
+    let trails = |game: &mut Game<'_>| {
+        let sent = std::mem::take(&mut game.creatures.lan_particles);
+        let sent: Vec<_> = sent
+            .iter()
+            .filter(|q| q.options.ty == ParticleType::Trail)
+            .collect();
+        for q in &sent {
+            assert!(q.force, "overrideLimiter");
+            assert_eq!((q.count, q.spread, q.speed), (1, [0.0; 3], [0.0; 3]));
+        }
+        let from_heart = sent
+            .iter()
+            .filter(|q| q.at.map(|v| v.floor() as i32) == [0, 202, 0])
+            .count();
+        (from_heart, sent.len() - from_heart)
+    };
+    trails(&mut game);
+
+    let _ = game.hurt_by_player(index, 2.0, horizon_client::mobs::Damage::player(at));
+    assert_eq!(trails(&mut game), (0, 20), "creakingHurt");
+    game.tick_creaking_heart((0, 202, 0)).unwrap();
+    assert_eq!(trails(&mut game), (1, 1), "serverTick");
+
+    let center = [4.5, 201.0, 4.5];
+    game.creaking_tear_down(center, [0.3, 0.8, 0.3]);
+    let sent = std::mem::take(&mut game.creatures.lan_particles);
+    let crumbs: Vec<_> = sent
+        .iter()
+        .map(|q| {
+            assert_eq!(q.options.ty, ParticleType::BlockCrumble);
+            assert_eq!(
+                (q.at, q.spread, q.speed),
+                (center, [0.3, 0.8, 0.3], [0.0; 3])
+            );
+            assert!(!q.force);
+            let state = game.pack.assets.registry.state(q.state.unwrap()).unwrap();
+            let heart = state.properties.get("creaking_heart_state").cloned();
+            (state.name.to_string(), heart, q.count)
+        })
+        .collect();
+    assert_eq!(
+        crumbs,
+        [
+            ("minecraft:pale_oak_wood".to_owned(), None, 100),
+            (
+                "minecraft:creaking_heart".to_owned(),
+                Some("awake".into()),
+                10
+            ),
+        ]
+    );
+}

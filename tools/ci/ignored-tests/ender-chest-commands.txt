@@ -1,0 +1,1 @@
+horizon-client game::native_player_ender_chest_tests::commands_see_the_current_contents_of_an_open_ender_chest lib daily resources

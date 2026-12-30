@@ -198,8 +198,19 @@ impl Game<'_> {
         if self.spectator() {
             return false;
         }
+        // Painting and frame candidates fire client_targeting on every query,
+        // even off the ray. A listener can change its answer between picks.
+        // Otherwise only membership checks separate these picks, and a match returns.
+        let mut cached = None;
+        let mut pick = || {
+            if self.paintings.is_empty() && self.item_frames.is_empty() {
+                *cached.get_or_insert_with(|| self.pick_entity_hit_at())
+            } else {
+                self.pick_entity_hit_at()
+            }
+        };
         if !self.tnts.is_empty()
-            && let Some((distance, Some(id))) = self.pick_entity_hit_at()
+            && let Some((distance, Some(id))) = pick()
             && self.tnts.iter().any(|tnt| tnt.id as i32 == id)
         {
             if !self.held_range_allows(distance) {
@@ -213,7 +224,7 @@ impl Game<'_> {
         // crosshair takes the click, as primed TNT does: a mob behind it is
         // not attacked through it.
         if !self.falling.is_empty()
-            && let Some((distance, Some(id))) = self.pick_entity_hit_at()
+            && let Some((distance, Some(id))) = pick()
             && self.falling.iter().any(|f| f.id as i32 == id)
         {
             if !self.held_range_allows(distance) {
@@ -223,7 +234,7 @@ impl Game<'_> {
             return true;
         }
         if !self.resident_entities.general.rows.is_empty()
-            && let Some((distance, Some(id))) = self.pick_entity_hit_at()
+            && let Some((distance, Some(id))) = pick()
             && let Some(target @ super::commands::Target::General(_)) = self.level_entity(id)
         {
             if !self.held_range_allows(distance) {
@@ -292,8 +303,7 @@ impl Game<'_> {
     /// sounds.
     pub(super) fn attack_mob(&mut self, index: usize) {
         let attack = self.attack_of(self.player.as_ref().map_or(0, |p| p.entity_id));
-        let target_kind = self.mobs[index].kind.id.clone();
-        let target_kind = format!("minecraft:{}", target_kind.trim_start_matches("minecraft:"));
+        let target_kind = super::native_hooks::mob_kind(&self.mobs[index]);
         let ((amount, scale, crit, magic), admitted) =
             self.melee_damage_with_admission(&target_kind, true, Some(self.mobs[index].id));
         // Player.onAttack: the hit starts the attack strength again, hurt or not.
@@ -502,6 +512,23 @@ impl Game<'_> {
                 .play("minecraft:entity.player.attack.nodamage", from, 1.0, 1.0);
         }
     }
+
+    /// `Player.attack`'s critical decision for an admitted living hit. The
+    /// server-only API runs first; the wider hook inherits its changes.
+    pub(super) fn decide_critical_hit(
+        &mut self,
+        target: &str,
+        vanilla: bool,
+        multiplier: &mut f32,
+    ) -> bool {
+        let mut critical = vanilla;
+        if self.is_logical_server() {
+            self.native_critical_hit(target, vanilla, &mut critical, multiplier);
+        }
+        self.native_critical_hit_v2(target, vanilla, &mut critical, multiplier);
+        critical
+    }
+
     /// `Player.attack`'s damage against `target_kind` (with the attack
     /// strength and whether it is a critical hit): the weapon and effects
     /// scaled by the attack strength, a mace's smash, the critical hit, then
@@ -538,7 +565,7 @@ impl Game<'_> {
         let mut crit = vanilla_crit;
         let mut multiplier = if vanilla_crit { 1.5 } else { 1.0 };
         if living && damaging {
-            self.native_critical_hit(target_kind, vanilla_crit, &mut crit, &mut multiplier);
+            crit = self.decide_critical_hit(target_kind, vanilla_crit, &mut multiplier);
         }
         if crit {
             amount *= multiplier;

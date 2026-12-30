@@ -195,7 +195,7 @@ pub(in crate::game) fn assert_tnt_blast(game: &mut Game<'_>, protected: bool) {
         at.y.floor() as i32,
         at.z.floor() as i32,
     );
-    let registry = game.pack.assets.registry;
+    let registry = &game.pack.assets.registry;
     let portal = registry.default_state("minecraft:nether_portal").unwrap();
     let obsidian = registry.default_state("minecraft:obsidian").unwrap();
     let dirt = registry.default_state("minecraft:dirt").unwrap();
@@ -221,7 +221,7 @@ pub(in crate::game) fn assert_tnt_blast(game: &mut Game<'_>, protected: bool) {
     }
     game.world.set(x, y, z + 1, dirt).unwrap();
     let id = game.tnts[0].id;
-    game.portals.entities.insert(
+    game.portals.level.entities.insert(
         id,
         PortalState {
             cooldown: if protected { 0 } else { 300 },

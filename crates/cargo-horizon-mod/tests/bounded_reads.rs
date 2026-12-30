@@ -13,7 +13,8 @@ impl Fixture {
             "../../target/bounded-{name}-{}",
             std::process::id()
         ));
-        fs::create_dir_all(&p).unwrap();
+        // The SDK base `run_launcher` names: it answers that it has no release.
+        fs::create_dir_all(p.join("no-sdk")).unwrap();
         Self(p)
     }
     fn run(&self, args: &[&str]) -> String {
@@ -131,6 +132,9 @@ fn bounded_update_old_catalog() {
     large(&path, 256 << 20);
     let before = fs::read(&manifest).unwrap();
     let newer = "c".repeat(40);
+    let entry = f.0.join(".horizon/cache").join(&newer);
+    fs::create_dir_all(&entry).unwrap();
+    kept_sdk::keep_index(&entry, &newer);
     let error = f.run(&["update", "--horizon", &newer]);
     assert!(
         error.contains("internals.json") && error.contains("268435456"),

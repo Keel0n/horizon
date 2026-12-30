@@ -14,9 +14,12 @@ fn a_mod_adds_no_whitelist_entry_without_a_dedicated_server() {
 #[ignore = "daily"]
 fn a_name_no_player_can_have_is_refused() {
     with_guests(|game| {
+        let dir = tempfile::tempdir().unwrap();
+        game.server_lists = Some(super::native_server_moderation_tests::lists(dir.path()));
         assert!(!game.whitelist_add(1, ""));
         // 17 characters: one over the 16 a player name allows.
         assert!(!game.whitelist_add(1, "seventeen_chars_x"));
         assert!(!game.whitelist_add(1, "bad name"));
+        assert!(game.whitelist_add(1, "sixteen_chars_xx"));
     });
 }

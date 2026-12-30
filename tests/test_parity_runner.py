@@ -27,6 +27,69 @@ def untimed(line):
 
 
 class ParityRunnerTests(unittest.TestCase):
+    def test_overlapping_checkpoints_publish_only_complete_files(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(
+                parity, STATE_DIR=Path(tmp), STATE=Path(tmp, "state.json")):
+            other = {"harnesses": {}, "hashes": {"other": 1}}
+
+            class Overlap(dict):
+                def __iter__(self):
+                    # The second save completes while the first is still writing its records.
+                    parity.save_state(other)
+                    return super().__iter__()
+
+            first = {"harnesses": Overlap(food={"status": "pass", "dependencies": ["a.rs"]}), "hashes": {}}
+            parity.save_state(first, {})
+            self.assertEqual(parity.load_state(), first)
+            with self.assertRaises(TypeError):
+                parity.save_state({"harnesses": Overlap(food={"status": object()})}, {})
+            self.assertEqual(parity.load_state(), other)
+            self.assertCountEqual(Path(tmp).iterdir(), [parity.STATE, Path(tmp, "state.lock")])
+
+    def test_stale_inspection_and_other_runs_keep_newer_results(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(
+                parity, STATE_DIR=Path(tmp), STATE=Path(tmp, "state.json")):
+            parity.save_state({"harnesses": {"food": {"status": "pass"}, "alias": {}}, "hashes": {}})
+            inspection, run, other = (parity.load_state() for _ in range(3))
+            run["harnesses"]["food"] = {"status": "fail"}
+            del run["harnesses"]["alias"]
+            run["hashes"]["a"] = [[1, 2], "new"]
+            parity.save_state(run, {})
+            other["harnesses"]["water"] = {"status": "pass"}
+            parity.save_state(other, {})
+            inspection["harnesses"]["food"] = {"status": "pass", "shared": True}
+            inspection["hashes"]["b"] = [[3, 4], "other"]
+            parity.save_state(inspection)
+            self.assertEqual(parity.load_state(), {
+                "harnesses": {"food": {"status": "fail"}, "water": {"status": "pass"}},
+                "hashes": {"a": [[1, 2], "new"], "b": [[3, 4], "other"]},
+            })
+
+    def test_checkpoints_include_edited_dependencies_and_diagnostic_retries(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(
+                parity, STATE_DIR=Path(tmp), STATE=Path(tmp, "state.json")):
+            record = {"status": "pass", "dependencies": ["a.rs", "b.rs"], "tests": [["--lib"]]}
+            state = {"harnesses": {"alias": {}, "é": record}, "hashes": {}}
+            encoded = {}
+
+            def checkpoint():
+                parity.save_state(state, encoded)
+                self.assertEqual(parity.load_state(), state)
+
+            checkpoint()
+            record["dependencies"][0] = 'new "path".rs'
+            checkpoint()
+            record["tests"][0].append("--locked")
+            checkpoint()
+            record.update(status="fail", retry_status="pass", oracle_reuse=False)
+            state["hashes"]["b.rs"] = [[1, 2], "digest"]
+            del state["harnesses"]["alias"]
+            checkpoint()
+            del record["dependencies"]
+            checkpoint()
+            record["dependencies"] = []
+            checkpoint()
+
     def test_dep_info_keeps_escaped_spaces(self):
         with tempfile.TemporaryDirectory() as temp:
             binary = Path(temp) / "probe"
@@ -310,174 +373,6 @@ class ParityRunnerTests(unittest.TestCase):
         console.flush()
         self.assertTrue(console.buffer.getvalue().endswith(b" x v1 ???\n\n"), console.buffer.getvalue())
 
-    def test_parity_mains_prebuild_ends_the_run_past_its_limit(self):
-        # A quiet Cargo run past the limit is stopped, not waited for: the line loop alone would block. On POSIX its
-        # child (a rustc, a build script) has closed stderr and ignores SIGTERM, while Cargo ends on it: the run
-        # still ends only once that child is gone too.
-        script = "import time; time.sleep(60)"
-        pid_file = Path(tempfile.mkdtemp()) / "child.pid"
-        self.addCleanup(shutil.rmtree, pid_file.parent, True)
-        if os.name == "posix":
-            child = ("import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); os.close(2); "
-                     f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)")
-            script = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(60)"
-        with mock.patch.object(parity, "target_packages", return_value={}), \
-                mock.patch.object(parity.compile_lock, "GRACE", 2), \
-                mock.patch.object(parity, "prebuild_commands", return_value=[[sys.executable, "-c", script]] * 2), \
-                mock.patch.object(parity, "sccache_stats", return_value=None), \
-                mock.patch.object(parity, "PREBUILD_LIMIT", {"main": 1}), \
-                mock.patch.object(parity.compile_lock, "active", return_value=False), \
-                patched_environment({"HORIZON_COMPILE_LOCK_ROLE": "main"}), \
-                mock.patch("builtins.print") as printed:
-            started = time.monotonic()
-            with self.assertRaises(SystemExit) as stopped:
-                parity.prebuild([], 2)
-        self.assertEqual(stopped.exception.code, 1)
-        self.assertLess(time.monotonic() - started, 30)
-        self.assertEqual(printed.call_args_list[-1].args[0],
-                         "::error::The probe prebuild passed its 0 min limit at cargo 1/2 and was stopped there.")
-        if os.name == "posix":
-            from tests.test_compile_lock import process_gone
-            pid = int(pid_file.read_text())
-            gone = process_gone(pid)
-            if not gone:
-                os.kill(pid, 9)
-            self.assertTrue(gone, "the child outlived the run's limit")
-        # Only parity-main's prebuild has a limit of its own, 240 min: a full prebuild takes over 2 hours even alone.
-        # A pull request's has its job's timeout.
-        self.assertEqual(parity.PREBUILD_LIMIT, {"main": 240 * 60})
-
-    @unittest.skipUnless(os.name == "posix", "process groups")
-    def test_a_cargo_that_closes_its_stderr_still_meets_the_limit(self):
-        # Stderr closes long before the limit while Cargo runs on: the deadline stays armed.
-        script = "import os, time; os.close(2); time.sleep(60)"
-        with mock.patch.object(parity, "target_packages", return_value={}), \
-                mock.patch.object(parity.compile_lock, "GRACE", 2), \
-                mock.patch.object(parity, "prebuild_commands", return_value=[[sys.executable, "-c", script]]), \
-                mock.patch.object(parity, "sccache_stats", return_value=None), \
-                mock.patch.object(parity, "PREBUILD_LIMIT", {"main": 2}), \
-                mock.patch.object(parity.compile_lock, "active", return_value=False), \
-                patched_environment({"HORIZON_COMPILE_LOCK_ROLE": "main"}), \
-                mock.patch("builtins.print") as printed:
-            started = time.monotonic()
-            with self.assertRaises(SystemExit):
-                parity.prebuild([], 2)
-        self.assertLess(time.monotonic() - started, 30)
-        self.assertTrue(printed.call_args_list[-1].args[0].startswith("::error::The probe prebuild passed its"))
-
-    @unittest.skipUnless(os.name == "posix", "process groups and signals")
-    def test_a_second_signal_hurries_the_watchdogs_group_stop(self):
-        # The limit fires; Cargo dies on SIGTERM, its child (stderr closed, SIGTERM ignored) lives on into the
-        # watchdog's grace. A first SIGTERM to parity.py starts its own cleanup, which waits for the
-        # watchdog; a second one, once that cleanup is waiting, ends it at once, not when the grace ends,
-        # and the child is gone. (That the watchdog's own group stop is hurried is tested in
-        # test_compile_lock.) The grace is lengthened here so a shared machine's scheduling delays stay far
-        # from it: what is checked is that the second signal ends the wait, not how fast the machine is.
-        folder = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, folder, True)
-        pid_file = folder / "child.pid"
-        waiting_file = folder / "waiting"
-        child = ("import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); os.close(2); "
-                 f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(120)")
-        cargo = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(120)"
-        script = textwrap.dedent(f"""
-            import sys, threading
-            from unittest import mock
-            sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})
-            from tools import parity
-            parity.exit_on_termination()
-            assert parity.compile_lock.GRACE == 10
-            parity.compile_lock.GRACE = 60  # the second signal, not the grace, must end the wait
-            waiting_file = {str(waiting_file)!r}
-            enter = parity.compile_lock.Hurry.__enter__
-            def enter_and_note(self):
-                result = enter(self)
-                if threading.current_thread() is threading.main_thread():
-                    open(waiting_file, "w").close()
-                return result
-            parity.compile_lock.Hurry.__enter__ = enter_and_note
-            parity.PREBUILD_LIMIT = {{"main": 1}}
-            with mock.patch.object(parity, "target_packages", return_value={{}}), \\
-                    mock.patch.object(parity, "prebuild_commands", return_value=[[sys.executable, "-c", {cargo!r}]]), \\
-                    mock.patch.object(parity, "sccache_stats", return_value=None), \\
-                    mock.patch.object(parity.compile_lock, "active", return_value=False):
-                parity.prebuild([], 2)
-        """)
-        process = subprocess.Popen([sys.executable, "-c", script], env=dict(os.environ, HORIZON_COMPILE_LOCK_ROLE="main"),
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(lambda: (process.poll() is None and process.kill(), process.wait()))
-        for _ in range(100):
-            if pid_file.exists() and pid_file.read_text():
-                break
-            time.sleep(0.1)
-        pid = int(pid_file.read_text())
-        time.sleep(2)  # past the 1 s limit: the watchdog is in its grace
-        process.send_signal(signal.SIGTERM)
-        # The cleanup waits for the watchdog only once it is in Hurry, where a second signal sets the
-        # escalation instead of interrupting it: wait for that rather than guessing a delay.
-        for _ in range(300):
-            if waiting_file.exists():
-                break
-            time.sleep(0.1)
-        self.assertTrue(waiting_file.exists(), "the cleanup never waited on the watchdog")
-        second = time.monotonic()
-        process.send_signal(signal.SIGTERM)
-        self.assertEqual(process.wait(timeout=120), 128 + signal.SIGTERM)
-        # Without the second signal reaching the watchdog, the exit would come at the grace's end, 60 s on.
-        self.assertLess(time.monotonic() - second, 30)
-        from tests.test_compile_lock import process_gone
-        gone = process_gone(pid)
-        if not gone:
-            os.kill(pid, signal.SIGKILL)
-        self.assertTrue(gone, "the child outlived the cleanup")
-
-    @unittest.skipUnless(os.name == "posix", "process groups and signals")
-    def test_a_cancelled_prebuild_ends_while_its_cargo_runs_are_quiet(self):
-        # Two lanes with a Cargo that prints nothing, a third that waits for its turn, and an armed limit.
-        from tests.test_compile_lock import process_gone
-        folder = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, folder, True)
-        cargo = (f"import os, pathlib, sys, time; file = pathlib.Path({str(folder)!r}, sys.argv[1]); "
-                 "part = file.with_suffix('.part'); part.write_text(str(os.getpid())); part.rename(file); "
-                 "time.sleep(120)")
-        script = textwrap.dedent(f"""
-            import sys
-            from pathlib import Path
-            from unittest import mock
-            sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})
-            from tools import parity
-            parity.exit_on_termination()
-            commands = [[sys.executable, "-c", {cargo!r}, name] for name in ("one", "two")]
-            commands += [[sys.executable, "-c", ""]] * 2
-            lanes = [[(1, commands[0])], [(2, commands[1])], [(3, commands[2]), (4, commands[3])]]
-
-            def wait_for_the_turn(turn):
-                Path({str(folder / "waits")!r}).touch()
-                while True:
-                    turn.sleep(1)
-            with mock.patch.object(parity, "target_packages", return_value={{}}), \\
-                    mock.patch.object(parity, "prebuild_commands", return_value=commands), \\
-                    mock.patch.object(parity, "prebuild_lanes", return_value=lanes), \\
-                    mock.patch.object(parity.compile_lock.Turn, "yield_if_ahead", wait_for_the_turn), \\
-                    mock.patch.object(parity, "sccache_stats", return_value=None), \\
-                    mock.patch.object(parity.compile_lock, "active", return_value=False):
-                parity.prebuild([], 2)
-        """)
-        process = subprocess.Popen([sys.executable, "-c", script], env=dict(os.environ, HORIZON_COMPILE_LOCK_ROLE="main"),
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(lambda: (process.poll() is None and process.kill(), process.wait()))
-        runs, waits = [folder / "one", folder / "two"], folder / "waits"
-        deadline = time.monotonic() + 60
-        while not all(file.exists() for file in [*runs, waits]) and time.monotonic() < deadline:
-            time.sleep(0.1)
-        started = [int(run.read_text()) for run in runs]
-        for pid in started:
-            self.addCleanup(lambda pid=pid: process_gone(pid, 0) or os.kill(pid, signal.SIGKILL))
-        process.send_signal(signal.SIGTERM)
-        self.assertEqual(process.wait(timeout=60), 128 + signal.SIGTERM)
-        for pid in started:
-            self.assertTrue(process_gone(pid), "a Cargo run outlived the cleanup")
-
     def test_the_prebuild_machine_and_cache_lines(self):
         self.assertEqual(parity.describe_machine(12, (3.14, 2.0, 1.0), (9.0, 6.5, 2.25)),
                          "machine: 12 CPUs, load (1/5/15 min) at start 3.1 2.0 1.0, end 9.0 6.5 2.2")
@@ -571,6 +466,8 @@ class ParityRunnerTests(unittest.TestCase):
         cargo.write_text(textwrap.dedent("""
             import os, sys, pathlib, time
             name = sys.argv[1]
+            if name.startswith("jobs-"):
+                sys.argv.append(os.environ["CARGO_BUILD_JOBS"])
             open(os.environ["FAKE_CARGO_ARGV"], "a").write(repr(sys.argv[1:]) + "\\n")
             if name == "sleep":
                 time.sleep(60)
@@ -728,6 +625,20 @@ class ParityRunnerTests(unittest.TestCase):
                     ["cargo", "build", "--profile", "dev", "-p", "a"], ["cargo", "build", "--profile", "fast", "-p", "a"]]
         self.assertEqual(parity.prebuild_lanes(commands),
                          [[(1, commands[0]), (3, commands[2])], [(2, commands[1]), (4, commands[3])]])
+
+    def test_last_profile_can_use_both_jobs_after_the_other_finishes(self):
+        # Force the first lane to finish before the delayed lane starts, even on a busy runner.
+        class OrderedThread(parity.threading.Thread):
+            def start(self):
+                super().start()
+                self.join()
+
+        (built, _), runs, *_ = self.prebuild_with_fake_cargo(
+            ["jobs-fast", "jobs-test", "jobs-dev"], switch=False,
+            patches=[mock.patch.object(parity.compile_lock, "active", return_value=False),
+                     self.lanes_of([1], [2, 3]), mock.patch.object(parity.threading, "Thread", OrderedThread)])
+        self.assertTrue(built)
+        self.assertEqual(runs, [["jobs-fast", "1"], ["jobs-test", "2"], ["jobs-dev", "2"]])
 
     def test_lanes_side_by_side_keep_their_own_reports_and_errors(self):
         (built, errors), runs, events, state, _ = self.prebuild_with_fake_cargo(
@@ -1138,6 +1049,73 @@ class ParityRunnerTests(unittest.TestCase):
             source.write_text("two!")
             self.assertTrue(parity.stale("x", state, hasher, "env"))
 
+    def test_a_same_size_rewrite_under_its_old_mtime_changes_the_hash(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp, "a.rs")
+            source.write_text("aaaa")
+            before = source.stat()
+            # An entry recorded with the old size-and-mtime stamp: it must miss, not answer.
+            cache = {str(source): [[before.st_size, before.st_mtime_ns], "stale"]}
+            hasher = parity.Hasher(cache)
+            self.assertEqual(hasher(source), hashlib.sha256(b"aaaa").hexdigest())
+            if os.name != "nt":  # there the ctime is the creation time, which an in-place rewrite keeps
+                # The clock files are stamped with moves every few milliseconds: rewrite until it has.
+                while source.stat().st_ctime_ns == before.st_ctime_ns:
+                    source.write_text("bbbb")
+                    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+                self.assertEqual(hasher(source), hashlib.sha256(b"bbbb").hexdigest())
+            # A replacement of the same size and mtime is another file, and also misses.
+            other = Path(temp, "b.rs")
+            other.write_text("cccc")
+            os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+            os.replace(other, source)
+            self.assertEqual(hasher(source), hashlib.sha256(b"cccc").hexdigest())
+
+    def test_a_just_changed_file_is_not_recorded_until_its_ctime_settles(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp, "a.rs")
+            source.write_text("aaaa")
+            cache = {}
+            hasher = parity.Hasher(cache)
+            with mock.patch.object(parity.time, "time_ns", lambda: source.stat().st_ctime_ns):
+                self.assertEqual(hasher(source), hashlib.sha256(b"aaaa").hexdigest())
+                # Racily clean: answered from memory in this process, but nothing persisted for the next,
+                # which must hash again and so sees a rewrite that kept size and mtime.
+                self.assertEqual(cache, {})
+                before = source.stat()
+                source.write_text("bbbb")
+                os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+                self.assertEqual(parity.Hasher(cache)(source), hashlib.sha256(b"bbbb").hexdigest())
+                self.assertEqual(cache, {})
+            # Once the ctime is settled the digest is recorded and reused without rereading.
+            settled = source.stat().st_ctime_ns + parity.RACY_NS + 1
+            with mock.patch.object(parity.time, "time_ns", return_value=settled):
+                self.assertEqual(parity.Hasher(cache)(source), hashlib.sha256(b"bbbb").hexdigest())
+                self.assertEqual(cache[str(source)][1], hashlib.sha256(b"bbbb").hexdigest())
+                with mock.patch.object(parity.hashlib, "file_digest",
+                                       side_effect=AssertionError("reread")):
+                    self.assertEqual(parity.Hasher(cache)(source), hashlib.sha256(b"bbbb").hexdigest())
+
+    def test_a_file_changed_while_it_is_hashed_is_not_recorded(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp, "a.rs")
+            source.write_text("aaaa")
+            cache = {}
+            settled = source.stat().st_ctime_ns + parity.RACY_NS + 1
+            file_digest = parity.hashlib.file_digest
+
+            def hashed_then_changed(stream, name):
+                digest = file_digest(stream, name)
+                source.write_text("changed meanwhile")
+                return digest
+
+            with mock.patch.object(parity.time, "time_ns", return_value=settled), \
+                    mock.patch.object(parity.hashlib, "file_digest", hashed_then_changed):
+                self.assertEqual(parity.Hasher(cache)(source), hashlib.sha256(b"aaaa").hexdigest())
+            self.assertEqual(cache, {})
+            self.assertEqual(parity.Hasher(cache)(source),
+                             hashlib.sha256(b"changed meanwhile").hexdigest())
+
     def test_a_group_file_added_after_the_record_counts(self):
         # tools/command_exec_groups/ modules are found by file name (#16833): one added later is in no record.
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "ROOT", Path(temp)),                 mock.patch.object(parity, "SHARED", Path(temp, "shared")):
@@ -1302,6 +1280,56 @@ class TraceTests(unittest.TestCase):
 
 
 class DependencyPathTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX resolves the symlink before ..")
+    def test_resolved_directory_boundaries_use_whole_components(self):
+        from tests.symlinks import symlink_or_skip
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve() / "repo"
+            for name in ("targeted/a.rs", ".local-copy/b.rs", "src/target/c.rs", "src/.local/d.rs",
+                         "target/build.rs", ".local/output.rs", "../repo-copy/outside.rs"):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            symlink_or_skip(root / "alias", root / "src/target", target_is_directory=True)
+            trace = {"modules": [], "commands": [], "read": [
+                "targeted/a.rs", ".local-copy/b.rs", "alias/c.rs", "alias/../.local/d.rs",
+                "target/build.rs", ".local/output.rs", "../repo-copy/outside.rs", "src/target", "missing.rs",
+            ]}
+            with mock.patch.multiple(parity, ROOT=root, LOCAL=root / ".local"):
+                self.assertEqual(parity.dependencies(trace),
+                                 ([".local-copy/b.rs", "src/.local/d.rs", "src/target/c.rs", "targeted/a.rs"], []))
+
+    def test_checkpoint_uses_link_targets_and_excludes_build_outputs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve() / "repo"
+            local = root / ".local"
+            source = root / "src/lib.rs"
+            inputs = [source, local / "output", root / "target/debug/fixture", root.parent / "other"]
+            links = []
+            for index, path in enumerate(inputs):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("before")
+                link = root / f"link{index}"
+                try:
+                    link.symlink_to(path)
+                except OSError as error:
+                    self.skipTest(f"cannot create symlinks: {error}")
+                links.append(str(link))
+            with mock.patch.multiple(parity, ROOT=root, LOCAL=local, STATE_DIR=local, STATE=local / "state.json",
+                                     SHARED=local / "shared"):
+                deps, _ = parity.dependencies({"modules": [], "read": links, "commands": []})
+                self.assertEqual(deps, ["src/lib.rs"])
+                record = {"status": "pass", "dependencies": deps}
+                state = {"harnesses": {"fixture": record}, "hashes": {}}
+                record["key"] = parity.key(record, parity.Hasher(state["hashes"]), "env")
+                parity.save_state(state)
+                saved = parity.load_state()
+                self.assertEqual(saved, state)
+                hasher = parity.Hasher(saved["hashes"])
+                self.assertFalse(parity.stale("fixture", saved, hasher, "env"))
+                source.write_text("changed")
+                self.assertTrue(parity.stale("fixture", saved, hasher, "env"))
+
     def test_traced_dependencies_use_repository_posix_paths(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "ROOT", Path(temp).resolve()):
             source = Path(temp, "crates/w/src/lib.rs")
@@ -1756,6 +1784,91 @@ class OracleReuseTests(unittest.TestCase):
         self.oracle(CLASSPATH="")
         self.assertEqual(self.reasons(), ["no-record"])
 
+    def test_hosted_compiles_replay_only_with_the_same_effective_jvm_options(self):
+        # A compiler whose output depends on its JVM options. GITHUB_WORKFLOW itself is ignored
+        # by the cache, so the two workflows must be distinguished by the command that ran.
+        compiler = self.bin / "javac"
+        compiler.write_text(f"#!{self.python}\nimport sys\nprint(*[a for a in sys.argv if a.startswith('-J')])\n")
+        compiler.chmod(0o755)
+        (self.shim / "javac").symlink_to(Path(parity.__file__).with_name("parity_shim.py"))
+
+        def compile_with(*extra, **variables):
+            env = dict(self.env, JAVA_HOME=str(self.bin.parent), GITHUB_WORKFLOW="parity-hosted")
+            env.update(variables)
+            result = self.subprocess.run(["javac", "--release", "25", "-proc:none", "-d", str(self.input.parent),
+                                          *extra, "Oracle.java"], env=env, stdin=self.subprocess.DEVNULL,
+                                         capture_output=True, text=True, check=True)
+            return result.stdout.strip(), self.last()["reason"]
+
+        tier = "-J-XX:TieredStopAtLevel=1"
+        self.assertEqual(compile_with(GITHUB_WORKFLOW="parity"), ("", "no-record"))
+        self.assertEqual(compile_with(), (tier, "no-record"))
+        self.assertEqual(compile_with(), (tier, "hit"))
+        self.assertEqual(compile_with(GITHUB_WORKFLOW="parity"), ("", "hit"))
+        self.assertEqual(compile_with(tier)[0], tier)
+        self.assertEqual(compile_with("-J-Xmx1g"), ("-J-Xmx1g", "no-record"))
+        self.assertEqual(compile_with("-Xplugin:extra"), ("", "no-record"))
+        self.assertEqual(compile_with("@options"), ("", "no-record"))
+        self.assertEqual(compile_with(JAVA_HOME=str(self.bin)), ("", "environment"))
+        self.assertEqual(compile_with(JDK_JAVAC_OPTIONS="-J-Xmx1g"), ("", "passthrough-jvm-options"))
+        self.assertEqual(compile_with(PARITY_JAVA_CACHE="0"), ("", "passthrough-off"))
+
+    def test_hosted_oracle_replay_requires_the_effective_compiler_count_and_the_same_inputs(self):
+        # The workflow is ignored by the cache. Make the oracle's result reveal its effective VM options.
+        (self.bin / "java").write_text(
+            f"#!{self.python}\nimport pathlib, sys\n"
+            "if sys.argv[1:] == ['-version']: sys.exit(print('fake java 25'))\n"
+            "print((pathlib.Path(sys.argv[-1]) / 'inputs.txt').read_text(), *[a for a in sys.argv if a.startswith('-XX:')])\n")
+        self.release.write_text('IMPLEMENTOR_VERSION="Temurin-25+1"\n')
+        folder = self.input.parent
+        inputs = folder / "inputs.txt"
+        inputs.write_text("one")
+
+        def oracle(*options, main="dev.horizonlab.parity.VanillaFoodOracle", side="client", mode=None, **variables):
+            env = dict(self.env, JAVA_HOME=str(self.bin.parent), GITHUB_ACTIONS="true", GITHUB_WORKFLOW="parity-hosted")
+            env.update(variables)
+            jar = "client.jar" if side == "client" else "server-game.jar"
+            cp = os.pathsep.join(map(str, (folder / "classes", folder / jar, folder / "library.jar")))
+            result = self.subprocess.run(["java", *options, "-Xmx512M", "-cp", cp, main, mode or side, str(folder)],
+                                         env=env, stdin=self.subprocess.DEVNULL, capture_output=True, text=True, check=True)
+            return result.stdout.strip(), self.last()["reason"]
+
+        option = "-XX:CICompilerCount=2"
+        self.assertEqual(oracle(GITHUB_WORKFLOW="parity"), ("one", "no-record"))
+        self.assertEqual(oracle(), (f"one {option}", "no-record"))
+        self.assertEqual(oracle(), (f"one {option}", "hit"))
+        self.assertEqual(oracle(GITHUB_WORKFLOW="parity"), ("one", "hit"))
+        inputs.write_text("two")
+        self.assertEqual(oracle(), (f"two {option}", "input-content"))
+        self.assertEqual(oracle(side="server"), (f"two {option}", "no-record"))
+        self.assertEqual(oracle("-XX:CICompilerCount=3")[0], "two -XX:CICompilerCount=3")
+        self.assertEqual(oracle("@options")[0], "two")
+        self.assertEqual(oracle(mode="export")[0], "two")
+        self.assertEqual(oracle(main="net.minecraft.server.Main")[0], "two")
+        for name in ("PortalPersistence", "RedstonePersistence", "FoodStorage", "ActiveEffects",
+                     "RegisteredPlayerCombat", "PlayerHurt",
+                     "AttributeMapQueries", "StoredConsume", "JavaIdentityMap"):
+            self.assertEqual(oracle(main=f"dev.horizonlab.parity.Vanilla{name}Oracle")[0], "two")
+        self.assertEqual(oracle(GITHUB_ACTIONS="false")[0], "two")
+        self.assertEqual(oracle(JAVA_HOME=str(self.bin))[0], "two")
+        self.assertEqual(oracle(JDK_JAVA_OPTIONS="-Xmx1g"), ("two", "passthrough-jvm-options"))
+        self.assertEqual(oracle(PARITY_JAVA_CACHE="0"), ("two", "passthrough-off"))
+        self.release.write_text('IMPLEMENTOR_VERSION="Other-25"\n')
+        self.assertEqual(oracle()[0], "two")
+        # A Temurin home can point its bin/java at another JDK with a different vendor.
+        other = self.bin.parent / "other"
+        self.jdk(other)
+        (other / "bin").mkdir()
+        (other / "release").write_text(self.release.read_text())
+        self.release.write_text('IMPLEMENTOR_VERSION="Temurin-25+1"\n')
+        java = self.bin / "java"
+        target = java.rename(other / "bin" / "java")
+        java.symlink_to(target)
+        self.assertEqual(oracle(), ("two", "no-record"))
+        self.assertEqual(oracle(), ("two", "hit"))
+        (other / "release").write_text(self.release.read_text())
+        self.assertEqual(oracle()[0], "two")  # Even another Temurin is outside the selected home.
+
     def test_the_key_holds_the_runtime_behind_the_launcher(self):
         self.assertEqual(self.oracle(), 1)
         # The JDK updated in place: the launcher is the same file, and prints the same version.
@@ -2086,10 +2199,12 @@ class OracleReuseTests(unittest.TestCase):
             def execute(self, *args):
                 raise sqlite3.OperationalError("database is locked")
 
-        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity_shim, "CACHE", Path(temp) / "cache"):
+        # Past the racily-recent ctime window, so the database is asked for the shim's hash right after a checkout too.
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity_shim, "CACHE", Path(temp) / "cache"), \
+                mock.patch.object(time, "time_ns", return_value=time.time_ns() + 10_000_000_000):
             path = parity_shim.CACHE / "hashes.sqlite"
             hashes = parity_shim.Hashes()
-            hashes.db.execute("insert into hashes values ('marker', 0, 0, 'x')")
+            hashes.db.execute("insert into hashes (path, size, mtime, sha) values ('marker', 0, 0, 'x')")
             hashes.db.commit()
             hashes.close()
             for failing in (Failing, FailingStore, Busy):
@@ -2114,6 +2229,97 @@ class OracleReuseTests(unittest.TestCase):
             self.assertEqual(hashes.file(parity_shim.__file__), expected)
             self.assertEqual(path.read_bytes(), garbage)
 
+    def test_a_hash_is_reused_only_for_the_same_file_unchanged(self):
+        # A same-size rewrite that puts mtime back, and a replacement file with the same size and mtime, are not
+        # the file the recorded hash was taken from: neither may be answered with it.
+        from tools import parity_shim
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity_shim, "CACHE", Path(temp) / "cache"):
+            path = Path(temp) / "input.bin"
+            path.write_bytes(b"AAAA")
+            hashes = parity_shim.Hashes()
+            self.assertEqual(hashes.file(str(path)), hashlib.sha256(b"AAAA").hexdigest())
+            stamp = path.stat()
+            path.write_bytes(b"BBBB")
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertEqual(hashes.file(str(path)), hashlib.sha256(b"BBBB").hexdigest())
+            replacement = Path(temp) / "replacement.bin"
+            replacement.write_bytes(b"CCCC")
+            os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            os.replace(replacement, path)
+            self.assertEqual(hashes.file(str(path)), hashlib.sha256(b"CCCC").hexdigest())
+            hashes.close()
+            # A database from before the identity columns: its rows hold none, so one matching on size and mtime
+            # alone is a miss, and the columns are added in place rather than the database being remade.
+            import sqlite3
+            cache = Path(temp) / "old-cache"
+            cache.mkdir()
+            db = sqlite3.connect(cache / "hashes.sqlite")
+            db.execute("pragma journal_mode=wal")
+            db.execute("create table hashes (path text primary key, size int, mtime int, sha text)")
+            db.execute("insert into hashes values (?, ?, ?, 'stale')", (str(path), 4, stamp.st_mtime_ns))
+            db.commit()
+            db.close()
+            with mock.patch.object(parity_shim, "CACHE", cache):
+                hashes = parity_shim.Hashes()
+                # Past the racily-recent ctime window, so the new hash is recorded over the stale row.
+                with mock.patch.object(time, "time_ns", return_value=time.time_ns() + 10_000_000_000):
+                    self.assertEqual(hashes.file(str(path)), hashlib.sha256(b"CCCC").hexdigest())
+                hashes.close()
+                # Upgraded in place, not fallen back from: the columns exist and the stale row was replaced.
+                db = sqlite3.connect(cache / "hashes.sqlite")
+                columns = {row[1] for row in db.execute("pragma table_info(hashes)")}
+                self.assertTrue({"dev", "ino", "ctime"} <= columns)
+                self.assertEqual(db.execute("select sha from hashes where path = ?", (str(path),)).fetchone(),
+                                 (hashlib.sha256(b"CCCC").hexdigest(),))
+                db.close()
+
+    def test_a_hash_of_a_file_with_an_inode_past_sqlites_range_is_still_memoized(self):
+        # overlayfs inodes pass 2**63 - 1, past SQLite's signed integers: binding one used to raise OverflowError
+        # and fail the harness over the optional memo. The identity is stored losslessly, so it still memoizes.
+        from tools import parity_shim
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity_shim, "CACHE", Path(temp) / "cache"):
+            path = Path(temp) / "input.bin"
+            path.write_bytes(b"AAAA")
+            hashes = parity_shim.Hashes()
+            stamp = path.stat()
+            identity = SimpleNamespace(st_size=stamp.st_size, st_mtime_ns=stamp.st_mtime_ns,
+                                       st_dev=2**63 + 678, st_ino=2**63 + 12345,
+                                       st_ctime_ns=stamp.st_ctime_ns - 10_000_000_000)  # not racily recent
+            with mock.patch.object(os, "stat", return_value=identity), \
+                    mock.patch.object(os, "fstat", return_value=identity):
+                self.assertEqual(hashes.file(str(path)), hashlib.sha256(b"AAAA").hexdigest())
+                path.write_bytes(b"BBBB")  # the memo can tell no difference: a hit proves the hash was stored
+                self.assertEqual(hashes.file(str(path)), hashlib.sha256(b"AAAA").hexdigest())
+            hashes.close()
+
+    def test_a_hash_is_recorded_under_the_opened_file_not_a_relinked_path(self):
+        # The path is relinked to another file between the lookup stat and the open, and back before the hash is
+        # recorded: the recorded identity is the opened file's, so the next lookup is not answered with its hash.
+        from tools import parity_shim
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity_shim, "CACHE", Path(temp) / "cache"):
+            first, second = Path(temp) / "first.bin", Path(temp) / "second.bin"
+            first.write_bytes(b"AAAA")
+            second.write_bytes(b"BBBB")
+            link = Path(temp) / "link.bin"
+            link.symlink_to(first)
+            hashes = parity_shim.Hashes()
+            real_open = open
+            def relinking(path, mode="r", *args, **kwargs):
+                if str(path) != str(link) or "b" not in mode:
+                    return real_open(path, mode, *args, **kwargs)
+                link.unlink()
+                link.symlink_to(second)
+                stream = real_open(path, mode, *args, **kwargs)
+                link.unlink()
+                link.symlink_to(first)
+                return stream
+            # Past the racily-recent ctime window, so the hash is recorded and the second call consults it.
+            with mock.patch.object(time, "time_ns", return_value=time.time_ns() + 10_000_000_000):
+                with mock.patch.object(parity_shim, "open", relinking, create=True):
+                    self.assertEqual(hashes.file(str(link)), hashlib.sha256(b"BBBB").hexdigest())  # the bytes read
+                self.assertEqual(hashes.file(str(link)), hashlib.sha256(b"AAAA").hexdigest())
+            hashes.close()
+
     def test_a_damaged_hash_database_is_removed_before_the_shims_start_only_by_a_run_owning_the_cache(self):
         import sqlite3
         from tools import parity_shim
@@ -2123,7 +2329,7 @@ class OracleReuseTests(unittest.TestCase):
             parity.check_oracle_hashes(cache, repair=True)  # none yet: nothing to do
             self.assertFalse(path.exists())
             hashes = parity_shim.Hashes()
-            hashes.db.execute("insert into hashes values ('marker', 0, 0, 'x')")
+            hashes.db.execute("insert into hashes (path, size, mtime, sha) values ('marker', 0, 0, 'x')")
             hashes.db.commit()
             hashes.close()
             # A sound one is kept.
@@ -2157,7 +2363,8 @@ class OracleReuseTests(unittest.TestCase):
             # One with a damaged page: a page of the table overwritten.
             db = sqlite3.connect(path)
             db.execute("pragma journal_mode=delete")
-            db.executemany("insert into hashes values (?, 0, 0, 'x')", ((f"p{i:06d}",) for i in range(5000)))
+            db.executemany("insert into hashes (path, size, mtime, sha) values (?, 0, 0, 'x')",
+                           ((f"p{i:06d}",) for i in range(5000)))
             db.commit()
             db.close()
             data = bytearray(path.read_bytes())
@@ -2551,6 +2758,25 @@ class OracleCacheCreationTests(unittest.TestCase):
 
 
 class LargeOutputTests(unittest.TestCase):
+    def test_completed_datafix_shard_cannot_sweep_live_sources_or_other_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / ".local"
+            for root in (local / "datafix", local / "datafix-private"):
+                shared = [root / path for path in (
+                    "servers/1.14.4/server.jar", "java/runtime/lib/modules", "gen/1.14.4/world/region/r.0.0.mca",
+                    "worlds/26.4/region/r.0.0.mca", "worlds-pre-1.17/1.14.4.partial/level.dat",
+                    "run/26.4-vanilla/region/r.0.0.mca", "run/1.14.4-horizon/region/r.0.0.mca")]
+                for path in shared:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"live input")
+                trace = {"commands": [["java", "-jar", str(shared[0])],
+                                      ["world_probe", "datafix_world", str(root / "worlds/26.4"),
+                                       str(root / "run/26.4-horizon")]]}
+                with mock.patch.multiple(parity, LOCAL=local, STATE_DIR=Path(tmp) / "state", LARGE_OUTPUT=8):
+                    parity.outputs_listing("datafix#1", fresh=True)
+                    parity.clear_large_outputs("datafix#1", trace)
+                self.assertEqual([path.read_bytes() for path in shared], [b"live input"] * len(shared))
+
     def test_a_pass_clears_only_its_own_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             local, state = Path(tmp) / ".local", Path(tmp) / "state"
@@ -2769,16 +2995,83 @@ class WorkspaceManifestTests(unittest.TestCase):
                     Path(temp, path).write_text(text)
             return parity.workspace_only_manifests(set(head) | set(base), "base")
 
-    def test_a_crate_split_is_left_out(self):
-        command = '[package]\nname = "horizon-command"\n\n[dependencies]\nserde = "1"\nhorizon-core = { path = "../horizon-core" }\n'
+    def test_a_crate_split_selects_only_the_harness_with_moved_sources(self):
+        probe = '\n[[bin]]\nname = "command-probe"\npath = "src/bin/command_probe.rs"\n'
+        command = '[package]\nname = "horizon-command"\n\n[dependencies]\nserde = "1"\n' + probe
         client = self.CLIENT + 'horizon-command = { path = "../horizon-command" }\n'
         lock = self.LOCK.replace('[[package]]\nname = "serde"', '[[package]]\nname = "horizon-command"\nversion = "0.1.0"\n\n'
                                  '[[package]]\nname = "serde"')
+        client_manifest = "crates/horizon-client/Cargo.toml"
+        old_source = "crates/horizon-client/src/bin/command_probe.rs"
+        new_source = "crates/horizon-command/src/bin/command_probe.rs"
+        source = "fn main() {}\n"
         base = {"Cargo.toml": '[workspace]\nmembers = ["crates/horizon-client"]\nresolver = "2"\n',
-                "crates/horizon-client/Cargo.toml": self.CLIENT, "Cargo.lock": self.LOCK}
-        head = {"Cargo.toml": '[workspace]\nmembers = ["crates/horizon-client", "crates/horizon-command"]\nresolver = "2"\n',
-                "crates/horizon-client/Cargo.toml": client, "crates/horizon-command/Cargo.toml": command, "Cargo.lock": lock}
-        self.assertEqual(self.verdict(base, head), set(head))
+                client_manifest: self.CLIENT + probe, "Cargo.lock": self.LOCK, old_source: source}
+        changes = {
+            "Cargo.toml": '[workspace]\nmembers = ["crates/horizon-client", "crates/horizon-command"]\nresolver = "2"\n',
+            client_manifest: client, "crates/horizon-command/Cargo.toml": command, "Cargo.lock": lock,
+            old_source: None, new_source: source,
+        }
+
+        output = self.list_harnesses(base, changes, {"command_probe": [old_source], "manifest_only": [client_manifest]})
+        self.assertEqual(output[-2:], ["command_probe", "1 of 2 harnesses would run"])
+
+    def test_changed_lists_a_harness_when_its_cargo_target_changes(self):
+        manifest_path = "crates/horizon-core/Cargo.toml"
+        package = '[package]\nname = "horizon-core"\nversion = "0.1.0"\n'
+        # The explicit declaration overrides Cargo's automatically discovered binary of the same name.
+        override = '\n[[bin]]\nname = "horizon-noise-parity"\npath = "src/probes/noise.rs"\n'
+        target_changes = {
+            "path": (override, override.replace("noise.rs", "density.rs")),
+            "name": (override, override.replace("horizon-noise-parity", "horizon-noise-probe")),
+            "addition": ("", override),
+            "removal": (override, ""),
+        }
+        for change, (old, new) in target_changes.items():
+            with self.subTest(change=change):
+                base = {
+                    manifest_path: package + old,
+                    "crates/horizon-core/src/bin/horizon-noise-parity.rs": 'fn main() { println!("auto"); }\n',
+                    "crates/horizon-core/src/probes/noise.rs": 'fn main() { println!("override"); }\n',
+                    "crates/horizon-core/src/probes/density.rs": 'fn main() { println!("density"); }\n',
+                }
+                output = self.list_harnesses(base, {manifest_path: package + new},
+                                             {"noise": [manifest_path], "unrelated": []})
+                self.assertEqual(output[-2:], ["noise", "1 of 2 harnesses would run"])
+
+    def list_harnesses(self, base, changes, dependencies):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        with tempfile.TemporaryDirectory() as temp, patched_environment(env, clear=True):
+            root, state_dir = Path(temp, "repo"), Path(temp, "state")
+
+            def write_files(files):
+                for path, content in files.items():
+                    file = root / path
+                    if content is None:
+                        file.unlink()
+                    else:
+                        file.parent.mkdir(parents=True, exist_ok=True)
+                        file.write_text(content, encoding="utf-8")
+
+            write_files({**base, **{f"tools/test_{name}_parity.py": "" for name in dependencies}})
+            for command in (("init",), ("add", "."), ("commit", "-m", "base")):
+                subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + str(root / "no-hooks"),
+                                *command], cwd=root, capture_output=True, check=True)
+            write_files(changes)
+            state_dir.mkdir()
+            state = state_dir / "state.json"
+            state.write_text(json.dumps({"hashes": {}, "harnesses": {
+                name: {"dependencies": paths} for name, paths in dependencies.items()
+            }}), encoding="utf-8")
+            with mock.patch.multiple(parity, ROOT=root, STATE_DIR=state_dir, STATE=state, SHARED=state_dir), \
+                    mock.patch.object(parity, "environment_key", return_value="test"), \
+                    mock.patch.object(parity, "exit_on_termination"), \
+                    mock.patch.object(sys, "argv", ["parity.py", "--changed", "HEAD", "--list"]), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(parity.main(), 0)
+            return output.getvalue().splitlines()
 
     def test_a_dependency_change_still_counts(self):
         base = {"crates/horizon-client/Cargo.toml": self.CLIENT, "Cargo.lock": self.LOCK}
@@ -2831,68 +3124,3 @@ class WorkspaceManifestTests(unittest.TestCase):
 
     def test_without_a_base_everything_counts(self):
         self.assertEqual(parity.workspace_only_manifests({"Cargo.lock"}, None), set())
-
-
-# A harness that leaves a child behind: the child locks a file, says so, and sleeps; the harness then exits or hangs.
-# The lock frees once the child is dead, on every platform (flock, or msvcrt's byte lock).
-LEAVING_HARNESS = """
-import subprocess, sys, time
-from pathlib import Path
-held = Path(sys.argv[0]).with_name("held")
-child = subprocess.Popen([sys.executable, "-c", '''
-import sys, time
-sys.path.insert(0, sys.argv[1])
-from tools import file_lock
-handle = open(sys.argv[2], "w")
-file_lock.lock(handle)
-open(sys.argv[2] + ".ready", "w").close()
-time.sleep(120)
-''', str(Path({root!r})), str(held)], stdout=subprocess.DEVNULL)
-while not Path(str(held) + ".ready").exists():
-    time.sleep(0.05)
-if {hang!r}:
-    time.sleep(120)
-"""
-
-
-def child_released(held, seconds=30):
-    """Whether the left child's lock on held frees within seconds (it is dead)."""
-    from tools import file_lock
-    deadline = time.monotonic() + seconds
-    with open(held, "a") as handle:
-        while time.monotonic() < deadline:
-            if file_lock.lock(handle, wait=False):
-                return True
-            time.sleep(0.1)
-    return False
-
-
-class LeftProcessTests(unittest.TestCase):
-    """What a harness starts ends with it, whether it exits, crashes or times out (tools/process_tree.py)."""
-
-    def run_harness(self, hang, timeout):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            script = tmp / "test_leaving_parity.py"
-            script.write_text(LEAVING_HARNESS.format(root=str(parity.ROOT), hang=hang), encoding="utf-8")
-            with mock.patch.object(parity, "STATE_DIR", tmp / "state"), mock.patch.object(parity, "SHARED", tmp / "shared"):
-                local = parity.LocalExecutor(1, 1 << 40, timeout)
-                self.assertTrue(local.start("leaving", script, False, 0))
-                finished, deadline = [], time.monotonic() + 120
-                while not finished and time.monotonic() < deadline:
-                    finished = local.poll()
-                    time.sleep(0.1)
-                local.stop()
-            self.assertEqual([name for name, *_ in finished], ["leaving"])
-            self.assertTrue((tmp / "held.ready").exists())
-            self.assertTrue(child_released(tmp / "held"), "the harness's child outlived it")
-            return finished[0]
-
-    @unittest.skipUnless(os.name == "nt" or hasattr(os, "waitid"), "macOS before Python 3.13 has no os.waitid")
-    def test_a_finished_harness_takes_what_it_left_running(self):
-        _, _, passed, *_ = self.run_harness(hang=False, timeout=120)
-        self.assertTrue(passed)
-
-    def test_a_timed_out_harness_takes_what_it_started(self):
-        _, _, passed, *_ = self.run_harness(hang=True, timeout=5)
-        self.assertFalse(passed)

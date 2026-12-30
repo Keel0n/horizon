@@ -1,0 +1,5 @@
+# /item reaches the item an arrow, trident or fireball holds, using prepared resources.
+horizon-client game::commands::items::ender_mint_tests::a_command_mint_for_a_fireball_records_the_one_it_keeps lib daily resources
+horizon-client game::commands::items::projectile_slot_tests::a_projectile_given_its_own_item_back_lists_the_default_to_send lib daily resources
+horizon-client game::commands::items::projectile_slot_tests::a_projectiles_slot_is_the_item_it_holds lib daily resources
+horizon-client game::commands::items::projectile_slot_tests::an_arrow_given_a_tipped_arrow_carries_its_effect lib daily resources

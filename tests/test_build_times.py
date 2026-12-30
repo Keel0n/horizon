@@ -413,6 +413,60 @@ class RunTests(unittest.TestCase):
         self.assertIn("restored", err)
         self.assertFalse(report["commit"]["dirty"])
 
+    def test_a_killed_touch_restores_the_original_modification_time(self):
+        path = self.root / self.files["horizon-items"]
+        before = path.read_bytes()
+        stamp = 1_500_000_000_000_000_000
+        os.utime(path, ns=(stamp, stamp))
+        bt.Probe(path, self.root).apply("touch", "left-behind")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertGreater(path.stat().st_mtime_ns, stamp)
+
+        code, report, _, err = self.report("--profiles", "dev", "--only", "cold")
+        self.assertEqual(code, 0)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(path.stat().st_mtime_ns, stamp)
+        self.assertIn("restored", err)
+        self.assertFalse(report["commit"]["dirty"])
+        self.assertFalse(bt.pending_note(self.root).exists())
+
+    def test_a_run_killed_after_restoring_bytes_still_restores_the_modification_time(self):
+        path = self.root / self.files["horizon-items"]
+        before = path.read_bytes()
+        stamp = 1_500_000_000_000_000_000
+        os.utime(path, ns=(stamp, stamp))
+        probe = bt.Probe(path, self.root)
+        probe.apply("append", "left-behind")
+        probe.restore_content()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertGreater(path.stat().st_mtime_ns, stamp)
+
+        code, report, _, err = self.report("--profiles", "dev", "--only", "cold")
+        self.assertEqual(code, 0)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(path.stat().st_mtime_ns, stamp)
+        self.assertIn("restored", err)
+        self.assertFalse(report["commit"]["dirty"])
+        self.assertFalse(bt.pending_note(self.root).exists())
+
+    def test_a_failed_timestamp_recovery_keeps_the_pending_note(self):
+        path = self.root / self.files["horizon-items"]
+        before = path.read_bytes()
+        stamp = 1_500_000_000_000_000_000
+        os.utime(path, ns=(stamp, stamp))
+        bt.Probe(path, self.root).apply("touch", "left-behind")
+        note = bt.pending_note(self.root)
+
+        with mock.patch.object(bt.os, "utime", side_effect=OSError("cannot restore times")):
+            with self.assertRaises(OSError):
+                bt.recover_pending(self.root)
+        self.assertTrue(note.exists())
+        self.assertEqual(path.read_bytes(), before)
+
+        self.assertEqual(bt.recover_pending(self.root), path)
+        self.assertEqual(path.stat().st_mtime_ns, stamp)
+        self.assertFalse(note.exists())
+
     def test_a_run_killed_while_writing_the_file_is_undone_too(self):
         path = self.root / self.files["horizon-items"]
         before = path.read_bytes()

@@ -546,7 +546,6 @@ fn read_budget_yields_to_peer_and_sweeps_then_drains_without_stall() {
                 probe: std::array::from_fn(|_| AtomicUsize::new(0)),
                 queue: Mutex::default(),
                 pending: Arc::default(),
-                capped: true,
                 worker: worker.clone(),
             });
             worker.load.fetch_add(1, Ordering::Relaxed);

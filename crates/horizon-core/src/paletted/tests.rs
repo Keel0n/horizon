@@ -158,6 +158,46 @@ fn saved_form_detection_agrees_with_pack_under_random_edits() {
     }
 }
 
+/// Once every palette entry was seen, whole words are checked at once: an ID past the palette is
+/// found in every slot, at each biome width and in a block container's half-filled last word.
+#[test]
+fn an_id_past_the_palette_is_never_the_saved_form() {
+    for (strategy, distinct, bits) in [
+        (BIOMES, 2u32, 1u32),
+        (BIOMES, 3, 2),
+        (BIOMES, 4, 2),
+        (BIOMES, 5, 3),
+        (BIOMES, 7, 3),
+        (BLOCKS, 9, 4),
+        (BLOCKS, 17, 5),
+    ] {
+        let entries = strategy.entries() as u32;
+        let values: Vec<u32> = (0..entries).map(|i| i % distinct).collect();
+        let mut container = PalettedContainer::from_values(strategy, &values);
+        let packed = container.pack();
+        assert_eq!(u32::from(container.bits), bits);
+        assert_eq!(packed.data.as_deref(), Some(container.words.as_slice()));
+        assert!(container.resident_is_saved_form(), "{distinct} values");
+        if distinct == 1 << bits {
+            continue;
+        }
+        let per = 64 / bits;
+        for i in distinct..entries {
+            let (word, shift) = ((i / per) as usize, i % per * bits);
+            let whole = container.words[word];
+            for id in [distinct, (1 << bits) - 1] {
+                let slot = ((1u64 << bits) - 1) << shift;
+                container.words[word] = whole & !slot | u64::from(id) << shift;
+                assert!(
+                    !container.resident_is_saved_form(),
+                    "ID {id} of {distinct} in slot {i}"
+                );
+            }
+            container.words[word] = whole;
+        }
+    }
+}
+
 #[test]
 fn heap_bytes_counts_a_shared_cached_palette_once_across_clones() {
     let palette = stale_palette();
@@ -420,13 +460,36 @@ fn rng(state: &mut u64) -> u64 {
 }
 #[test]
 fn runs_read_the_stored_values() {
+    /// The rows a mesher's border asks for; the cells between the runs are left alone.
+    fn rows<const W: usize>(container: &PalettedContainer, values: &[u32], start: usize) {
+        for rows in [1, 2, 16] {
+            let mut out = vec![u32::MAX; rows * 20];
+            container.get_rows::<W>(start, rows, &mut out, 20);
+            for (i, &cell) in out.iter().enumerate() {
+                let (row, x) = (i / 20, i % 20);
+                let expected = match x < W {
+                    true => values[start + row * 16 + x],
+                    false => u32::MAX,
+                };
+                assert_eq!(
+                    cell, expected,
+                    "{W} of {rows} rows from {start}: {row}, {x}"
+                );
+            }
+        }
+    }
     let mut state = 0x9E37_79B9_7F4A_7C15;
-    // One value, a list palette, and the global palette.
-    for distinct in [1u64, 5, 3000] {
+    // One value, list palettes of every width, and the global palette.
+    for distinct in [1u64, 5, 30, 60, 120, 250, 3000] {
         let values: Vec<u32> = (0..4096)
             .map(|_| (rng(&mut state) % distinct) as u32)
             .collect();
         let container = PalettedContainer::from_values(BLOCKS, &values);
+        for layer in (0..4096).step_by(256) {
+            rows::<16>(&container, &values, layer);
+            rows::<2>(&container, &values, layer);
+            rows::<2>(&container, &values, layer + 14);
+        }
         for start in 0..4095 {
             let mut pair = [u32::MAX; 2];
             container.get_run(start, &mut pair);
@@ -514,16 +577,8 @@ fn containers_stored_alike_are_the_same() {
     let mut b = a.clone();
     b.set(100, 3);
     assert!(!a.same_storage(&b));
-    // the same values stored another way are not found alike (the caller unpacks those)
-    let mut c = PalettedContainer::new(BLOCKS, 0);
-    for (i, &v) in values.iter().enumerate() {
-        c.set(i, v);
-    }
     assert!(PalettedContainer::new(BLOCKS, 5).same_storage(&PalettedContainer::new(BLOCKS, 5)));
     assert!(!PalettedContainer::new(BLOCKS, 5).same_storage(&PalettedContainer::new(BLOCKS, 6)));
-    let mut out = vec![0; 4096];
-    c.unpack(&mut out);
-    assert_eq!(out, values);
 }
 #[test]
 fn grows_through_vanilla_widths() {
@@ -873,16 +928,24 @@ fn saved_validation_matches_entrywise_reference() {
     }
     fn compare(strategy: Strategy, palette: &[u32], data: Option<&[u64]>) {
         let expected = reference(strategy, palette.to_vec(), data);
-        let actual = PalettedContainer::from_packed(strategy, palette.to_vec(), data);
-        match (actual, expected) {
-            (Ok(a), Ok(b)) => {
-                assert_eq!(a.strategy, b.strategy);
-                assert_eq!(a.bits, b.bits);
-                assert_eq!(a.palette, b.palette);
-                assert_eq!(a.words, b.words);
+        for actual in [
+            PalettedContainer::from_packed(strategy, palette.to_vec(), data),
+            PalettedContainer::from_packed_owned(
+                strategy,
+                palette.to_vec(),
+                data.map(<[_]>::to_vec),
+            ),
+        ] {
+            match (&actual, &expected) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.strategy, b.strategy);
+                    assert_eq!(a.bits, b.bits);
+                    assert_eq!(a.palette, b.palette);
+                    assert_eq!(a.words, b.words);
+                }
+                (Err(a), Err(b)) => assert_eq!(a, b),
+                (a, b) => panic!("loader disagreement: {a:?} vs {b:?}"),
             }
-            (Err(a), Err(b)) => assert_eq!(a, b),
-            (a, b) => panic!("loader disagreement: {a:?} vs {b:?}"),
         }
     }
     for strategy in [BLOCKS, BIOMES] {

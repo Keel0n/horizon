@@ -68,6 +68,10 @@ pub enum Item {
 /// (docs/layers.md#file-size).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Switch {
+    /// Keep the pad active alongside the keyboard and mouse in play.
+    MixedInput,
+    /// A trackpad can send keys to change slots, categories and pages.
+    TrackpadShortcuts,
     /// A broken block ticks the pad and a split buzzes, as in Bedrock.
     BlockVibration,
     /// An Xbox One pad's impulse triggers buzz with its handles.
@@ -78,18 +82,26 @@ impl Switch {
     fn caption(self) -> &'static str {
         match self {
             Switch::BlockVibration => "horizon.options.block_vibration",
+            Switch::MixedInput => "horizon.options.mixed_input",
+            Switch::TrackpadShortcuts => "horizon.options.trackpad_shortcuts",
             Switch::ImpulseTriggers => "horizon.options.impulse_triggers",
         }
     }
     fn on(self, s: &Settings) -> bool {
         match self {
             Switch::BlockVibration => s.controller.block_vibration,
+            Switch::MixedInput => s.controller.mixed_input,
+            Switch::TrackpadShortcuts => s.controller.trackpad_shortcuts,
             Switch::ImpulseTriggers => s.controller.impulse_triggers,
         }
     }
     fn toggle(self, s: &mut Settings) {
         match self {
             Switch::BlockVibration => s.controller.block_vibration = !s.controller.block_vibration,
+            Switch::MixedInput => s.controller.mixed_input = !s.controller.mixed_input,
+            Switch::TrackpadShortcuts => {
+                s.controller.trackpad_shortcuts = !s.controller.trackpad_shortcuts
+            }
             Switch::ImpulseTriggers => {
                 s.controller.impulse_triggers = !s.controller.impulse_triggers
             }
@@ -210,6 +222,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                         option(
                             Opt::PadPlayInBackground,
                             "The controller keeps playing while this window isn't focused, and losing focus won't pause.",
+                        ),
+                        switch(Switch::MixedInput, "horizon.options.mixed_input.tooltip"),
+                        switch(
+                            Switch::TrackpadShortcuts,
+                            "horizon.options.trackpad_shortcuts.tooltip",
                         ),
                     ],
                 ),
@@ -429,8 +446,7 @@ impl Item {
         match self {
             Item::Option(Opt::PadEnabled) => Some(c.enabled),
             Item::Option(Opt::PadVibration) => Some(c.vibration),
-            Item::Switch(Switch::BlockVibration) => Some(c.block_vibration),
-            Item::Switch(Switch::ImpulseTriggers) => Some(c.impulse_triggers),
+            Item::Switch(setting) => Some(setting.on(s)),
             Item::Option(Opt::PadPlayInBackground) => Some(c.play_in_background),
             Item::Option(Opt::PadAdaptiveTriggers) => Some(c.adaptive_triggers),
             Item::Option(Opt::PadFlickStick) => Some(c.flick_stick),
@@ -667,7 +683,7 @@ mod tests {
     use super::*;
     use crate::{
         gamepad::Button,
-        hud::{HudAtlas, HudBatch},
+        hud::HudBatch,
         settings_shell::{Columns, Hosted, Shell, Target},
     };
     use winit::keyboard::KeyCode as K;
@@ -690,12 +706,7 @@ mod tests {
     fn key(ui: &mut Ui, s: &mut Settings, key: K) -> Vec<Output> {
         ui.key(s, key, None, false, SIZE)
     }
-    fn atlas() -> HudAtlas {
-        HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            "/nonexistent/horizon-test-assets".into(),
-        ))
-        .unwrap()
-    }
+    use crate::hud::test_atlas as atlas;
     /// Draw a frame, as the options screen does with what it waits on, and the frame's widgets.
     fn draw(ui: &mut Ui, s: &Settings, waiting: Option<Capture>) -> HudBatch {
         let atlas = atlas();
@@ -796,7 +807,12 @@ mod tests {
         ] {
             assert!(items.contains(&Item::Option(opt)), "{opt:?}");
         }
-        for setting in [Switch::BlockVibration, Switch::ImpulseTriggers] {
+        for setting in [
+            Switch::BlockVibration,
+            Switch::ImpulseTriggers,
+            Switch::MixedInput,
+            Switch::TrackpadShortcuts,
+        ] {
             assert!(items.contains(&Item::Switch(setting)), "{setting:?}");
         }
     }
@@ -820,6 +836,15 @@ mod tests {
             ui.click(&mut s, at, SIZE, false, false, false);
             assert!(!read(&s) && ui.changed(), "{item:?}");
         }
+        let mut general = self::ui(Page::General);
+        draw(&mut general, &s, None);
+        let at = general.point_at(&s, SIZE, Item::Switch(Switch::MixedInput));
+        general.click(&mut s, at, SIZE, false, false, false);
+        assert!(s.controller.mixed_input && general.changed());
+        assert!(!s.controller.trackpad_shortcuts);
+        let at = general.point_at(&s, SIZE, Item::Switch(Switch::TrackpadShortcuts));
+        general.click(&mut s, at, SIZE, false, false, false);
+        assert!(s.controller.trackpad_shortcuts);
     }
 
     /// Undo comes with a change, the game's binding of a button too, and goes when a value is

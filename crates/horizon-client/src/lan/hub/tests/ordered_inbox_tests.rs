@@ -83,6 +83,80 @@ fn leaving_physical_guest_keeps_then_discards_its_queued_input_credit() {
     });
 }
 
+/// A region hub checks timeouts on every own poll: its `ticks` can jump with the
+/// coordinator's copy, so gating on a multiple of 20 there could skip keep-alives.
+/// It still never times out the singleplayer owner.
+#[test]
+fn region_hub_kicks_timed_out_guests_but_not_the_singleplayer_owner() {
+    let region_with = |owner: Option<u128>| {
+        let (mut hub, _out) = hub_with_a_guest();
+        hub.guests.update(0, |g| {
+            g.sender = crate::lan::PlayerSender::timed_out_for_test()
+        });
+        hub.singleplayer_owner = owner;
+        let mut region = hub.region_shell();
+        region.guests.push(hub.guests.remove(0));
+        // Not a multiple of 20: the coordinator's counter can jump past the period.
+        region.ticks = 1_234;
+        region
+    };
+
+    let mut silent = region_with(None);
+    with_input_context(|ctx| drop(silent.poll_region(ctx)));
+    assert!(
+        !silent.guests[0].left_reason.is_empty(),
+        "a silent connection is kicked on the region's poll"
+    );
+    let events = with_input_context(|ctx| silent.poll_region(ctx));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HostEvent::Kicked { conn: 1, .. })),
+        "the kick is reported to the region game"
+    );
+
+    let mut owner = region_with(Some(1));
+    with_input_context(|ctx| drop(owner.poll_region(ctx)));
+    assert!(
+        owner.guests[0].left_reason.is_empty(),
+        "the singleplayer owner is never timed out"
+    );
+}
+
+/// A timeout kick queued by a region's poll is delivered when its guest lands back on the
+/// server or merges into another region: the successor hub must inherit the pending notice.
+#[test]
+fn pending_kick_notice_moves_with_a_timed_out_guest_to_the_successor_hub() {
+    for merge in [false, true] {
+        let (mut hub, _out) = hub_with_a_guest();
+        hub.guests.update(0, |g| {
+            g.sender = crate::lan::PlayerSender::timed_out_for_test()
+        });
+        let mut region = hub.region_shell();
+        region.guests.push(hub.guests.remove(0));
+        with_input_context(|ctx| drop(region.poll_region(ctx)));
+        assert!(
+            !region.guests[0].left_reason.is_empty(),
+            "the region's poll queued the timeout kick"
+        );
+        let mut successor = if merge {
+            let mut peer = hub.region_shell();
+            peer.take_peer_guests(&mut region);
+            peer
+        } else {
+            hub.take_guests_back(&mut region);
+            hub
+        };
+        let events = with_input_context(|ctx| successor.poll(ctx));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, HostEvent::Kicked { conn: 1, .. })),
+            "the successor hub delivers the queued kick (merge={merge})"
+        );
+    }
+}
+
 /// Packets held for a player away in a resident region reach its hub in order and none is dropped, a command
 /// among them while a native mod is loaded: the mod's hooks run in the region (`AwayInbox`), and nothing waits for
 /// the server's thread.

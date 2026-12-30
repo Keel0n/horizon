@@ -1,0 +1,3 @@
+# This retaliation test needs the extracted mob registry and a real MobWorld.
+horizon-client-lib mobs::goals::hurt_by_ally_tests::a_hurt_mob_does_not_retaliate_against_a_scoreboard_ally_or_alert_others lib daily resources
+horizon-client-lib mobs::goals::hurt_by_ally_tests::alert_others_skips_the_attackers_scoreboard_allies lib daily resources

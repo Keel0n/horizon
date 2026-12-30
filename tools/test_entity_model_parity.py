@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare entity model geometry and setupAnim poses with the vanilla 26.3 client.
+"""Compare entity model geometry and setupAnim poses with the pinned vanilla client.
 
 The Java oracle bakes each vanilla model layer, builds the model's own render
 state class with the generated walk/age/head/attack inputs (plus per-species
@@ -107,7 +107,7 @@ def renderer_pairs(client):
                        if name.startswith('net/minecraft/client/renderer/') and name.endswith('.class'))
     pairs = baked_layers(subprocess.run(['javap', '-c', '-p', '-cp', str(client), *names], check=True,
                                         capture_output=True, text=True).stdout)
-    if len(pairs) < 150:  # 185 in 26.3
+    if len(pairs) < 150:  # expected renderer count in the pinned client
         sys.exit(f'only {len(pairs)} models found in the renderers: javap prints them in another form now')
     return pairs
 
@@ -202,7 +202,9 @@ ILLAGER = [{'armPose': pose, 'maxCrossbowChargeDuration': 25, 'ticksUsingItem': 
                         'CROSSBOW_CHARGE', 'CELEBRATING']] + [{'isRiding': T, 'armPose': 'CROSSED'}]
 FELINE = [{'isCrouching': T}, {'isSprinting': T}, {'isSitting': T}, {'lieDownAmount': 0.7, 'lieDownAmountTail': 0.5},
           {'relaxStateOneAmount': 0.6}, {'isSitting': T, 'lieDownAmount': 1.0, 'lieDownAmountTail': 0.2}]
-ZOMBIE = [{'isAggressive': T}, {'isCrouching': T}, {'isPassenger': T}, {'isAggressive': T, 'isPassenger': T, 'isCrouching': T}]
+# A swing by its SwingAnimationType: NONE turns the body alone, STAB jabs. Every other case swings a WHACK (1).
+SWINGS = [{'swingAnimation': attack, '@swingType': kind} for kind in (0, 2) for attack in (0.1, 0.45, 0.85)]
+ZOMBIE = SWINGS + [{'isAggressive': T}, {'isCrouching': T}, {'isPassenger': T}, {'isAggressive': T, 'isPassenger': T, 'isCrouching': T}]
 SKELETON = ZOMBIE + [{'isAggressive': T, 'isHoldingBow': T, 'rightArmPose': 'BOW_AND_ARROW'}, {'isHoldingBow': T},
                      {'isAggressive': T, 'isHoldingBow': T, 'rightArmPose': 'BOW_AND_ARROW', 'isCrouching': T}]
 PIGLIN = [{'armPose': pose, 'maxCrossbowChageDuration': 25.0, 'ticksUsingItem': 12.0}

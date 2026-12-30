@@ -114,7 +114,7 @@ mod tests {
     use crate::game::{Audio, Options, Progress, Settings, load_resources};
     use horizon_client::chunk::Chunk;
     use horizon_client::lan::{Joined, NetConfig, Out, PlayerSender, guest::Guest, hub::HubConfig};
-    use horizon_core::position::ChunkPos;
+    use horizon_core::{nbt::Tag, position::ChunkPos};
     use horizon_protocol::packets::configuration::{
         ClientInformation, RegistryTags, TagEntry, UpdateTags,
     };
@@ -375,5 +375,39 @@ mod tests {
             assert_eq!(disconnects(&rx), kicked, "{what}");
             game.lan.as_mut().unwrap().hub.guests.remove(0);
         }
+    }
+
+    /// handleAttack: `Player.cannotAttackWithItem` goes by the stack's own
+    /// `minimum_attack_charge`, whatever the item.
+    #[test]
+    #[ignore = "daily"]
+    fn an_attack_waits_for_the_charge_its_stack_asks_for() {
+        let mut resources = None;
+        let (mut game, _rx) = crate::game::test_pos_guest_tests::game(&mut resources);
+        assert!(game.run_command("summon pig 22.5 101 11 {NoAI:1b}"));
+        game.lan_assign_ids();
+        let pig = game.next_entity as i32;
+        let mut lands = |stack: &ItemStack| {
+            let guests = &mut game.lan.as_mut().unwrap().hub.guests;
+            guests.update(0, |guest| guest.inventory[0] = Some(stack.clone()));
+            // Its tick gives the guest the sword's attack speed.
+            game.tick_guests();
+            // Eight of the 12.5 ticks a sword takes to charge, the server's five included.
+            game.as_guest(2, |g| g.attack_ticks = 3).unwrap();
+            let gi = game.guest_index(2).unwrap();
+            game.guest_attack(2, gi, pig).unwrap()
+        };
+        let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
+        let mut charge = |charge: f32| {
+            let id = "minecraft:minimum_attack_charge";
+            sword.data_mut().other.clear();
+            sword
+                .data_mut()
+                .set_other(id, Some(Tag::Float(charge.to_bits())));
+            sword.clone()
+        };
+        assert!(!lands(&charge(1.0)), "a full charge");
+        assert!(!lands(&charge(0.7)), "seven tenths");
+        assert!(lands(&charge(0.6)), "six tenths");
     }
 }

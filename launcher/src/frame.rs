@@ -216,7 +216,7 @@ impl Launcher {
     /// A sidebar row's state line and its dot (the mockup's `statusOf`), from what the launcher
     /// knows of the instance.
     fn row_state(&self, i: &Instance) -> (Tone, String) {
-        let running = running_ids(self.client.is_some(), self.client_run.as_ref());
+        let running = self.running_instances();
         let phase = row_phase(&i.id, &running, self.starting_instance.as_deref());
         if phase == Some(RowPhase::Running) {
             return (Tone::Live, tr("Running").into());
@@ -322,10 +322,18 @@ impl Launcher {
                 InstanceKind::Default | InstanceKind::Own => {
                     !(on_packs && self.pack_open.is_some()) && selected.as_ref() == Some(&i.id)
                 }
+                InstanceKind::Pack => {
+                    !(on_packs && self.pack_open.is_some())
+                        && selected.as_ref() == Some(&i.id)
+                        && crate::instances_page::registry_pack_on_home(
+                            &self.instances.list,
+                            &i.work,
+                        )
+                        .is_some()
+                }
                 InstanceKind::Port => {
                     on_packs && self.pack_open.as_deref() == Some(&i.id["port:".len()..])
                 }
-                InstanceKind::Pack => false,
             };
             let state = self.row_state(&i);
             let icon = self.glass_instance_icon(&i, 38.);
@@ -407,7 +415,7 @@ impl Launcher {
                                 InstanceKind::Port => {
                                     this.show_modpack(Some(clicked.id["port:".len()..].into()))
                                 }
-                                InstanceKind::Pack => this.show_modpack(None),
+                                InstanceKind::Pack => this.open_registry_pack_home(&clicked.work),
                             }
                             cx.notify();
                         }))
@@ -675,13 +683,9 @@ impl Launcher {
             .pt(px(4.))
             .child(rule());
         // The launcher's own update: the card while open; a dot on Settings while narrow.
-        let updating = match self.self_update {
-            SelfUpdate::Downloading(..) | SelfUpdate::Ready(_) => true,
-            SelfUpdate::Stuck(_) => !self.self_update_hidden,
-            _ => false,
-        };
+        let notice = self.launcher_update().sidebar();
         if open {
-            foot = foot.children(self.rail_update_card(soft, cx));
+            foot = foot.children(notice.map(|notice| self.rail_update_card(notice, soft, cx)));
         }
 
         // Discord keeps its own blurple in every theme, as the icon at rest and the fill under the
@@ -733,7 +737,6 @@ impl Launcher {
             ));
         }
         let links = [
-            ("roadmap", tr("Roadmap"), "map", self.links.roadmap.clone()),
             ("docs", tr("Documentation"), "book", self.links.docs.clone()),
             (
                 "website",
@@ -782,7 +785,7 @@ impl Launcher {
                     .absolute()
                     .top(px(9.))
                     .left(px(27.))
-                    .when(!(updating && !open), |d| d.invisible())
+                    .when(open || notice.is_none(), |d| d.invisible())
                     .child(ui::dot(Tone::Accent(soft))),
             )
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -847,7 +850,7 @@ impl Launcher {
 
     /// The launcher's own update, as a card at the open rail's foot (while one downloads, waits,
     /// or could not be applied).
-    fn rail_update_card(&mut self, soft: u32, cx: &mut Context<Self>) -> Option<Div> {
+    fn rail_update_card(&self, notice: UpdateNotice<'_>, soft: u32, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let card = |title: String, right: Option<String>| {
             div()
@@ -873,15 +876,13 @@ impl Launcher {
                         })),
                 )
         };
-        match &self.self_update {
-            SelfUpdate::Downloading(version, f) => Some(
-                card(
-                    trf("Launcher {version}", &[("version", version)]),
-                    Some(format!("{:.0}%", f * 100.)),
-                )
-                .child(div().mt(px(10.)).child(ui::bar(*f, soft))),
-            ),
-            SelfUpdate::Ready(version) => Some(
+        match notice {
+            UpdateNotice::Downloading(version, f) => card(
+                trf("Launcher {version}", &[("version", version)]),
+                Some(format!("{:.0}%", f * 100.)),
+            )
+            .child(div().mt(px(10.)).child(ui::bar(f, soft))),
+            UpdateNotice::Ready(version) => {
                 card(tr("A new version is available").to_string(), None)
                     .child(
                         ui::text(12.5, FontWeight::NORMAL, ink::NOTE)
@@ -889,64 +890,53 @@ impl Launcher {
                             .child(self.launcher_ready_note(version)),
                     )
                     .child(
-                        ui::solid("update-launcher", tr("Update now"), 32., 13., &t)
-                            .mt(px(10.))
-                            .w_full()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.apply_launcher_update(cx);
-                                cx.notify();
-                            })),
-                    ),
-            ),
-            SelfUpdate::Stuck(error) if !self.self_update_hidden => {
-                let why = self.launcher_update_help(error.as_deref());
-                let url = backend::download_page(&self.links.website);
-                Some(
-                    card(tr("A new version is available").to_string(), None)
-                        .child(
-                            ui::text(12.5, FontWeight::NORMAL, ink::NOTE)
-                                .mt(px(6.))
-                                .child(why),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
+                        self.update_button(
+                            ui::solid("update-launcher", tr("Update now"), 32., 13., &t)
                                 .mt(px(10.))
-                                .when(self.launcher_download_available(), |actions| {
-                                    actions.child(
-                                        ui::solid(
-                                            "download-launcher",
-                                            tr("Download again"),
-                                            32.,
-                                            13.,
-                                            &t,
-                                        )
-                                        .w_full()
-                                        .on_click(move |_, _, cx| cx.open_url(&url)),
-                                    )
-                                })
-                                .child(
+                                .w_full(),
+                            UpdateAction::Apply,
+                            cx,
+                        ),
+                    )
+            }
+            UpdateNotice::Recovery {
+                error, download, ..
+            } => card(tr("A new version is available").to_string(), None)
+                .child(
+                    ui::text(12.5, FontWeight::NORMAL, ink::NOTE)
+                        .mt(px(6.))
+                        .child(self.launcher_update_help(error)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .mt(px(10.))
+                        .when_some(download, |actions, action| {
+                            actions.child(
+                                self.update_button(
                                     ui::solid(
-                                        "dismiss-launcher-update",
-                                        tr("Dismiss"),
+                                        "download-launcher",
+                                        tr("Download again"),
                                         32.,
                                         13.,
                                         &t,
                                     )
-                                    .w_full()
-                                    .on_click(cx.listener(
-                                        |this, _: &ClickEvent, _, cx| {
-                                            this.self_update_hidden = true;
-                                            cx.notify();
-                                        },
-                                    )),
+                                    .w_full(),
+                                    action,
+                                    cx,
                                 ),
+                            )
+                        })
+                        .child(
+                            self.dismiss_update_button(
+                                ui::solid("dismiss-launcher-update", tr("Dismiss"), 32., 13., &t)
+                                    .w_full(),
+                                cx,
+                            ),
                         ),
-                )
-            }
-            _ => None,
+                ),
         }
     }
 
@@ -1048,7 +1038,7 @@ impl Launcher {
                     }
                     this.account_menu = !this.account_menu;
                     if this.account_menu {
-                        this.accounts = Accounts::load();
+                        this.replace_accounts(Accounts::load());
                         this.load_profile_heads();
                     }
                     cx.notify();
@@ -1442,7 +1432,7 @@ impl Launcher {
             );
         // Horizon's own instance can be removed once another instance exists; none while a game runs.
         let can_delete = (instance.kind != InstanceKind::Default || self.instances.list.len() > 1)
-            && self.client.is_none()
+            && !self.game_running()
             && self.starting_client.is_none();
         let gone = instance.id.clone();
         let delete = ui::menu_row("row-menu-delete", "delete-02", delete_label, true, &t);

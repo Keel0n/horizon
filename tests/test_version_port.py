@@ -1,3 +1,4 @@
+import copy
 import json
 from pathlib import Path
 import tempfile
@@ -85,6 +86,64 @@ class ReportDiffTests(unittest.TestCase):
         self.assertEqual(result["changed"]["a"]["states"], [2, 3])
         self.assertEqual(result["changed"]["a"]["default"], [{"p": "x"}, {"p": "y"}])
         self.assertEqual((result["state_ids_shifted"], result["first_shifted"]), (1, "b"))
+
+    def test_block_state_ids_are_matched_by_properties_not_array_position(self):
+        def block(first):
+            return {"properties": {"axis": ["x", "y", "z"], "lit": ["false"]},
+                    "states": [{"id": first + i, "properties": {"axis": axis, "lit": "false"},
+                                **({"default": True} if axis == "y" else {})}
+                               for i, axis in enumerate(("x", "y", "z"))]}
+        old = {"axis": block(10), "later": block(20)}
+
+        def swapped(name, blocks):
+            states = blocks[name]["states"]
+            states[1]["id"], states[2]["id"] = states[2]["id"], states[1]["id"]
+            states.sort(key=lambda state: state["id"])
+
+        identical = copy.deepcopy(old)
+        reordered = copy.deepcopy(old)
+        reordered["axis"]["states"].reverse()
+        for state in reordered["axis"]["states"]:
+            state["properties"] = dict(reversed(list(state["properties"].items())))
+        within_block = copy.deepcopy(old)
+        swapped("axis", within_block)
+        enumeration = copy.deepcopy(within_block)
+        enumeration["axis"]["properties"]["axis"] = ["x", "z", "y"]
+        multiple = copy.deepcopy(within_block)
+        swapped("later", multiple)
+        whole_shift = copy.deepcopy(old)
+        for state in whole_shift["axis"]["states"]:
+            state["id"] += 1
+        new_state = copy.deepcopy(old)
+        new_state["axis"]["states"].append({"id": 13, "properties": {"axis": "extra", "lit": "false"}})
+        new_state["axis"]["properties"]["axis"].append("extra")
+        removed_end = copy.deepcopy(old)
+        removed_end["axis"]["states"].pop()
+        removed_end["axis"]["properties"]["axis"].remove("z")
+        removed_start = copy.deepcopy(old)
+        removed_start["axis"]["states"].pop(0)
+        removed_start["axis"]["properties"]["axis"].remove("x")
+        block_added = {**old, "new": block(30)}
+        block_removed = {"axis": old["axis"]}
+
+        for label, blocks, expected in (
+                ("identical", identical, (0, None)),
+                ("state/property array order only", reordered, (0, None)),
+                ("within-block swap", within_block, (1, "axis")),
+                ("property enumeration reordered", enumeration, (1, "axis")),
+                ("two blocks shifted", multiple, (2, "axis")),
+                ("whole shift", whole_shift, (1, "axis")),
+                ("new state, existing IDs stable", new_state, (0, None)),
+                ("removed last state, existing IDs stable", removed_end, (0, None)),
+                ("removed first state, retain minimum-ID diagnostic", removed_start, (1, "axis")),
+                ("block added", block_added, (0, None)),
+                ("block removed", block_removed, (0, None))):
+            with self.subTest(label=label):
+                result = port.diff_blocks(old, blocks)
+                self.assertEqual((result["state_ids_shifted"], result["first_shifted"]), expected)
+        self.assertEqual(port.diff_blocks(old, within_block)["changed"], {})
+        self.assertEqual(port.diff_blocks(old, new_state)["state_count"], [6, 7])
+        self.assertEqual(port.diff_blocks(old, removed_end)["state_count"], [6, 5])
 
     def test_items_by_component(self):
         old = {"stone": {"swing": {}, "name": "Stone"}, "dirt": {"swing": {}}}

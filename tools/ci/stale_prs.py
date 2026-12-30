@@ -19,7 +19,8 @@ reopening it starts again.
 
 Never touched: pull requests in the merge queue or to another base, and the labels in PROTECTED. A pull request
 whose mergeable state GitHub hasn't worked out (UNKNOWN) waits for the next run, drafts included. A label without the
-bot's marker (a person added it) is left alone. Each pull request is read again by itself right before it closes.
+bot's marker (a person added it) is left alone, including exclusions. A bot-owned stale label can still be cleared
+when an exclusion applies. Each pull request is read again by itself right before any action.
 
 It reads the API only: no pull request's code is checked out or run.
 """
@@ -67,7 +68,7 @@ FIELDS = """
   author { login }
   headRepository { nameWithOwner }
   reviewRequests(first: 50) { nodes { requestedReviewer { ... on User { login } } } }
-  commits(last: 1) { nodes { commit { pushedDate checkSuites(first: 20) { nodes { createdAt updatedAt } } } } }
+  commits(last: 1) { nodes { commit { pushedDate checkSuites(first: 20) { nodes { createdAt } } } } }
   reviewThreads(last: 50) { nodes { comments(last: 5) { nodes { publishedAt author { login __typename } } } } }
   mergeQueueEntry { id }
   labels(first: 100) { nodes { name } }
@@ -102,16 +103,14 @@ def is_bot(node: dict) -> bool:
     return ((node.get("author") or {}).get("__typename")) == "Bot"
 
 
-def pushed_at(pr: dict, *, reruns: bool = True) -> list[str]:
-    """When the head arrived: `pushedDate` and check-suite timestamps (`updatedAt` updates even when GitHub reuses a
-    suite from another branch for an older SHA). A commit's own date can be days before a push. `reruns=False`
-    leaves out `updatedAt`, which a CI rerun or a reused suite also moves without the author doing anything."""
+def pushed_at(pr: dict) -> list[str]:
+    """When the head arrived: `pushedDate` and when its check suites were created. A commit's own date can be days
+    before a push. A suite's `updatedAt` is left out: a CI rerun moves it without anyone pushing."""
     head = (pr["commits"]["nodes"] or [{}])[-1].get("commit") or {}
     out = [head["pushedDate"]] if head.get("pushedDate") else []
     for suite in (head.get("checkSuites") or {}).get("nodes", []):
-        for key in ("createdAt", "updatedAt") if reruns else ("createdAt",):
-            if suite.get(key):
-                out.append(suite[key])
+        if suite.get("createdAt"):
+            out.append(suite["createdAt"])
     return out
 
 
@@ -125,7 +124,7 @@ def author_activity(pr: dict) -> datetime:
     a CI rerun does not reset this clock: otherwise a PR that conflicts after the author has gone quiet is never
     swept (#19327)."""
     author = login_of(pr)
-    times = [pr["createdAt"], *pushed_at(pr, reruns=False)]
+    times = [pr["createdAt"], *pushed_at(pr)]
     for thread in pr["reviewThreads"]["nodes"]:
         times += [c["publishedAt"] for c in thread["comments"]["nodes"]
                   if not is_bot(c) and login_of(c) == author]
@@ -162,7 +161,7 @@ def other_activity(pr: dict) -> datetime | None:
 
 def last_activity(pr: dict) -> datetime:
     """The newest of: opened, a commit, the head's push, a push over the branch, a reopen, ready for review, a
-    person's comment, review or reply in a review thread."""
+    person's comment, review or reply in a review thread. A CI rerun is none of them."""
     times = [pr["createdAt"], *pushed_at(pr)]
     for thread in pr["reviewThreads"]["nodes"]:
         times += [c["publishedAt"] for c in thread["comments"]["nodes"] if not is_bot(c)]
@@ -273,14 +272,14 @@ def decide(pr: dict, now: datetime, days: dict) -> str:
     """skip, warn, clear (take the label off), wait, close or unclear (labelled without a matching workflow notice,
     e.g. by a person or `/label stale`, left alone). A labelled pull request needs its comments' text: the list
     leaves it out, Api.pull reads it."""
-    if excluded(pr):
-        return "clear" if labelled(pr) else "skip"
-    now_reasons = reasons(pr, now, days)
     if not labelled(pr):
-        return "warn" if now_reasons else "skip"
+        return "warn" if not excluded(pr) and reasons(pr, now, days) else "skip"
     notice = notice_of(pr)
     if notice is None:
         return "unclear"
+    if excluded(pr):
+        return "clear"
+    now_reasons = reasons(pr, now, days)
     at, named, head = notice
     if pr["headRefOid"] != head or last_activity(pr) > at:
         return "clear"
@@ -416,8 +415,18 @@ def sweep(api, days: dict, max_actions: int, now: datetime | None = None, wait=t
     done: dict[str, list[int]] = {}
     todo = []
     for pr in prs:
-        if labelled(pr) and not excluded(pr):
-            pr = api.pull(pr["number"])  # the notice's marker is in the text, which the list leaves out
+        if labelled(pr):
+            # The notice's marker is in the text, which the list leaves out.
+            try:
+                pr = api.pull(pr["number"])
+            except RuntimeError:
+                if not excluded(pr):
+                    raise
+                # The exclusion was known, but label provenance could not be
+                # read. Leave it untouched without blocking other PRs.
+                done.setdefault("excluded unreadable", []).append(pr["number"])
+                log(f"#{pr['number']} excluded unreadable (left untouched)")
+                continue
         action = decide(pr, now, days)
         if action in ORDER:
             todo.append((ORDER[action], pr["number"], action, pr))
@@ -428,21 +437,28 @@ def sweep(api, days: dict, max_actions: int, now: datetime | None = None, wait=t
         if acted >= max_actions:
             done.setdefault(f"{action} next run", []).append(n)
             continue
-        if action != "clear":
-            # The list is minutes old: a push, a comment, becoming ready, a label or a merge to main may
-            # have changed it.
-            planned, pr = action, api.pull(n)
-            if pr["state"] != "OPEN" or (action := decide(pr, now, days)) != planned:
-                done.setdefault("recheck", []).append(n)
-                continue
-            if (
-                action == "warn"
-                and not has_active_notice_without_label(pr)
-                and (pr.get("comments") or {}).get("pageInfo", {}).get("hasPreviousPage")
-            ):
-                # Comment window truncated without seeing our marker: skip rather than risk a duplicate notice.
-                done.setdefault("recheck", []).append(n)
-                continue
+        # The list is minutes old: a push, a comment, becoming ready, a label or a merge to main may
+        # have changed it. Recheck even a clear: someone may have replaced our label with their own.
+        planned = action
+        try:
+            pr = api.pull(n)
+        except RuntimeError:
+            if not excluded(pr):
+                raise
+            done.setdefault("excluded unreadable", []).append(n)
+            log(f"#{n} excluded unreadable (left untouched)")
+            continue
+        if pr["state"] != "OPEN" or (action := decide(pr, now, days)) != planned:
+            done.setdefault("recheck", []).append(n)
+            continue
+        if (
+            action == "warn"
+            and not has_active_notice_without_label(pr)
+            and (pr.get("comments") or {}).get("pageInfo", {}).get("hasPreviousPage")
+        ):
+            # Comment window truncated without seeing our marker: skip rather than risk a duplicate notice.
+            done.setdefault("recheck", []).append(n)
+            continue
         done.setdefault(action, []).append(n)
         acted += 1
         why = sorted(reasons(pr, now, days) or ())

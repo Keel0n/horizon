@@ -24,4 +24,17 @@ pub trait ClientMotionClientHost {
         &mut self,
         _delta: [f64; 3],
     ) -> Result<Option<[f64; 3]>, LevelWriteError>;
+    /// Side: client.
+    /// How many blocks the local player has fallen (`Entity.fallDistance`), as this client
+    /// counts it; the server keeps its own count, which is the one that hurts. None outside a
+    /// logged-in client world. It reads this window's player and sends nothing.
+    #[access(ClientSetup)]
+    fn local_fall_distance(&self) -> Option<f64>;
+    /// Side: client.
+    /// Forgets how far the local player has fallen on this client (`Entity.resetFallDistance`),
+    /// for a mod that catches the player on something the game doesn't know. Sends nothing: the
+    /// server's own count is reset with `PlayerRef::hold_up` or `entity_reset_fall_distance`
+    /// there. False outside a logged-in client world.
+    #[access(WorldOnly)]
+    fn reset_local_fall_distance(&mut self) -> bool;
 }

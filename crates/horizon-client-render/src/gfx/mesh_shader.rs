@@ -205,7 +205,8 @@ pub struct MeshCullParams {
     /// `x`: resident_count, `y`: max_slices_cap, `z`: flags + page_bits + retest_phase,
     /// `w`: max_mesh_wg_dim.
     pub counts: [u32; 4],
-    /// `x`: max_mesh_wg_total, `y`: max_compute_wg_dim, `z`/`w`: reserved.
+    /// `x`: max_mesh_wg_total, `y`: max_compute_wg_dim, `z`: `f32::to_bits` of
+    /// `Globals::view_origin`'s w, `w`: reserved.
     pub limits: [u32; 4],
 }
 
@@ -313,7 +314,7 @@ pub(in crate::gfx) fn dispatch_fits_frame(limits: &wgpu::Limits) -> bool {
 
 /// Computes the adapter offer status for hardware mesh shaders (`MeshPipelineOffer`).
 pub(super) fn adapter_offer(adapter: &wgpu::Adapter) -> crate::graphics::MeshPipelineOffer {
-    if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+    if crate::gfx::spares_software(&adapter.get_info()) {
         crate::graphics::MeshPipelineOffer::Software
     } else if adapter.features().contains(MESH_SHADER) && dispatch_fits_frame(&adapter.limits()) {
         crate::graphics::MeshPipelineOffer::Offered
@@ -467,14 +468,24 @@ pub fn meshlet_facing(desc: &MeshletDesc, rel_eye: [f32; 3], rel_low: f32) -> bo
 
 /// CPU reference matching `terrain_mesh_cull.wgsl::meshlet_in_frustum`.
 #[cfg(test)]
-pub fn meshlet_in_frustum(desc: &MeshletDesc, origin: [f32; 3], planes: &[[f32; 4]; 6]) -> bool {
+pub fn meshlet_in_frustum(
+    desc: &MeshletDesc,
+    origin: [f32; 3],
+    planes: &[[f32; 4]; 6],
+    merged_spread: f32,
+) -> bool {
     if desc.is_unbounded() {
         return true;
     }
     let min = desc.min_corner().map(f32::from);
     let max = desc.max_corner().map(f32::from);
-    let bmin = [origin[0] + min[0], origin[1] + min[1], origin[2] + min[2]];
-    let bmax = [origin[0] + max[0], origin[1] + max[1], origin[2] + max[2]];
+    let origin = glam::Vec3::from(origin);
+    let (bmin, bmax) = (
+        origin + glam::Vec3::from(min),
+        origin + glam::Vec3::from(max),
+    );
+    let reach = bmin.abs().max(bmax.abs()).length() * merged_spread;
+    let (bmin, bmax) = (bmin - reach, bmax + reach);
     for &[nx, ny, nz, w] in planes {
         let px = if nx >= 0.0 { bmax[0] } else { bmin[0] };
         let py = if ny >= 0.0 { bmax[1] } else { bmin[1] };
@@ -694,14 +705,12 @@ struct PageTable {
 
 /// CPU staging table managing rebased [`GpuMeshlet`] descriptors per arena page and section,
 /// emitting resident meshlets in 3D Morton spatial order.
-#[allow(dead_code)]
 #[derive(Default)]
 pub(in crate::gfx) struct MeshletTable {
     pages: std::collections::BTreeMap<u32, PageTable>,
     next_revision: u64,
 }
 
-#[allow(dead_code)]
 impl MeshletTable {
     pub fn new() -> Self {
         Self::default()
@@ -712,6 +721,7 @@ impl MeshletTable {
         self.next_revision
     }
 
+    #[cfg(test)]
     pub fn insert_section(&mut self, page: u32, solid_base: u32, meshlets: &[MeshletDesc]) {
         self.insert_section_at(page, solid_base, [0, 0, 0], meshlets);
     }
@@ -852,12 +862,7 @@ impl MeshletTable {
         (rebuilt, &entry.staging)
     }
 
-    pub fn staged_page(&self, page: u32) -> &[GpuMeshlet] {
-        self.pages
-            .get(&page)
-            .map_or(&[], |entry| entry.staging.as_slice())
-    }
-
+    #[cfg(test)]
     pub fn page_count(&self, page: u32) -> u32 {
         self.pages
             .get(&page)
@@ -899,7 +904,6 @@ pub(in crate::gfx) struct MeshPageDraw<'a> {
 }
 
 /// GPU store managing per-page resident meshlets, direct slice compaction, and two-phase Hi-Z.
-#[allow(dead_code)]
 pub(in crate::gfx) struct MeshSectionStore {
     config: MeshShaderConfig,
     table: MeshletTable,
@@ -926,7 +930,6 @@ pub(in crate::gfx) struct MeshSectionStore {
     scratch_seen_ones: Vec<u32>,
 }
 
-#[allow(dead_code)]
 impl MeshSectionStore {
     /// Each page uses separate opaque and cutout dispatches; conservatively bound either one.
     pub fn pages_fit_dispatch(&self) -> bool {
@@ -943,6 +946,7 @@ impl MeshSectionStore {
         }
     }
 
+    #[cfg(test)]
     pub fn insert_section(&mut self, page: u32, solid_base: u32, meshlets: &[MeshletDesc]) {
         self.table.insert_section(page, solid_base, meshlets);
         self.invalidate_page(page);
@@ -1299,6 +1303,7 @@ impl MeshSectionStore {
         view_proj: [[f32; 4]; 4],
         eye: [f32; 4],
         viewport: [f32; 2],
+        merged_spread: f32,
         no_eye: bool,
         occlude: bool,
         timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
@@ -1406,7 +1411,12 @@ impl MeshSectionStore {
                     skip_facing | occl_flag | page_bits | (retest_phase << 16),
                     self.max_mesh_wg_dim,
                 ],
-                limits: [self.max_mesh_wg_total, self.max_compute_wg_dim, 0, 0],
+                limits: [
+                    self.max_mesh_wg_total,
+                    self.max_compute_wg_dim,
+                    merged_spread.to_bits(),
+                    0,
+                ],
             };
             uploads.buffer(
                 encoder,
@@ -1569,14 +1579,6 @@ impl MeshSectionStore {
             indirect_buffer: &pg.indirect,
             indirect_offset,
         })
-    }
-
-    pub fn page_count(&self, page: u32) -> u32 {
-        self.table.page_count(page)
-    }
-
-    pub fn staged_page(&self, page: u32) -> &[GpuMeshlet] {
-        self.table.staged_page(page)
     }
 }
 
@@ -2034,30 +2036,6 @@ impl MeshTerrain {
         (terrain, Some(outcome.recommended_backend))
     }
 
-    /// Initializes the mesh section store and builds direct mesh-only pipelines (`task: None`)
-    /// when `device` was opened with `EXPERIMENTAL_MESH_SHADER`.
-    #[allow(dead_code)]
-    pub fn new(
-        device: &wgpu::Device,
-        group0: &wgpu::BindGroupLayout,
-        group1: &wgpu::BindGroupLayout,
-        hiz_read_layout: Option<&wgpu::BindGroupLayout>,
-        color_cfg: (wgpu::TextureFormat, bool),
-        sprite_constants: &[(&str, f64)],
-        has_hdr: bool,
-    ) -> Option<Self> {
-        Self::new_with_config(
-            device,
-            group0,
-            group1,
-            hiz_read_layout,
-            color_cfg,
-            sprite_constants,
-            has_hdr,
-            MeshShaderConfig::from_env(),
-        )
-    }
-
     pub(in crate::gfx) fn new_with_config(
         device: &wgpu::Device,
         group0: &wgpu::BindGroupLayout,
@@ -2235,6 +2213,7 @@ impl MeshTerrain {
         view_proj: [[f32; 4]; 4],
         eye: [f32; 4],
         viewport: [f32; 2],
+        merged_spread: f32,
         no_eye: bool,
         occlude: bool,
         timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
@@ -2249,6 +2228,7 @@ impl MeshTerrain {
             view_proj,
             eye,
             viewport,
+            merged_spread,
             no_eye,
             occlude,
             timing,
@@ -2362,6 +2342,11 @@ impl MeshTerrain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesher::{
+        OPAQUE_LAYER, TerrainVertex, UV_STEPS,
+        meshlet::build_section_meshlets,
+        packed::{PACKED_BASE, layout},
+    };
 
     #[test]
     fn mesh_dispatch_capacity_applies_per_page() {
@@ -2920,19 +2905,109 @@ mod tests {
         assert!(meshlet_in_frustum(
             &meshlet(2, [8, 0, 0, 12, 4, 4]),
             [0.0; 3],
-            &planes
+            &planes,
+            0.0
         ));
         assert!(!meshlet_in_frustum(
             &meshlet(2, [0, 0, 0, 4, 4, 4]),
             [0.0; 3],
-            &planes
+            &planes,
+            0.0
         ));
+        // A merged quad in it that stands 2 blocks out of it at 7 blocks' distance.
+        assert!(meshlet_in_frustum(
+            &meshlet(2, [0, 0, 0, 4, 4, 4]),
+            [0.0; 3],
+            &planes,
+            0.3
+        ));
+    }
+
+    /// A merged quad is drawn past its edges, and so into the view from just outside it: the
+    /// culling keeps the meshlet by what is drawn, not by its box.
+    #[test]
+    fn a_meshlet_whose_merged_quad_reaches_into_the_view_is_drawn() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = mesh_shader_adapter() else {
+            return;
+        };
+        let Some((device, queue)) = open_mesh_device(&adapter, "Merged quad culling test") else {
+            return;
+        };
+        let camera = downward_camera(&device, &queue, "Merged quad culling globals");
+        let buffer = |words: &[u32]| {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Merged quad culling test"),
+                size: std::mem::size_of_val(words) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buffer, 0, bytemuck::cast_slice(words));
+            buffer
+        };
+        // The 90 degree view ends at x = 8 on the quad's height, y = -8; the box starts at 9.
+        let origins = [[0.0; 4], [8.0f32, -10.0, -4.0, 1.0 / UV_STEPS]];
+        let (blocks, origins, arena) = (
+            buffer(&[1; 16]),
+            buffer(bytemuck::cast_slice(&origins)),
+            buffer(&[0; 6 * 64]),
+        );
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Merged quad culling test"),
+            layout: &group1_layout(&device),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: blocks.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: origins.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: crate::gfx::flat::ARENA_BINDING,
+                    resource: arena.as_entire_binding(),
+                },
+            ],
+        });
+        let meshlet = MeshletDesc::new(0, 1, 2, 0, 0, [1, 2, 0, 3, 2, 2]);
+        let mut uploads = crate::gfx::upload::Uploads::new(&device);
+        // Its near corners are 12.7 blocks away: a tenth of that is past the view's edge.
+        for (merged_spread, slices) in [(0.0, 0), (0.1, 1)] {
+            let mut store =
+                new_store(&device, None, MeshShaderConfig::default()).expect("mesh store");
+            store.insert_section(0, PACKED_BASE, &[meshlet]);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let calls = store.prepare_gpu_cull_pages(
+                &device,
+                &mut uploads,
+                &mut encoder,
+                |p| (p == 0).then_some(&group),
+                glam::DVec3::ZERO,
+                camera.planes,
+                camera.view_proj,
+                [0.0; 4],
+                [64.0, 64.0],
+                merged_spread,
+                false,
+                false,
+                None,
+            );
+            assert_eq!(calls, Some(2));
+            uploads.finish(&encoder);
+            queue.submit([encoder.finish()]);
+            let state = read_buffer_u32(
+                &device,
+                &queue,
+                &store.gpu_pages[&0].state,
+                INDIRECT_STATE_WORDS,
+            );
+            assert_eq!(state[3], slices, "a spread of {merged_spread}");
+        }
     }
 
     #[test]
     fn meshlet_table_stages_rebased_gpu_meshlets_per_page() {
-        use crate::mesher::packed::PACKED_BASE;
-
         let mut table = MeshletTable::new();
         let m0 = MeshletDesc::new(0, 16, 2, 0, 0, [0, 0, 0, 4, 4, 4]);
         let m1 = MeshletDesc::new(16, 24, 3, MeshletDesc::FLAG_CUTOUT, 10, [4, 4, 4, 8, 8, 8]);
@@ -2984,6 +3059,156 @@ mod tests {
         crate::gfx::test_gpu::request_device(adapter, &desc)
     }
 
+    struct TestCamera {
+        globals: wgpu::Buffer,
+        planes: [[f32; 4]; 6],
+        view_proj: [[f32; 4]; 4],
+        merged_spread: f32,
+    }
+
+    fn downward_camera(device: &wgpu::Device, queue: &wgpu::Queue, label: &str) -> TestCamera {
+        // Camera at origin looking -Y with -Z as up (FOV 90 deg, aspect 1.0).
+        let proj = crate::gfx::world_projection(90.0, 1.0, 256.0);
+        let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
+        let view_proj = proj * view;
+        let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
+        let planes = frustum.planes().map(|p| p.to_array());
+
+        let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
+        globals.view_proj = view_proj.to_cols_array_2d();
+        globals.fog = [1000.0, 2000.0, 1000.0, 2000.0];
+        globals.filtering = [0.0, 16.0, 0.0, 0.0];
+        globals.world_view = [1.0, 0.0, 0.0, 0.0];
+        // A 64 pixel view's, so merged quads visibly stand out.
+        let merged_spread = crate::gfx::merged_spread(1.0, 64);
+        globals.view_origin[3] = merged_spread;
+        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: std::mem::size_of::<crate::gfx::Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&globals_buf, 0, bytemuck::bytes_of(&globals));
+        TestCamera {
+            globals: globals_buf,
+            planes,
+            view_proj: globals.view_proj,
+            merged_spread,
+        }
+    }
+
+    fn white_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        layers: u32,
+    ) -> wgpu::Texture {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        for z in 0..layers {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &[255, 255, 255, 255],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        tex
+    }
+
+    fn white_view(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        layers: u32,
+    ) -> wgpu::TextureView {
+        white_texture(device, queue, label, layers).create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(if layers > 1 {
+                wgpu::TextureViewDimension::D2Array
+            } else {
+                wgpu::TextureViewDimension::D2
+            }),
+            ..Default::default()
+        })
+    }
+
+    fn clear_target(
+        view: &wgpu::TextureView,
+        color: wgpu::Color,
+    ) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+        Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(color),
+                store: wgpu::StoreOp::Store,
+            },
+        })
+    }
+
+    fn clear_pass<'a>(
+        encoder: &'a mut wgpu::CommandEncoder,
+        label: &str,
+        targets: &[Option<wgpu::RenderPassColorAttachment<'_>>],
+        depth: &wgpu::TextureView,
+    ) -> wgpu::RenderPass<'a> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: targets,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        })
+    }
+
+    fn draw_plain_page_zero<'a>(
+        terrain: &'a MeshTerrain,
+        pass: &mut wgpu::RenderPass<'a>,
+        group0: &wgpu::BindGroup,
+        group1: &'a wgpu::BindGroup,
+    ) {
+        pass.set_bind_group(0, group0, &[]);
+        terrain.draw_passes(
+            pass,
+            |p| (p == 0).then_some(group1),
+            &terrain.opaque_plain,
+            &terrain.cutout_plain,
+        );
+    }
+
     fn read_buffer_u32(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -3026,11 +3251,6 @@ mod tests {
 
     #[test]
     fn direct_mesh_pipeline_and_hiz_occlusion_hardware_parity() {
-        use crate::mesher::packed::{PACKED_BASE, layout};
-        use crate::mesher::{
-            OPAQUE_LAYER, TerrainVertex, UV_STEPS, meshlet::build_section_meshlets,
-        };
-
         let _gpu = crate::gfx::test_gpu::lock();
         let Some(adapter) = mesh_shader_adapter() else {
             return;
@@ -3064,82 +3284,18 @@ mod tests {
         .expect("MeshTerrain initialized");
         assert!(terrain.uses_hiz());
 
-        // Camera at origin looking -Y with -Z as up (FOV 90 deg, aspect 1.0).
-        let proj = crate::gfx::world_projection(90.0, 1.0, 256.0);
-        let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
-        let view_proj = proj * view;
-        let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes().map(|p| p.to_array());
+        let camera = downward_camera(&device, &queue, "Mesh test globals");
 
-        let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
-        globals.view_proj = view_proj.to_cols_array_2d();
-        globals.fog = [1000.0, 2000.0, 1000.0, 2000.0];
-        globals.filtering = [0.0, 16.0, 0.0, 0.0];
-        globals.world_view = [1.0, 0.0, 0.0, 0.0];
-        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Mesh test globals"),
-            size: std::mem::size_of::<crate::gfx::Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&globals_buf, 0, bytemuck::bytes_of(&globals));
-
-        let make_white = |label: &str, layers: u32| {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: layers,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            for z in 0..layers {
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d { x: 0, y: 0, z },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &[255, 255, 255, 255],
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4),
-                        rows_per_image: Some(1),
-                    },
-                    wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-            tex.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(if layers > 1 {
-                    wgpu::TextureViewDimension::D2Array
-                } else {
-                    wgpu::TextureViewDimension::D2
-                }),
-                ..Default::default()
-            })
-        };
-        let sprite_view = make_white("sprites", 2);
+        let sprite_view = white_view(&device, &queue, "sprites", 2);
         let sprite_views: [wgpu::TextureView; 8] = std::array::from_fn(|_| sprite_view.clone());
-        let lightmap_view = make_white("lightmap", 1);
-        let emission_view = make_white("emission", 1);
+        let lightmap_view = white_view(&device, &queue, "lightmap", 1);
+        let emission_view = white_view(&device, &queue, "emission", 1);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
         let group0 = crate::gfx::terrain_group(
             &device,
             "Mesh test group0",
             &g0_layout,
-            &globals_buf,
+            &camera.globals,
             &sprite_views,
             &sampler,
             &lightmap_view,
@@ -3307,44 +3463,24 @@ mod tests {
                 &mut enc,
                 |p| (p == 0).then_some(&group1),
                 cam,
-                planes,
-                view_proj.to_cols_array_2d(),
+                camera.planes,
+                camera.view_proj,
                 [0.0; 4],
                 [64.0, 64.0],
+                camera.merged_spread,
                 false,
                 true,
                 None,
             );
             assert_eq!(calls, Some(2));
             {
-                let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Phase 1 color"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &color_view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
-                rpass.set_bind_group(0, &group0, &[]);
-                terrain.draw_passes(
-                    &mut rpass,
-                    |p| (p == 0).then_some(&group1),
-                    &terrain.opaque_plain,
-                    &terrain.cutout_plain,
+                let mut rpass = clear_pass(
+                    &mut enc,
+                    "Phase 1 color",
+                    &[clear_target(&color_view, wgpu::Color::BLACK)],
+                    &depth_view,
                 );
+                draw_plain_page_zero(&terrain, &mut rpass, &group0, &group1);
             }
             cull.build_hiz(&mut enc, None);
             let hiz = cull.hiz_read_group().expect("hiz read group");
@@ -3373,13 +3509,7 @@ mod tests {
                     }),
                     ..Default::default()
                 });
-                rpass.set_bind_group(0, &group0, &[]);
-                terrain.draw_passes(
-                    &mut rpass,
-                    |p| (p == 0).then_some(&group1),
-                    &terrain.opaque_plain,
-                    &terrain.cutout_plain,
-                );
+                draw_plain_page_zero(&terrain, &mut rpass, &group0, &group1);
             }
             uploads.finish(&enc);
             queue.submit([enc.finish()]);
@@ -3411,37 +3541,23 @@ mod tests {
             &mut enc,
             |p| (p == 0).then_some(&group1),
             cam,
-            planes,
-            view_proj.to_cols_array_2d(),
+            camera.planes,
+            camera.view_proj,
             [0.0; 4],
             [64.0, 64.0],
+            camera.merged_spread,
             false,
             false,
             None,
         );
         assert_eq!(calls, Some(2));
         {
-            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Visbuffer ID pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &vis_view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
+            let mut rpass = clear_pass(
+                &mut enc,
+                "Visbuffer ID pass",
+                &[clear_target(&vis_view, wgpu::Color::TRANSPARENT)],
+                &depth_view,
+            );
             rpass.set_bind_group(0, &group0, &[]);
             terrain.draw_passes(
                 &mut rpass,
@@ -3532,10 +3648,7 @@ mod tests {
 
     #[test]
     fn direct_mesh_full_framebuffer_and_visbuffer_hardware_parity() {
-        use crate::mesher::packed::{FULL, PACKED_BASE, layout};
-        use crate::mesher::{
-            OPAQUE_LAYER, TerrainVertex, UV_STEPS, meshlet::build_section_meshlets,
-        };
+        use crate::mesher::packed::{FULL, GREEDY};
 
         let _gpu = crate::gfx::test_gpu::lock();
         let Some(adapter) = mesh_shader_adapter() else {
@@ -3656,24 +3769,7 @@ mod tests {
 
         // Camera at origin looking -Y with -Z up (FOV 90 deg, aspect 1.0):
         // at world y = -8.0, visible frustum covers x in [-8, +8], z in [-8, +8].
-        let proj = crate::gfx::world_projection(90.0, 1.0, 256.0);
-        let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
-        let view_proj = proj * view;
-        let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes().map(|p| p.to_array());
-
-        let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
-        globals.view_proj = view_proj.to_cols_array_2d();
-        globals.fog = [1000.0, 2000.0, 1000.0, 2000.0];
-        globals.filtering = [0.0, 16.0, 0.0, 0.0];
-        globals.world_view = [1.0, 0.0, 0.0, 0.0];
-        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Mesh parity globals"),
-            size: std::mem::size_of::<crate::gfx::Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&globals_buf, 0, bytemuck::bytes_of(&globals));
+        let camera = downward_camera(&device, &queue, "Mesh parity globals");
 
         // 2x2 sprite array with 2 layers:
         // - layer 0: solid white (alpha = 255)
@@ -3726,51 +3822,16 @@ mod tests {
         });
         let sprite_views: [wgpu::TextureView; 8] = std::array::from_fn(|_| sprite_view.clone());
 
-        let make_1x1_white = |label: &str| {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &[255, 255, 255, 255],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4),
-                    rows_per_image: Some(1),
-                },
-                wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-            );
-            tex.create_view(&Default::default())
-        };
-        let lightmap_view = make_1x1_white("Mesh parity lightmap");
-        let emission_view = make_1x1_white("Mesh parity emission");
+        let lightmap_view = white_texture(&device, &queue, "Mesh parity lightmap", 1)
+            .create_view(&Default::default());
+        let emission_view = white_texture(&device, &queue, "Mesh parity emission", 1)
+            .create_view(&Default::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
         let group0 = crate::gfx::terrain_group(
             &device,
             "Mesh parity group0",
             &g0_layout,
-            &globals_buf,
+            &camera.globals,
             &sprite_views,
             &sampler,
             &lightmap_view,
@@ -3812,6 +3873,27 @@ mod tests {
                 }
             }
             verts
+        };
+
+        // The tile's last quad raised a block and drawn as a merged 2x2 (`packed::GREEDY`): the
+        // compact records with it.
+        let merge_last = |solid: &mut Vec<TerrainVertex>, tints: &mut Vec<u32>| {
+            let last = solid.len() - 4;
+            for v in &mut solid[last..] {
+                v.pos = [v.pos[0] * 2.0 - 4.0, 3.0, v.pos[2] * 2.0 - 4.0];
+            }
+            let sides = crate::mesher::sort_tinted(solid, tints);
+            let sizes: Vec<[u8; 2]> = solid
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|q| if q[0].pos[1] == 3.0 { [2, 2] } else { [1, 1] })
+                .collect();
+            let mut packed = Vec::new();
+            crate::mesher::packed::layout_into_with_greedy(solid, tints, &sizes, &mut packed);
+            let merged = |w: &&[u32; 6]| w[5] & FULL == 0 && w[5] & GREEDY != 0;
+            assert_eq!(packed.iter().filter(merged).count(), 1);
+            (sides, packed)
         };
 
         // --- Page 0 sections (non-overlapping 4x4 tiles at world y = -8.0) ---
@@ -3930,8 +4012,7 @@ mod tests {
         //    at slot 384 (block 6), world x in [-8..-4], z in [0..4].
         let mut tile_e_solid = make_tile_quads(OPAQUE_LAYER, 0xFFFF_FF00, false);
         let mut tile_e_tints = vec![0x00_FFFF; 16];
-        let tile_e_sides = crate::mesher::sort_tinted(&mut tile_e_solid, &mut tile_e_tints);
-        let tile_e_packed = layout(&tile_e_solid, &tile_e_tints);
+        let (tile_e_sides, tile_e_packed) = merge_last(&mut tile_e_solid, &mut tile_e_tints);
         let tile_e_meshlets = build_section_meshlets(&tile_e_sides, &tile_e_solid, &tile_e_packed);
 
         // Culled 1: Backface (-Y, bucket 6) culled by `meshlet_facing`, at slot 448 (block 7),
@@ -3965,8 +4046,7 @@ mod tests {
         // F: Page 1 opaque packed at slot 128 (block 2: non-zero GRAIN=64), world x in [4..8], z in [0..4].
         let mut tile_f_solid = make_tile_quads(OPAQUE_LAYER, 0xFF00_80FF, false);
         let mut tile_f_tints = vec![0xFF_8000; 16];
-        let tile_f_sides = crate::mesher::sort_tinted(&mut tile_f_solid, &mut tile_f_tints);
-        let tile_f_packed = layout(&tile_f_solid, &tile_f_tints);
+        let (tile_f_sides, tile_f_packed) = merge_last(&mut tile_f_solid, &mut tile_f_tints);
         let tile_f_meshlets = build_section_meshlets(&tile_f_sides, &tile_f_solid, &tile_f_packed);
 
         // G: Page 1 cutout unpacked (`vertex_base = 192 < PACKED_BASE`, block 3, layer 1 checkerboard),
@@ -4131,27 +4211,12 @@ mod tests {
         let (ref_color, ref_vis) = {
             let mut enc = device.create_command_encoder(&Default::default());
             {
-                let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Ref color"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &color_view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
+                let mut rpass = clear_pass(
+                    &mut enc,
+                    "Ref color",
+                    &[clear_target(&color_view, wgpu::Color::BLACK)],
+                    &depth_view,
+                );
                 rpass.set_bind_group(0, &group0, &[]);
                 rpass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
                 for pipe in [&ref_opaque, &ref_cutout] {
@@ -4163,27 +4228,12 @@ mod tests {
                 }
             }
             {
-                let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Ref vis"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &vis_view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
+                let mut rpass = clear_pass(
+                    &mut enc,
+                    "Ref vis",
+                    &[clear_target(&vis_view, wgpu::Color::TRANSPARENT)],
+                    &depth_view,
+                );
                 rpass.set_bind_group(0, &group0, &[]);
                 rpass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
                 for pipe in [&ref_vis_opaque, &ref_vis_cutout] {
@@ -4270,10 +4320,11 @@ mod tests {
                     &mut enc,
                     |p| page_groups.get(p as usize),
                     glam::DVec3::ZERO,
-                    planes,
-                    view_proj.to_cols_array_2d(),
+                    camera.planes,
+                    camera.view_proj,
                     [0.0; 4],
                     [W as f32, H as f32],
+                    camera.merged_spread,
                     false,
                     false,
                     None,
@@ -4289,27 +4340,12 @@ mod tests {
                     "both page 0 and page 1 must be active"
                 );
                 {
-                    let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("Mesh opaque-only vis"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &vis_view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: &depth_view,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(0.0),
-                                store: wgpu::StoreOp::Store,
-                            }),
-                            stencil_ops: None,
-                        }),
-                        ..Default::default()
-                    });
+                    let mut rpass = clear_pass(
+                        &mut enc,
+                        "Mesh opaque-only vis",
+                        &[clear_target(&vis_view, wgpu::Color::TRANSPARENT)],
+                        &depth_view,
+                    );
                     rpass.set_bind_group(0, &group0, &[]);
                     rpass.set_pipeline(&terrain.vis_opaque);
                     for &page in terrain.active_pages() {
@@ -4375,27 +4411,12 @@ mod tests {
             {
                 let mut enc = device.create_command_encoder(&Default::default());
                 {
-                    let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("Mesh full color"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &color_view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: &depth_view,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(0.0),
-                                store: wgpu::StoreOp::Store,
-                            }),
-                            stencil_ops: None,
-                        }),
-                        ..Default::default()
-                    });
+                    let mut rpass = clear_pass(
+                        &mut enc,
+                        "Mesh full color",
+                        &[clear_target(&color_view, wgpu::Color::BLACK)],
+                        &depth_view,
+                    );
                     rpass.set_bind_group(0, &group0, &[]);
                     terrain.draw_passes(
                         &mut rpass,
@@ -4405,27 +4426,12 @@ mod tests {
                     );
                 }
                 {
-                    let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("Mesh full vis"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &vis_view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: &depth_view,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(0.0),
-                                store: wgpu::StoreOp::Store,
-                            }),
-                            stencil_ops: None,
-                        }),
-                        ..Default::default()
-                    });
+                    let mut rpass = clear_pass(
+                        &mut enc,
+                        "Mesh full vis",
+                        &[clear_target(&vis_view, wgpu::Color::TRANSPARENT)],
+                        &depth_view,
+                    );
                     rpass.set_bind_group(0, &group0, &[]);
                     terrain.draw_passes(
                         &mut rpass,
@@ -4704,11 +4710,6 @@ mod tests {
 
     #[test]
     fn deterministic_cutout_intra_band_order_across_phase1_and_scrambled_phase2() {
-        use crate::mesher::packed::{PACKED_BASE, layout};
-        use crate::mesher::{
-            OPAQUE_LAYER, TerrainVertex, UV_STEPS, meshlet::build_section_meshlets,
-        };
-
         let _gpu = crate::gfx::test_gpu::lock();
         let Some(adapter) = mesh_shader_adapter() else {
             return;
@@ -4743,81 +4744,18 @@ mod tests {
         .expect("MeshTerrain initialized");
         assert!(terrain.uses_hiz());
 
-        let proj = crate::gfx::world_projection(90.0, 1.0, 256.0);
-        let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
-        let view_proj = proj * view;
-        let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes().map(|p| p.to_array());
+        let camera = downward_camera(&device, &queue, "Cutout order test globals");
 
-        let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
-        globals.view_proj = view_proj.to_cols_array_2d();
-        globals.fog = [1000.0, 2000.0, 1000.0, 2000.0];
-        globals.filtering = [0.0, 16.0, 0.0, 0.0];
-        globals.world_view = [1.0, 0.0, 0.0, 0.0];
-        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Cutout order test globals"),
-            size: std::mem::size_of::<crate::gfx::Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&globals_buf, 0, bytemuck::bytes_of(&globals));
-
-        let make_white = |label: &str, layers: u32| {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: layers,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            for z in 0..layers {
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d { x: 0, y: 0, z },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &[255, 255, 255, 255],
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4),
-                        rows_per_image: Some(1),
-                    },
-                    wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-            tex.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(if layers > 1 {
-                    wgpu::TextureViewDimension::D2Array
-                } else {
-                    wgpu::TextureViewDimension::D2
-                }),
-                ..Default::default()
-            })
-        };
-        let sprite_view = make_white("sprites", 2);
+        let sprite_view = white_view(&device, &queue, "sprites", 2);
         let sprite_views: [wgpu::TextureView; 8] = std::array::from_fn(|_| sprite_view.clone());
-        let lightmap_view = make_white("lightmap", 1);
-        let emission_view = make_white("emission", 1);
+        let lightmap_view = white_view(&device, &queue, "lightmap", 1);
+        let emission_view = white_view(&device, &queue, "emission", 1);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
         let group0 = crate::gfx::terrain_group(
             &device,
             "Cutout order test group0",
             &g0_layout,
-            &globals_buf,
+            &camera.globals,
             &sprite_views,
             &sampler,
             &lightmap_view,
@@ -5059,44 +4997,24 @@ mod tests {
                 &mut enc,
                 |p| (p == 0).then_some(&group1),
                 glam::DVec3::ZERO,
-                planes,
-                view_proj.to_cols_array_2d(),
+                camera.planes,
+                camera.view_proj,
                 [0.0; 4],
                 [64.0, 64.0],
+                camera.merged_spread,
                 false,
                 false,
                 None,
             );
             assert_eq!(calls, Some(2));
             {
-                let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Phase 1 cutout order render"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &color_view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
-                rpass.set_bind_group(0, &group0, &[]);
-                terrain.draw_passes(
-                    &mut rpass,
-                    |p| (p == 0).then_some(&group1),
-                    &terrain.opaque_plain,
-                    &terrain.cutout_plain,
+                let mut rpass = clear_pass(
+                    &mut enc,
+                    "Phase 1 cutout order render",
+                    &[clear_target(&color_view, wgpu::Color::BLACK)],
+                    &depth_view,
                 );
+                draw_plain_page_zero(&terrain, &mut rpass, &group0, &group1);
             }
             uploads.finish(&enc);
             queue.submit([enc.finish()]);
@@ -5184,19 +5102,7 @@ mod tests {
             enc.clear_buffer(&pg.active_slices, 0, None);
             // Clear depth to 0.0 (reversed-Z far plane) so Hi-Z reports all candidates visible.
             {
-                let _rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Clear depth for empty Hi-Z"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
+                let _rpass = clear_pass(&mut enc, "Clear depth for empty Hi-Z", &[], &depth_view);
             }
             cull.build_hiz(&mut enc, None);
             let hiz = cull.hiz_read_group().expect("hiz read group");
@@ -5204,34 +5110,13 @@ mod tests {
                 .store
                 .run_phase2_hiz(&mut enc, |p| (p == 0).then_some(&group1), hiz, None);
             {
-                let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Phase 2 cutout order render"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &color_view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
-                rpass.set_bind_group(0, &group0, &[]);
-                terrain.draw_passes(
-                    &mut rpass,
-                    |p| (p == 0).then_some(&group1),
-                    &terrain.opaque_plain,
-                    &terrain.cutout_plain,
+                let mut rpass = clear_pass(
+                    &mut enc,
+                    "Phase 2 cutout order render",
+                    &[clear_target(&color_view, wgpu::Color::BLACK)],
+                    &depth_view,
                 );
+                draw_plain_page_zero(&terrain, &mut rpass, &group0, &group1);
             }
             queue.submit([enc.finish()]);
         }
@@ -5259,10 +5144,7 @@ mod tests {
     fn pack_material_mesh_hardware_parity() {
         use crate::gfx::native_material::{SURFACE_FORMAT, TerrainShape};
         use crate::gfx::native_pack::NativePack;
-        use crate::mesher::packed::{FULL, PACKED_BASE, layout};
-        use crate::mesher::{
-            OPAQUE_LAYER, TerrainVertex, UV_STEPS, meshlet::build_section_meshlets,
-        };
+        use crate::mesher::packed::FULL;
         use horizon_shader_api::{Pack, check};
         use std::collections::BTreeMap;
 
@@ -5434,70 +5316,18 @@ mod tests {
         });
         queue.write_buffer(&index_buf, 0, bytemuck::cast_slice(&quad_indices));
 
-        let proj = crate::gfx::world_projection(90.0, 1.0, 256.0);
-        let view = glam::Mat4::look_at_rh(glam::Vec3::ZERO, glam::Vec3::NEG_Y, glam::Vec3::NEG_Z);
-        let view_proj = proj * view;
-        let frustum = crate::gfx::Frustum::from_view_projection(view_proj);
-        let planes = frustum.planes().map(|p| p.to_array());
+        let camera = downward_camera(&device, &queue, "Pack parity globals");
 
-        let mut globals: crate::gfx::Globals = bytemuck::Zeroable::zeroed();
-        globals.view_proj = view_proj.to_cols_array_2d();
-        globals.fog = [1000.0, 2000.0, 1000.0, 2000.0];
-        globals.filtering = [0.0, 16.0, 0.0, 0.0];
-        globals.world_view = [1.0, 0.0, 0.0, 0.0];
-        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Pack parity globals"),
-            size: std::mem::size_of::<crate::gfx::Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&globals_buf, 0, bytemuck::bytes_of(&globals));
-
-        let make_1x1_white = |label: &str| {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &[255, 255, 255, 255],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4),
-                    rows_per_image: Some(1),
-                },
-                wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-            );
-            tex.create_view(&Default::default())
-        };
-        let lightmap_view = make_1x1_white("Pack parity lightmap");
-        let emission_view = make_1x1_white("Pack parity emission");
+        let lightmap_view = white_texture(&device, &queue, "Pack parity lightmap", 1)
+            .create_view(&Default::default());
+        let emission_view = white_texture(&device, &queue, "Pack parity emission", 1)
+            .create_view(&Default::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
         let group0 = crate::gfx::terrain_group(
             &device,
             "Pack parity group0",
             &g0_layout,
-            &globals_buf,
+            &camera.globals,
             &sprite_views,
             &sampler,
             &lightmap_view,
@@ -5755,38 +5585,15 @@ mod tests {
         {
             let mut enc = device.create_command_encoder(&Default::default());
             {
-                let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Pack parity ref"),
-                    color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &color_view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &surface_view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
+                let mut rpass = clear_pass(
+                    &mut enc,
+                    "Pack parity ref",
+                    &[
+                        clear_target(&color_view, wgpu::Color::BLACK),
+                        clear_target(&surface_view, wgpu::Color::TRANSPARENT),
                     ],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
+                    &depth_view,
+                );
                 rpass.set_bind_group(0, &group0, &[]);
                 rpass.set_bind_group(1, &page0_group, &[]);
                 layers.bind(&mut rpass);
@@ -5829,10 +5636,11 @@ mod tests {
                     &mut enc,
                     |p| (p == 0).then_some(&page0_group),
                     glam::DVec3::ZERO,
-                    planes,
-                    view_proj.to_cols_array_2d(),
+                    camera.planes,
+                    camera.view_proj,
                     [0.0, 0.0, 0.0, 0.0],
                     [W as f32, H as f32],
+                    camera.merged_spread,
                     false,
                     false,
                     None,
@@ -5840,38 +5648,15 @@ mod tests {
                 .expect("prepare_gpu_cull_frame must succeed");
             assert!(calls > 0, "expected active mesh pages");
             {
-                let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Pack parity mesh"),
-                    color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &color_view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &surface_view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
+                let mut rpass = clear_pass(
+                    &mut enc,
+                    "Pack parity mesh",
+                    &[
+                        clear_target(&color_view, wgpu::Color::BLACK),
+                        clear_target(&surface_view, wgpu::Color::TRANSPARENT),
                     ],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
+                    &depth_view,
+                );
                 rpass.set_bind_group(0, &group0, &[]);
                 layers.bind(&mut rpass);
                 let draw_pipe = |pass: &mut wgpu::RenderPass<'_>, pipe: &wgpu::RenderPipeline| {

@@ -1,5 +1,32 @@
 use super::*;
 
+#[test]
+fn graceful_stop_survives_a_saturated_console_and_is_sent_once() {
+    let (sender, engine) = mpsc::sync_channel(1);
+    sender.try_send("save-all".to_owned()).unwrap();
+    let mut stdin = EngineWriter {
+        sender: Some(sender),
+        ..EngineWriter::default()
+    };
+    stdin.request_stop();
+    stdin.try_send_stop();
+    stdin.request_stop();
+    stdin.try_send_stop();
+    assert_eq!(engine.try_recv().unwrap(), "save-all");
+    stdin.try_send_stop();
+    assert_eq!(engine.try_recv().unwrap(), "stop");
+    stdin.try_send_stop();
+    assert_eq!(engine.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+#[test]
+fn only_a_second_signal_forces_shutdown_while_saving() {
+    assert!(!force_stop_requested(false, 1));
+    assert!(!force_stop_requested(true, 0));
+    assert!(force_stop_requested(true, 1));
+    assert!(!force_stop_requested(false, 2));
+}
+
 /// A backup refused during a restart is tried at the next tick, not after
 /// another whole interval; an ordinary failure waits the interval out.
 #[test]
@@ -38,7 +65,12 @@ fn a_queued_restore_is_done_before_the_next_start() {
         dimension: None,
         backups,
     });
+    shared.restart.store(true, Ordering::SeqCst);
     assert!(apply_queued(&shared, &dir, &config).is_none());
+    assert!(
+        !shared.restart.load(Ordering::SeqCst),
+        "this start serves it"
+    );
     assert_eq!(std::fs::read(world.join("level.dat")).unwrap(), b"before");
     assert!(shared.restore.lock().unwrap().is_none(), "no longer queued");
     // Nothing queued: nothing done.
@@ -658,6 +690,24 @@ fn pump_accepts_done_when_no_control_endpoint_exists() {
 }
 
 #[test]
+fn the_console_keeps_reading_after_a_line_that_is_not_utf8() {
+    let dir = std::env::temp_dir().join(format!(
+        "horizon-server-console-non-utf8-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let console = console_lines(
+        std::io::Cursor::new(b"say caf\xe9\nstop\n".to_vec()),
+        Shared::with_install(&dir, None),
+        Default::default(),
+    );
+    let lines: Vec<String> = console.iter().collect();
+    assert_eq!(lines, ["say caf\u{fffd}", "stop"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn pump_keeps_reading_after_a_line_that_is_not_utf8() {
     let dir = std::env::temp_dir().join(format!(
         "horizon-server-pump-non-utf8-{}",
@@ -755,7 +805,7 @@ fn dispatch_after_done_waits_for_readiness_then_answers() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let shared = Shared::with_install(&dir, None);
-    let note_rx = crate::management::test_outbox(&shared);
+    let (_client, note_rx) = crate::management::test_outbox(&shared);
     let pid = std::process::id();
     shared.state.lock().unwrap().engine_pid = Some(pid);
     // The probe's retry, then the dispatch's `players` (`server-status`).
@@ -792,7 +842,10 @@ fn dispatch_after_done_waits_for_readiness_then_answers() {
 
     gate_tx.send(()).unwrap();
     assert_eq!(
-        note_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        note_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .as_str(),
         r#"{"jsonrpc":"2.0","method":"minecraft:notification/server/started"}"#
     );
     let reply = reply_rx
@@ -818,7 +871,7 @@ fn dispatch_after_done_fails_when_the_run_ends_before_readiness() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let shared = Shared::with_install(&dir, None);
-    let note_rx = crate::management::test_outbox(&shared);
+    let (_client, note_rx) = crate::management::test_outbox(&shared);
     let pid = std::process::id();
     shared.state.lock().unwrap().engine_pid = Some(pid);
     let (error_rx, gate_tx, server) = startup_stub(&dir, &[]);
@@ -923,7 +976,7 @@ fn invalid_config_refuses_console_and_requested_restarts_before_stopping_the_gam
     shared.restart.store(true, Ordering::SeqCst);
     // The game should receive the next command immediately and exit normally.
     let mut child = game(r#"read line && [ "$line" = list ]"#);
-    let exit = supervise(&shared, &mut child, &console, &mut None);
+    let exit = supervise(&shared, &mut child, false, &console, &mut None);
     assert!(matches!(exit, Exit::Stopped));
     assert!(child.wait().unwrap().success());
     std::fs::remove_dir_all(dir).unwrap();
@@ -939,7 +992,7 @@ fn panel_force_stop_reaps_an_unresponsive_engine() {
     sender.send("horizon:force-stop".to_string()).unwrap();
     let start = Instant::now();
     assert!(matches!(
-        supervise(&shared, &mut child, &console, &mut None),
+        supervise(&shared, &mut child, false, &console, &mut None),
         Exit::Stopped
     ));
     assert!(start.elapsed() < Duration::from_secs(5));
@@ -962,7 +1015,7 @@ fn panel_force_stop_reaps_an_unresponsive_engine_with_a_full_stdin_pipe() {
     sender.send("horizon:force-stop".to_string()).unwrap();
     let start = Instant::now();
     assert!(matches!(
-        supervise(&shared, &mut child, &console, &mut None),
+        supervise(&shared, &mut child, false, &console, &mut None),
         Exit::Stopped
     ));
     assert!(start.elapsed() < Duration::from_secs(5));
@@ -1006,7 +1059,7 @@ fn a_management_stop_ends_the_supervisor_and_a_stop_in_game_keeps_it() {
             stop(&shared);
         })
     };
-    let exit = supervise(&shared, &mut child, &console, &mut None);
+    let exit = supervise(&shared, &mut child, false, &console, &mut None);
     asked.join().unwrap();
     assert!(matches!(exit, Exit::Stopped));
     let ended = after_stop(&shared);
@@ -1016,7 +1069,7 @@ fn a_management_stop_ends_the_supervisor_and_a_stop_in_game_keeps_it() {
     // (#8245) until a stop or a start comes.
     let shared = Shared::with_install(&dir, None);
     let mut child = game("exit 0");
-    let exit = supervise(&shared, &mut child, &console, &mut None);
+    let exit = supervise(&shared, &mut child, false, &console, &mut None);
     assert!(matches!(exit, Exit::Stopped));
     let ended = after_stop(&shared);
     assert!(ended.recv_timeout(Duration::from_millis(300)).is_err());
@@ -1035,7 +1088,10 @@ fn the_restart_exit_code_starts_the_game_again_and_others_do_not() {
     let run = |script: &str| {
         let shared = Shared::with_install(&dir, None);
         let mut child = game(script);
-        (supervise(&shared, &mut child, &console, &mut None), shared)
+        (
+            supervise(&shared, &mut child, false, &console, &mut None),
+            shared,
+        )
     };
     let (exit, shared) = run(&format!("exit {}", engine::RESTART_EXIT_CODE));
     assert!(matches!(exit, Exit::Restart));
@@ -1049,8 +1105,90 @@ fn the_restart_exit_code_starts_the_game_again_and_others_do_not() {
 fn one_supervisor_per_folder() {
     let dir = std::env::temp_dir().join(format!("horizon-server-lock-{}", std::process::id()));
     let first = lock(&dir).unwrap();
-    assert!(lock(&dir).unwrap_err().contains("already running"));
+    assert!(matches!(lock(&dir), Err(LockError::Held { .. })));
+    assert!(lock_if_idle(&dir).unwrap().is_none());
     drop(first);
-    retried(|| lock(&dir)).unwrap();
+    let released = retried(|| lock(&dir)).unwrap();
+    drop(released);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_unusable_state_directory_is_not_a_running_server() {
+    let dir = std::env::temp_dir().join(format!("horizon-lock-error-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join(".horizon");
+    std::fs::write(&state, "not a directory").unwrap();
+    let Err(LockError::Io { path, source }) = lock(&dir) else {
+        panic!("a failed probe must report a filesystem error");
+    };
+    assert_eq!(path, state);
+    let expected = format!("{}: {source}", state.display());
+    assert_eq!(lock_if_idle(&dir).unwrap_err(), expected);
+    assert_eq!(api::Client::open(&dir).err().unwrap(), expected);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A server folder whose `[launch]` holds `lines`, and its shared state.
+fn launching(name: &str, lines: &str) -> (Arc<Shared>, PathBuf, Config) {
+    let dir = std::env::temp_dir().join(format!("horizon-launch-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(config::FILE), format!("[launch]\n{lines}\n")).unwrap();
+    let config = Config::load(&dir).unwrap();
+    (Shared::with_install(&dir, None), dir, config)
+}
+
+#[test]
+#[ignore = "daily"]
+fn the_game_starts_only_after_its_before_command_succeeds() {
+    let (_console, lines) = mpsc::channel();
+    let go = AtomicBool::new(false);
+    let (shared, dir, _) = launching("ok", "before = 'echo hi> made.txt'");
+    assert_eq!(run_before(&shared, &dir, &lines, &go), Ok(true));
+    assert!(
+        dir.join("made.txt").is_file(),
+        "it runs in the server folder"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+
+    let (shared, dir, _) = launching("fails", "before = 'exit 3'");
+    assert!(
+        run_before(&shared, &dir, &lines, &go)
+            .unwrap_err()
+            .contains("launch.before")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_stop_during_the_after_command_lets_it_finish_and_starts_no_other_game() {
+    let line = if cfg!(windows) {
+        "ping -n 2 127.0.0.1 >nul & echo %HORIZON_SERVER_EXIT%> how.txt"
+    } else {
+        "sleep 1; echo $HORIZON_SERVER_EXIT > how.txt"
+    };
+    let (shared, dir, config) = launching(
+        "after",
+        &format!("after = '{line}'\nenv = 'HORIZON_SERVER_EXIT=mine'"),
+    );
+    let (_console, lines) = mpsc::channel();
+    // One request, though it sets two flags.
+    shared.shut_down();
+    let go = AtomicBool::new(false);
+    assert!(run_after(
+        &shared,
+        &dir,
+        &config,
+        &Exit::Restart,
+        &lines,
+        &go
+    ));
+    assert!(shared.shutdown.load(Ordering::SeqCst));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("how.txt")).unwrap().trim(),
+        "restarted"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

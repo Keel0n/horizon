@@ -1,8 +1,8 @@
-//! A native mod and a real wasm mod share `#[mod_api::extension]` capabilities both ways
-//! (horizon-rust/horizon#27537): the wasm mod (`tests/extension-pair`, built with
+//! Native and wasm mods share capabilities, hooks, registries, Part kinds and server services
+//! both ways (#27537, #28057). The wasm mod (`tests/extension-pair`, built with
 //! `cargo horizon-mod build --wasm`) goes through the production loader, the native one is a
 //! compiled-in mod entry as the game's are, and both are installed into one game. Each side asks
-//! the other's provider through the game's capability table with its own copy of the trait.
+//! the game for the other's extensions using its own copy of each key and interface.
 //!
 //! Run it with the built package and this tree's shared std, as `groups.rs` and `real_library.rs`:
 //! `HORIZON_WASM_EXTENSION_PAIR=$PWD/crates/horizon-mod-wasm/tests/extension-pair/target/horizon-mod/extension_wasm.hmod
@@ -14,6 +14,15 @@ use mod_api::{
     WorldEpoch,
 };
 use std::sync::Mutex;
+
+#[path = "extension_pair/mod_hooks.rs"]
+mod mod_hooks;
+#[path = "extension_pair/part_kinds.rs"]
+mod part_kinds;
+#[path = "extension_pair/registries.rs"]
+mod registries;
+#[path = "extension_pair/services.rs"]
+mod services;
 
 /// Where the test world's two block entities are: the native mod answers the first, the wasm mod
 /// the second.
@@ -75,6 +84,10 @@ struct Native;
 #[mod_api::__subscriptions]
 impl Hooks for Native {
     fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
+        mod_hooks::register(registrar);
+        part_kinds::register(registrar);
+        registries::register(registrar);
+        services::register(registrar);
         let kind = registrar.block_entity_type_key("test:chem_box");
         registrar.block_entity_capability(&CHEMICAL, &kind, |_, at: BlockSide| {
             (at.pos == CHEM_BOX).then(|| Box::new(Tank) as Box<dyn ChemicalHandler>)
@@ -82,7 +95,18 @@ impl Hooks for Native {
     }
 
     fn server_chat(&self, host: &mut dyn ServerHost, event: &mut ServerChatEvent<'_>) -> Flow {
+        if let Some(result) = services::chat(host, event) {
+            return result;
+        }
         if event.raw_text != "heat" {
+            let answer = match event.raw_text {
+                "registries" => format!("extension_native: {}", registries::reply(host)),
+                "filter_native" => format!("extension_native: {}", part_kinds::filter(host)),
+                "small fill" => mod_hooks::fill(host, 2),
+                "large fill" => mod_hooks::fill(host, 3),
+                _ => return Flow::Continue,
+            };
+            *event.message = Text::literal(answer);
             return Flow::Continue;
         }
         let handler = host
@@ -149,6 +173,10 @@ mod_api::impl_server_host_areas!(World);
 
 /// Sends `text` as a chat line to every mod, as the game's chat does, and returns the replies.
 fn chat(text: &str) -> Vec<String> {
+    chat_with(&mut World, text)
+}
+
+fn chat_with(host: &mut dyn ServerHost, text: &str) -> Vec<String> {
     let mut answers = Vec::new();
     for entry in mod_api::__private::mods().iter() {
         let mut message = Text::literal("");
@@ -162,7 +190,7 @@ fn chat(text: &str) -> Vec<String> {
             message: &mut message,
             replies: &mut replies,
         };
-        entry.fields().hooks.server_chat(&mut World, &mut event);
+        entry.fields().hooks.server_chat(host, &mut event);
         let mod_api::text::TextContent::Literal(answer) = message.content else {
             panic!("expected a literal reply")
         };
@@ -218,7 +246,8 @@ fn a_native_and_a_wasm_mod_share_extension_capabilities_both_ways() {
         assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
         loaded.initialize(&infos).unwrap();
         let mut mods = vec![ModEntry::new("extension_native", Box::new(Native))];
-        mods.extend(loaded.mods);
+        mods.extend(loaded.into_mods());
+        mods.push(ModEntry::new("filter_addon", Box::new(part_kinds::AddOn)));
         mod_api::testing::with_mods(mods.into(), || {
             mod_api::__private::install_parts(
                 mod_api::__private::mods(),
@@ -234,6 +263,17 @@ fn a_native_and_a_wasm_mod_share_extension_capabilities_both_ways() {
             );
             mod_api::__private::resolve_block_entity_types(types.names(), |id| types.key(id))
                 .unwrap();
+
+            services::exercise();
+            part_kinds::check_both_directions();
+            // Both mods read their own and the other's values from both sealed registries.
+            assert_eq!(
+                chat("registries"),
+                [
+                    "extension_native: He=2 CH4=50 EtOH=29",
+                    "extension_wasm: gases=Xe=54,Ar=18,He=2 EtOH=29 helium=2",
+                ]
+            );
 
             // wasm -> native: the wasm mod fills the native tank through its own copy of the trait.
             assert_eq!(
@@ -254,6 +294,8 @@ fn a_native_and_a_wasm_mod_share_extension_capabilities_both_ways() {
             assert_eq!(chat("heat"), ["extension_native: before=300 after=600,700"]);
             // The state is the wasm mod's own.
             assert_eq!(chat("temperature"), ["extension_wasm: temperature=700"]);
+
+            mod_hooks::check(chat);
 
             // The game itself, on the native side, reaches both providers too.
             let mut world = World;
@@ -286,12 +328,59 @@ fn a_native_and_a_wasm_mod_share_extension_capabilities_both_ways() {
             let panic = aborted.expect_err("the failed unit call must abort the transaction");
             let reason = panic.downcast_ref::<String>().expect("extension failure");
             assert!(
-                reason.starts_with("Heat::reset wasn't answered"),
+                reason.starts_with("Heat::reset wasn't answered: the provider returned no reply"),
                 "{reason}"
             );
             assert_eq!(fake.journal.closed(), [(1, true), (1, false)]);
         });
     })
+}
+
+#[test]
+fn missing_and_malformed_replies_abort_distinctly_but_empty_unit_commits() {
+    use mod_api::{Extension, ExtensionHandler, HostTransaction};
+
+    struct Reply(Option<&'static [u8]>);
+    impl ExtensionHandler for Reply {
+        fn call(&self, _: &mut dyn ServerHost, _: u32, _: &[u8]) -> Option<Vec<u8>> {
+            self.0.map(<[u8]>::to_vec)
+        }
+    }
+
+    let mut fake = mod_api::testing::FakeHost::new();
+    let host: &mut dyn ServerHost = &mut fake;
+    let empty = <dyn Heat>::proxy(Box::new(Reply(Some(&[]))));
+    host.transaction(|host, _| {
+        empty.reset(host, false);
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    // The same empty payload is truncated for a non-unit reply.
+    assert_eq!(empty.temperature(host), 0.0);
+
+    for (bytes, cause) in [
+        (None, "the provider returned no reply"),
+        (
+            Some(&[1][..]),
+            "malformed reply: data left over after the value",
+        ),
+    ] {
+        let heat = <dyn Heat>::proxy(Box::new(Reply(bytes)));
+        heat.reset(host, false);
+        let aborted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            host.transaction(|host, _| {
+                heat.reset(host, false);
+                Ok::<_, ()>(())
+            })
+        }));
+        let panic = aborted.expect_err("an invalid unit reply must abort the transaction");
+        let reason = panic.downcast_ref::<String>().expect("extension failure");
+        assert!(
+            reason.starts_with(&format!("Heat::reset wasn't answered: {cause}")),
+            "{reason}"
+        );
+    }
+    assert_eq!(fake.journal.closed(), [(1, true), (1, false), (1, false)]);
 }
 
 #[path = "../src/test_stack.rs"]

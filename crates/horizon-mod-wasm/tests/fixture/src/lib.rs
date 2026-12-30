@@ -52,6 +52,15 @@ impl Hooks for Mod {
         predicted_use::entity_interact(host, event)
     }
 
+    #[listener(packets = "ping")]
+    fn client_packet_body(
+        &self,
+        _: &mut dyn mod_api::ClientHost,
+        event: &mut mod_api::ClientPacketBodyEvent<'_>,
+    ) {
+        assert_eq!(event.packet.id.path(), "ping");
+    }
+
     fn client_packet_send(
         &self,
         _: &dyn mod_api::ClientHost,
@@ -78,6 +87,10 @@ impl Hooks for Mod {
         host: &dyn mod_api::ClientHost,
         event: &mut mod_api::TickTargetMillisEvent,
     ) {
+        if event.millis == -3.0 {
+            event.millis = objectives::client_score(host) as f32;
+            return;
+        }
         if event.millis == -2.0 {
             event.millis = strict_math_checks::check_vectors() as f32;
             return;
@@ -291,6 +304,9 @@ impl Hooks for Mod {
         runtime_environment::started(host);
         capability_registration::started(host);
         creative_catalog::server_started(host);
+        if host.is_loaded("scoreboard_probe") {
+            objectives::server_started(host);
+        }
         if host.is_loaded("datapack_fixture") {
             datapack::read(host);
         }

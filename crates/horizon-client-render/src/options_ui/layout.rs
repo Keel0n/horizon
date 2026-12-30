@@ -638,6 +638,37 @@ impl OptionsUi {
                             }
                             y += 25.0;
                         }
+                        Row::Field {
+                            label,
+                            mut field,
+                            remove,
+                        } => {
+                            field.x = cx - 155.0;
+                            if let Some(text) = label {
+                                field.x = cx + 5.0;
+                                out.push(Widget {
+                                    x: cx - 153.0,
+                                    y: y + 8.0,
+                                    w: 150.0,
+                                    h: 9.0,
+                                    kind: WKind::Text {
+                                        text,
+                                        color: u32::MAX,
+                                        centered: false,
+                                    },
+                                    list: false,
+                                    row: 0,
+                                });
+                            }
+                            field.y = y + 2.0;
+                            out.push(field);
+                            if let Some(mut remove) = remove {
+                                remove.x = cx + 135.0;
+                                remove.y = y + 2.0;
+                                out.push(remove);
+                            }
+                            y += 25.0;
+                        }
                         Row::Buttons(mut a, b) => {
                             a.x = cx - 155.0;
                             a.y = y + 2.0;
@@ -725,7 +756,12 @@ impl OptionsUi {
         if let Some(focus) = &self.focus
             && matches!(
                 focus,
-                FocusId::Act(Act::NativeSetting(..)) | FocusId::Slider(Opt::ModSetting(..))
+                FocusId::Act(
+                    Act::NativeSetting(..)
+                        | Act::NativeField(..)
+                        | Act::NativeAdd(..)
+                        | Act::NativeRemove(..)
+                ) | FocusId::Slider(Opt::ModSetting(..))
             )
             && !out
                 .iter()

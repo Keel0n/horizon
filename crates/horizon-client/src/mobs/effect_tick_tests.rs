@@ -39,7 +39,7 @@ fn effect_tick_adding_effect_stops_pass_and_counts_current_once() {
         &mut m,
         crate::test_resources::server_loop_context(),
         &mut crate::health::TestLevel::new(0).level(),
-        Some((&mods, None)),
+        Some(&mods),
         |_| {},
     );
     assert_eq!(
@@ -59,7 +59,7 @@ fn effect_tick_adding_effect_stops_pass_and_counts_current_once() {
         &mut m,
         crate::test_resources::server_loop_context(),
         &mut crate::health::TestLevel::new(0).level(),
-        Some((&mods, None)),
+        Some(&mods),
         |_| {},
     );
     assert_eq!(
@@ -121,7 +121,7 @@ fn effect_tick_removing_earlier_or_self_stops_pass_without_miscounting() {
         &mut m,
         crate::test_resources::server_loop_context(),
         &mut crate::health::TestLevel::new(0).level(),
-        Some((&RemoveOnTick(RemoveMode::Earlier), None)),
+        Some(&RemoveOnTick(RemoveMode::Earlier)),
         |_| {},
     );
     assert_eq!(
@@ -142,7 +142,7 @@ fn effect_tick_removing_earlier_or_self_stops_pass_without_miscounting() {
         &mut m,
         crate::test_resources::server_loop_context(),
         &mut crate::health::TestLevel::new(0).level(),
-        Some((&RemoveOnTick(RemoveMode::SelfOnly), None)),
+        Some(&RemoveOnTick(RemoveMode::SelfOnly)),
         |_| {},
     );
     assert_eq!(
@@ -163,7 +163,7 @@ fn effect_tick_removing_earlier_or_self_stops_pass_without_miscounting() {
         &mut m,
         crate::test_resources::server_loop_context(),
         &mut crate::health::TestLevel::new(0).level(),
-        Some((&RemoveOnTick(RemoveMode::SelfAndReadd), None)),
+        Some(&RemoveOnTick(RemoveMode::SelfAndReadd)),
         |_| {},
     );
     assert_eq!(
@@ -203,7 +203,7 @@ fn effect_tick_inplace_update_does_not_stop_pass() {
         &mut m,
         crate::test_resources::server_loop_context(),
         &mut crate::health::TestLevel::new(0).level(),
-        Some((&UpdateInPlace, None)),
+        Some(&UpdateInPlace),
         |_| {},
     );
     assert_eq!(

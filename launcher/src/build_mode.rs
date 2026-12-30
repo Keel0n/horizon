@@ -189,15 +189,19 @@ impl RouteFacts {
 }
 
 /// The share of a whole build each stage covers, for the one percentage the card and the Play
-/// button both show.
-pub(super) fn percent(progress: Option<native_mods::Progress>) -> u32 {
-    let Some(p) = progress else { return 0 };
+/// button both show. `None` while the mods compile and nothing says how far: a number standing
+/// still there reads as a frozen build (#28585).
+pub(super) fn percent(progress: Option<native_mods::Progress>) -> Option<u32> {
+    let Some(p) = progress else { return Some(0) };
+    if p.stage == Stage::Compile && p.fraction.is_none() {
+        return None;
+    }
     let (from, span) = match p.stage {
         Stage::Prepare => (0., 0.15),
         Stage::Compile => (0.15, 0.8),
         Stage::Install => (0.95, 0.05),
     };
-    ((from + span * p.fraction.unwrap_or(0.).clamp(0., 1.)) * 100.).round() as u32
+    Some(((from + span * p.fraction.unwrap_or(0.).clamp(0., 1.)) * 100.).round() as u32)
 }
 
 impl Launcher {
@@ -314,10 +318,22 @@ impl Launcher {
         }
         let mut memo = self.mods.native_update.borrow_mut();
         if let Some(previous) = memo.as_ref().filter(|previous| previous.key == key) {
-            // While it runs, nothing; a check that failed leaves it to the build to say why.
-            let check = previous.result.as_ref()?.as_ref().ok()?.clone();
+            let result = previous.result.clone()?;
             drop(memo);
-            return Some(self.update_panel(check, &plays, key, pal, cx));
+            // Without a complete plan there is no safe switch to offer. Keep
+            // the reason and the way to ask again on the card.
+            return Some(match result {
+                Ok(check) => self.update_panel(check, &plays, key, pal, cx),
+                Err(why) => self.panel().child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(text_in(13., pal.warn).child(why))
+                        .child(self.retry_update(cx)),
+                ),
+            });
         }
         *memo = Some(UpdateMemo {
             key: key.clone(),
@@ -341,7 +357,7 @@ impl Launcher {
         None
     }
 
-    /// The update's summary and its two choices.
+    /// The update summary and the choices available before switching.
     fn update_panel(
         &self,
         check: native_mods::UpdateCheck,
@@ -390,6 +406,8 @@ impl Launcher {
             "native-update-take",
             if back_up {
                 native_mods::fit::back_up_and_update(check.worlds.len())
+            } else if check.retry {
+                tr("Update anyway")
             } else {
                 native_mods::fit::update()
             },
@@ -416,9 +434,10 @@ impl Launcher {
                     .map(|line| text_in(13., pal.ink).child(line)),
             );
         if back_up {
-            body = body.child(
-                text_in(13., pal.warn).child(native_mods::fit::update_worlds(&check.worlds)),
-            );
+            body = body.child(text_in(13., pal.warn).child(match &check.along {
+                Some(along) => held_update::worlds_text(along),
+                None => native_mods::fit::update_worlds(&check.worlds),
+            }));
         }
         // The default choice first.
         let choices = div().flex().flex_wrap().gap(px(8.));
@@ -427,7 +446,21 @@ impl Launcher {
         } else {
             choices.child(take).child(stay)
         };
-        self.panel().child(body.child(choices))
+        let retry = check.retry.then(|| self.retry_update(cx));
+        self.panel().child(body.child(choices.children(retry)))
+    }
+
+    fn retry_update(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        button(
+            "native-update-retry",
+            tr("Try again"),
+            Kind::Secondary,
+            &self.theme,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.mods.native_update.borrow_mut().take();
+            cx.notify();
+        }))
     }
 
     /// After the player chose to stay: the update is one press away.
@@ -1070,14 +1103,17 @@ impl Launcher {
                         })),
                 }
             });
-        let bar = div().h(px(6.)).w_full().rounded_full().bg(pal.faint).child(
-            div()
-                .h_full()
-                .rounded_full()
-                .w(gpui::relative(percent as f32 / 100.))
-                .when(percent > 0, |d| d.min_w(px(6.)))
-                .bg(pal.accent),
-        );
+        let bar = match percent {
+            Some(percent) => div().h(px(6.)).w_full().rounded_full().bg(pal.faint).child(
+                div()
+                    .h_full()
+                    .rounded_full()
+                    .w(gpui::relative(percent as f32 / 100.))
+                    .when(percent > 0, |d| d.min_w(px(6.)))
+                    .bg(pal.accent),
+            ),
+            None => div().flex().w_full().child(progress_bar(None, &t)),
+        };
         div()
             .flex()
             .flex_col()
@@ -1088,17 +1124,19 @@ impl Launcher {
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
+                    // The number's height, so the card keeps its size without one.
+                    .min_h(px(36.))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(12.))
-                            .child(
+                            .children(percent.map(|percent| {
                                 ui::tabular(text_in(34., pal.ink))
                                     .line_height(px(36.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("{percent}%")),
-                            )
+                                    .child(format!("{percent}%"))
+                            }))
                             .child(pills),
                     )
                     .child(icons),
@@ -1616,6 +1654,29 @@ fn remove_mod_file(home: &std::path::Path, path: &std::path::Path) -> Result<(),
 #[cfg(test)]
 mod native_state_tests {
     use super::*;
+
+    /// #28585: the card said "Preparing your mods" at 15% for the whole compile.
+    #[test]
+    fn compiling_mods_says_so_and_moves_with_cargo() {
+        let bar = |line: &str| match native_mods::parse_cargo(line)[..] {
+            [native_mods::Cargo::Progress(done, total)] => {
+                native_mods::Step::PrebuiltMods(Some((done, total)))
+            }
+            ref other => panic!("{other:?}"),
+        };
+        let steps = [
+            native_mods::Step::PrebuiltMods(None),
+            bar("    Building [       ] 0/4: a"),
+            bar("    Building [===>   ] 2/4: b, c"),
+            bar("    Building [======>] 4/4"),
+        ];
+        assert!(steps.iter().all(|step| step.shown() == "Building mods"));
+        // No number before cargo gives one, then its share of the Build stage.
+        assert_eq!(
+            steps.map(|step| percent(Some(step.progress()))),
+            [None, Some(15), Some(55), Some(95)]
+        );
+    }
 
     #[test]
     fn a_late_build_status_cannot_replace_the_selected_instances_status() {

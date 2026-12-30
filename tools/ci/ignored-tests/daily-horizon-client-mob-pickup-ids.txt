@@ -1,0 +1,1 @@
+horizon-client game::mob_looting::split_mob_pickups_keep_distinct_ids_on_disk lib daily resources

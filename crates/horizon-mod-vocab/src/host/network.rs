@@ -1,5 +1,4 @@
 //! Host method declarations; access defaults and game forwarders are generated.
-#![allow(unused_variables)]
 use crate::*;
 /// The server host's methods of the `network` area, implemented by the game and reached through [`ServerHost`].
 #[horizon_mod_api_macros::host_area]
@@ -96,6 +95,11 @@ pub trait NetworkClientHost {
     #[access(WorldOnly)]
     fn clear_chat(&mut self, clear_sent: bool);
     /// Side: client.
+    /// Asks `client_chat_display` about every retained message again, before the chat is next
+    /// drawn: call it when what the mod hides or restyles changes. Nothing is sent.
+    #[access(WorldOnly)]
+    fn refresh_chat_display(&mut self);
+    /// Side: client.
     /// A mod's chat line or command (`/` first), sent as `send_chat` sends
     /// it (ClientPacketListener.sendChat / sendCommand), to any server: no
     /// chat history, and no client chat event (vanilla's `ClientChatEvent`
@@ -139,4 +143,21 @@ pub trait NetworkClientHost {
     /// the bind fails, or outside a calling mod.
     #[access(ClientSetup)]
     fn open_udp_socket(&self) -> Result<std::sync::Arc<dyn UdpDatagramSocket>, UdpRefusal>;
+    /// Side: client.
+    /// Asks the server at `address` for its status, as the Multiplayer screen does for its rows
+    /// (`ServerStatusPinger`), and returns at once: read the answer later with
+    /// [`Self::server_ping`]. Works on the title screen too.
+    ///
+    /// Only a server in the player's own list, by the address the list has, or the one they are
+    /// on, by `ClientSession::client_server`'s address; not a friend's world. A server is asked
+    /// at most once every `SERVER_PING_SECONDS` and `MAX_SERVER_PINGS` at once, all mods
+    /// together. Refused with `ServerPingRefusal` and nothing sent otherwise. The server sees
+    /// the player's IP address, as it does when the Multiplayer screen opens.
+    #[access(ClientSetup)]
+    fn ping_server(&mut self, address: &str) -> Result<(), ServerPingRefusal>;
+    /// Side: client.
+    /// How the last [`Self::ping_server`] of `address` stands, `None` before the first. An
+    /// answer stays until the server is asked again, whichever mod asked.
+    #[access(ClientSetup)]
+    fn server_ping(&self, address: &str) -> Option<ServerPing>;
 }

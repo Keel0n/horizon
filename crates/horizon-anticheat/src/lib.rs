@@ -13,17 +13,30 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub mod autoclicker;
+pub mod cases;
 pub mod combat;
+pub mod export;
 pub mod fp_guard;
+pub mod inventory;
+pub mod messages;
 pub mod packets;
 pub mod recorder;
+pub mod rotation;
 pub mod shadow;
 pub mod timer;
+pub mod world;
 
+pub use cases::{
+    AlertDecision, Case, CaseLabel, CaseStore, CheckEvidence, CheckFamily, FlagReport, HistoryRing,
+    HistorySample, LabelDecision, PlayerProfile, RecommendedAction,
+};
+pub use export::{AnticheatHook, ExportConfig, ExportEnvelope, ExportEvent, Exporter, unix_ms};
 pub use fp_guard::{
     BreakerTrip, CircuitBreaker, CircuitBreakerConfig, GraceConfig, GraceReason, GraceState,
     JitterConfig, RuledOutFactors, SignalKind, SkipMetrics,
 };
+pub use messages::{EnglishCatalog, MessageCatalog, MessageKey};
 pub use recorder::RecorderConfig;
 
 #[cfg(test)]
@@ -285,6 +298,8 @@ macro_rules! checks {
             $(pub $field: $Config,)*
             /// `[anticheat.recorder]`: windows of play around each flag, written to files.
             pub recorder: RecorderConfig,
+            /// `[anticheat.export]`: versioned hash-chained JSONL export (unkeyed, not signed).
+            pub export: ExportConfig,
         }
 
         impl Default for Config {
@@ -303,6 +318,7 @@ macro_rules! checks {
                     observation_window_ms: OBSERVATION_WINDOW_MS,
                     $($field: $Config::default(),)*
                     recorder: RecorderConfig::default(),
+                    export: ExportConfig::default(),
                 }
             }
         }
@@ -409,6 +425,44 @@ checks! {
         latency_margin_per_100ms: f64 = 0.25,
         /// Maximum latency margin (blocks) granted regardless of ping.
         max_latency_margin: f64 = 0.75,
+    }
+
+    /// Rotation: aim statistics (snap-and-return spikes and constant-velocity aimbot sweeps).
+    rotation: Rotation => RotationConfig [CheckMode::LogOnly, 8.0, 10.0, 0.4, 0, 2] {
+        /// Minimum angular delta (degrees) considered a snap spike.
+        snap_deg: f64 = 75.0,
+    }
+
+    /// Autoclicker: clicks at one steady rate for ten seconds, which no hand holds.
+    autoclicker: Autoclicker => AutoclickerConfig [CheckMode::LogOnly, 8.0, 10.0, 0.4, 0, 2] {
+        /// Slower clicking is not judged: a held use key alone swings five times a second.
+        min_clicks_per_second: f64 = 8.0,
+        /// How far, in clicks, the count may stray from one steady rate and still be a machine's.
+        max_drift_clicks: f64 = 1.1,
+    }
+
+    /// Criticals: hits claimed in the air after a hop too low for a jump, made up so that the
+    /// server counts them as critical.
+    criticals: Criticals => CriticalsConfig [CheckMode::LogOnly, 6.0, 8.0, 0.5, 0, 3] {
+        /// A rise of at least this many blocks is taken for a real jump (its first tick rises 0.42).
+        max_hop: f64 = 0.2,
+    }
+
+    /// WorldInteraction: fast-break, nuker, and scaffold/fast-place cadence anomalies.
+    world_interaction: WorldInteraction => WorldInteractionConfig [CheckMode::LogOnly, 8.0, 10.0, 0.5, 0, 2] {
+        /// Minimum fraction of expected dig ticks allowed before flagging fast-break.
+        fast_break_factor: f64 = 0.55,
+        /// Maximum distinct survival block breaks allowed in a single client tick.
+        max_breaks_per_tick: u16 = 2,
+        /// Maximum block placements per second before flagging fast-place/scaffold burst. A held use
+        /// key places five; fast clicking places one for each click.
+        max_places_per_second: u16 = 30,
+    }
+
+    /// Inventory: clicking inside open containers while sprinting on, or at impossible burst rates.
+    inventory: Inventory => InventoryConfig [CheckMode::LogOnly, 6.0, 8.0, 0.5, 0, 2] {
+        /// Maximum container clicks per second before flagging.
+        max_clicks_per_second: u16 = 20,
     }
 }
 
@@ -524,13 +578,34 @@ impl Config {
         {
             return Err("anticheat.reach: reach and margin settings must be >= 0".into());
         }
+        if !self.rotation.snap_deg.is_finite() || self.rotation.snap_deg <= 0.0 {
+            return Err("anticheat.rotation: snap_deg must be > 0".into());
+        }
+        if !self.autoclicker.min_clicks_per_second.is_finite()
+            || self.autoclicker.min_clicks_per_second <= 0.0
+        {
+            return Err("anticheat.autoclicker: min_clicks_per_second must be > 0".into());
+        }
+        if !self.autoclicker.max_drift_clicks.is_finite() || self.autoclicker.max_drift_clicks < 0.0
+        {
+            return Err("anticheat.autoclicker: max_drift_clicks must be >= 0".into());
+        }
+        if !self.criticals.max_hop.is_finite() || self.criticals.max_hop < 0.0 {
+            return Err("anticheat.criticals: max_hop must be >= 0".into());
+        }
+        if !self.world_interaction.fast_break_factor.is_finite()
+            || !(0.0..=1.0).contains(&self.world_interaction.fast_break_factor)
+        {
+            return Err("anticheat.world_interaction: fast_break_factor must be in 0..=1".into());
+        }
         self.grace.check()?;
         self.jitter.check()?;
         self.circuit_breaker.check()?;
         if !self.observation_window_ms.is_finite() || self.observation_window_ms <= 0.0 {
             return Err("anticheat: observation_window_ms must be > 0".into());
         }
-        self.recorder.check()
+        self.recorder.check()?;
+        self.export.check()
     }
 }
 
@@ -556,6 +631,16 @@ pub struct Verdict {
 /// Sliding observation window capacity per check.
 const WINDOW_SAMPLES: usize = 16;
 
+/// One check's log lines of a player's glide turns, not written more than once in a while.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlideLog {
+    /// The server tick the last line was written.
+    pub at: Option<u64>,
+    /// The turns since that wrote none, and the farthest any of them landed off, in blocks.
+    pub held: u32,
+    pub worst: f64,
+}
+
 /// One player's bounded anticheat state. Clean players cost nothing and allocate nothing.
 #[derive(Clone, Debug)]
 pub struct Player {
@@ -572,6 +657,26 @@ pub struct Player {
     window_sig: [[u16; WINDOW_SAMPLES]; CHECKS],
     /// Per-player grace/mute expiration timestamps.
     pub grace: GraceState,
+    /// Bounded inline ring buffer of recent tick samples for moderator evidence.
+    pub history: HistoryRing,
+    /// Lag-compensated target position history when this player is attacked.
+    pub target_history: combat::TargetHistory,
+    /// Rotation / aim delta tracker.
+    pub rotation: rotation::RotationTracker,
+    /// Its clicks per client tick, for `autoclicker`.
+    pub autoclicker: autoclicker::ClickTracker,
+    /// World interaction tracker (fast-break / nuker / scaffold).
+    pub world_tracker: world::WorldTracker,
+    /// Its dig packets as they arrive, for `autoclicker` and `world_interaction`.
+    pub digs: world::DigPackets,
+    /// Inventory click tracker.
+    pub inventory_tracker: inventory::InventoryTracker,
+    /// Its height since the ground last held it, for `criticals`.
+    pub hop: combat::Hop,
+    /// The client ticks whose packets the game has handled.
+    pub handled_ticks: u64,
+    /// Wall-clock timestamp (ms) of the player's most recent attack (for rotation combat window).
+    pub last_attack_ms: f64,
     pub timer: timer::Balance,
     /// When `timer` was last given the time that passed.
     pub timer_at: Option<std::time::Instant>,
@@ -585,6 +690,8 @@ pub struct Player {
     pub packets: packets::Packets,
     /// Blatant's shadow score.
     pub shadow: shadow::Shadow,
+    /// A glide's log lines: `blatant`'s, then `prediction`'s.
+    pub glides: [GlideLog; 2],
 }
 
 impl Default for Player {
@@ -604,12 +711,29 @@ impl Default for Player {
             attacks: combat::Attacks::default(),
             packets: packets::Packets::default(),
             shadow: shadow::Shadow::default(),
+            glides: Default::default(),
+            history: HistoryRing::default(),
+            target_history: combat::TargetHistory::default(),
+            rotation: rotation::RotationTracker::default(),
+            autoclicker: autoclicker::ClickTracker::default(),
+            world_tracker: world::WorldTracker::default(),
+            digs: world::DigPackets::default(),
+            inventory_tracker: inventory::InventoryTracker::default(),
+            hop: combat::Hop::default(),
+            handled_ticks: 0,
+            last_attack_ms: f64::NEG_INFINITY,
         }
     }
 }
 
 /// What [`Player::vl`] and [`Player::flag`] count a server tick as, in milliseconds.
 const TICK_MS: f64 = 50.0;
+
+/// Whether a second that began at tick `start` is over at `tick`, both by [`Player::action_tick`].
+/// A tick before `start` is: the client's own clock took over from the server's.
+fn second_over(start: u64, tick: u64) -> bool {
+    tick.checked_sub(start).is_none_or(|ticks| ticks >= 20)
+}
 
 /// A second, in milliseconds.
 const SECOND_MS: f64 = 1000.0;
@@ -621,6 +745,16 @@ const OBSERVATION_WINDOW_MS: f64 = 5000.0;
 const MAX_VL: f32 = 200.0;
 
 impl Player {
+    /// The client tick of the packet the game handles now: one server tick may handle many after a
+    /// lag spike. Server ticks for a client that never ended one.
+    pub fn action_tick(&self, server_tick: u64) -> u64 {
+        if self.handled_ticks > 0 {
+            self.handled_ticks
+        } else {
+            server_tick
+        }
+    }
+
     /// The check's violation level at server tick `tick`.
     pub fn vl(&self, config: &Config, check: Check, tick: u64) -> f32 {
         self.vl_at(config, check, tick as f64 * TICK_MS)
@@ -834,9 +968,9 @@ mod tests {
 
     #[test]
     fn player_state_is_bounded_and_compact() {
-        // Keep per-player anticheat state compact (<= 1.625 KiB) and free of heap allocations.
+        // Keep per-player anticheat state compact (<= 6 KiB) and free of heap allocations.
         assert!(
-            std::mem::size_of::<Player>() <= 1664,
+            std::mem::size_of::<Player>() <= 6144,
             "Player size grew to {} bytes",
             std::mem::size_of::<Player>()
         );

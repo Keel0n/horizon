@@ -134,7 +134,7 @@ fn a_mod_effect_tick_does_not_refresh_fluid_during_landing() {
             m,
             crate::test_resources::server_loop_context(),
             &mut test_level.level(),
-            Some((&NoopModEffect, None)),
+            Some(&NoopModEffect),
             |_| {},
         );
         assert_eq!(m.extra.effects[0].duration, 9);

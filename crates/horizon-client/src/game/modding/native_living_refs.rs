@@ -8,6 +8,7 @@
 //! local player from the client's own copy; and `effect`/`effects`.
 use super::Game;
 use super::commands::{Target, items::Owner};
+use super::enchant_effects::HitSource;
 use super::living_attributes::AttributeWrite;
 use crate::mobs::Who;
 use horizon_client::items::ItemStack;
@@ -499,15 +500,16 @@ impl Game<'_> {
     /// `LivingEntity.canBreatheUnderwater`: the world's
     /// `#can_breathe_under_water` tag, a data pack's changes included — a
     /// fish, an axolotl, a construct by default; a player is in it only when a
-    /// pack adds `minecraft:player`. The tag read only, not the whole drown
+    /// pack adds `minecraft:player`. A baby happy ghast and a sulfur cube with
+    /// a block in its body breathe under water too. Not the whole drown
     /// decision: the air tick itself also keeps the air up behind Water
     /// Breathing, the conduit's power and a player's invulnerability,
     /// which this read does not carry. None for a stale handle, an armor
     /// stand or the dragon.
     pub(super) fn living_can_breathe_underwater(&self, living: LivingRef) -> Option<bool> {
         match self.native_living_read_target(living)? {
-            Target::Mob(id) => Some(horizon_client::mobs::ai::type_breathes_under_water(
-                &self.mobs.iter().find(|m| m.id == id && !m.removed)?.kind,
+            Target::Mob(id) => Some(horizon_client::mobs::ai::can_breathe_under_water(
+                self.mobs.iter().find(|m| m.id == id && !m.removed)?,
                 self.entity_type_tags(),
             )),
             Target::Player | Target::Guest(_) => Some(self.player_breathes_under_water()),
@@ -802,6 +804,82 @@ impl Game<'_> {
                 .get(id)
                 .and_then(|d| d.equipment.get(slot as usize).cloned()),
             _ => None,
+        }
+    }
+    /// `EnchantmentHelper.doPostAttackEffects` for a hit the mod dealt itself: the victim's own
+    /// effects, then those of `weapon`, or of what `causing` holds.
+    pub(super) fn living_post_attack_effects(
+        &mut self,
+        victim: LivingRef,
+        damage_type: &str,
+        direct: Option<EntityRef>,
+        causing: Option<EntityRef>,
+        weapon: Option<ItemStack>,
+    ) -> bool {
+        let Some(Target::Mob(id)) = self.native_living_target(victim) else {
+            return false;
+        };
+        if self.health_resources.damage.id(damage_type).is_none() {
+            return false;
+        }
+        let cause = causing.and_then(|e| self.native_entity_target(e));
+        match cause {
+            Some(Target::Stand(_)) => return false,
+            // `for_player` runs in the guest's level, where the victim isn't.
+            Some(Target::Guest(conn))
+                if self.lan_acting != Some(conn)
+                    && self
+                        .lan
+                        .as_ref()
+                        .and_then(|lan| lan.hub.guest(conn))
+                        .is_none_or(|guest| guest.dimension != self.dim.id()) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        let direct = direct.and_then(|e| self.native_entity_target(e));
+        // `DamageSource.isDirect`: the same entity, not one of the same type.
+        let is_direct = Some(direct == cause);
+        // Read here: `for_player` below may swap another player in.
+        let victim_motion = self.enchantment_target_motion(Target::Mob(id));
+        let attacker_motion = cause.and_then(|t| self.enchantment_target_motion(t));
+        let direct_motion = direct.and_then(|t| self.enchantment_target_motion(t));
+        let direct = direct
+            .and_then(|t| self.native_entity_kind_key(t))
+            .and_then(mod_api::__private::entity_type_key_id);
+        let source = HitSource {
+            direct: direct.as_deref(),
+            is_direct,
+            victim_motion,
+            attacker_motion,
+            direct_motion,
+        };
+        // `LivingEntity.getWeaponItem`: the main hand, also while the other one is used.
+        let weapon = weapon.or_else(|| {
+            let holder = self.living(causing?)?;
+            self.living_equipment(holder, EquipmentSlot::MainHand)
+        });
+        let run = |game: &mut Self, attacker: Option<Who>| {
+            game.mob_post_attack_from(id, attacker, source, Some(damage_type));
+            if let (Some(_), Some(weapon)) = (attacker, &weapon) {
+                let player = attacker == Some(Who::Player);
+                let victim = Who::Mob(id);
+                game.item_post_attack_from(weapon, victim, attacker, source, damage_type, player);
+            }
+        };
+        match cause {
+            Some(player @ (Target::Player | Target::Guest(_))) => self
+                .for_player(player, |game| run(game, Some(Who::Player)))
+                .is_some(),
+            Some(Target::Mob(attacker) | Target::Dragon(attacker)) => {
+                run(self, Some(Who::Mob(attacker)));
+                true
+            }
+            _ => {
+                run(self, None);
+                true
+            }
         }
     }
     /// Damage an equipped stack without an equip/unequip notification.
@@ -1404,12 +1482,12 @@ impl Game<'_> {
 mod tests {
     use super::super::api_values::TryIntoApi;
     use super::*;
+    use horizon_client::{entities::ArmorStand, motion::PlayerMotion};
     use horizon_core::geometry::Vec3;
 
     #[test]
     #[ignore = "daily"]
     fn durability_handle_and_held_path_share_rng_and_damage() {
-        use horizon_client::motion::PlayerMotion;
         use horizon_core::random::RandomSource;
         use mod_api::ServerHost;
         super::super::native_entity_refs::tests::with_game(|game| {
@@ -1509,7 +1587,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn armor_hit_matches_old_draws_and_break_order() {
-        use horizon_client::motion::PlayerMotion;
         use horizon_core::random::RandomSource;
         super::super::native_entity_refs::tests::with_game(|game| {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
@@ -1613,8 +1690,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn immutable_host_attribute_read_refreshes_live_cache() {
-        use horizon_client::motion::PlayerMotion;
-        use horizon_world::attributes::{Modifier, Operation};
         use mod_api::Host;
         super::super::native_entity_refs::tests::with_game(|game| {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
@@ -1671,9 +1746,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_handle_lists_its_attributes_and_reads_its_modifiers() {
-        use horizon_client::entities::ArmorStand;
-        use horizon_client::mobs::Mob;
-        use horizon_client::motion::PlayerMotion;
         use horizon_items::equipment::HEAD;
         use mod_api::{AttributeOperation, AttributeOperation::*, Identifier, ModifierLifetime::*};
         let modifier = |id: &str, amount: f64, operation: AttributeOperation| {
@@ -1792,9 +1864,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn living_reads_answer_the_vanilla_defaults_and_a_gone_entity_reads_none() {
-        use horizon_client::entities::ArmorStand;
-        use horizon_client::mobs::Mob;
-        use horizon_client::motion::PlayerMotion;
         super::super::native_entity_refs::tests::with_game(|game| {
             let zombie = game
                 .res
@@ -1848,7 +1917,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn kill_credit_prefers_the_player_reference_and_never_falls_back_when_unresolved() {
-        use horizon_client::mobs::{Damage, Mob};
+        use horizon_client::mobs::Damage;
 
         super::super::native_guest_turn_tests::with_guests(|game| {
             let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
@@ -1906,8 +1975,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn kill_credit_resolves_high_bit_player_id() {
-        use horizon_client::mobs::Mob;
-
         super::super::native_guest_turn_tests::with_guests(|game| {
             let high_bit_id: u32 = 0x8000_0007;
             let wire_id = super::super::entity_id_to_wire(high_bit_id);
@@ -1931,8 +1998,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_mobs_last_attacker_names_a_mob_the_host_and_none_when_displaced() {
-        use horizon_client::mobs::Mob;
-        use horizon_client::motion::PlayerMotion;
         super::super::native_entity_refs::tests::with_game(|game| {
             let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
             game.mobs.push(Mob::new(12, pig, Vec3::ZERO, 0.0));
@@ -1969,7 +2034,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn set_health_can_store_zero() {
-        use horizon_client::mobs::Mob;
         super::super::native_entity_refs::tests::with_game(|game| {
             let zombie = game
                 .res
@@ -1989,7 +2053,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn set_health_journal_restores_nested_player_and_mob_writes() {
-        use horizon_client::motion::PlayerMotion;
         super::super::native_entity_refs::tests::with_game(|game| {
             let zombie = game
                 .res
@@ -2076,7 +2139,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn heal_uses_the_vanilla_signed_sum() {
-        use horizon_client::mobs::Mob;
         super::super::native_entity_refs::tests::with_game(|game| {
             let zombie = game
                 .res
@@ -2097,8 +2159,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn absorbed_player_hit_still_remembers_the_living_attacker() {
-        use horizon_client::mobs::Mob;
-        use horizon_client::motion::PlayerMotion;
         super::super::native_entity_refs::tests::with_game(|game| {
             let zombie = game
                 .res
@@ -2170,8 +2230,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn raw_health_write_can_change_a_dead_entity_but_heal_cannot() {
-        use horizon_client::mobs::Mob;
-        use horizon_client::motion::PlayerMotion;
         super::super::native_entity_refs::tests::with_game(|game| {
             let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
             game.mobs.push(Mob::new(12, pig, Vec3::ZERO, 0.0));
@@ -2205,8 +2263,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn set_hand_item_writes_the_hands_slot() {
-        use horizon_client::mobs::Mob;
-        use horizon_client::motion::PlayerMotion;
         use mod_api::ServerHost;
         super::super::native_entity_refs::tests::with_game(|game| {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
@@ -2269,7 +2325,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn mob_equipment_writes_emit_vanilla_equip_events() {
-        use horizon_client::mobs::Mob;
         super::super::native_entity_refs::tests::with_game(|game| {
             let kind = game
                 .res
@@ -2331,7 +2386,7 @@ mod tests {
                 (0, 0),
                 std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
             );
-            let mut stand = horizon_client::entities::ArmorStand::new(16, Vec3::ZERO, 0.0);
+            let mut stand = ArmorStand::new(16, Vec3::ZERO, 0.0);
             stand.id = 16;
             game.armor_stands.push(stand);
             let mut dragon = super::super::dragon::Dragon::new(Vec3::ZERO, 0.0, 0);
@@ -2375,10 +2430,164 @@ mod tests {
         });
     }
 
+    /// The effects alone: Fire Aspect from the stack the mod names, else from the attacker's own
+    /// hand, and nothing without an attacker. No health is lost to the call itself.
+    #[test]
+    #[ignore = "daily"]
+    fn post_attack_effects_come_from_the_named_weapon_or_the_attackers_hand() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let [zombie, skeleton, other] = [
+                "minecraft:zombie",
+                "minecraft:skeleton",
+                "minecraft:skeleton",
+            ]
+            .map(|kind| super::spawn_test_mob(game, kind, [2.5, 64.0, 2.5]));
+            let burning = || {
+                let mut sword = ItemStack::new("minecraft:iron_sword", 1);
+                sword.data_mut().enchantments = vec![("minecraft:fire_aspect".into(), 2)];
+                Some(sword)
+            };
+            let skeleton_id = skeleton;
+            let hit = |game: &mut super::Game<'_>,
+                       direct: Option<u32>,
+                       causing: Option<u32>,
+                       weapon,
+                       held| {
+                let attacker = game.living(game.entity(skeleton_id).unwrap()).unwrap();
+                assert!(game.living_set_equipment(attacker, EquipmentSlot::MainHand, held));
+                let victim = game.living(game.entity(zombie).unwrap()).unwrap();
+                let [direct, causing] =
+                    [direct, causing].map(|id| id.map(|id| game.entity(id).unwrap()));
+                let mob = |game: &super::Game<'_>| {
+                    let mob = game.mobs.iter().find(|m| m.id == zombie).unwrap();
+                    (mob.fire_ticks, mob.health)
+                };
+                game.mobs
+                    .iter_mut()
+                    .find(|m| m.id == zombie)
+                    .unwrap()
+                    .fire_ticks = 0;
+                let health = mob(game).1;
+                assert!(game.living_post_attack_effects(
+                    victim,
+                    "minecraft:mob_attack",
+                    direct,
+                    causing,
+                    weapon
+                ));
+                assert_eq!(mob(game).1, health);
+                mob(game).0
+            };
+            // fire_aspect.json: 4 seconds a level.
+            let skeleton = Some(skeleton);
+            assert_eq!(hit(game, skeleton, skeleton, burning(), None), 160);
+            assert_eq!(hit(game, skeleton, skeleton, None, burning()), 160);
+            assert_eq!(hit(game, skeleton, skeleton, None, None), 0);
+            assert_eq!(hit(game, None, None, burning(), None), 0);
+            // Fire Aspect asks for a direct hit: not a beam, nor what another skeleton dealt.
+            assert_eq!(hit(game, None, skeleton, burning(), None), 0);
+            assert_eq!(hit(game, Some(other), skeleton, burning(), None), 0);
+            let victim = game.living(game.entity(zombie).unwrap()).unwrap();
+            assert!(!game.living_post_attack_effects(victim, "demo:unknown", None, None, None));
+        });
+    }
+
+    /// `source_entity` and `direct_entity` each read the motion of the entity named for them:
+    /// the same answer for one player in both places, each its own for two entities.
+    #[test]
+    #[ignore = "daily"]
+    fn post_attack_requirements_read_the_motion_of_the_named_entities() {
+        use serde_json::json;
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let root =
+                std::env::temp_dir().join(format!("horizon-hit-motion-{}", std::process::id()));
+            let pack = root.join("datapacks/motion");
+            let definitions = pack.join("data/motion_test/enchantment");
+            std::fs::create_dir_all(&definitions).unwrap();
+            std::fs::write(
+                pack.join("pack.mcmeta"),
+                r#"{"pack":{"description":"motion fixture"}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("datapacks.json"),
+                r#"{"enabled":["file/motion"],"disabled":[]}"#,
+            )
+            .unwrap();
+            for entity in ["source_entity", "direct_entity"] {
+                let definition = json!({
+                    "description": "fixture", "supported_items": "#minecraft:enchantable/sword",
+                    "weight": 1, "max_level": 1,
+                    "min_cost": {"base": 1, "per_level_above_first": 0},
+                    "max_cost": {"base": 1, "per_level_above_first": 0},
+                    "anvil_cost": 1, "slots": ["mainhand"],
+                    "effects": {"minecraft:post_attack": [{
+                        "enchanted": "attacker", "affected": "victim",
+                        "effect": {"type": "minecraft:ignite", "duration": 4.0},
+                        "requirements": {
+                            "condition": "minecraft:damage_source_properties",
+                            "predicate": {
+                                entity: {"minecraft:movement": {"fall_distance": {"min": 2.0}}},
+                            },
+                        },
+                    }]},
+                });
+                std::fs::write(
+                    definitions.join(format!("{entity}.json")),
+                    serde_json::to_vec(&definition).unwrap(),
+                )
+                .unwrap();
+            }
+            game.world_root = root.clone();
+            let packs = game.reload_datapacks(false, &[]).unwrap();
+            let resources = game.options.resources.clone();
+            game.world_tables = game
+                .stage_world_tables(&packs, false, &resources)
+                .unwrap()
+                .0;
+            std::fs::remove_dir_all(&root).unwrap();
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+            let [zombie, skeleton] = ["minecraft:zombie", "minecraft:skeleton"]
+                .map(|kind| super::spawn_test_mob(game, kind, [2.5, 64.0, 2.5]));
+            let player = 900;
+            crate::game::native_entity_refs::tests::bind_local_player(game, player, 123);
+            // Whether the `source_entity` and the `direct_entity` enchantment burned the victim.
+            let burned = |game: &mut super::Game<'_>, direct: u32, falls: [f64; 2]| {
+                game.player.as_mut().unwrap().fall_distance = falls[0];
+                let mob = |game: &mut super::Game<'_>, id: u32| {
+                    game.mobs.iter().position(|m| m.id == id).unwrap()
+                };
+                let index = mob(game, skeleton);
+                game.mobs[index].fall_distance = falls[1];
+                ["source_entity", "direct_entity"].map(|entity| {
+                    let index = mob(game, zombie);
+                    game.mobs[index].fire_ticks = 0;
+                    let mut sword = ItemStack::new("minecraft:iron_sword", 1);
+                    sword.data_mut().enchantments =
+                        vec![(format!("motion_test:{entity}").into(), 1)];
+                    let victim = game.living(game.entity(zombie).unwrap()).unwrap();
+                    let [direct, causing] = [direct, player].map(|id| game.entity(id));
+                    assert!(direct.is_some() && causing.is_some());
+                    assert!(game.living_post_attack_effects(
+                        victim,
+                        "minecraft:player_attack",
+                        direct,
+                        causing,
+                        Some(sword)
+                    ));
+                    game.mobs[index].fire_ticks > 0
+                })
+            };
+            assert_eq!(burned(game, player, [4.0, 0.0]), [true, true]);
+            assert_eq!(burned(game, player, [0.0, 4.0]), [false, false]);
+            assert_eq!(burned(game, skeleton, [4.0, 0.0]), [true, false]);
+            assert_eq!(burned(game, skeleton, [0.0, 4.0]), [false, true]);
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn enchantment_level_reads_a_mobs_worn_stack() {
-        use horizon_client::mobs::Mob;
         super::super::native_entity_refs::tests::with_game(|game| {
             let kind = game
                 .res
@@ -2447,7 +2656,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn mob_equipment_writes_keep_full_stacks() {
-        use horizon_client::mobs::Mob;
         super::super::native_entity_refs::tests::with_game(|game| {
             for (id, kind) in [
                 (12, "minecraft:zombie"),
@@ -2551,7 +2759,7 @@ mod tests {
             let dragon = game.living(game.entity(40).unwrap()).unwrap();
             // The dragon and an armor stand store all eight slots, full
             // stacks included, and save them through the real codecs.
-            let mut stand = horizon_client::entities::ArmorStand::new(16, Vec3::ZERO, 0.0);
+            let mut stand = ArmorStand::new(16, Vec3::ZERO, 0.0);
             stand.id = 16;
             game.armor_stands.push(stand);
             let stand = game.living(game.entity(16).unwrap()).unwrap();
@@ -2594,13 +2802,7 @@ mod tests {
             body.damage = 4;
             body.data_mut().custom_name = Some(horizon_core::nbt::Tag::String("armor".into()));
             let saddle = ItemStack::new("minecraft:saddle", 1);
-            game.player = Some(
-                horizon_client::motion::PlayerMotion::new(
-                    game.motion,
-                    horizon_core::geometry::Vec3::ZERO,
-                )
-                .unwrap(),
-            );
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             game.audio.capture = Some(Vec::new());
             for (name, stack) in [("armor.body", &body), ("saddle", &saddle)] {
                 let slots = game.slots_named(&owner, name);
@@ -2673,11 +2875,7 @@ mod tests {
             vec![ModEntry::new("first_tick_equipment", Box::new(Reequip))].into(),
             || {
                 super::super::native_entity_refs::tests::with_game(|game| {
-                    let mut stand = horizon_client::entities::ArmorStand::new(
-                        18,
-                        Vec3::new(0.5, 70.0, 0.5),
-                        0.0,
-                    );
+                    let mut stand = ArmorStand::new(18, Vec3::new(0.5, 70.0, 0.5), 0.0);
                     stand.no_gravity = true;
                     stand.equipment[0] = Some(ItemStack::new("minecraft:stone", 1));
                     game.armor_stands.push(stand);
@@ -2751,22 +2949,13 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_wolf_throws_and_reads_tamed_and_owner() {
-        use horizon_client::{chunk::Chunk, entities::ArmorStand};
+        use horizon_client::chunk::Chunk;
 
         super::super::native_entity_refs::tests::with_game(|game| {
             game.world
                 .chunks
                 .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
-            let id = game
-                .spawn_mob(
-                    "minecraft:wolf",
-                    [2.5, 64.0, 2.5],
-                    true,
-                    super::super::creatures::SpawnSite::Finalizing(
-                        horizon_client::mobs::spawn_rules::Reason::Command,
-                    ),
-                )
-                .unwrap();
+            let id = super::spawn_test_mob(game, "minecraft:wolf", [2.5, 64.0, 2.5]);
             let wolf = game.living(game.entity(id).unwrap()).unwrap();
             assert_eq!(game.living_is_tamed(wolf), Some(false));
             assert_eq!(game.living_owner(wolf), None);
@@ -2816,13 +3005,7 @@ mod tests {
     #[ignore = "daily"]
     fn player_mod_drop_and_drop_key_have_equivalent_motion() {
         super::super::native_entity_refs::tests::with_game(|game| {
-            game.player = Some(
-                horizon_client::motion::PlayerMotion::new(
-                    game.motion,
-                    horizon_core::geometry::Vec3::ZERO,
-                )
-                .unwrap(),
-            );
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             game.world.chunks.insert(
                 (0, 0),
                 std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
@@ -2879,9 +3062,7 @@ mod tests {
             };
             mod_platform::testing::with_mods(mods, || {
                 super::super::native_entity_refs::tests::with_game(|game| {
-                    game.player = Some(
-                        horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap(),
-                    );
+                    game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
                     super::super::native_entity_refs::tests::bind_local_player(game, 42, 123);
                     game.yaw = 0.0;
                     game.pitch = 0.0;
@@ -2939,12 +3120,7 @@ mod tests {
     #[ignore = "daily"]
     fn armor_stand_drop_does_not_swing() {
         super::super::native_entity_refs::tests::with_game(|game| {
-            game.armor_stands
-                .push(horizon_client::entities::ArmorStand::new(
-                    90,
-                    horizon_core::geometry::Vec3::ZERO,
-                    0.0,
-                ));
+            game.armor_stands.push(ArmorStand::new(90, Vec3::ZERO, 0.0));
             let stand = game.living(game.entity(90).unwrap()).unwrap();
             let before = game.swings_started;
             assert!(
@@ -2967,8 +3143,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn the_engines_own_portal_melee_freeze_and_air_answers() {
-        use horizon_client::mobs::Mob;
-        use horizon_client::motion::PlayerMotion;
         use mod_api::Host;
         super::super::native_entity_refs::tests::with_game(|game| {
             // Two piglins an arm's length apart, and one a stride away.
@@ -3106,8 +3280,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_sleepers_bed_orientation() {
-        use horizon_client::mobs::Mob;
-        use mod_api::{Direction, Host};
+        use mod_api::Host;
         super::super::native_entity_refs::tests::with_game(|game| {
             // A floor with a red bed on it, facing north.
             for (x, z) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
@@ -3161,8 +3334,7 @@ mod tests {
             let host: &dyn Host = game;
             assert_eq!(sleeper.bed_orientation(host), None);
             // A player asleep in the same bed answers the same facing.
-            game.player =
-                Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             crate::game::native_entity_refs::tests::bind_local_player(game, 20, 123);
             game.sleeping = Some([2, 63, 2]);
             let player = game.living(game.entity(20).unwrap()).unwrap();
@@ -3197,11 +3369,7 @@ mod tests {
             // joined player's server record keeps.
             game.lan.as_mut().unwrap().hub.update_guest(12, |g| {
                 g.motion = Some(Box::new(
-                    horizon_client::motion::PlayerMotion::new(
-                        game.motion,
-                        horizon_core::geometry::Vec3::new(3.0, 64.0, 5.0),
-                    )
-                    .unwrap(),
+                    PlayerMotion::new(game.motion, Vec3::new(3.0, 64.0, 5.0)).unwrap(),
                 ))
             });
             let living = game.living(game.entity(12).unwrap()).unwrap();
@@ -3246,6 +3414,17 @@ mod tests {
 }
 
 #[cfg(test)]
+fn spawn_test_mob(game: &mut Game<'_>, kind: &str, pos: [f64; 3]) -> u32 {
+    game.spawn_mob(
+        kind,
+        pos,
+        true,
+        super::creatures::SpawnSite::Finalizing(horizon_client::mobs::spawn_rules::Reason::Command),
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
 mod set_tamed_tests {
     use horizon_client::chunk::Chunk;
 
@@ -3256,16 +3435,7 @@ mod set_tamed_tests {
             game.world
                 .chunks
                 .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
-            let id = game
-                .spawn_mob(
-                    "minecraft:wolf",
-                    [2.5, 64.0, 2.5],
-                    true,
-                    super::super::creatures::SpawnSite::Finalizing(
-                        horizon_client::mobs::spawn_rules::Reason::Command,
-                    ),
-                )
-                .unwrap();
+            let id = super::spawn_test_mob(game, "minecraft:wolf", [2.5, 64.0, 2.5]);
             let wolf = game.living(game.entity(id).unwrap()).unwrap();
             assert!(game.living_set_tamed(wolf, true));
             assert_eq!(game.living_is_tamed(wolf), Some(true));
@@ -3352,19 +3522,7 @@ mod sitting_pose_tests {
             game.world
                 .chunks
                 .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
-            let spawn = |game: &mut crate::game::Game, kind: &str, pos: [f64; 3]| {
-                game.spawn_mob(
-                    kind,
-                    pos,
-                    true,
-                    super::super::creatures::SpawnSite::Finalizing(
-                        horizon_client::mobs::spawn_rules::Reason::Command,
-                    ),
-                )
-                .unwrap()
-            };
-
-            let wolf_id = spawn(game, "minecraft:wolf", [2.5, 64.0, 2.5]);
+            let wolf_id = super::spawn_test_mob(game, "minecraft:wolf", [2.5, 64.0, 2.5]);
             let wolf = game.living(game.entity(wolf_id).unwrap()).unwrap();
             assert_eq!(game.living_is_in_sitting_pose(wolf), Some(false));
             game.mobs
@@ -3392,7 +3550,7 @@ mod sitting_pose_tests {
                 assert!(mob.extra.sitting);
             }
 
-            let cat_id = spawn(game, "minecraft:cat", [4.5, 64.0, 2.5]);
+            let cat_id = super::spawn_test_mob(game, "minecraft:cat", [4.5, 64.0, 2.5]);
             let cat = game.living(game.entity(cat_id).unwrap()).unwrap();
             assert_eq!(game.living_is_in_sitting_pose(cat), Some(false));
             assert!(game.living_set_in_sitting_pose(cat, true));
@@ -3400,7 +3558,7 @@ mod sitting_pose_tests {
             assert!(game.living_set_in_sitting_pose(cat, false));
             assert_eq!(game.living_is_in_sitting_pose(cat), Some(false));
 
-            let horse_id = spawn(game, "minecraft:horse", [6.5, 64.0, 2.5]);
+            let horse_id = super::spawn_test_mob(game, "minecraft:horse", [6.5, 64.0, 2.5]);
             let horse = game.living(game.entity(horse_id).unwrap()).unwrap();
             assert_eq!(game.living_is_in_sitting_pose(horse), None);
             assert!(!game.living_set_in_sitting_pose(horse, true));

@@ -253,6 +253,17 @@ another window, a closed menu or a player who left), and a write to `ItemPlace::
 transaction is sent with the next tick's container sync, one `ContainerSetSlot` per changed slot, as vanilla's
 `broadcastChanges` sends a menu a mod changed. Nothing reopens and the cursor stays where it is.
 
+A trade preview can record its final offer in `menu_closed`, including changes
+made in the same tick as the close. Read `host.closed_menu_contents(event.uuid, event.window)`
+from the callback. The snapshot holds the native menu's own slots in order, including empty
+slots. It excludes the player inventory, cursor and display-only counts. Backed slots show their
+last mirrored stacks. The read transfers nothing. Settle trades separately in a transaction.
+
+The same read outside the callback, or for a different player or window, returns `None`.
+The closed window stays distinct even if the player has left or a new menu has reused
+its number. During the callback, neither menu lookup lends a replacement with the
+same number. `host.menu_set_items` and `host.close_menu` leave that replacement alone.
+
 `host.open_hopper_menu(uuid, title, items, replace)` opens the same kind of menu with a hopper's five slots
 (`minecraft:hopper`), and `host.open_dispenser_menu(uuid, title, items, replace)` one with the nine slots of a
 dispenser or dropper (`minecraft:generic_3x3`). Items are by slot, padded with empty ones and cut at the menu's size;
@@ -313,8 +324,12 @@ menu, and an `ItemPlace::MenuSlot` write, go through that storage's own handler 
 transaction leaves it as it was. The client sees ordinary synced slots; there is no new packet. Nothing runs per tick:
 the slots are mirrored after each click on the menu and after each `ItemPlace` write to the player's places (their hand,
 a container held there, the menu's slots), and only the slots that changed are written. These writes queue a change
-notice, deduplicated per menu; there is no next-tick scan. A handler changed independently of an `ItemPlace` write
-is checked and mirrored at the next click, not automatically on the next tick. Before each click and at each
+notice, deduplicated per menu; there is no next-tick scan. A committed transaction queues the same notice for each open
+menu with an `EntityItems` slot whose entity is in that level, so what a hopper or another player moves in the entity's
+items shows at once. A transaction a handler commits while its slots are only being mirrored queues notices for the
+other such menus, taken in the next round; these end once a round changes nothing. Any other
+handler changed independently of an `ItemPlace` write, or an entity's changed outside a transaction, is checked and
+mirrored at the next click, not automatically on the next tick. Before each click and at each
 change notice the menu checks its places: it closes once one stops resolving (the backpack left the hand, the entity is
 gone), or once a `HeldItem` hand or a `ModItem` place no longer holds the stack bound when the slots were backed
 (another stack put in its place, another hotbar slot selected). A provider that changes its place by its own means,
@@ -436,7 +451,7 @@ fn use_item(&self, host: HostSide<'_>, event: &mut UseItemEvent<'_>) -> Option<I
     let table = host
         .menu_keys()
         .into_iter()
-        .find(|key| host.menu_key_id(*key) == "minecraft:crafting")?;
+        .find(|key| key.id(host) == "minecraft:crafting")?;
     let grid = stored_grid(event.stack); // what this item kept from its last use
     player.open_station(host, table, grid, vec![self.stick]).ok()?;
     Some(InteractionResult::SuccessServer)

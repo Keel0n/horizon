@@ -1,0 +1,2 @@
+# A game that ends before it answers the launcher; starts the holder_actor example.
+horizon-mod-package holder::tests::a_holder_that_ends_before_it_answers_is_reported_at_once lib daily child-process

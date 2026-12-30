@@ -1,3 +1,5 @@
+use horizon_core::nbt::Tag;
+
 fn data_remainder(items: &super::Items, stack: &super::ItemStack) -> Option<super::ItemStack> {
     items
         .get(&stack.item)?
@@ -27,7 +29,6 @@ fn content_brewing_root(name: &str, condition: &str) -> std::path::PathBuf {
 
 #[test]
 fn crafting_remainder_brewing_fuel_and_ingredient_use_current_stack() {
-    use horizon_core::nbt::Tag;
     let items = Items::for_tests(Default::default());
     let brewing = Brewing {
         recipes: Vec::new(),
@@ -80,11 +81,14 @@ fn content_brewing_recipe_is_loaded() {
     std::fs::create_dir_all(root.join("data/minecraft/recipe/brewing")).unwrap();
     std::fs::write(
         root.join("data/minecraft/recipe/brewing/test.json"),
-        br#"{"type":"minecraft:brewing","output":{"id":"minecraft:emerald"}}"#,
+        br#"{"type":"minecraft:brewing","output":{"id":"minecraft:emerald","components":{"minecraft:custom_data":{"a":0.5}}}}"#,
     )
     .unwrap();
     let items = Items::for_tests(Default::default());
     let recipes = Brewing::load(&root, &items, &PackOverlay::NONE);
+    // Raw data keeps the types vanilla gives it, as an ingredient reads them.
+    let made = recipes.recipes[1].output.custom_data().unwrap();
+    assert_eq!(made.get(&"a".into()), Some(&Tag::Float(0.5f32.to_bits())));
     assert_eq!(recipes.recipes[0].id, "example:brewing/test");
     assert_eq!(&*recipes.recipes[0].output.item, "minecraft:diamond");
     assert_eq!(recipes.recipes[1].id, "minecraft:brewing/test");
@@ -365,7 +369,6 @@ fn stack_fuel_controls_brew_duration_and_consumption() {
             output: ItemStack::new("minecraft:potion", 1).with_potion("minecraft:awkward"),
         }],
     };
-    use horizon_core::nbt::Tag;
     for uses in [Tag::Byte(7), Tag::Short(7), Tag::Int(7), Tag::Long(7)] {
         let mut fuel = ItemStack::new("minecraft:stone", 2);
         fuel.data_mut().set_loot_component(
@@ -422,7 +425,6 @@ fn potion_colours_and_names() {
     );
     // A potion or a tipped arrow is named by its contents, over its
     // item_name; one whose contents were taken off is not.
-    use horizon_core::nbt::Tag;
     let mut swift = ItemStack::new("minecraft:potion", 1).with_potion("minecraft:long_swiftness");
     swift
         .data_mut()
@@ -723,7 +725,6 @@ fn durations_count_at_the_tick_rate_and_test_the_unscaled_duration() {
 /// is no "No Effects".
 #[test]
 fn the_tooltip_lists_custom_effects_too() {
-    use horizon_core::nbt::Tag;
     let custom = |id: &str, duration: i32, amplifier: i32| {
         Tag::compound([
             ("id", Tag::String(id.into())),
@@ -756,7 +757,6 @@ fn the_tooltip_lists_custom_effects_too() {
 }
 #[test]
 fn custom_contents_color_and_empty_semantics() {
-    use horizon_core::nbt::Tag;
     let mut stack = ItemStack::new("minecraft:tipped_arrow", 1);
     assert!(contents_empty(&stack));
     stack

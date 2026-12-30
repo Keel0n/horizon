@@ -4,21 +4,19 @@ mod registry;
 pub use registry::{PayloadCodecs, PayloadFlow, PayloadProtocol};
 
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
-impl crate::retained::OwnedHeap for CustomPayload {
+use crate::retained::OwnedHeap;
+impl OwnedHeap for CustomPayload {
     fn owned_heap_bytes(&self) -> usize {
         let Self { channel, data } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(channel))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(data))
+        OwnedHeap::owned_heap_bytes(channel).saturating_add(OwnedHeap::owned_heap_bytes(data))
     }
 }
-impl crate::retained::OwnedHeap for PayloadTooLarge {
+impl OwnedHeap for PayloadTooLarge {
     fn owned_heap_bytes(&self) -> usize {
         let Self { id, size, limit } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(id))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(size))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(limit))
+        OwnedHeap::owned_heap_bytes(id)
+            .saturating_add(OwnedHeap::owned_heap_bytes(size))
+            .saturating_add(OwnedHeap::owned_heap_bytes(limit))
     }
 }
 // End generated retained traversals.
@@ -67,6 +65,9 @@ fn uses_registered_payload_codec(channel: &str, play: bool, clientbound: bool) -
     match channel {
         "minecraft:brand" => true,
         crate::mod_list::CHANNEL => !play && !clientbound,
+        // Vanilla's diagnostic mirror: sent by clients in configuration,
+        // accepted by servers in both phases like vanilla's common packet.
+        crate::mod_list::VANILLA_CHANNEL => !clientbound,
         "horizon:block_registry" => !play,
         crate::quiet::CHANNEL => {
             if play {
@@ -256,6 +257,7 @@ mod tests {
             ("minecraft:brand", [true, true, true, true]),
             ("horizon:quiet_commands", [false, true, true, false]),
             ("horizon:mod_list", [true, false, false, false]),
+            ("minecraft:mod_list", [true, false, true, false]),
             ("horizon:attachment_sync", [false, false, false, true]),
             ("horizon:exhaustion_sync", [false, false, false, true]),
             ("horizon:head_rotation_sync", [false, false, false, true]),

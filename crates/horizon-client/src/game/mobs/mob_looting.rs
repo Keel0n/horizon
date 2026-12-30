@@ -227,3 +227,102 @@ mod tests {
         });
     }
 }
+
+#[test]
+#[ignore = "daily"]
+fn split_mob_pickups_keep_distinct_ids_on_disk() {
+    use horizon_client::entity_nbt::{
+        item_entity_from_nbt, item_entity_to_nbt, mob_from_nbt, mob_to_nbt,
+    };
+    use horizon_core::{
+        geometry::Vec3,
+        provenance::{Loaded, StackId},
+    };
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        let dir = tempfile::tempdir().unwrap();
+        let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+            "[antidupe]\nenabled=true\nmode='quarantine'\ntrack='all'\nlog=''",
+            dir.path(),
+        ) else {
+            panic!("expected ledger")
+        };
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .set_provenance(Some(sink.clone()));
+        for (kind, item, slot, count) in [
+            (
+                "minecraft:zombie",
+                "minecraft:carved_pumpkin",
+                Slot::Head,
+                2,
+            ),
+            (
+                "minecraft:zombie",
+                "minecraft:carved_pumpkin",
+                Slot::Head,
+                1,
+            ),
+            ("minecraft:fox", "minecraft:apple", Slot::MainHand, 2),
+            ("minecraft:piglin", "minecraft:gold_ingot", Slot::OffHand, 2),
+        ] {
+            game.mobs.clear();
+            game.dropped.clear();
+            let ty = game.res.mob_types().get(kind).unwrap().clone();
+            let mut mob = Mob::new(77, ty, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            mob.extra.pick_up_loot = true;
+            game.mobs.push(mob);
+            game.creatures.ticked.insert(77);
+            let mut stack = ItemStack::new(item, count);
+            let original = sink.reserve(1).start;
+            stack.stack_id = StackId::from_raw(original);
+            game.spawn_item(stack, [0.5, 64.0, 0.5], [0.0; 3], 0)
+                .unwrap();
+            match kind {
+                "minecraft:fox" => horizon_gameplay::foxes::fox_pick_up(game, 0, 0),
+                "minecraft:piglin" => game.piglin_pickups(),
+                _ => game.tick_mob_looting(),
+            }
+            horizon_client::lan::provenance::maybe_disk_codec(true, || {
+                let tag = mob_to_nbt(&game.mobs[0], [0, 0, 0, 77], None, None, |_| None);
+                let mob = mob_from_nbt(&tag, game.res.mob_types(), 77, None).unwrap();
+                let held = finalize::item_stack(&mob, slot.index()).unwrap();
+                assert_eq!((&*held.item, held.count), (item, 1));
+                assert!(held.stack_id.is_tracked());
+                if count == 1 {
+                    assert!(game.dropped.is_empty());
+                    assert_eq!(held.stack_id.raw(), original);
+                } else {
+                    assert_eq!(game.dropped.len(), 1);
+                    let tag = item_entity_to_nbt(&game.dropped[0], [0, 0, 0, 78], None);
+                    let rest = item_entity_from_nbt(&tag, 78, 0.0).unwrap().stack;
+                    assert_eq!((&*rest.item, rest.count), (item, 1));
+                    assert!(rest.stack_id.is_tracked());
+                    assert_ne!(held.stack_id.raw(), rest.stack_id.raw(), "{kind}");
+                    assert!([held.stack_id.raw(), rest.stack_id.raw()].contains(&original));
+                }
+            });
+        }
+        for (creative, count) in [(false, 2), (true, 1), (false, 1)] {
+            game.mobs.clear();
+            let ty = game
+                .res
+                .mob_types()
+                .get("minecraft:piglin")
+                .unwrap()
+                .clone();
+            game.mobs.push(Mob::new(78, ty, Vec3::ZERO, 0.0));
+            game.creative = creative;
+            let mut currency = ItemStack::new("minecraft:gold_ingot", count);
+            currency.stack_id = StackId::from_raw(sink.reserve(1).start);
+            assert!(game.give_piglin(0, &currency));
+            let given = finalize::item_stack(&game.mobs[0], Slot::OffHand.index()).unwrap();
+            assert!(given.stack_id.is_tracked());
+            assert_eq!(
+                given.stack_id.same_id(currency.stack_id),
+                !creative && count == 1
+            );
+        }
+    });
+}

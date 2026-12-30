@@ -60,7 +60,7 @@ impl Game<'_> {
     }
     /// The vault at `key` with its block's state and ominous flag.
     pub(super) fn take_vault(&mut self, key: Pos) -> Option<TakenVault> {
-        let state = self.world.block(key.0, key.1, key.2);
+        let state = self.trial_block(key);
         let block = self.pack.assets.registry.state(state)?;
         if horizon_client::block_entity_types::factory_block(&block.name) != "minecraft:vault" {
             return None;
@@ -153,11 +153,17 @@ impl Game<'_> {
     /// is a window.
     pub(super) fn tick_vault(&mut self, key: Pos) -> Result<()> {
         let pos = [key.0, key.1, key.2];
-        let ticked = self.with_vault(key, |v, l, random, state, ominous, roll, events| {
-            v.server_tick(l, random, pos, state, ominous, roll, events);
-        });
-        if let Some(result) = ticked {
-            result?;
+        let waits = matches!(
+            self.world.block_entities.get(&key),
+            Some(BlockEntity::Vault(v)) if v.waits(self.world.game_time)
+        );
+        if !waits {
+            let ticked = self.with_vault(key, |v, l, random, state, ominous, roll, events| {
+                v.server_tick(l, random, pos, state, ominous, roll, events);
+            });
+            if let Some(result) = ticked {
+                result?;
+            }
         }
         if self.options.dedicated.is_none() {
             self.client_tick_vault(key);
@@ -258,25 +264,27 @@ impl Game<'_> {
             if at.distance_squared(camera) >= 64.0 * 64.0 {
                 continue;
             }
-            let state = self.resolve_item(stack, DisplayContext::Ground, None, 0);
-            if state.is_empty() {
-                continue;
-            }
-            let pose =
-                glam::Mat4::from_translation(
-                    (at - camera).as_vec3() + glam::Vec3::new(0.5, 0.4, 0.5),
-                ) * glam::Mat4::from_rotation_y(vault.display_spin(alpha as f32).to_radians());
-            let light = self.world.light(key.0, key.1, key.2);
-            let seed =
-                i64::from(self.pack.item_renderer.item_id(&stack.item)) + i64::from(stack.damage);
-            for copy in item_render::cluster_poses(
-                &state,
-                pose,
-                item_render::rendered_amount(stack.count),
-                seed,
-            ) {
-                self.submit_item_world(&state, copy, vertex_light(light), out);
-            }
+            self.draw_block_entity_at([key.0, key.1, key.2], camera, alpha as f32, out, |out| {
+                let state = self.resolve_item(stack, DisplayContext::Ground, None, 0);
+                if state.is_empty() {
+                    return;
+                }
+                let pose =
+                    glam::Mat4::from_translation(
+                        (at - camera).as_vec3() + glam::Vec3::new(0.5, 0.4, 0.5),
+                    ) * glam::Mat4::from_rotation_y(vault.display_spin(alpha as f32).to_radians());
+                let light = self.world.light(key.0, key.1, key.2);
+                let seed = i64::from(self.pack.item_renderer.item_id(&stack.item))
+                    + i64::from(stack.damage);
+                for copy in item_render::cluster_poses(
+                    &state,
+                    pose,
+                    item_render::rendered_amount(stack.count),
+                    seed,
+                ) {
+                    self.submit_item_world(&state, copy, vertex_light(light), out);
+                }
+            });
         }
     }
 }

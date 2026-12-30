@@ -208,12 +208,8 @@ impl Game<'_> {
             return;
         };
         let area = nearby_living_area(source);
-        for player in self
-            .fight_players()
-            .into_iter()
-            .filter(|p| p.alive && p.bounds.intersects(area))
-        {
-            self.as_fight_player(player.who, |g| g.apply_nausea_effect_to_player(source));
+        for player in self.fight_players_in(area) {
+            self.as_fight_player(player, |g| g.apply_nausea_effect_to_player(source));
         }
         let mut near = Vec::new();
         if !self.mobs_in_pass(area, &mut near) {
@@ -357,7 +353,7 @@ impl Game<'_> {
         } else {
             "dormant"
         };
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         let Some(mut next) = registry.state(state).cloned() else {
             return Ok(());
         };

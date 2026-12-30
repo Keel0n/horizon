@@ -12,8 +12,8 @@ pub(in crate::mobs) struct TestResources {
     pub(in crate::mobs) types: MobTypes,
     biomes: crate::biome::Biomes,
     items: crate::items::Items,
-    collision: std::sync::Arc<BlockCollisionRegistry<'static>>,
-    suffocation: horizon_world::suffocation::SuffocationRegistry<'static>,
+    collision: std::sync::Arc<BlockCollisionRegistry>,
+    suffocation: horizon_world::suffocation::SuffocationRegistry,
 }
 impl TestResources {
     /// `None` when `root` has no prepared vanilla data.
@@ -24,7 +24,7 @@ impl TestResources {
             return None;
         }
         let assets = crate::assets::Assets::load(root).unwrap();
-        let registry = assets.registry;
+        let registry = &assets.registry;
         let facts = BlockFacts::load(root, registry).unwrap();
         let motion = crate::motion::MotionResources::load(root, &assets).unwrap();
         let source = horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf());
@@ -88,7 +88,7 @@ impl TestResources {
             enabled_features: None,
             api_level: None,
             world,
-            registry: self.assets.registry,
+            registry: &self.assets.registry,
             facts: &self.facts,
             fluid_tables: &self.motion.fluids,
             attributes: &self.motion.attributes,
@@ -102,6 +102,7 @@ impl TestResources {
             player_selection: None,
             controlling_player_movement: None,
             nearest_player: None,
+            fake_despawn_distance_sqr: None,
             others,
             live_mobs: None,
             dragons: Vec::new(),
@@ -117,6 +118,7 @@ impl TestResources {
             species_slots: None,
             others_solid: None,
             solid_entities: &[],
+            vehicles: None,
             daylight: true,
             monsters_burn: false,
             entity_tags: None,

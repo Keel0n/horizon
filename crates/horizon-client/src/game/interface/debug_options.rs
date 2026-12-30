@@ -11,6 +11,7 @@ use horizon_client::{
     text::Text,
     ui::{self, EditBox, Scroll},
 };
+use mod_api::{DebugChart, DebugEntryStatus};
 use winit::event::{ElementState, KeyEvent};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
@@ -96,6 +97,16 @@ const BUTTONS: [(Status, &str, u32); 3] = [
     (Status::AlwaysOn, "debug.entry.always", WARNING),
 ];
 
+/// The path of the entry `id` names, if there is one: a vanilla id with or without
+/// `minecraft:`, or a mod's own id, which that prefix never goes in front of.
+fn entry_path(id: &str) -> Option<&str> {
+    let path = id
+        .strip_prefix("minecraft:")
+        .filter(|path| !path.contains(':'))
+        .unwrap_or(id);
+    horizon_client::debug_entries::entry(path).map(|_| path)
+}
+
 impl Game<'_> {
     /// `DebugScreenOverlay.showDebugScreen`: whether the debug overlay will draw this frame,
     /// accounting for enabled debug entries (including always-on entries while F3 is off) and
@@ -104,6 +115,57 @@ impl Game<'_> {
         let screen_open = self.title.is_some() || self.screen != Screen::Playing;
         let reduced = self.reduced_debug_info();
         self.debug_entries.any_enabled(self.debug, reduced) && !(self.ui.hide_gui && !screen_open)
+    }
+    /// `DebugScreenEntryList.getStatus`, for a mod.
+    pub(in crate::game) fn debug_entry_status(&self, id: &str) -> DebugEntryStatus {
+        // The profile keeps the status of a removed mod's entry, which no longer exists.
+        let Some(path) = entry_path(id) else {
+            return DebugEntryStatus::Never;
+        };
+        match self.debug_entries.status(path) {
+            Status::AlwaysOn => DebugEntryStatus::AlwaysOn,
+            Status::InOverlay => DebugEntryStatus::InOverlay,
+            Status::Never => DebugEntryStatus::Never,
+        }
+    }
+    /// `DebugScreenEntryList.setStatus`, for a mod; only an entry that exists.
+    pub(in crate::game) fn set_debug_entry_status(
+        &mut self,
+        id: &str,
+        status: DebugEntryStatus,
+    ) -> bool {
+        let Some(path) = entry_path(id) else {
+            return false;
+        };
+        let status = match status {
+            DebugEntryStatus::AlwaysOn => Status::AlwaysOn,
+            DebugEntryStatus::InOverlay => Status::InOverlay,
+            DebugEntryStatus::Never => Status::Never,
+        };
+        self.debug_entries.set_status(path, status);
+        true
+    }
+    /// `DebugScreenOverlay.showProfilerChart`, `showFpsCharts` and `showNetworkCharts`.
+    pub(in crate::game) fn debug_chart_visible(&self, chart: DebugChart) -> bool {
+        self.debug
+            && match chart {
+                DebugChart::Profiler => self.debug_charts.profiler.shown,
+                DebugChart::Fps => self.debug_charts.fps,
+                DebugChart::Network => self.debug_charts.network,
+            }
+    }
+    /// The chart's F3 key, pressed only when it would change what `visible` asks for.
+    pub(in crate::game) fn set_debug_chart_visible(&mut self, chart: DebugChart, visible: bool) {
+        if self.debug_chart_visible(chart) == visible {
+            return;
+        }
+        let mut overlay = self.debug;
+        match chart {
+            DebugChart::Profiler => self.debug_charts.profiler.toggle(&mut overlay),
+            DebugChart::Fps => self.debug_charts.toggle_fps(&mut overlay),
+            DebugChart::Network => self.debug_charts.toggle_network(&mut overlay),
+        }
+        self.set_debug_overlay(overlay);
     }
     /// `KeyboardHandler`'s F3+F6: closes the screen if it is open, else opens
     /// it over whatever screen yields (`canInterruptScreen`), closing that
@@ -674,6 +736,102 @@ mod tests {
         .unwrap();
         game.title = Some(game.new_title(std::path::PathBuf::from("saves")));
         game
+    }
+
+    /// The frames between two paints of the overlay draw its boxes with a pack's `core/gui` too.
+    #[test]
+    #[ignore = "daily"]
+    fn a_copied_debug_overlay_draws_as_a_painted_one_with_a_packs_gui_shader() {
+        use horizon_assets::resource_source::ResourceSource;
+        use horizon_client::hud::{Blend, HudAtlas};
+        let root = std::path::PathBuf::from(
+            std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
+        );
+        let shader = "assets/minecraft/shaders/core/gui.fsh";
+        let vanilla = std::fs::read_to_string(root.join(shader)).unwrap();
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(pack.path().join(shader).parent().unwrap()).unwrap();
+        let red = vanilla.replace(
+            "vec4 color = vertexColor;",
+            "vec4 color = vec4(1, 0, 0, 1);",
+        );
+        assert_ne!(red, vanilla);
+        std::fs::write(pack.path().join(shader), red).unwrap();
+        let mut resources = None;
+        let mut game = title_game(&mut resources);
+        game.gui.atlas = HudAtlas::build_over(
+            &ResourceSource::directory(pack.path().to_owned()),
+            &ResourceSource::directory(root),
+        )
+        .unwrap();
+        assert!(game.gui.atlas.gui_shader.is_some());
+        game.debug_entries
+            .set_status("fps", horizon_client::debug_entries::Status::AlwaysOn);
+        let draw = |game: &Game<'_>| {
+            let mut batch = HudBatch::new([1280, 720], game.settings.gui_scale_inputs());
+            game.draw_debug_overlay_under(&mut batch, [1280, 720]);
+            batch
+        };
+        // A paint is kept for 50 ms: wait until the last one is stale, then draw twice within that.
+        let repaint = std::time::Duration::from_millis(50);
+        let (painted, copied) = (0..20)
+            .find_map(|_| {
+                std::thread::sleep(repaint);
+                let start = std::time::Instant::now();
+                let drawn = (draw(&game), draw(&game));
+                (start.elapsed() < repaint).then_some(drawn)
+            })
+            .expect("two draws of the overlay within 50 ms");
+        assert!(
+            painted
+                .blends
+                .iter()
+                .any(|(_, blend)| matches!(blend, Blend::GuiFill(..)))
+        );
+        assert_eq!(copied.blends, painted.blends);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&copied.vertices),
+            bytemuck::cast_slice::<_, u8>(&painted.vertices)
+        );
+    }
+
+    /// A mod reads and sets an entry's status and the charts, as the F3 keys and screen do.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_reads_and_sets_debug_entries_and_charts() {
+        use mod_api::{DebugChart, DebugEntryStatus};
+        let mut resources = None;
+        let mut game = title_game(&mut resources);
+        game.debug_entries = Default::default();
+        assert!(game.set_debug_entry_status("minecraft:fps", DebugEntryStatus::AlwaysOn));
+        assert_eq!(game.debug_entry_status("fps"), DebugEntryStatus::AlwaysOn);
+        assert!(!game.set_debug_entry_status("no_such_entry", DebugEntryStatus::AlwaysOn));
+        assert_eq!(
+            game.debug_entry_status("no_such_entry"),
+            DebugEntryStatus::Never
+        );
+        // A removed mod's entry is still in the profile and reads as `Never`.
+        game.debug_entries.set_status(
+            "gone:stats",
+            horizon_client::debug_entries::Status::AlwaysOn,
+        );
+        assert_eq!(
+            game.debug_entry_status("gone:stats"),
+            DebugEntryStatus::Never
+        );
+        assert_eq!(super::entry_path("minecraft:fps"), Some("fps"));
+        assert_eq!(super::entry_path("minecraft:gone:stats"), None);
+        assert!(!game.debug_chart_visible(DebugChart::Fps));
+        game.set_debug_chart_visible(DebugChart::Fps, true);
+        assert!(game.debug && game.debug_chart_visible(DebugChart::Fps));
+        game.set_debug_chart_visible(DebugChart::Network, true);
+        assert!(game.debug_chart_visible(DebugChart::Network));
+        assert!(!game.debug_chart_visible(DebugChart::Fps));
+        game.set_debug_chart_visible(DebugChart::Network, false);
+        assert!(game.debug && !game.debug_chart_visible(DebugChart::Network));
+        game.set_debug_chart_visible(DebugChart::Profiler, true);
+        game.set_debug_chart_visible(DebugChart::Profiler, true);
+        assert!(game.debug_chart_visible(DebugChart::Profiler));
     }
 
     #[test]

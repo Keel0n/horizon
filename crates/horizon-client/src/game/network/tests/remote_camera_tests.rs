@@ -37,30 +37,9 @@ fn frame(id: u32, pos: [i32; 3], facing: u8) -> ItemFrame {
 
 fn tnt(id: u32) -> PrimedTnt {
     let at = Vec3::new(4.5, 64.0, 7.5);
-    PrimedTnt {
-        ticks: 0,
-        rotation: [135.0, 0.0],
-        join: Default::default(),
-        attachment_lifetime: Default::default(),
-        id,
-        used_portal: false,
-        position: at,
-        previous: at,
-        velocity: Vec3::ZERO,
-        fuse: 80,
-        on_ground: false,
-        support: Default::default(),
-        fall_distance: 0.0,
-        stuck: Vec3::ZERO,
-        in_water: false,
-        owner: None,
-        guest: None,
-        primer: None,
-        no_gravity: false,
-        power: 4.0,
-        block_state: None,
-        size_answer: None,
-    }
+    let (mut tnt, _) = PrimedTnt::new_with_uuid(id, at);
+    tnt.rotation = [135.0, 0.0];
+    tnt
 }
 
 /// `ClientboundSetCameraPacket.getEntity` (`Level.getEntity`): the level holds
@@ -249,6 +228,7 @@ fn a_server_camera_takes_carts_falling_blocks_paintings_and_crystals() {
     cart.pitch = -10.0;
     cart.previous_pitch = -5.0;
     let falling = Box::new(crate::game::FallingBlock {
+        random: crate::game::FallingBlock::initial_random().0,
         size_answer: None,
         attachment_lifetime: Default::default(),
         rotation: [30.0, -20.0],
@@ -493,6 +473,13 @@ fn a_sleeping_mob_holds_the_camera_asleep() {
         view.living.expect("a player is living").sleeping,
         Some(Some(90.0))
     );
+    // A sleeping position with no bed at it: asleep, with no bed to turn to.
+    player.extra.ints[1] = horizon_client::mobs::villager::bed_facing_code(None);
+    let view = mob_camera_entity(&player);
+    assert_eq!(
+        view.living.expect("a player is living").sleeping,
+        Some(None)
+    );
 
     let mut fox = mob(Species::Fox, "minecraft:fox");
     fox.extra.ints[0] = horizon_client::mobs::fox::SLEEPING;
@@ -618,6 +605,71 @@ fn the_camera_eye_is_the_spectated_entitys_while_spectating() {
             (returned - 0.505).abs() < 1e-6,
             "back on the player the vignette eases up again: {returned}"
         );
+    });
+}
+
+/// `LivingEntity.recreateFromPacket` and `Camera.alignWithEntity`: a server's camera on an armor
+/// stand looks along the pitch it spawned with, then the one it is sent, from eyes at its
+/// `minecraft:scale`, and F5 backs off its own `minecraft:camera_distance`.
+#[test]
+#[ignore = "daily"]
+fn a_stand_camera_takes_its_pitch_scale_and_distance() {
+    use crate::game::native_client_session::tests::logged_client;
+    use crate::game::native_entity_refs::tests::with_client_game;
+    use horizon_protocol::packets::play::{self, Clientbound as C};
+
+    with_client_game(|game| {
+        let _server = logged_client(game);
+        let builtin = &game.remote.as_ref().unwrap().builtin;
+        let id = |registry: &str, name: &str| builtin.get(registry).unwrap().id(name).unwrap();
+        let kind = id("minecraft:entity_type", "minecraft:armor_stand");
+        let values =
+            [("minecraft:scale", 0.5), ("minecraft:camera_distance", 0.0)].map(|(name, base)| {
+                play::AttributeSnapshot {
+                    attribute: id("minecraft:attribute", name),
+                    base,
+                    modifiers: Vec::new(),
+                }
+            });
+        game.handle_packet(C::AddEntity(play::AddEntity {
+            id: 31,
+            uuid: 31,
+            kind,
+            position: [0.0, 64.0, 0.0],
+            velocity: [0.0; 3],
+            pitch: 32,
+            yaw: 0,
+            head_yaw: 0,
+            data: 0,
+        }))
+        .unwrap();
+        game.handle_packet(C::UpdateAttributes(play::UpdateAttributes {
+            id: 31,
+            values: values.into(),
+        }))
+        .unwrap();
+        game.remote_set_camera(31);
+        let view = game.spectated_camera_snapshot().unwrap();
+        assert_eq!((view.x_rot_o, view.x_rot), (45.0, 45.0));
+        assert_eq!(view.eye_height, 1.7775 * 0.5);
+        let living = view.living.unwrap();
+        assert_eq!((living.scale, living.camera_distance), (0.5, 0.0));
+
+        // 135 degrees is past vertical: `Entity.setXRot` stops at 90.
+        for (sent, pitch) in [(-64, -90.0), (96, 90.0)] {
+            game.handle_packet(C::MoveEntityRot(play::MoveEntityRot(play::MoveEntity {
+                id: 31,
+                delta: None,
+                rotation: Some((0, sent)),
+                on_ground: false,
+            })))
+            .unwrap();
+            for _ in 0..10 {
+                game.tick_remote_entities(true);
+            }
+            let view = game.spectated_camera_snapshot().unwrap();
+            assert_eq!((view.x_rot_o, view.x_rot), (pitch, pitch));
+        }
     });
 }
 

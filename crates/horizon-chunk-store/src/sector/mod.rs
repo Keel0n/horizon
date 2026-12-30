@@ -255,10 +255,18 @@ impl SectorStore {
         Ok(store)
     }
 
+    // Unlike a returned I/O error, a panic can interrupt bookkeeping itself. Neither
+    // healing nor closing may use the incomplete state; reopen from disk instead.
+    fn lock_writer(&self) -> io::Result<std::sync::MutexGuard<'_, Writer>> {
+        self.writer
+            .lock()
+            .map_err(|_| io::Error::other("sector writer panicked; reopen the store"))
+    }
+
     /// After an unclean close: open every region, settle those whose newest flush may
     /// not have completed, and commit that before anything new is written.
     fn recover(&self, refresh_dirty: bool) -> io::Result<()> {
-        let mut writer = self.writer.lock().unwrap();
+        let mut writer = self.lock_writer()?;
         if refresh_dirty && let Some(file) = &writer.commit_file {
             let commit = writer.commit;
             file.write_classified(
@@ -587,13 +595,12 @@ impl SectorStore {
         }
         let epoch = self.begin_epoch(writer)?;
         let flush = epoch.flush;
-        let regions: Vec<Arc<Region>> = writer.dirty.values().cloned().collect();
-        for region in &regions {
+        for region in writer.dirty.values() {
             if !region.is_staged() {
                 region.stage(epoch)?;
             }
         }
-        for region in &regions {
+        for region in writer.dirty.values() {
             region.file.sync()?;
         }
         for &rk in self.created.lock().unwrap().iter() {
@@ -613,10 +620,9 @@ impl SectorStore {
         self.committed.store(flush, SeqCst);
         // The directory sync above made their names durable.
         self.created.lock().unwrap().clear();
-        for region in &regions {
+        for region in writer.dirty.values() {
             region.finish();
         }
-        drop(regions);
         writer.dirty.clear();
         writer.moved = false;
         writer.epoch = None;
@@ -724,7 +730,7 @@ impl SectorStore {
         if self.options.read_only {
             return Err(io::Error::other("read-only sector store"));
         }
-        let mut writer = self.writer.lock().unwrap();
+        let mut writer = self.lock_writer()?;
         if writer.poisoned {
             if let Err(e) = self.heal(&mut writer) {
                 return Err(io::Error::new(e.kind(), format!("{}: {e}", poisoned())));
@@ -743,7 +749,7 @@ impl SectorStore {
         if self.options.read_only || !self.ready.load(SeqCst) {
             return Ok(());
         }
-        let mut writer = self.writer.lock().unwrap();
+        let mut writer = self.lock_writer()?;
         // A close that fails cleans up as any call does (`guarded`): a reopen in the
         // same boot must not find a root a failed sync lost.
         if writer.poisoned {
@@ -768,6 +774,7 @@ impl SectorStore {
         let (mut bytes, mut runs) = (0, 0);
         for rk in self.region_keys()? {
             if let Some(region) = self.region(rk, false)? {
+                let _writer = self.lock_writer()?;
                 let mut w = region.w.lock().unwrap();
                 bytes += w.alloc().hole_units() << region.shift;
                 runs += w.alloc().holes();
@@ -789,13 +796,29 @@ impl SectorStore {
 
     /// Check the index without reading or validating the record payload.
     pub fn contains_key(&self, key: Key) -> io::Result<bool> {
+        Ok(self.region_containing(key)?.is_some())
+    }
+
+    fn region_containing(&self, key: Key) -> io::Result<Option<Arc<Region>>> {
         let Some(region) = self.region(key.region(), false)? else {
-            return Ok(false);
+            return Ok(None);
         };
         region.check()?;
-        Ok(region
+        let present = region
             .table(key.kind)
-            .is_some_and(|table| table.load(key.slot()).0 != 0))
+            .is_some_and(|table| table.load(key.slot()).0 != 0);
+        Ok(present.then_some(region))
+    }
+
+    /// The region may have changed since this record was written. If the file
+    /// has no timestamp, conservatively report a present record as current.
+    pub fn record_modified(&self, key: Key) -> io::Result<Option<std::time::SystemTime>> {
+        Ok(self.region_containing(key)?.map(|region| {
+            region
+                .file
+                .modified()
+                .unwrap_or_else(std::time::SystemTime::now)
+        }))
     }
 
     /// Bytes occupied on disk by `key`'s record extent (rounded up to the region's
@@ -817,18 +840,25 @@ impl SectorStore {
         Ok(Some(u64::from(len).div_ceil(unit).max(1) * unit))
     }
 
-    fn read_with_cold_lookup(
+    /// Like [`RecordStore::read`], but reuse storage for short-lived records.
+    /// The returned bytes remain valid across subsequent reads and writes.
+    pub fn read_buffered(&self, key: Key) -> io::Result<Option<region::BufferedRecord>> {
+        self.read_with_cold_lookup(key, Region::read_buffered, || {})
+    }
+
+    fn read_with_cold_lookup<T>(
         &self,
         key: Key,
+        read: impl FnOnce(&Region, Key) -> io::Result<Option<T>>,
         after_lookup: impl FnOnce(),
-    ) -> io::Result<Option<Vec<u8>>> {
+    ) -> io::Result<Option<T>> {
         let rk = key.region();
         {
             // The common case: an open region, read under the shard's shared lock.
             let map = self.shards[shard_of(rk)].read().unwrap();
             if let Some(region) = map.get(&rk) {
                 self.touch(region);
-                return region.read(key);
+                return read(region, key);
             }
         }
         let mut after_lookup = Some(after_lookup);
@@ -842,7 +872,7 @@ impl SectorStore {
             let map = self.shards[shard_of(rk)].read().unwrap();
             if let Some(region) = map.get(&rk) {
                 self.touch(region);
-                let result = region.read(key);
+                let result = read(region, key);
                 drop(map);
                 drop(opened);
                 self.evict_to_cap();
@@ -854,7 +884,7 @@ impl SectorStore {
 
 impl RecordStore for SectorStore {
     fn read(&self, key: Key) -> io::Result<Option<Vec<u8>>> {
-        self.read_with_cold_lookup(key, || {})
+        self.read_with_cold_lookup(key, Region::read, || {})
     }
 
     fn write(&self, batch: &[Write<'_>]) -> io::Result<()> {
@@ -916,7 +946,7 @@ impl RecordStore for SectorStore {
                 stats.file_bytes += region.file.len()?;
             }
         }
-        if let Some(file) = &self.writer.lock().unwrap().commit_file {
+        if let Some(file) = &self.lock_writer()?.commit_file {
             stats.file_bytes += file.len()?;
         }
         Ok(stats)
@@ -936,7 +966,7 @@ impl RecordStore for SectorStore {
     /// Every region file looked at, not only those written in this session.
     fn maintain_all(&self) -> io::Result<u64> {
         let keys = self.region_keys()?;
-        self.writer.lock().unwrap().untidy.extend(keys);
+        self.lock_writer()?.untidy.extend(keys);
         self.maintain_untidy()
     }
 }
@@ -967,6 +997,9 @@ impl SectorStore {
             if region.damaged.is_some() {
                 continue;
             }
+            // Keep the store → region lock order even for the probe: a VFS panic
+            // must poison the store before another operation tries this region.
+            let mut writer = self.lock_writer()?;
             let needs_work = {
                 let mut w = region.w.lock().unwrap();
                 if w.suspect {
@@ -979,7 +1012,7 @@ impl SectorStore {
                 }
             };
             if needs_work {
-                self.writer.lock().unwrap().untidy.insert(rk);
+                writer.untidy.insert(rk);
             }
         }
         self.maintain_untidy()

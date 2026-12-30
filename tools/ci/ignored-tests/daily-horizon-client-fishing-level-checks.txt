@@ -1,0 +1,1 @@
+horizon-client game::fishing::fishing_catch_tests::a_catch_asks_the_levels_weather_and_time lib daily resources

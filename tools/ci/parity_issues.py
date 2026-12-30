@@ -19,8 +19,9 @@ one issue titled "Nightly audit: N harnesses newly fail" instead of one each (20
 compile opened 421), and their previous results are kept so the next audit compares them again. When an audit has no
 mass failure, every open "Nightly audit: " issue is closed: two duplicates were open at once (#17343 and #17794, for
 the same 57 harnesses), so the audit closes all of them instead of leaving one to be closed by hand. Only an audit that
-ran to the end (--complete) and has a previous audit to compare with closes them: a first audit opens nothing, and a
-cancelled or timed-out one did not run the harnesses that still fail.
+ran to the end (--complete), has a result for every harness this machine runs and has a previous audit to compare with
+closes them: a first audit opens nothing, a cancelled or timed-out one did not run the harnesses that still fail, and
+one that broke before its first harness saw nothing.
 
 The first audit only records the results. Needs the gh CLI; --dry-run prints what it would do.
 """
@@ -48,13 +49,18 @@ MASS_TITLE = "Nightly audit: "
 MASS_FAILURE = 20
 
 
+def observed_records(state, since):
+    """The current audit's observed results, not reused shared passes or earlier runs."""
+    return {name: record for name, record in state.get("harnesses", {}).items()
+            if record.get("finished", "") >= since and not record.get("shared")}
+
+
 def results(state, since, entries):
     """Report observed failures and complete passes for the configured harness entries."""
     expected = {}
     for name in entries:
         expected.setdefault(parity.base_name(name), []).append(name)
-    finished = {name: record["status"] for name, record in state.get("harnesses", {}).items()
-                if record.get("finished", "") >= since and not record.get("shared")}
+    finished = {name: record["status"] for name, record in observed_records(state, since).items()}
     found = {}
     for harness, names in expected.items():
         if any(name in finished and finished[name] != "pass" for name in names):
@@ -93,10 +99,16 @@ def mass_issue(listed):
     return min(mass_issues(listed), default=None)
 
 
-def should_close_mass(previous, complete):
+def audited_harnesses(entries):
+    """The harnesses `parity.py --all` runs on this machine: all of them but those its host's configuration skips."""
+    return {parity.base_name(name) for name in entries} - set(parity.platform_skips(parity.host_config()))
+
+
+def should_close_mass(previous, complete, now, expected):
     """Whether an audit without a mass failure shows the mass failure is over: it compared against a previous audit
-    and every harness ran (a first audit opens nothing; a cancelled or timed-out one skipped harnesses)."""
-    return previous is not None and complete
+    and every harness ran (a first audit opens nothing; a cancelled or timed-out one skipped harnesses). The exit code
+    behind --complete is also written when parity.py stops before any harness, so each one in expected needs a result."""
+    return previous is not None and complete and bool(expected) and expected <= now.keys()
 
 
 def close_mass_issues(listed, commit, run, call=None, dry_run=False):
@@ -123,10 +135,35 @@ def first_errors(lines=40):
     return "\n".join(found)
 
 
-def log_tail(harness, lines=60):
-    logs = sorted(LOGS.glob(f"{harness}*.log"))
-    text = "\n".join(path.read_text(errors="replace") for path in logs)
-    return "\n".join(text.splitlines()[-lines:])
+def log_tail(failed_entries, lines=60):
+    """Bound the report across the exact failed entries, preferring first-run failure witnesses."""
+    primary, retries = [], []
+    for name, record in sorted(failed_entries.items()):
+        log = LOGS / (name + ".log")
+        first = LOGS / (name + ".first-run.log")
+        if record.get("retried") and first.exists():
+            primary.append(first)
+            if record.get("retry_status") == "fail" and log.exists():
+                retries.append(log)
+        elif log.exists():
+            primary.append(log)
+    # Give each failed entry some space before a second failed retry or a long shard can displace it.
+    if lines <= 0:
+        return ""
+    logs = (primary + retries)[:max(1, lines // 2)]
+    if not logs:
+        return ""
+    budget, extra = divmod(lines, len(logs))
+    output = []
+    for index, path in enumerate(logs):
+        limit = budget + (index < extra)
+        tail = path.read_text(errors="replace").splitlines()
+        if limit == 1:
+            output.append(f"{path.name}: {tail[-1] if tail else ''}")
+        else:
+            output.append(f"{path.name}:")
+            output.extend(tail[-(limit - 1):])
+    return "\n".join(output)
 
 
 def gh(*arguments, dry_run=False):
@@ -143,7 +180,13 @@ def main():
                         help="the audit ran every harness (not cancelled or timed out): only then are mass issues closed")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    now = results(json.loads(STATE.read_text()), args.since, parity.harnesses())
+    state, entries = json.loads(STATE.read_text()), parity.harnesses()
+    now = results(state, args.since, entries)
+    observed = observed_records(state, args.since)
+    failed = {}
+    for name in entries:
+        if name in observed and observed[name]["status"] != "pass":
+            failed.setdefault(parity.base_name(name), {})[name] = observed[name]
     previous = json.loads(AUDIT.read_text()) if AUDIT.exists() else None
     listed = json.loads(gh("issue", "list", "--label", LABEL, "--state", "open", "--limit", "1000",
                            "--json", "number,title") or "[]")
@@ -180,7 +223,7 @@ def main():
                "--body", f"{len(mass)} harnesses passed in the previous nightly audit, or are new, and fail in the "
                f"audit of `{commit[:12]}` ({run}): usually a commit that does not build or a broken runner, so they "
                f"get this one issue instead of one each.\n\n{listing}", dry_run=args.dry_run)
-    elif should_close_mass(previous, args.complete):
+    elif should_close_mass(previous, args.complete, now, audited_harnesses(entries)):
         # No mass failure in a finished audit: every open mass issue is stale, so close them all (two duplicates can be
         # open at once, and closing only the lowest-numbered one would leave the other for a human).
         for number in close_mass_issues(listed, commit, run, dry_run=args.dry_run):
@@ -188,7 +231,7 @@ def main():
     for kind, harness in actions:
         details = (f"Nightly audit of `{commit[:12]}` ({run}).\n\n"
                    f"Reproduce: `python3 tools/parity.py {harness}`\n\n<details><summary>End of the log</summary>\n\n"
-                   f"```\n{log_tail(harness)}\n```\n</details>\n")
+                   f"```\n{log_tail(failed.get(harness, {}))}\n```\n</details>\n")
         print(f"{kind}: {harness}")
         if kind == "open":
             gh("issue", "create", "--label", LABEL, "--title", TITLE + harness, "--body",

@@ -628,6 +628,28 @@ fn a_torch_toggled_eight_times_in_sixty_ticks_burns_out_and_relights_after_160()
         "true",
         "eight toggles spread over 96 ticks never burn it out"
     );
+
+    // A region returns older toggles behind a toggle exactly 60 ticks old.
+    // They still keep the torch dark until that first surviving entry expires.
+    let mut w = world!();
+    let (torch, _) = build(&mut w);
+    let dark = w.id("redstone_torch", &[("lit", "false")]);
+    w.put(torch, dark);
+    w.ticks.torch_toggles = vec![(torch, 1), (torch, 2), (torch, 40)];
+    let mut region = Ticks::new(0);
+    region.torch_toggles = vec![(torch, 3); 7];
+    w.ticks.take_back(region, &[]);
+    w.level.time = 100;
+    w.b()
+        .sim(&mut w.level, &mut w.ticks)
+        .torch_tick(torch, dark);
+    assert_eq!(w.prop(torch, "lit"), "false");
+    assert_eq!(w.ticks.torch_toggles.len(), 8);
+    w.level.time = 101;
+    w.b()
+        .sim(&mut w.level, &mut w.ticks)
+        .torch_tick(torch, dark);
+    assert_eq!(w.prop(torch, "lit"), "true");
 }
 /// `RepeaterBlock.isLocked` is `getAlternateSignal > 0` with `sideInputDiodesOnly`:
 /// only a diode beside it that is powered and outputs into it locks a repeater. An
@@ -1033,46 +1055,34 @@ fn best_own_or_neighbor_signal_reads_the_block_at_the_position() {
 #[test]
 #[ignore = "daily"]
 fn redstone_wire_climbs_and_descends_only_where_nothing_conductive_cuts_it() {
-    type Setup = fn(&mut World);
-    // (what stands, the wire's east side, whether it has a real connection)
-    let cases: [(&str, &str, bool, Setup); 4] = [
-        ("a wire on top of the block beside it", "up", true, |w| {
-            let (stone, wire) = (w.id("stone", &[]), w.id("redstone_wire", &[]));
-            w.set(BlockPos::new(1, 5, 0), stone);
-            w.set(BlockPos::new(1, 6, 0), wire);
-        }),
+    // Description, east side, real connection, support height and optional obstruction (x, y).
+    let cases = [
+        ("a wire on top of the block beside it", "up", true, 5, None),
         (
             "the same under a roof over the first wire",
             "side",
             false,
-            |w| {
-                let (stone, wire) = (w.id("stone", &[]), w.id("redstone_wire", &[]));
-                w.set(BlockPos::new(1, 5, 0), stone);
-                w.set(BlockPos::new(0, 6, 0), stone);
-                w.set(BlockPos::new(1, 6, 0), wire);
-            },
+            5,
+            Some((0, 6)),
         ),
-        ("a wire one step down across a gap", "side", true, |w| {
-            let (stone, wire) = (w.id("stone", &[]), w.id("redstone_wire", &[]));
-            w.set(BlockPos::new(1, 3, 0), stone);
-            w.set(BlockPos::new(1, 4, 0), wire);
-        }),
+        ("a wire one step down across a gap", "side", true, 3, None),
         (
             "a wire one step down under a solid block",
             "side",
             false,
-            |w| {
-                let (stone, wire) = (w.id("stone", &[]), w.id("redstone_wire", &[]));
-                w.set(BlockPos::new(1, 3, 0), stone);
-                w.set(BlockPos::new(1, 5, 0), stone);
-                w.set(BlockPos::new(1, 4, 0), wire);
-            },
+            3,
+            Some((1, 5)),
         ),
     ];
-    for (what, east, connected, build) in cases {
+    for (what, east, connected, support_y, obstruction) in cases {
         let mut w = world!();
         w.set(BlockPos::new(0, 4, 0), w.id("stone", &[]));
-        build(&mut w);
+        let (stone, wire) = (w.id("stone", &[]), w.id("redstone_wire", &[]));
+        w.set(BlockPos::new(1, support_y, 0), stone);
+        if let Some((x, y)) = obstruction {
+            w.set(BlockPos::new(x, y, 0), stone);
+        }
+        w.set(BlockPos::new(1, support_y + 1, 0), wire);
         let placed = w.place(
             "redstone",
             BlockPos::new(0, 4, 0),
@@ -1843,4 +1853,134 @@ fn a_client_does_not_run_the_entity_sensing_blocks_entity_inside() {
         );
         assert_eq!(w.ticks.blocks.count(), 0, "{name} schedules no client tick");
     }
+}
+
+/// `wire_signal` asks only which way a wire points; the answer has to be the one
+/// `RedstoneWireBlock.getConnectionState` gives, for every wire in any surroundings.
+#[test]
+#[ignore = "daily"]
+fn a_wire_points_where_its_connection_state_says() {
+    let mut w = world!();
+    let wire = |sides: [&str; 4], power: &str, w: &World| {
+        w.id(
+            "redstone_wire",
+            &[
+                ("north", sides[0]),
+                ("east", sides[1]),
+                ("south", sides[2]),
+                ("west", sides[3]),
+                ("power", power),
+            ],
+        )
+    };
+    let dot = wire(["none"; 4], "9", &w);
+    let cross = wire(["side"; 4], "9", &w);
+    let line = wire(["side", "none", "side", "none"], "4", &w);
+    let palette = [
+        w.id("air", &[]),
+        w.id("air", &[]),
+        w.id("stone", &[]),
+        w.id("glass", &[]),
+        dot,
+        cross,
+        line,
+        w.id("observer", &[("facing", "east")]),
+        w.id("observer", &[("facing", "north")]),
+        w.id("repeater", &[("facing", "west")]),
+        w.id("comparator", &[("facing", "south")]),
+        w.id("redstone_torch", &[]),
+        w.id("lever", &[]),
+        w.id("oak_trapdoor", &[("half", "top")]),
+        w.id("hopper", &[]),
+        w.id("oak_slab", &[("type", "top")]),
+        w.id("redstone_lamp", &[]),
+    ];
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut pick = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 20) as usize % n
+    };
+    let at = BlockPos::new(0, 5, 0);
+    let mut pointing = [0; 2];
+    for round in 0..20_000 {
+        for y in 4..=6 {
+            for (x, z) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                w.put(BlockPos::new(x, y, z), palette[pick(palette.len())]);
+            }
+        }
+        let state = [dot, cross, line][pick(3)];
+        w.put(at, state);
+        let b = w.b();
+        let sim = b.sim(&mut w.level, &mut w.ticks);
+        let signals = sim.signals();
+        let whole = signals.wire_connection_state(state, at);
+        for (direction, name) in [
+            (Direction::North, "north"),
+            (Direction::East, "east"),
+            (Direction::South, "south"),
+            (Direction::West, "west"),
+        ] {
+            let key = b.table.key_of(name).unwrap();
+            let expected = b.table.text(whole, key) != "none";
+            pointing[usize::from(expected)] += 1;
+            assert_eq!(
+                signals.wire_reaches(state, at, direction),
+                expected,
+                "round {round}, {name}"
+            );
+        }
+    }
+    assert!(
+        pointing.iter().all(|&n| n > 5_000),
+        "both answers came up: {pointing:?}"
+    );
+}
+
+/// A mod that only listens to `IsSignalSource` is asked about every side of a wire, north, east,
+/// south, west, whichever side the signal is wanted on: its answers may differ by call.
+#[test]
+#[ignore = "daily"]
+fn a_wires_signal_asks_a_signal_source_listener_about_every_side_in_order() {
+    let mut w = world!();
+    let at = BlockPos::new(0, 5, 0);
+    let (dot, stone, lamp) = (
+        w.id(
+            "redstone_wire",
+            &[
+                ("north", "none"),
+                ("east", "none"),
+                ("south", "none"),
+                ("west", "none"),
+                ("power", "9"),
+            ],
+        ),
+        w.id("stone", &[]),
+        w.id("redstone_lamp", &[]),
+    );
+    w.put(at, dot);
+    w.put(BlockPos::new(0, 5, -1), stone);
+    w.put(BlockPos::new(1, 5, 0), lamp);
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let heard = asked.clone();
+    // A source on its first call only: the wire connects to the north, so it points north and south.
+    w.level.signal_source = Some(Box::new(move |state| {
+        heard.borrow_mut().push(state);
+        heard.borrow().len() == 1
+    }));
+    let b = w.b();
+    // The block to the east asks with the direction toward it from the wire reversed.
+    let east = b
+        .sim(&mut w.level, &mut w.ticks)
+        .signals()
+        .state_signal(dot, at, Direction::West);
+    assert_eq!(east, 0, "the wire does not point east");
+    let asked: Vec<_> = asked
+        .borrow()
+        .iter()
+        .copied()
+        .filter(|&state| state == stone || state == lamp)
+        .collect();
+    assert_eq!(asked, [stone, lamp], "north is asked before east");
 }

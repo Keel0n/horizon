@@ -14,7 +14,7 @@ use crate::{
     distant_decorations::DistantDecorations,
     fast_hash::{FxHashMap, FxHasher},
     font::{Font, Glyph},
-    gfx::mark_oit,
+    gfx::{BannerDraws, mark_oit},
     hud::Rect,
     mesher::{CULL_BACK, Vertex, cull_back},
     models::load_visibility,
@@ -37,10 +37,7 @@ use std::{
     collections::{HashMap, HashSet},
     f32::consts::PI,
     hash::{Hash, Hasher},
-    sync::{
-        Arc, Mutex, PoisonError, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError, RwLock, atomic::Ordering},
 };
 
 /// One baked `ModelPart`: initial pose, textured polygons (pixel units,
@@ -528,7 +525,7 @@ enum ChestPart {
     Right,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SkullType {
+pub(crate) enum SkullType {
     Skeleton,
     WitherSkeleton,
     Zombie,
@@ -609,6 +606,7 @@ enum Kind {
         kind: SkullType,
         wall: Option<&'static str>,
         segment: u8,
+        powered: bool,
     },
     Bell,
     DecoratedPot {
@@ -802,6 +800,7 @@ fn classify(name: &str, prop: &dyn Fn(&str) -> Option<String>) -> Kind {
             };
         }
     }
+    let powered = || prop("powered").is_some_and(|p| p == "true");
     let skull = |base: &str| -> Option<SkullType> {
         Some(match base {
             "skeleton_skull" => SkullType::Skeleton,
@@ -820,6 +819,7 @@ fn classify(name: &str, prop: &dyn Fn(&str) -> Option<String>) -> Kind {
             kind,
             wall: None,
             segment,
+            powered: powered(),
         };
     }
     if name.contains("_wall_")
@@ -829,6 +829,7 @@ fn classify(name: &str, prop: &dyn Fn(&str) -> Option<String>) -> Kind {
             kind,
             wall: Some(facing()),
             segment: 0,
+            powered: powered(),
         };
     }
     if let Some((dye, rest)) = dye_prefix(name) {
@@ -904,10 +905,11 @@ fn sign_text_near(scene: &Scene, pos: [i32; 3]) -> bool {
     scene.spyglass_outline || centre.distance_squared(scene.camera) < 256.0
 }
 
-/// Whether a sign's glowing text draws its outline at this distance (false for plain text).
-fn sign_outline_near(scene: &Scene, pos: [i32; 3]) -> bool {
-    (scene.sign)(pos).is_some_and(|data| data.front.glowing || data.back.glowing)
-        && sign_text_near(scene, pos)
+/// Only key the cache by distance for text whose outline can change. Glowing
+/// text is always outlined if its dye colour resolves to black after pack overrides.
+fn sign_outline_near(scene: &Scene, pos: [i32; 3], data: &SignData) -> bool {
+    let varies = |side: &SignText| side.glowing && side.text_color() != 0 && !side.is_empty();
+    (varies(&data.front) || varies(&data.back)) && sign_text_near(scene, pos)
 }
 
 fn sign_source(scene: &Scene, pos: [i32; 3]) -> Option<Box<SignSource>> {
@@ -1017,6 +1019,11 @@ fn sign_text_calls(
 fn sign_text_animated(data: &SignData) -> bool {
     [&data.front, &data.back].into_iter().any(|side| {
         (0..side.lines.len()).any(|i| {
+            // Without a saved component, line_text starts with the default
+            // style. Only legacy formatting can then obfuscate a glyph.
+            if side.saved[i].is_none() && !side.lines[i].contains('§') {
+                return false;
+            }
             side.line_text(i)
                 .resolved()
                 .chars()
@@ -1308,6 +1315,27 @@ pub struct TextRun<'a> {
     pub tier: u8,
 }
 
+/// The game can wrap a live block entity's draw. Selected states must stay
+/// in the frame stream, even if the stock model would normally be instanced.
+pub trait Submission {
+    /// One byte per state. Any nonzero value selects the state. The same
+    /// allocation lives through all frames using the same routing table.
+    fn states(&self) -> &Arc<[u8]>;
+
+    /// Whether a breaking overlay still has its stock model under it.
+    fn draws_crack(&self, pos: [i32; 3]) -> bool;
+
+    /// Draw instead of, or around, this renderer. The callback draws just
+    /// the stock geometry at its place in the frame's vertex stream.
+    fn submit(
+        &self,
+        pos: [i32; 3],
+        state: u32,
+        out: &mut Vec<Vertex>,
+        stock: &dyn Fn(&mut Vec<Vertex>),
+    );
+}
+
 /// Inputs from the game for one frame of block-entity rendering.
 pub struct Scene<'a> {
     pub camera: DVec3,
@@ -1334,7 +1362,7 @@ pub struct Scene<'a> {
     /// Changes on every atlas/resource reload, even if sprite rectangles do not.
     pub atlas_revision: u64,
     pub nether: bool,
-    /// Chest lid openness (`ChestLidController.getOpenNess`) at a position.
+    /// Stored chest lid openness (`ChestLidController.getOpenNess`) at a position.
     pub lid: &'a dyn Fn([i32; 3]) -> f32,
     /// Sign block-entity data at a position.
     pub sign: &'a dyn Fn([i32; 3]) -> Option<&'a SignData>,
@@ -1360,9 +1388,21 @@ pub struct Scene<'a> {
     /// Per-block visibility for dynamic, animated, or uncached models. Bounds
     /// are world-space and conservatively include model animation extents.
     pub dynamic_visible: Option<&'a dyn Fn([i32; 3], u32, DVec3, DVec3) -> bool>,
-    /// Simple Distant Decorations: blocks past which signs draw no text and banners do
+    /// Live world only, never item, GUI or detached block draws.
+    pub submission: Option<&'a dyn Submission>,
+    /// Simplify Decorations Past: blocks past which signs draw no text and banners do
     /// not wave; 0 is off.
     pub simple_from: u32,
+}
+
+impl Scene<'_> {
+    fn submission_for(&self, state: u32) -> Option<&dyn Submission> {
+        self.submission.filter(|s| {
+            s.states()
+                .get(state as usize)
+                .is_some_and(|&mask| mask != 0)
+        })
+    }
 }
 
 /// Empty by default (a dedicated server): no state has a block entity model.
@@ -1379,24 +1419,10 @@ pub struct BlockEntityRenderer {
     sign_texts: Mutex<SignTexts>,
     /// Stable model geometry, relative to its block, for cacheable entities.
     static_geometry: Mutex<StaticGeometry>,
-    sign_cache_enabled: AtomicBool,
-    static_cache_has_data: AtomicBool,
-    empty_snapshot_revision: AtomicU64,
+    /// Still skulls and heads, drawn as instances.
+    still: Mutex<StillSkulls>,
     /// The signs and banners drawn simply ([`Scene::simple_from`]).
     distant: Mutex<DistantDecorations<[i32; 3]>>,
-}
-/// Individually enabled caches for block entities with static or separable
-/// geometry. Sign boards and beds are block models in the terrain mesh; only
-/// sign text has a renderer-side cache.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CacheOptions {
-    pub shulker_boxes: bool,
-    pub signs: bool,
-    pub decorated_pots: bool,
-    pub bells: bool,
-    pub chests: bool,
-    pub banners: bool,
-    pub copper_golem_statues: bool,
 }
 /// Independent section inputs to cached block-entity geometry. `mesh` changes
 /// on every upload (including light updates); `block_entities` changes only
@@ -1405,18 +1431,6 @@ pub struct CacheOptions {
 pub struct StaticSectionRevision {
     pub mesh: u64,
     pub block_entities: u64,
-}
-impl CacheOptions {
-    /// Whether anything is cached per section.
-    pub fn any_model_cache(self) -> bool {
-        self.shulker_boxes
-            || self.decorated_pots
-            || self.bells
-            || self.chests
-            || self.banners
-            || self.copper_golem_statues
-            || self.signs
-    }
 }
 /// The block-entity models and what is baked from them: vanilla's, or the packs' custom entity
 /// models over them ([`crate::block_entity_cem`]).
@@ -1666,14 +1680,18 @@ struct RenderCacheResult {
     visible_sections: Vec<[i32; 3]>,
     stats: StaticCacheFrameStats,
 }
-fn static_candidate(kind: &Kind, options: CacheOptions) -> bool {
-    matches!(kind, Kind::Chest { .. } if options.chests)
-        || matches!(kind, Kind::Shulker { .. } if options.shulker_boxes)
-        || matches!(kind, Kind::Bell if options.bells)
-        || matches!(kind, Kind::Banner { .. } if options.banners)
-        || matches!(kind, Kind::DecoratedPot { .. } if options.decorated_pots)
-        || matches!(kind, Kind::CopperGolem { .. } if options.copper_golem_statues)
-        || matches!(kind, Kind::Sign { .. } if options.signs)
+/// Sign boards and beds are block models in the terrain mesh; only sign text is cached here.
+fn static_candidate(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Chest { .. }
+            | Kind::Shulker { .. }
+            | Kind::Bell
+            | Kind::Banner { .. }
+            | Kind::DecoratedPot { .. }
+            | Kind::CopperGolem { .. }
+            | Kind::Sign { .. }
+    )
 }
 
 #[derive(Default)]
@@ -1686,7 +1704,6 @@ struct StaticGeometry {
     dirty_sections: Vec<[i32; 3]>,
     len: usize,
     swept: i64,
-    options: Option<CacheOptions>,
     published: Arc<[StaticSectionSnapshot]>,
     published_dirty: bool,
     published_revision: u64,
@@ -1698,17 +1715,6 @@ struct StaticGeometry {
     snapshot_bytes_built: u64,
 }
 impl StaticGeometry {
-    fn clear_to_empty(&mut self, options: CacheOptions) {
-        self.sections.clear();
-        self.section_geometry.clear();
-        self.dirty_sections.clear();
-        self.len = 0;
-        self.published = Arc::from([]);
-        self.published_revision = next_static_snapshot_revision();
-        self.published_dirty = false;
-        self.options = Some(options);
-    }
-
     fn mark_section_dirty(&mut self, section: [i32; 3]) {
         let geometry = self.section_geometry.entry(section).or_default();
         if !geometry.dirty {
@@ -1801,10 +1807,7 @@ impl StaticGeometry {
                     f32::from((local >> 8) & 15),
                     f32::from((local >> 4) & 15),
                 );
-                vertices.extend(entry.vertices.iter().map(|vertex| Vertex {
-                    pos: (Vec3::from_array(vertex.pos) + block_offset).to_array(),
-                    ..*vertex
-                }));
+                append_translated(&mut vertices, &entry.vertices, block_offset);
             }
             bytes_built += (vertices.len() * std::mem::size_of::<Vertex>()) as u64;
             rebuilt += 1;
@@ -1822,7 +1825,8 @@ impl StaticGeometry {
             geometry.dirty = false;
             self.published_dirty = true;
         }
-        if self.published_dirty {
+        // Revision 0: a new or invalidated cache, which replaces what was uploaded before.
+        if self.published_dirty || self.published_revision == 0 {
             let mut published = self
                 .section_geometry
                 .iter()
@@ -1868,6 +1872,18 @@ fn sprite_rect_key(scene: &Scene, texture: &str) -> Option<[u32; 6]> {
         ]
     })
 }
+
+fn camera_relative(pos: [i32; 3], camera: DVec3) -> Vec3 {
+    (DVec3::from_array(pos.map(f64::from)) - camera).as_vec3()
+}
+
+fn append_translated(out: &mut Vec<Vertex>, vertices: &[Vertex], offset: Vec3) {
+    out.extend(vertices.iter().map(|v| Vertex {
+        pos: (Vec3::from_array(v.pos) + offset).to_array(),
+        ..*v
+    }));
+}
+
 #[inline]
 fn static_section(pos: [i32; 3], min_y: i32) -> [i32; 3] {
     [pos[0] >> 4, (pos[1] - min_y) >> 4, pos[2] >> 4]
@@ -1930,6 +1946,12 @@ const VIEW_DISTANCE: f64 = 64.0;
 /// special model without a block entity in the world.
 const STANDALONE_POS: [i32; 3] = [i32::MAX; 3];
 
+mod still_skulls;
+use still_skulls::StillSkulls;
+pub use still_skulls::{
+    Rest, SkullCandidates, SkullCorner, SkullInstance, SkullRun, SkullSection, SkullWorld,
+    StillSkullFrame,
+};
 #[path = "decorated_pot_patterns.rs"]
 mod pot_patterns;
 
@@ -2003,9 +2025,7 @@ impl BlockEntityRenderer {
             visibility: None,
             sign_texts: Mutex::default(),
             static_geometry: Mutex::default(),
-            sign_cache_enabled: AtomicBool::new(false),
-            static_cache_has_data: AtomicBool::new(false),
-            empty_snapshot_revision: AtomicU64::new(0),
+            still: Mutex::default(),
             distant: Mutex::default(),
         }
     }
@@ -2067,11 +2087,6 @@ impl BlockEntityRenderer {
     fn invalidate_static_geometry(&self) {
         if let Ok(mut cache) = self.static_geometry.lock() {
             *cache = StaticGeometry::default();
-            if self.static_cache_has_data.swap(false, Ordering::Relaxed) {
-                let rev = next_static_snapshot_revision();
-                cache.published_revision = rev;
-                self.empty_snapshot_revision.store(rev, Ordering::Relaxed);
-            }
         }
     }
     fn shapes(&self) -> Arc<BlockEntityShapes> {
@@ -2111,21 +2126,9 @@ impl BlockEntityRenderer {
                     hi.x += f64::from(offset[0].max(0));
                     hi.z += f64::from(offset[2].max(0));
                 }
-                let is_open = chest_openness.map_or_else(
-                    || {
-                        (scene.lid)(pos) != 0.0
-                            || double_with.is_some_and(|offset| {
-                                let other = [
-                                    pos[0].saturating_add(offset[0]),
-                                    pos[1].saturating_add(offset[1]),
-                                    pos[2].saturating_add(offset[2]),
-                                ];
-                                (scene.lid)(other) != 0.0
-                            })
-                    },
-                    |(open, _)| open != 0.0,
-                );
-                if is_open {
+                let (open, _) =
+                    chest_openness.unwrap_or_else(|| self.drawn_chest_openness(scene, pos, kind));
+                if open != 0.0 {
                     // The lid pivots up from the rear edge. Its longest corner
                     // rises by less than one block in the fully open pose.
                     hi.y += 0.8;
@@ -2260,7 +2263,6 @@ impl BlockEntityRenderer {
         pos: [i32; 3],
         state: u32,
         kind: &Kind,
-        options: CacheOptions,
         entry: &StaticEntry,
         section_revision: StaticSectionRevision,
         chest_openness: Option<(f32, Option<[i32; 3]>)>,
@@ -2269,20 +2271,14 @@ impl BlockEntityRenderer {
             || entry.key.nether != scene.nether
             || entry.section_revision != section_revision
             || entry.atlas_revision != scene.atlas_revision
-            || !static_candidate(kind, options)
+            || !static_candidate(kind)
         {
             return false;
         }
         match kind {
             Kind::Chest { .. } => {
-                let (open, other) = chest_openness.unwrap_or_else(|| {
-                    self.chest_openness(
-                        pos,
-                        kind,
-                        &|p| scene.world.block(p[0], p[1], p[2]).0,
-                        scene.lid,
-                    )
-                });
+                let (open, other) =
+                    chest_openness.unwrap_or_else(|| self.drawn_chest_openness(scene, pos, kind));
                 if open != 0.0 {
                     return false;
                 }
@@ -2302,8 +2298,7 @@ impl BlockEntityRenderer {
             Kind::Banner { .. } => entry.key.pose == self.banner_key_pose(scene, pos),
             Kind::CopperGolem { .. } => true,
             Kind::Sign { .. } => entry.sign.as_deref().is_some_and(|source| {
-                let near = (source.data.front.glowing || source.data.back.glowing)
-                    && sign_text_near(scene, pos);
+                let near = sign_outline_near(scene, pos, &source.data);
                 source.glyphs == scene.glyphs
                     && (source.revision.is_some() && source.revision == scene.sign_revision
                         || (scene.sign)(pos).is_some_and(|data| source.data == *data))
@@ -2334,12 +2329,6 @@ impl BlockEntityRenderer {
             &shapes,
             scene,
             blocks,
-            CacheOptions {
-                // Sign geometry has been cached by the renderer for years;
-                // keep that behavior for callers that do not provide settings.
-                signs: true,
-                ..CacheOptions::default()
-            },
             out,
             |_, _, _| {},
             |_, _, _, _| {},
@@ -2350,29 +2339,23 @@ impl BlockEntityRenderer {
             None,
             0,
             false,
+            None,
         );
     }
-    /// Draws block entities with only the requested renderer caches enabled.
+    /// Draws block entities with the renderer caches.
     /// Dynamic portions continue to use their ordinary animation path.
-    pub fn render_with_cache_options<'a>(
+    pub fn render_cached<'a>(
         &self,
         scene: &Scene,
         blocks: impl Iterator<Item = &'a ([i32; 3], u32)>,
-        options: CacheOptions,
         out: &mut Vec<Vertex>,
     ) {
         let shapes = self.shapes();
-        let mut cache_guard = if options.any_model_cache() {
-            self.static_cache_has_data.store(true, Ordering::Relaxed);
-            self.static_geometry.lock().ok()
-        } else {
-            None
-        };
+        let mut cache_guard = self.static_geometry.lock().ok();
         let _ = self.render_inner(
             &shapes,
             scene,
             blocks,
-            options,
             out,
             |_, _, _| {},
             |_, _, _, _| {},
@@ -2383,17 +2366,17 @@ impl BlockEntityRenderer {
             cache_guard.as_deref_mut(),
             0,
             true,
+            None,
         );
     }
     /// Renders cacheable block-entity models into per-section snapshots. The
     /// frustum-visible set controls only which section buffers draw; it does
     /// not change their geometry or force an upload.
-    pub fn render_with_gpu_cache_options<'a>(
+    pub fn render_with_gpu_cache<'a>(
         &self,
         scene: &Scene,
         blocks: impl Iterator<Item = &'a ([i32; 3], u32)>,
         cache_candidates: impl Iterator<Item = &'a ([i32; 3], u32)>,
-        options: CacheOptions,
         membership_revision: u64,
         section_revision: impl Fn([i32; 3]) -> Option<StaticSectionRevision>,
         out: &mut Vec<Vertex>,
@@ -2402,48 +2385,34 @@ impl BlockEntityRenderer {
         Vec<[i32; 3]>,
         StaticCacheFrameStats,
     ) {
+        self.render_with_gpu_cache_and_banners(
+            scene,
+            blocks,
+            cache_candidates,
+            membership_revision,
+            section_revision,
+            out,
+            None,
+        )
+    }
+
+    /// Like [`Self::render_with_gpu_cache`], with waving flags
+    /// drawn at their place among the other block and entity draws.
+    pub fn render_with_gpu_cache_and_banners<'a>(
+        &self,
+        scene: &Scene,
+        blocks: impl Iterator<Item = &'a ([i32; 3], u32)>,
+        cache_candidates: impl Iterator<Item = &'a ([i32; 3], u32)>,
+        membership_revision: u64,
+        section_revision: impl Fn([i32; 3]) -> Option<StaticSectionRevision>,
+        out: &mut Vec<Vertex>,
+        banners: Option<BannerDraws<'_>>,
+    ) -> (
+        Arc<[StaticSectionSnapshot]>,
+        Vec<[i32; 3]>,
+        StaticCacheFrameStats,
+    ) {
         let shapes = self.shapes();
-        // Fast single-pass path when no static model caches are enabled (the default:
-        // `cache_signs: true`, all 6 model caches `false`). Skips `cache_candidates`,
-        // `static_geometry` locking, `cache.sweep()`, and per-section revision probes.
-        if !options.any_model_cache() {
-            let snapshot_revision = if self.static_cache_has_data.swap(false, Ordering::Relaxed)
-                && let Ok(mut cache) = self.static_geometry.lock()
-            {
-                cache.clear_to_empty(options);
-                self.empty_snapshot_revision
-                    .store(cache.published_revision, Ordering::Relaxed);
-                cache.published_revision
-            } else {
-                self.empty_snapshot_revision.load(Ordering::Relaxed)
-            };
-            let visible = self.render_inner(
-                &shapes,
-                scene,
-                blocks,
-                options,
-                out,
-                |_, _, _| {},
-                |_, _, _, _| {},
-                false,
-                None,
-                false,
-                None,
-                None,
-                0,
-                false,
-            );
-            return (
-                Arc::from([]),
-                Vec::new(),
-                StaticCacheFrameStats {
-                    snapshot_revision,
-                    dynamic_entities_drawn: visible.stats.dynamic_entities_drawn,
-                    ..Default::default()
-                },
-            );
-        }
-        self.static_cache_has_data.store(true, Ordering::Relaxed);
         let mut cache_guard = self.static_geometry.lock().ok();
         let frame_stamp = if let Some(cache) = cache_guard.as_deref_mut() {
             cache.frame_stamp = cache.frame_stamp.wrapping_add(1).max(1);
@@ -2459,7 +2428,6 @@ impl BlockEntityRenderer {
             &shapes,
             scene,
             cache_candidates,
-            options,
             &mut scratch,
             |_, _, _| {},
             |_, _, _, _| {},
@@ -2470,12 +2438,12 @@ impl BlockEntityRenderer {
             cache_guard.as_deref_mut(),
             frame_stamp,
             true,
+            None,
         );
         let visible = self.render_inner(
             &shapes,
             scene,
             blocks,
-            options,
             out,
             |_, _, _| {},
             |_, _, _, _| {},
@@ -2486,6 +2454,7 @@ impl BlockEntityRenderer {
             cache_guard.as_deref_mut(),
             frame_stamp,
             false,
+            banners,
         );
         cache_guard
             .map(|mut cache| {
@@ -2507,11 +2476,10 @@ impl BlockEntityRenderer {
     }
     /// Draws block entities in one section-grouped pass while preserving a
     /// callback boundary around each entity for shader-pack spans.
-    pub fn render_with_cache_options_and_callbacks<'a>(
+    pub fn render_cached_with_callbacks<'a>(
         &self,
         scene: &Scene,
         blocks: impl Iterator<Item = &'a ([i32; 3], u32)>,
-        options: CacheOptions,
         membership_revision: u64,
         section_revision: Option<&dyn Fn([i32; 3]) -> Option<StaticSectionRevision>>,
         out: &mut Vec<Vertex>,
@@ -2519,17 +2487,11 @@ impl BlockEntityRenderer {
         after: impl FnMut([i32; 3], u32, usize, &mut Vec<Vertex>),
     ) -> StaticCacheFrameStats {
         let shapes = self.shapes();
-        let mut cache_guard = if options.any_model_cache() {
-            self.static_cache_has_data.store(true, Ordering::Relaxed);
-            self.static_geometry.lock().ok()
-        } else {
-            None
-        };
+        let mut cache_guard = self.static_geometry.lock().ok();
         self.render_inner(
             &shapes,
             scene,
             blocks,
-            options,
             out,
             before,
             after,
@@ -2540,6 +2502,7 @@ impl BlockEntityRenderer {
             cache_guard.as_deref_mut(),
             0,
             true,
+            None,
         )
         .stats
     }
@@ -2548,7 +2511,6 @@ impl BlockEntityRenderer {
         shapes: &Arc<BlockEntityShapes>,
         scene: &Scene,
         blocks: impl Iterator<Item = &'a ([i32; 3], u32)>,
-        options: CacheOptions,
         out: &mut Vec<Vertex>,
         mut before: impl FnMut([i32; 3], u32, usize),
         mut after: impl FnMut([i32; 3], u32, usize, &mut Vec<Vertex>),
@@ -2559,25 +2521,10 @@ impl BlockEntityRenderer {
         mut cache: Option<&mut StaticGeometry>,
         frame_stamp: u64,
         run_housekeeping: bool,
+        mut banners: Option<BannerDraws<'_>>,
     ) -> RenderCacheResult {
         let lights = diffuse_lights(scene.nether);
-        let clear_sign_texts = self
-            .sign_cache_enabled
-            .swap(options.signs, Ordering::Relaxed)
-            && !options.signs;
-        if clear_sign_texts && let Ok(mut sign_cache) = self.sign_texts.lock() {
-            sign_cache.signs.clear();
-        }
         if run_housekeeping && let Some(cache) = cache.as_deref_mut() {
-            if cache.options != Some(options) {
-                cache.sections.clear();
-                cache.section_geometry.clear();
-                cache.dirty_sections.clear();
-                cache.len = 0;
-                cache.published = Arc::from([]);
-                cache.options = Some(options);
-                cache.published_dirty = true;
-            }
             cache.sweep(scene.game_time);
             if let (Some(revision), Some(membership_revision)) =
                 (section_revision, membership_revision)
@@ -2605,12 +2552,13 @@ impl BlockEntityRenderer {
             let (pos, state) = *block;
             let start = out.len();
             before(pos, state, start);
+            let mut instanced_flag = false;
             'draw: {
                 let kind = self.kind(state);
                 if matches!(kind, Kind::None) {
                     break 'draw;
                 }
-                if cache_only && !static_candidate(kind, options) {
+                if cache_only && !static_candidate(kind) {
                     break 'draw;
                 }
                 let section = if let Some(cache) = cache.as_deref_mut() {
@@ -2651,7 +2599,7 @@ impl BlockEntityRenderer {
                     VIEW_DISTANCE
                 };
                 let distance_sq = center.distance_squared(scene.camera);
-                // Past Simple Distant Decorations a sign has nothing to draw: its board is terrain.
+                // Past Simplify Decorations Past a sign has nothing to draw: its board is terrain.
                 let decoration = matches!(kind, Kind::Sign { .. } | Kind::Banner { .. });
                 let far = decoration
                     // A preview asks with the setting off: leave the world's answers alone.
@@ -2663,16 +2611,20 @@ impl BlockEntityRenderer {
                         .is_far(pos, distance_sq, scene.simple_from);
                 // A far banner is all in its section's buffer, pole, flag and patterns.
                 let still = far && matches!(kind, Kind::Banner { .. });
-                if distance_sq > distance * distance || (far && !still) {
-                    // A sign's kept text and a still banner's flag are part of their
-                    // section's buffer: take them out.
-                    if decoration
+                let out_of_range = distance_sq > distance * distance || (far && !still);
+                let submission = scene.submission_for(state);
+                if out_of_range || submission.is_some() {
+                    // A watched cell must leave its section buffer even on a warmup
+                    // or past the draw distance. For ordinary distant decorations,
+                    // only sign text and a still banner's flag need removing.
+                    if (submission.is_some() || decoration)
                         && let Some(cache) = cache.as_deref_mut()
                         && let Ok(index) = active_entries.binary_search_by_key(
                             &static_local_index(pos, section_min_y),
                             |(index, _)| *index,
                         )
-                        && (matches!(kind, Kind::Sign { .. })
+                        && (submission.is_some()
+                            || matches!(kind, Kind::Sign { .. })
                             || active_entries[index].1.key.pose[1] != 0)
                     {
                         active_entries.remove(index);
@@ -2680,42 +2632,38 @@ impl BlockEntityRenderer {
                         cache.mark_section_dirty(section);
                         active_section_has_geometry = true;
                     }
+                    if !cache_only
+                        && !out_of_range
+                        && let Some(submission) = submission
+                        && self.is_dynamic_visible(scene, shapes, pos, state, kind, None)
+                    {
+                        submission.submit(pos, state, out, &|out| {
+                            let base = Mat4::from_translation(camera_relative(pos, scene.camera));
+                            let packed = scene.world.light(pos[0], pos[1], pos[2]);
+                            self.render_one(
+                                shapes_ref, scene, pos, kind, base, packed, lights, false, true,
+                                out,
+                            );
+                        });
+                    }
                     break 'draw;
                 }
                 if cache.is_none() {
-                    let origin =
-                        (DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]))
-                            - scene.camera)
-                            .as_vec3();
+                    let origin = camera_relative(pos, scene.camera);
                     let packed = scene.world.light(pos[0], pos[1], pos[2]);
                     if matches!(kind, Kind::Sign { .. }) && scene.texts.is_none() {
                         if !self.is_dynamic_visible(scene, shapes, pos, state, kind, None) {
                             break 'draw;
                         }
-                        if options.signs {
-                            if sign_texts_guard.is_none()
-                                && let Ok(mut locked) = self.sign_texts.lock()
-                            {
-                                locked.sweep(scene.game_time);
-                                sign_texts_guard = Some(locked);
-                            }
-                            if let Some(sign_cache) = sign_texts_guard.as_deref_mut() {
-                                self.sign_text(
-                                    shapes_ref, sign_cache, scene, pos, state, origin, packed,
-                                    lights, out,
-                                );
-                            }
-                        } else {
-                            self.render_one(
-                                shapes_ref,
-                                scene,
-                                pos,
-                                kind,
-                                Mat4::from_translation(origin),
-                                packed,
-                                lights,
-                                false,
-                                true,
+                        if sign_texts_guard.is_none()
+                            && let Ok(mut locked) = self.sign_texts.lock()
+                        {
+                            locked.sweep(scene.game_time);
+                            sign_texts_guard = Some(locked);
+                        }
+                        if let Some(sign_cache) = sign_texts_guard.as_deref_mut() {
+                            self.sign_text(
+                                shapes_ref, sign_cache, scene, pos, state, origin, packed, lights,
                                 out,
                             );
                         }
@@ -2730,6 +2678,31 @@ impl BlockEntityRenderer {
                     );
                     break 'draw;
                 }
+                let mut draw_cached_flag =
+                    |out: &mut Vec<Vertex>, origin_and_light: Option<(Vec3, u8)>| {
+                        if matches!(kind, Kind::Banner { .. })
+                            && !still
+                            && self.is_dynamic_visible(scene, shapes, pos, state, kind, None)
+                        {
+                            let (origin, packed) = origin_and_light.unwrap_or_else(|| {
+                                let packed = scene.world.light(pos[0], pos[1], pos[2]);
+                                (camera_relative(pos, scene.camera), packed)
+                            });
+                            instanced_flag = self.render_banner(
+                                shapes_ref,
+                                scene,
+                                pos,
+                                kind,
+                                Mat4::from_translation(origin),
+                                packed,
+                                lights,
+                                false,
+                                true,
+                                out,
+                                banners.as_mut(),
+                            );
+                        }
+                    };
                 let local = static_local_index(pos, section_min_y);
                 // Fast path for pass 2 of GPU static caching: entries already validated
                 // in pass 1 for this exact frame skip chest_openness, anim, and key
@@ -2746,40 +2719,12 @@ impl BlockEntityRenderer {
                         result.visible_sections.push(section);
                         active_section_pushed_visible = true;
                     }
-                    if matches!(kind, Kind::Banner { .. })
-                        && !still
-                        && self.is_dynamic_visible(scene, shapes, pos, state, kind, None)
-                    {
-                        let packed = scene.world.light(pos[0], pos[1], pos[2]);
-                        let origin =
-                            (DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]))
-                                - scene.camera)
-                                .as_vec3();
-                        self.render_banner(
-                            shapes_ref,
-                            scene,
-                            pos,
-                            kind,
-                            Mat4::from_translation(origin),
-                            packed,
-                            lights,
-                            false,
-                            true,
-                            out,
-                        );
-                    }
+                    draw_cached_flag(out, None);
                     break 'draw;
                 }
                 let current_section_revision = active_section_revision.unwrap_or_default();
-                let chest_openness =
-                    (options.chests && matches!(kind, Kind::Chest { .. })).then(|| {
-                        self.chest_openness(
-                            pos,
-                            kind,
-                            &|p| scene.world.block(p[0], p[1], p[2]).0,
-                            scene.lid,
-                        )
-                    });
+                let chest_openness = matches!(kind, Kind::Chest { .. })
+                    .then(|| self.drawn_chest_openness(scene, pos, kind));
                 if cache_only && section_revision.is_some() && active_section_revision.is_none() {
                     break 'draw;
                 }
@@ -2791,7 +2736,6 @@ impl BlockEntityRenderer {
                         pos,
                         state,
                         kind,
-                        options,
                         &active_entries[index].1,
                         current_section_revision,
                         chest_openness,
@@ -2813,37 +2757,10 @@ impl BlockEntityRenderer {
                     }
                     if !gpu_static {
                         result.stats.static_entities_drawn += 1;
-                        let origin =
-                            (DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]))
-                                - scene.camera)
-                                .as_vec3();
-                        out.extend(entry.vertices.iter().map(|vertex| Vertex {
-                            pos: (Vec3::from_array(vertex.pos) + origin).to_array(),
-                            ..*vertex
-                        }));
+                        let origin = camera_relative(pos, scene.camera);
+                        append_translated(out, &entry.vertices, origin);
                     }
-                    if matches!(kind, Kind::Banner { .. })
-                        && !still
-                        && self.is_dynamic_visible(scene, shapes, pos, state, kind, None)
-                    {
-                        let packed = scene.world.light(pos[0], pos[1], pos[2]);
-                        let origin =
-                            (DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]))
-                                - scene.camera)
-                                .as_vec3();
-                        self.render_banner(
-                            shapes_ref,
-                            scene,
-                            pos,
-                            kind,
-                            Mat4::from_translation(origin),
-                            packed,
-                            lights,
-                            false,
-                            true,
-                            out,
-                        );
-                    }
+                    draw_cached_flag(out, None);
                     break 'draw;
                 }
                 if cache_only && chest_openness.is_some_and(|(open, _)| open != 0.0) {
@@ -2858,16 +2775,13 @@ impl BlockEntityRenderer {
                     }
                     break 'draw;
                 }
-                let origin = (DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]))
-                    - scene.camera)
-                    .as_vec3();
+                let origin = camera_relative(pos, scene.camera);
                 let mut packed = scene.world.light(pos[0], pos[1], pos[2]);
                 // A sign's text joins its section's buffer unless it changes every frame or
                 // draws from font pages; then it stays with the CPU's text cache.
                 let sign = matches!(kind, Kind::Sign { .. }) && scene.texts.is_none();
                 let sign_retained = sign
                     && gpu_static
-                    && options.signs
                     && cache.as_deref().is_some_and(|cache| {
                         cache.len < STATIC_GEOMETRY_MAX_ENTRIES
                             || active_entries
@@ -2890,31 +2804,15 @@ impl BlockEntityRenderer {
                     {
                         break 'draw;
                     }
-                    if options.signs {
-                        if sign_texts_guard.is_none()
-                            && let Ok(mut locked) = self.sign_texts.lock()
-                        {
-                            locked.sweep(scene.game_time);
-                            sign_texts_guard = Some(locked);
-                        }
-                        if let Some(sign_cache) = sign_texts_guard.as_deref_mut() {
-                            self.sign_text(
-                                shapes_ref, sign_cache, scene, pos, state, origin, packed, lights,
-                                out,
-                            );
-                        }
-                    } else {
-                        self.render_one(
-                            shapes_ref,
-                            scene,
-                            pos,
-                            kind,
-                            Mat4::from_translation(origin),
-                            packed,
-                            lights,
-                            false,
-                            true,
-                            out,
+                    if sign_texts_guard.is_none()
+                        && let Ok(mut locked) = self.sign_texts.lock()
+                    {
+                        locked.sweep(scene.game_time);
+                        sign_texts_guard = Some(locked);
+                    }
+                    if let Some(sign_cache) = sign_texts_guard.as_deref_mut() {
+                        self.sign_text(
+                            shapes_ref, sign_cache, scene, pos, state, origin, packed, lights, out,
                         );
                     }
                     break 'draw;
@@ -2922,11 +2820,11 @@ impl BlockEntityRenderer {
                 let mut pot_sherds = None;
                 if let Some(cache) = cache.as_deref_mut()
                     && let Some(key) = self.static_key(
+                        shapes_ref,
                         scene,
                         pos,
                         state,
                         kind,
-                        options,
                         &mut packed,
                         chest_openness,
                         &mut pot_sherds,
@@ -3031,28 +2929,9 @@ impl BlockEntityRenderer {
                     }
                     if !gpu_static {
                         result.stats.static_entities_drawn += 1;
-                        out.extend(entry.vertices.iter().map(|vertex| Vertex {
-                            pos: (Vec3::from_array(vertex.pos) + origin).to_array(),
-                            ..*vertex
-                        }));
+                        append_translated(out, &entry.vertices, origin);
                     }
-                    if matches!(kind, Kind::Banner { .. })
-                        && !still
-                        && self.is_dynamic_visible(scene, shapes, pos, state, kind, None)
-                    {
-                        self.render_banner(
-                            shapes_ref,
-                            scene,
-                            pos,
-                            kind,
-                            Mat4::from_translation(origin),
-                            packed,
-                            lights,
-                            false,
-                            true,
-                            out,
-                        );
-                    }
+                    draw_cached_flag(out, Some((origin, packed)));
                     break 'draw;
                 }
                 if let Some(cache) = cache.as_deref_mut()
@@ -3076,7 +2955,7 @@ impl BlockEntityRenderer {
                 );
             }
             after(pos, state, start, out);
-            if out.len() > start && !cache_only {
+            if (out.len() > start || instanced_flag) && !cache_only {
                 result.stats.dynamic_entities_drawn += 1;
             }
         }
@@ -3155,11 +3034,11 @@ impl BlockEntityRenderer {
     /// as `ChestRenderer` does before drawing either half.
     fn static_key(
         &self,
+        shapes: &BlockEntityShapes,
         scene: &Scene,
         pos: [i32; 3],
         state: u32,
         kind: &Kind,
-        options: CacheOptions,
         packed: &mut u8,
         chest_openness: Option<(f32, Option<[i32; 3]>)>,
         pot_sherds: &mut Option<[Option<String>; 4]>,
@@ -3179,15 +3058,9 @@ impl BlockEntityRenderer {
                 texture,
                 part,
                 ..
-            } if options.chests => {
-                let (open, other) = chest_openness.unwrap_or_else(|| {
-                    self.chest_openness(
-                        pos,
-                        kind,
-                        &|p| scene.world.block(p[0], p[1], p[2]).0,
-                        scene.lid,
-                    )
-                });
+            } => {
+                let (open, other) =
+                    chest_openness.unwrap_or_else(|| self.drawn_chest_openness(scene, pos, kind));
                 if open != 0.0 {
                     return None;
                 }
@@ -3208,7 +3081,7 @@ impl BlockEntityRenderer {
                 };
                 add_sprite(texture);
             }
-            Kind::Shulker { texture, .. } if options.shulker_boxes => {
+            Kind::Shulker { texture, .. } => {
                 let (progress, old) = (scene.anim)(pos, AnimKind::Shulker).shulker;
                 if progress != old {
                     return None;
@@ -3216,19 +3089,19 @@ impl BlockEntityRenderer {
                 pose[0] = progress.to_bits();
                 add_sprite(texture);
             }
-            Kind::Bell if options.bells => {
+            Kind::Bell => {
                 if (scene.anim)(pos, AnimKind::Bell).bell_shake.is_some() {
                     return None;
                 }
                 add_sprite("entity/bell/bell_body");
             }
-            Kind::Banner { .. } if options.banners => {
+            Kind::Banner { .. } => {
                 // Only the stationary pole is cached; a waving flag keeps its
                 // normal frame-by-frame wave and pattern draws.
                 pose = self.banner_key_pose(scene, pos);
                 add_sprite("entity/banner/banner_base");
             }
-            Kind::DecoratedPot { .. } if options.decorated_pots => {
+            Kind::DecoratedPot { .. } => {
                 let anim = (scene.anim)(pos, AnimKind::DecoratedPot);
                 if anim
                     .wobble
@@ -3251,19 +3124,27 @@ impl BlockEntityRenderer {
                 }
                 *pot_sherds = Some(anim.sherds);
             }
-            Kind::CopperGolem { texture, .. } if options.copper_golem_statues => {
+            Kind::CopperGolem { texture, .. } => {
                 add_sprite(texture);
             }
             // The text's own inputs are in [`SignSource`]; here, only the outline's distance.
-            Kind::Sign { .. } if options.signs => {
-                pose[0] = u32::from(sign_outline_near(scene, pos));
+            Kind::Sign { .. } => {
+                pose[0] = u32::from(
+                    (scene.sign)(pos).is_some_and(|data| sign_outline_near(scene, pos, data)),
+                );
             }
             _ => return None,
         }
         // Binary alpha is handled by fs_entity's discard. Fractional alpha
         // needs the ordinary blended entity pipeline, so leave that model
         // dynamic instead of paying for blending on every cached cutout.
-        if has_fractional_alpha {
+        // A `.jem`'s texture is drawn in place of the vanilla one checked above.
+        if has_fractional_alpha
+            || shapes
+                .textures
+                .values()
+                .any(|t| scene.translucent_sprites.contains(t))
+        {
             return None;
         }
         Some(StaticKey {
@@ -3292,7 +3173,7 @@ impl BlockEntityRenderer {
         let Some(data) = (scene.sign)(pos) else {
             return;
         };
-        let near = (data.front.glowing || data.back.glowing) && sign_text_near(scene, pos);
+        let near = sign_outline_near(scene, pos, data);
         let now = scene.game_time;
         let glyphs = scene.glyphs;
         let atlas_revision = scene.atlas_revision;
@@ -3369,10 +3250,7 @@ impl BlockEntityRenderer {
             }
         };
         entry.used = now;
-        out.extend(entry.vertices.iter().map(|v| Vertex {
-            pos: (Vec3::from_array(v.pos) + origin).to_array(),
-            ..*v
-        }));
+        append_translated(out, &entry.vertices, origin);
     }
     /// One block entity at `pos` drawn under `base` with the given packed light
     /// (the parity fixture's entry point).
@@ -3434,6 +3312,12 @@ impl BlockEntityRenderer {
         stage: crate::breaking::CrackSprite,
         out: &mut Vec<Vertex>,
     ) {
+        if scene
+            .submission_for(state)
+            .is_some_and(|draw| !draw.draws_crack(pos))
+        {
+            return;
+        }
         if !matches!(
             self.kind(state),
             Kind::Banner { .. }
@@ -3448,9 +3332,7 @@ impl BlockEntityRenderer {
         ) {
             return;
         }
-        let origin = (DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]))
-            - scene.camera)
-            .as_vec3();
+        let origin = camera_relative(pos, scene.camera);
         let start = out.len();
         let shapes = self.shapes();
         self.render_one(
@@ -3481,6 +3363,21 @@ impl BlockEntityRenderer {
         lid: &dyn Fn([i32; 3]) -> f32,
     ) -> (f32, Option<[i32; 3]>) {
         self.chest_openness(pos, self.kind(state), block_at, lid)
+    }
+    fn drawn_chest_openness(
+        &self,
+        scene: &Scene,
+        pos: [i32; 3],
+        kind: &Kind,
+    ) -> (f32, Option<[i32; 3]>) {
+        // A ghost lid is closed. A real half still uses its server pair's events, even if
+        // a ghost covers the half that received the event.
+        let lid = if scene.world.ghost_at(pos).is_some() {
+            &|_| 0.0
+        } else {
+            scene.lid
+        };
+        self.chest_openness(pos, kind, &|p| scene.world.block(p[0], p[1], p[2]).0, lid)
     }
     fn chest_openness(
         &self,
@@ -3711,12 +3608,7 @@ impl BlockEntityRenderer {
                 let Some(model) = shapes.models.get(key) else {
                     return;
                 };
-                let (open, other) = self.chest_openness(
-                    pos,
-                    kind,
-                    &|p| scene.world.block(p[0], p[1], p[2]).0,
-                    scene.lid,
-                );
+                let (open, other) = self.drawn_chest_openness(scene, pos, kind);
                 // BrightnessCombiner: the brighter of both halves, per channel.
                 let mut packed = packed;
                 if let Some(other) = other {
@@ -3837,13 +3729,14 @@ impl BlockEntityRenderer {
             }
             Kind::Banner { .. } => {
                 self.render_banner(
-                    shapes, scene, pos, kind, base, packed, lights, crumbling, false, out,
+                    shapes, scene, pos, kind, base, packed, lights, crumbling, false, out, None,
                 );
             }
             Kind::Skull {
                 kind,
                 wall,
                 segment,
+                ..
             } => {
                 let (model, texture) = match kind {
                     SkullType::Skeleton => ("skeleton_skull", "entity/skeleton/skeleton"),
@@ -4279,14 +4172,15 @@ impl BlockEntityRenderer {
         crumbling: bool,
         skip_pole: bool,
         out: &mut Vec<Vertex>,
-    ) {
-        let Kind::Banner { color, .. } = kind else {
-            return;
+        mut banners: Option<&mut BannerDraws<'_>>,
+    ) -> bool {
+        let Kind::Banner { color, wall, .. } = kind else {
+            return false;
         };
         let Some((main, flag, transform, main_key, flag_key)) =
             Self::banner_parts(shapes, kind, base)
         else {
-            return;
+            return false;
         };
         let phase = if pos == STANDALONE_POS {
             0.0
@@ -4343,21 +4237,61 @@ impl BlockEntityRenderer {
             draw_part(main, "root", transform, &none, paint, out);
         }
         let baked = is_baked_lights(lights);
-        let mut flag_quads: Option<FlagQuads> = None;
+        // The one waving part of the standing and wall models. A custom
+        // hierarchy or non-uniform scale needs the full normal calculation.
+        let pose = banners.as_mut().and_then(|draws| {
+            let [(name, part)] = flag.children.as_slice() else {
+                return None;
+            };
+            if baked
+                || !flag.polygons.is_empty()
+                || name != "flag"
+                || !part.children.is_empty()
+                || flag.pose[6..] != [1.0; 3]
+                || part.pose[6..] != [1.0; 3]
+            {
+                return None;
+            }
+            let mut p = part.pose;
+            wave(name, &mut p);
+            draws.pose(
+                *wall,
+                &part.polygons,
+                part_transform(part_transform(transform, flag.pose), p),
+            )
+        });
+        let mut instanced = false;
+        let mut flag_quads = None;
+        let mut emit = |paint: Paint, out: &mut Vec<Vertex>| {
+            // An emissive overlay is interleaved face by face.
+            if paint.glow.is_none()
+                && let (Some(draws), Some(pose)) = (banners.as_mut(), pose)
+                && draws.layer(
+                    out.len(),
+                    pose,
+                    paint.sprite,
+                    pack_color(paint.tint, 255, 1.0),
+                    paint.light,
+                )
+            {
+                instanced = true;
+            } else {
+                let quads = flag_quads.get_or_insert_with(|| {
+                    collect_flag_quads(flag, transform, &wave, lights, baked)
+                });
+                emit_flag_layer(quads, paint, baked, out);
+            }
+        };
         if let Some(paint) = paint(flag_texture, 0xFFFFFF) {
-            let quads = flag_quads
-                .get_or_insert_with(|| collect_flag_quads(flag, transform, &wave, lights, baked));
-            emit_flag_layer(quads, paint, baked, out);
+            emit(paint, out);
         }
         if crumbling {
-            return;
+            return instanced;
         }
         // The base colour and the patterns: `RenderTypes.bannerPattern`, which blends.
         let patterns = out.len();
         if let Some(paint) = paint("entity/banner/base", *color) {
-            let quads = flag_quads
-                .get_or_insert_with(|| collect_flag_quads(flag, transform, &wave, lights, baked));
-            emit_flag_layer(quads, paint, baked, out);
+            emit(paint, out);
         }
         let mut pattern_count = 0usize;
         (scene.banner)(pos, &mut |texture, tint| {
@@ -4366,15 +4300,13 @@ impl BlockEntityRenderer {
             }
             pattern_count += 1;
             if let Some(paint) = paint(texture, tint) {
-                let quads = flag_quads.get_or_insert_with(|| {
-                    collect_flag_quads(flag, transform, &wave, lights, baked)
-                });
-                emit_flag_layer(quads, paint, baked, out);
+                emit(paint, out);
             }
         });
         for v in &mut out[patterns..] {
             v.layer |= crate::gfx::BANNER_PATTERN;
         }
+        instanced
     }
 }
 
@@ -4429,6 +4361,32 @@ pub struct BeamShape {
 /// rotating solid beam and its translucent glow. The sprite's v range rides
 /// in the light bytes (the entity shader wraps v for layer 6).
 pub fn beam(base: Mat4, b: BeamShape, s: Rect, out: &mut Vec<Vertex>) {
+    beam_at(base, Vec3::new(0.5, 0.0, 0.5), b, s, out);
+}
+
+/// One frame's directions, face order and scrolling UVs for the instanced beam.
+/// Keep the centre at zero so scaling a direction never has to undo a translation.
+pub(crate) fn unit_beam(time: f32, sprite: Rect) -> Vec<Vertex> {
+    let mut vertices = Vec::with_capacity(32);
+    beam_at(
+        Mat4::IDENTITY,
+        Vec3::ZERO,
+        BeamShape {
+            scale: 1.0,
+            time,
+            start: 0,
+            height: 1,
+            color: 0xffffff,
+            solid_radius: 1.0,
+            glow_radius: 1.0,
+        },
+        sprite,
+        &mut vertices,
+    );
+    vertices
+}
+
+fn beam_at(base: Mat4, center: Vec3, b: BeamShape, s: Rect, out: &mut Vec<Vertex>) {
     let q = |v: f32| (v * 65535.0).round().clamp(0.0, 65535.0) as u32;
     let wrap = q(s.v0) | q(s.v1 - s.v0) << 16;
     let color = b.color;
@@ -4450,6 +4408,7 @@ pub fn beam(base: Mat4, b: BeamShape, s: Rect, out: &mut Vec<Vertex>) {
     let v1 = b.height as f32 * b.scale * (0.5 / r) + v2;
     let part = BeamPart {
         base,
+        center,
         start: b.start,
         end,
         s,
@@ -4471,6 +4430,7 @@ pub fn beam(base: Mat4, b: BeamShape, s: Rect, out: &mut Vec<Vertex>) {
 }
 struct BeamPart {
     base: Mat4,
+    center: Vec3,
     start: i32,
     end: i32,
     s: Rect,
@@ -4490,7 +4450,7 @@ impl BeamPart {
         for (a, b) in [(wn, en), (es, ws), (en, es), (ws, wn)] {
             let at = |c: Vec3, y: i32| {
                 self.base
-                    .transform_point3(Vec3::new(0.5, 0.0, 0.5) + c + Vec3::new(0.0, y as f32, 0.0))
+                    .transform_point3(self.center + c + Vec3::new(0.0, y as f32, 0.0))
             };
             for (p, uv) in [
                 (at(a, self.end), [s.u1, v1]),
@@ -4592,51 +4552,71 @@ fn portal_cube(m: Mat4, faces: &[Direction], layer: u32, out: &mut Vec<Vertex>) 
 }
 
 #[cfg(test)]
+#[derive(Default)]
+struct SceneDefaults {
+    emissive: horizon_optifine::emissive::Emissive,
+    translucent_sprites: HashSet<String>,
+}
+
+#[cfg(test)]
+impl SceneDefaults {
+    fn scene<'a>(&'a self, world: &'a World, sprites: &'a HashMap<String, Rect>) -> Scene<'a> {
+        Scene {
+            camera: DVec3::new(2.25, 64.5, -3.75),
+            spyglass_outline: false,
+            orientation: Quat::IDENTITY,
+            anim: &|_, _| BlockAnim::default(),
+            texts: None,
+            partial: 1.0,
+            game_time: 0,
+            max_y: 320,
+            world,
+            sprites,
+            emissive: &self.emissive,
+            translucent_sprites: &self.translucent_sprites,
+            atlas_revision: 1,
+            nether: false,
+            lid: &|_| 0.0,
+            sign: &|_| None,
+            sign_revision: None,
+            banner: &|_, _| {},
+            skull: &|_| None,
+            glyph: &|_| Glyph::default(),
+            glyphs: (0, 0),
+            font: None,
+            dynamic_visible: None,
+            submission: None,
+            simple_from: 0,
+        }
+    }
+
+    fn sign_scene<'a>(
+        &'a self,
+        world: &'a World,
+        sprites: &'a HashMap<String, Rect>,
+        glyph: &'a dyn Fn(char) -> Glyph,
+    ) -> Scene<'a> {
+        Scene {
+            camera: DVec3::ZERO,
+            partial: 0.0,
+            glyph,
+            ..self.scene(world, sprites)
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::assets::Assets;
+    use crate::block_entity_cem::tests::chest;
     use horizon_core::nbt::Tag;
 
-    /// The scene a sign-text test renders with: no camera rotation, no ticked
-    /// state, one frame, a flat world and the test's glyph atlas.
-    macro_rules! sign_scene {
-        ($world:expr, $sprites:expr, $glyph:expr) => {
-            Scene {
-                camera: DVec3::ZERO,
-                spyglass_outline: false,
-                orientation: Quat::IDENTITY,
-                anim: &|_, _| BlockAnim::default(),
-                texts: None,
-                partial: 0.0,
-                game_time: 0,
-                max_y: 320,
-                world: $world,
-                sprites: $sprites,
-                emissive: &Default::default(),
-                translucent_sprites: &HashSet::new(),
-                atlas_revision: 1,
-                nether: false,
-                lid: &|_| 0.0,
-                sign: &|_| None,
-                sign_revision: None,
-                banner: &|_, _| {},
-                skull: &|_| None,
-                glyph: $glyph,
-                glyphs: (0, 0),
-                font: None,
-                dynamic_visible: None,
-                simple_from: 0,
-            }
-        };
-    }
     #[test]
     #[ignore = "daily"]
     fn entity_block_particles_and_breaking_use_exported_models() -> Result<()> {
         use crate::{models::catalog::StateModels, sprites::Sprites};
-        use {
-            horizon_core::nbt::Tag,
-            horizon_world::{DATA_VERSION, chunk::BlockState},
-        };
+        use horizon_world::{DATA_VERSION, chunk::BlockState};
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES").expect("HORIZON_TEST_RESOURCES"),
         );
@@ -4730,35 +4710,15 @@ mod tests {
         .collect();
         let cache_open = std::cell::Cell::new(0.0);
         let cache_lid = |_| cache_open.get();
+        let scene_defaults = SceneDefaults::default();
         let mut scene = Scene {
             camera: DVec3::ZERO,
-            spyglass_outline: false,
-            orientation: Quat::IDENTITY,
-            anim: &|_, _| BlockAnim::default(),
-            texts: None,
             partial: 0.5,
-            game_time: 0,
-            max_y: 320,
-            world: &world,
-            sprites: &base_sprites,
-            emissive: &Default::default(),
-            translucent_sprites: &HashSet::new(),
-            atlas_revision: 1,
-            nether: false,
-            lid: &|_| 0.0,
-            sign: &|_| None,
-            sign_revision: None,
-            banner: &|_, _| {},
-            skull: &|_| None,
-            glyph: &|_| Glyph::default(),
-            glyphs: (0, 0),
-            font: None,
-            dynamic_visible: None,
-            simple_from: 0,
+            lid: &cache_lid,
+            ..scene_defaults.scene(&world, &base_sprites)
         };
         // Compare the cached world path with the original model renderer,
         // including atlas replacement, current light and animated fallback.
-        scene.lid = &cache_lid;
         for nether in [false, true] {
             scene.nether = nether;
             for part in [ChestPart::Single, ChestPart::Left, ChestPart::Right] {
@@ -4871,7 +4831,8 @@ mod tests {
             Kind::Skull {
                 kind: SkullType::Piglin,
                 wall: None,
-                segment: 4
+                segment: 4,
+                ..
             }
         ));
         let k = classify(
@@ -5134,7 +5095,9 @@ mod tests {
         let atlas = crate::hud::HudAtlas::build(&source).unwrap();
         let world = World::new(BlockStateId(0), 1);
         let sprites = HashMap::new();
-        let mut scene = sign_scene!(&world, &sprites, &|c| atlas.font.glyph(c));
+        let scene_defaults = SceneDefaults::default();
+        let glyph = |c| atlas.font.glyph(c);
+        let mut scene = scene_defaults.sign_scene(&world, &sprites, &glyph);
         scene.font = Some(&atlas.font);
         let mut data = SignData {
             hanging: true,
@@ -5176,7 +5139,9 @@ mod tests {
         let (_dir, atlas) = crate::font::marker_font_atlas(true);
         let world = World::new(BlockStateId(0), 1);
         let sprites = HashMap::new();
-        let mut scene = sign_scene!(&world, &sprites, &|c| atlas.font.glyph(c));
+        let scene_defaults = SceneDefaults::default();
+        let glyph = |c| atlas.font.glyph(c);
+        let mut scene = scene_defaults.sign_scene(&world, &sprites, &glyph);
         scene.font = Some(&atlas.font);
         let call = TextCall {
             matrix: Mat4::IDENTITY,
@@ -5239,7 +5204,8 @@ mod tests {
                 ..Glyph::default()
             }
         };
-        let scene = sign_scene!(&world, &sprites, &glyph);
+        let scene_defaults = SceneDefaults::default();
+        let scene = scene_defaults.sign_scene(&world, &sprites, &glyph);
         let mut call = TextCall {
             matrix: Mat4::IDENTITY,
             x: 0.0,
@@ -5293,7 +5259,8 @@ mod tests {
             advance: 5.0,
             offset: 0.5,
         };
-        let scene = sign_scene!(&world, &sprites, &glyph);
+        let scene_defaults = SceneDefaults::default();
+        let scene = scene_defaults.sign_scene(&world, &sprites, &glyph);
         let call = TextCall {
             matrix: Mat4::IDENTITY,
             x: 10.0,
@@ -5408,7 +5375,8 @@ mod tests {
             advance: 6.0,
             ..Glyph::default()
         };
-        let scene = sign_scene!(&world, &sprites, &glyph);
+        let scene_defaults = SceneDefaults::default();
+        let scene = scene_defaults.sign_scene(&world, &sprites, &glyph);
         sign_text_calls(&scene, data, &data.front, Mat4::IDENTITY, 0, near)
             .into_iter()
             .map(|c| (c.text, c.x, c.y, c.color, c.outline))
@@ -5524,9 +5492,7 @@ mod tests {
             visibility: None,
             sign_texts: Mutex::default(),
             static_geometry: Mutex::default(),
-            sign_cache_enabled: AtomicBool::new(false),
-            static_cache_has_data: AtomicBool::new(false),
-            empty_snapshot_revision: AtomicU64::new(0),
+            still: Mutex::default(),
             distant: Mutex::default(),
         };
         let world = World::new(BlockStateId(0), 1);
@@ -5575,31 +5541,13 @@ mod tests {
             |_| Some(&changed),
             |_| Some(&glowing),
         );
+        let scene_defaults = SceneDefaults::default();
         let mut scene = Scene {
             camera: DVec3::new(3.25, 70.5, -4.75),
-            spyglass_outline: false,
-            orientation: Quat::IDENTITY,
-            anim: &|_, _| BlockAnim::default(),
-            texts: None,
             partial: 0.0,
-            game_time: 0,
-            max_y: 320,
-            world: &world,
-            sprites: &sprites,
-            emissive: &Default::default(),
-            translucent_sprites: &HashSet::new(),
-            atlas_revision: 1,
-            nether: false,
-            lid: &|_| 0.0,
             sign: &first_sign,
-            sign_revision: None,
-            banner: &|_, _| {},
-            skull: &|_| None,
             glyph: &glyph,
-            glyphs: (0, 0),
-            font: None,
-            dynamic_visible: None,
-            simple_from: 0,
+            ..scene_defaults.scene(&world, &sprites)
         };
         let check = |scene: &Scene, pos: [i32; 3], state: u32| {
             let mut cached = Vec::new();
@@ -5657,6 +5605,22 @@ mod tests {
         let animated_sign = |_| Some(&animated);
         scene.sign = &animated_sign;
         renderer.render(&scene, [(pos, 0)].iter(), &mut vertices);
+        let reads = glyph_reads.get();
+        renderer.render(&scene, [(pos, 0)].iter(), &mut vertices);
+        assert!(glyph_reads.get() > reads);
+        // A saved style can animate a later line without any legacy codes.
+        let styled = sign_with([
+            Tag::String("plain".into()),
+            Tag::compound([
+                ("text", Tag::String("hidden".into())),
+                ("obfuscated", Tag::Byte(1)),
+            ]),
+            Tag::String("".into()),
+            Tag::String("".into()),
+        ]);
+        let styled_sign = |_| Some(&styled);
+        scene.sign = &styled_sign;
+        check(&scene, pos, 0);
         let reads = glyph_reads.get();
         renderer.render(&scene, [(pos, 0)].iter(), &mut vertices);
         assert!(glyph_reads.get() > reads);
@@ -5745,7 +5709,7 @@ mod tests {
             return;
         }
         let assets = Assets::load(&root).unwrap();
-        let registry = assets.registry;
+        let registry = &assets.registry;
         let defaults = horizon_world::item_defaults::read(&root).unwrap();
         let renderer = BlockEntityRenderer::load(
             &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
@@ -5774,31 +5738,11 @@ mod tests {
         })
         .collect();
         let world = World::new(BlockStateId(0), 1);
+        let scene_defaults = SceneDefaults::default();
         let scene = Scene {
             camera: DVec3::ZERO,
-            spyglass_outline: false,
-            orientation: Quat::IDENTITY,
-            anim: &|_, _| BlockAnim::default(),
-            texts: None,
             partial: 0.5,
-            game_time: 0,
-            max_y: 320,
-            world: &world,
-            sprites: &sprites,
-            emissive: &Default::default(),
-            translucent_sprites: &HashSet::new(),
-            atlas_revision: 1,
-            nether: false,
-            lid: &|_| 0.0,
-            sign: &|_| None,
-            sign_revision: None,
-            banner: &|_, _| {},
-            skull: &|_| None,
-            glyph: &|_| Glyph::default(),
-            glyphs: (0, 0),
-            font: None,
-            dynamic_visible: None,
-            simple_from: 0,
+            ..scene_defaults.scene(&world, &sprites)
         };
         let mut verts = Vec::new();
         renderer.render_block(&scene, [0; 3], state.0, Mat4::IDENTITY, 0xff, &mut verts);
@@ -5819,7 +5763,7 @@ mod tests {
 
     #[test]
     fn a_chest_jem_reshapes_the_closed_chest_and_paints_its_texture() {
-        use crate::block_entity_cem::tests::{BOX, chest, pack};
+        use crate::block_entity_cem::tests::{BOX, pack};
         let vanilla = Arc::new(BlockEntityShapes::new(
             HashMap::from([("chest", chest())]),
             HashMap::new(),
@@ -5832,9 +5776,7 @@ mod tests {
             visibility: None,
             sign_texts: Mutex::default(),
             static_geometry: Mutex::default(),
-            sign_cache_enabled: AtomicBool::new(false),
-            static_cache_has_data: AtomicBool::new(false),
-            empty_snapshot_revision: AtomicU64::new(0),
+            still: Mutex::default(),
             distant: Mutex::default(),
         };
         // No block entity's `.jem` (a mob's only): vanilla's shapes, not a copy.
@@ -5877,31 +5819,11 @@ mod tests {
         .map(|(name, r)| (name.to_owned(), r))
         .into();
         let world = World::new(BlockStateId(0), 1);
+        let scene_defaults = SceneDefaults::default();
         let scene = Scene {
             camera: DVec3::ZERO,
-            spyglass_outline: false,
-            orientation: Quat::IDENTITY,
-            anim: &|_, _| BlockAnim::default(),
-            texts: None,
             partial: 0.0,
-            game_time: 0,
-            max_y: 320,
-            world: &world,
-            sprites: &sprites,
-            emissive: &Default::default(),
-            translucent_sprites: &HashSet::new(),
-            atlas_revision: 1,
-            nether: false,
-            lid: &|_| 0.0,
-            sign: &|_| None,
-            sign_revision: None,
-            banner: &|_, _| {},
-            skull: &|_| None,
-            glyph: &|_| Glyph::default(),
-            glyphs: (0, 0),
-            font: None,
-            dynamic_visible: None,
-            simple_from: 0,
+            ..scene_defaults.scene(&world, &sprites)
         };
         // A closed single chest of `block` drawn by `renderer`: positions and UVs.
         let draw = |renderer: &BlockEntityRenderer, block: &str, texture: &'static str| {
@@ -5953,9 +5875,7 @@ mod tests {
             visibility: None,
             sign_texts: Mutex::default(),
             static_geometry: Mutex::default(),
-            sign_cache_enabled: AtomicBool::new(false),
-            static_cache_has_data: AtomicBool::new(false),
-            empty_snapshot_revision: AtomicU64::new(0),
+            still: Mutex::default(),
             distant: Mutex::default(),
         };
         assert_eq!(
@@ -5974,7 +5894,7 @@ mod tests {
     /// full brightness, as the atlas pairs the overlay beside the CEM texture.
     #[test]
     fn a_chest_cem_texture_glows_with_its_overlay() {
-        use crate::block_entity_cem::tests::{BOX, chest, pack};
+        use crate::block_entity_cem::tests::{BOX, pack};
         let root = pack(
             "render-chest-glow",
             &[
@@ -6017,9 +5937,7 @@ mod tests {
             visibility: None,
             sign_texts: Mutex::default(),
             static_geometry: Mutex::default(),
-            sign_cache_enabled: AtomicBool::new(false),
-            static_cache_has_data: AtomicBool::new(false),
-            empty_snapshot_revision: AtomicU64::new(0),
+            still: Mutex::default(),
             distant: Mutex::default(),
         };
         renderer.set_shapes(renderer.shapes_for(&source));
@@ -6039,31 +5957,12 @@ mod tests {
         .map(|(name, r)| (name.to_owned(), r))
         .into();
         let world = World::new(BlockStateId(0), 1);
+        let scene_defaults = SceneDefaults::default();
         let scene = Scene {
             camera: DVec3::ZERO,
-            spyglass_outline: false,
-            orientation: Quat::IDENTITY,
-            anim: &|_, _| BlockAnim::default(),
-            texts: None,
             partial: 0.0,
-            game_time: 0,
-            max_y: 320,
-            world: &world,
-            sprites: &sprites,
             emissive: &emissive,
-            translucent_sprites: &HashSet::new(),
-            atlas_revision: 1,
-            nether: false,
-            lid: &|_| 0.0,
-            sign: &|_| None,
-            sign_revision: None,
-            banner: &|_, _| {},
-            skull: &|_| None,
-            glyph: &|_| Glyph::default(),
-            glyphs: (0, 0),
-            font: None,
-            dynamic_visible: None,
-            simple_from: 0,
+            ..scene_defaults.scene(&world, &sprites)
         };
         let kind = Kind::Chest {
             block: "chest".into(),
@@ -6074,6 +5973,25 @@ mod tests {
         };
         let mut out = Vec::new();
         let shapes = renderer.shapes();
+        // A `.jem` texture with fractional alpha needs the blended path, so no cache.
+        let clear = HashSet::from(["minecraft:optifine/cem/chest".to_owned()]);
+        for (translucent_sprites, cached) in [(&HashSet::new(), true), (&clear, false)] {
+            let scene = Scene {
+                translucent_sprites,
+                ..scene_defaults.scene(&world, &sprites)
+            };
+            let key = renderer.static_key(
+                &shapes,
+                &scene,
+                [0; 3],
+                0,
+                &kind,
+                &mut 0xF0,
+                Some((0.0, None)),
+                &mut None,
+            );
+            assert_eq!(key.is_some(), cached);
+        }
         renderer.render_one(
             &shapes,
             &scene,
@@ -6101,7 +6019,6 @@ mod tests {
 
     #[test]
     fn render_state_draws_standalone_special_blocks_without_block_entities() {
-        use crate::block_entity_cem::tests::chest;
         let flag_part = ModelPart::parse(&serde_json::json!({
             "texture": [64, 64],
             "root": {
@@ -6156,9 +6073,7 @@ mod tests {
             visibility: None,
             sign_texts: Mutex::default(),
             static_geometry: Mutex::default(),
-            sign_cache_enabled: AtomicBool::new(false),
-            static_cache_has_data: AtomicBool::new(false),
-            empty_snapshot_revision: AtomicU64::new(0),
+            still: Mutex::default(),
             distant: Mutex::default(),
         };
         let rect = Rect {
@@ -6177,31 +6092,11 @@ mod tests {
         .map(|(name, r)| (name.to_owned(), r))
         .into();
         let world = World::new(BlockStateId(0), 1);
+        let scene_defaults = SceneDefaults::default();
         let mut scene = Scene {
             camera: DVec3::ZERO,
-            spyglass_outline: false,
-            orientation: Quat::IDENTITY,
-            anim: &|_, _| BlockAnim::default(),
-            texts: None,
             partial: 0.5,
-            game_time: 0,
-            max_y: 320,
-            world: &world,
-            sprites: &sprites,
-            emissive: &Default::default(),
-            translucent_sprites: &HashSet::new(),
-            atlas_revision: 1,
-            nether: false,
-            lid: &|_| 0.0,
-            sign: &|_| None,
-            sign_revision: None,
-            banner: &|_, _| {},
-            skull: &|_| None,
-            glyph: &|_| Glyph::default(),
-            glyphs: (0, 0),
-            font: None,
-            dynamic_visible: None,
-            simple_from: 0,
+            ..scene_defaults.scene(&world, &sprites)
         };
 
         // Double chest half draws standalone without overflowing STANDALONE_POS or reading neighbors.

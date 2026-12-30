@@ -89,13 +89,21 @@ fn covered_is_a_permanent_map_modifier_only_at_the_peek_transition() {
         // Raw Peek loads independently of saved covered, not through the setter.
         m.extra.counter = 30;
         let types = [(m.kind.id.clone(), m.kind.clone())].into_iter().collect();
-        let tag = crate::entity_nbt::mob_to_nbt(&m, [0; 4], None, None, |_| None);
-        let loaded = crate::entity_nbt::mob_from_nbt(&tag, &types, 2, None).unwrap();
+        let mut tag = crate::entity_nbt::mob_to_nbt(&m, [0; 4], None, None, |_| None);
+        let mut loaded = crate::entity_nbt::mob_from_nbt(&tag, &types, 2, None).unwrap();
         assert_eq!(loaded.extra.counter, 30);
         assert!(loaded.extra.live.built().is_none());
         super::super::armor::prepare(&loaded, &catalog);
         assert_eq!(super::super::armor::values(&loaded), (27.0, 0.0));
         assert_eq!(modifiers(&loaded, &catalog).len(), 2);
+        // The modifier must also disappear from the command/save map
+        // when the shell opens, even across an unrelated data reload.
+        super::super::armor::load(&mut loaded, &catalog, &mut tag);
+        set_peek(&mut loaded, 30, &mut events, &catalog);
+        let mut updated = crate::entity_nbt::mob_to_nbt(&loaded, [0; 4], None, None, |_| None);
+        super::super::armor::load(&mut loaded, &catalog, &mut updated);
+        assert_eq!(armor(&loaded, &catalog), 5.5);
+        assert_eq!(modifiers(&loaded, &catalog).len(), 1);
         m.extra.live.invalidate();
         assert!((armor(&m, &catalog) - 27.5).abs() < 1e-12);
         set_peek(&mut m, 100, &mut events, &catalog);
@@ -288,8 +296,8 @@ fn a_dismounted_shulker_is_centred_but_a_riding_one_and_a_pig_are_not() {
     assert_eq!(server_dismount_pos(&pig, at), at);
 }
 
-/// `Mth.clamp` saturates when the target is below the floor: a negative
-/// raw `Peek` eases the lid there once and then holds, no panic.
+/// `Shulker.updatePeekAmount` approaches even a negative signed byte and
+/// holds there. The target can be more than one 0.05 step below zero.
 #[test]
 fn a_negative_peek_target_does_not_panic() {
     let mut m = shulker();
@@ -298,6 +306,11 @@ fn a_negative_peek_target_does_not_panic() {
         ease_peek(&mut m);
     }
     assert_eq!(m.anim.v[PEEK], -0.01);
+    m.extra.counter = -100;
+    for _ in 0..65 {
+        ease_peek(&mut m);
+    }
+    assert_eq!(m.anim.v[PEEK], -1.0);
 }
 
 /// Shulker.setRawPeekAmount: the lid opening posts CONTAINER_OPEN and shutting

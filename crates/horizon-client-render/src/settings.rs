@@ -251,6 +251,8 @@ pub struct Settings {
     pub horizon: crate::graphics::Graphics,
     /// The graphics API the game started with: `Options.preferredGraphicsBackendFromStartup`.
     pub startup_api: crate::graphics::GraphicsApi,
+    /// Previous launch's loss, handed to the window when the game takes over from loading.
+    pub device_loss_proof: crate::gfx::safe_start::Proof,
     /// `Monitor.videoModes` of the window's monitor, for the Video page (set by the game).
     pub video_modes: Vec<crate::window::VideoMode>,
     /// Fullbright is held off: this window plays on another's server (set by the game, not
@@ -270,9 +272,9 @@ pub struct Settings {
     /// The name of the Horizon shader pack the renderer has loaded, from its manifest (set by
     /// the game, not saved): `shader_packs` holds no titles until its page was opened.
     pub running_pack: Option<String>,
-    /// Whether the currently loaded resource packs override or filter leaf assets (set by the
+    /// Whether the currently loaded resource packs prevent leaf culling (set by the
     /// game on pack load/reload, not saved). `None` falls back to `!horizon.vanilla_models(...)`.
-    pub packs_override_leaves: Option<bool>,
+    pub leaf_culling_support: Option<crate::resource_source::LeafCullingSupport>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -352,6 +354,7 @@ impl Default for Settings {
             ctrl_click_emulates_right_click: false,
             horizon: Default::default(),
             startup_api: Default::default(),
+            device_loss_proof: Default::default(),
             video_modes: Vec::new(),
             fullbright_held: false,
             controller: Default::default(),
@@ -360,7 +363,7 @@ impl Default for Settings {
             shader_packs: Vec::new(),
             shader_options: None,
             running_pack: None,
-            packs_override_leaves: None,
+            leaf_culling_support: None,
         }
     }
 }
@@ -640,6 +643,7 @@ impl Settings {
                 },
                 ..Default::default()
             },
+            device_loss_proof: Default::default(),
             startup_api: match f.name("preferredGraphicsBackend").as_str() {
                 "opengl" => crate::graphics::GraphicsApi::OpenGl,
                 "vulkan" => crate::graphics::GraphicsApi::Vulkan,
@@ -653,7 +657,7 @@ impl Settings {
             shader_packs: Vec::new(),
             shader_options: None,
             running_pack: None,
-            packs_override_leaves: None,
+            leaf_culling_support: None,
             auto_jump: f.bool("autoJump"),
             language: f.string("lang"),
             force_unicode: f.bool("forceUnicodeFont"),
@@ -826,6 +830,7 @@ impl Settings {
         let mut horizon = self.horizon.clone();
         if key == "preferredGraphicsBackend" {
             horizon.api = parsed.horizon.api;
+            horizon.clear_api_holds();
         }
         let mut next = Self {
             horizon,
@@ -839,7 +844,7 @@ impl Settings {
             shader_packs: self.shader_packs.clone(),
             shader_options: self.shader_options.clone(),
             running_pack: self.running_pack.clone(),
-            packs_override_leaves: self.packs_override_leaves,
+            leaf_culling_support: self.leaf_culling_support.clone(),
             ..parsed
         };
         // Horizon's own bindings aren't in options.txt.

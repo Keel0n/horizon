@@ -951,3 +951,310 @@ fn a_guest_turning_creative_mid_dig_keeps_started_dig_until_stop() {
         },
     );
 }
+
+/// The live STOP path for `world_interaction`: the packets go to the hub's arrival record and to
+/// `guest_stop_digging`, which judges a STOP before it knows whether the block breaks.
+#[test]
+#[ignore = "daily"]
+fn an_early_stop_is_flagged_and_an_honest_dig_is_not() {
+    with_dig_game(
+        "fast-break",
+        &[([0.5, 101.0, 0.5], "minecraft:overworld")],
+        |game, _, pos, stone| {
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.set_anticheat(horizon_anticheat::Config {
+                log: String::new(),
+                ..Default::default()
+            });
+            // Stone with a wooden pickaxe: 2 / 1.5 / 30 a tick, 23 ticks.
+            hub.guests.update(0, |g| {
+                g.inventory[0] = Some(ItemStack::new("minecraft:wooden_pickaxe", 1));
+            });
+            let mut now = 100;
+            // Digs for `server` ticks with `client` tick ends heard, and gives the level the dig
+            // added and whether the server took the STOP as a break.
+            let mut dig = |game: &mut Game<'_>, server: u64, client: u64, lands: bool| {
+                now += 100;
+                game.world.set(pos[0], pos[1], pos[2], stone).unwrap();
+                let level = |game: &Game<'_>| {
+                    let hub = &game.lan.as_ref().unwrap().hub;
+                    let ac = hub.anticheat.as_deref().unwrap();
+                    let check = horizon_anticheat::Check::WorldInteraction;
+                    let at = ac.now_ms(hub.ticks);
+                    hub.guests[0].anticheat.vl_at(&ac.config, check, at)
+                };
+                let send = |game: &mut Game<'_>, tick, action| {
+                    let hub = &mut game.lan.as_mut().unwrap().hub;
+                    hub.ticks = tick;
+                    hub.anticheat_dig_packet(0, action, pos);
+                    set_game_ticks(game, tick);
+                    game.lan_guest_packet(
+                        1,
+                        S::PlayerAction(play::PlayerAction {
+                            action,
+                            pos,
+                            direction: 1,
+                            sequence: 1,
+                        }),
+                    );
+                };
+                let ground = |game: &mut Game<'_>, on_ground| {
+                    let hub = &mut game.lan.as_mut().unwrap().hub;
+                    hub.guests.update(0, |g| g.on_ground = on_ground);
+                };
+                ground(game, true);
+                send(game, now, 0);
+                let before = level(game);
+                game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                    for _ in 0..client {
+                        g.anticheat.digs.tick_end();
+                    }
+                });
+                ground(game, lands);
+                send(game, now + server, 3);
+                let broke = game.world.block(pos[0], pos[1], pos[2]) != stone;
+                game.lan.as_mut().unwrap().play.get_mut(&1).unwrap().delayed = None;
+                (level(game) > before, broke)
+            };
+            assert_eq!(
+                dig(game, 1, 1, true),
+                (true, false),
+                "early, left to finish"
+            );
+            assert_eq!(dig(game, 23, 23, true), (false, true), "an honest break");
+            assert_eq!(dig(game, 16, 16, true), (false, true), "accepted at 70 %");
+            assert_eq!(dig(game, 0, 23, true), (false, false), "one burst");
+        },
+    );
+}
+
+/// `nuker` counts each block the player's digging removed once, whichever way it broke, by the
+/// client's ticks: those of a lag spike's backlog are one a tick.
+#[test]
+#[ignore = "daily"]
+fn every_block_a_dig_removes_counts_once_toward_the_nuker() {
+    with_dig_game(
+        "nuker",
+        &[([0.5, 101.0, 0.5], "minecraft:overworld")],
+        |game, _, [x, y, z], stone| {
+            let pickaxe = |game: &mut Game<'_>, item: &str| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.guests.update(0, |g| {
+                    g.inventory[0] = Some(ItemStack::new(item, 1));
+                    g.on_ground = true;
+                });
+            };
+            let grass = game.res.facts().states.iter();
+            let grass = grass
+                .clone()
+                .position(|f| &*f.name == "minecraft:short_grass");
+            let grass = BlockStateId(grass.unwrap() as u32);
+            let mut now = 100;
+            // Digs three stones for 16 ticks each to 70 %, and (`instant`) grass broken by its
+            // START; every break in one client tick, or one a client tick. Gives the level.
+            let mut level = |game: &mut Game<'_>, stones: i32, instant: bool, apart: bool| {
+                now += 100;
+                game.lan
+                    .as_mut()
+                    .unwrap()
+                    .hub
+                    .set_anticheat(horizon_anticheat::Config {
+                        log: String::new(),
+                        ..Default::default()
+                    });
+                game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                    g.anticheat = Default::default();
+                    g.anticheat.handled_ticks = 1;
+                });
+                pickaxe(game, "minecraft:wooden_pickaxe");
+                let send = |game: &mut Game<'_>, action, pos| {
+                    game.lan_guest_packet(
+                        1,
+                        S::PlayerAction(play::PlayerAction {
+                            action,
+                            pos,
+                            direction: 1,
+                            sequence: 1,
+                        }),
+                    );
+                };
+                let tick_end = |game: &mut Game<'_>| {
+                    let hub = &mut game.lan.as_mut().unwrap().hub;
+                    hub.guests.update(0, |g| g.anticheat.handled_ticks += 1);
+                };
+                let mut broken = 0;
+                for n in 0..stones {
+                    let pos = [x + n, y, z];
+                    game.world.set(pos[0], pos[1], pos[2], stone).unwrap();
+                    set_game_ticks(game, now);
+                    send(game, 0, pos);
+                    set_game_ticks(game, now + 23);
+                    send(game, 3, pos);
+                    broken += i32::from(game.world.block(pos[0], pos[1], pos[2]) != stone);
+                    if apart {
+                        tick_end(game);
+                    }
+                }
+                assert_eq!(broken, stones);
+                if instant {
+                    let pos = [x, y, z + 1];
+                    game.world.set(pos[0], pos[1] - 1, pos[2], stone).unwrap();
+                    game.world.set(pos[0], pos[1], pos[2], grass).unwrap();
+                    send(game, 0, pos);
+                    tick_end(game);
+                    game.tick_guests();
+                    assert_ne!(game.world.block(pos[0], pos[1], pos[2]), grass);
+                }
+                let hub = &game.lan.as_ref().unwrap().hub;
+                let ac = hub.anticheat.as_deref().unwrap();
+                let check = horizon_anticheat::Check::WorldInteraction;
+                let at = ac.now_ms(hub.ticks);
+                hub.guests[0].anticheat.vl_at(&ac.config, check, at)
+            };
+            assert_eq!(level(game, 2, false, false), 0.0);
+            assert!(level(game, 3, false, false) > 0.0);
+            assert!(
+                level(game, 2, true, false) > 0.0,
+                "the START's break counts"
+            );
+            assert_eq!(level(game, 1, true, false), 0.0, "and once");
+            assert_eq!(level(game, 3, true, true), 0.0, "one a client tick");
+            // A mod or a rule kept the block: nothing broke, however often it is dug.
+            assert_eq!(level(game, 2, false, false), 0.0);
+            game.world.set(x, y, z, stone).unwrap();
+            for _ in 0..5 {
+                game.guest_dug_out(1, [x, y, z], stone, false);
+            }
+            let hub = &game.lan.as_ref().unwrap().hub;
+            let config = &hub.anticheat.as_deref().unwrap().config;
+            let check = horizon_anticheat::Check::WorldInteraction;
+            assert_eq!(hub.guests[0].anticheat.vl_at(config, check, 0.0), 0.0);
+        },
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn substituted_snow_bricks_break_on_start_alone() {
+    #[derive(Clone, Default)]
+    struct Snow(std::sync::Arc<std::sync::Mutex<Events>>);
+    #[derive(Default)]
+    struct Events {
+        harvest: Vec<u32>,
+        speed: Vec<u32>,
+        vanilla: Vec<f32>,
+        slow: bool,
+    }
+    #[mod_api::horizon_part]
+    impl mod_api::BlockPart for Snow {
+        fn destroy_progress(
+            &self,
+            _: mod_api::HostSide<'_>,
+            event: &mut mod_api::DestroyProgressEvent,
+        ) -> Option<f32> {
+            self.0.lock().unwrap().vanilla.push(event.vanilla);
+            None
+        }
+    }
+    struct SnowMod(Snow);
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for SnowMod {
+        fn player_harvest_check(
+            &self,
+            _: mod_api::HostSide<'_>,
+            event: &mut mod_api::PlayerHarvestCheckEvent,
+        ) {
+            self.0.0.lock().unwrap().harvest.push(event.state);
+        }
+        fn player_break_speed(
+            &self,
+            _: mod_api::HostSide<'_>,
+            event: &mut mod_api::PlayerBreakSpeedEvent,
+        ) -> mod_api::Flow {
+            let mut events = self.0.0.lock().unwrap();
+            events.speed.push(event.state);
+            if events.slow {
+                event.new_speed = 2.0;
+            }
+            mod_api::Flow::Continue
+        }
+        fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+            let key = r.block_key("minecraft:snow_bricks");
+            r.block_part(key, self.0.clone());
+        }
+    }
+    let snow_part = Snow::default();
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "snow-progress",
+        Box::new(SnowMod(snow_part.clone())),
+    )]
+    .into();
+    crate::entry::install_client_hooks();
+    crate::game::api_values::install_parts(&mods).unwrap();
+    mod_platform::testing::with_mods(mods, || {
+        with_dig_game(
+            "snow-bricks",
+            &[([0.5, 101.0, 0.5], "minecraft:overworld")],
+            |game, _, pos, _| {
+                crate::game::native_entity_refs::tests::resolve_parts(game).unwrap();
+                // The fixture inserted guest 1 directly. Reserve its id before loot spawns.
+                game.next_entity = game.next_entity.max(2);
+                let snow = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:snow_bricks")
+                    .unwrap();
+                let wall = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:snow_brick_wall")
+                    .unwrap();
+                game.world.set(0, 100, 0, snow).unwrap();
+                game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                    g.inventory[g.selected] = Some(horizon_client::items::ItemStack::new(
+                        "minecraft:diamond_shovel",
+                        1,
+                    ));
+                });
+                game.tick_guests();
+                // The same shovel cannot instantly mine real snow bricks or the
+                // diorite wall shown in place of a snow brick wall.
+                let real = game.as_guest(1, |g| g.destroy_progress(pos)).unwrap();
+                assert!(real < 1.0);
+                game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                    g.sender.older_client = Some(horizon_protocol::adapter::ServerVersion::V26_3);
+                });
+                game.world.set(0, 100, 0, wall).unwrap();
+                assert!(game.as_guest(1, |g| g.destroy_progress(pos)).unwrap() < 1.0);
+                game.world.set(0, 100, 0, snow).unwrap();
+                *snow_part.0.lock().unwrap() = Events {
+                    slow: true,
+                    ..Default::default()
+                };
+                let slowed = game.as_guest(1, |g| g.destroy_progress(pos)).unwrap();
+                {
+                    let mut events = snow_part.0.lock().unwrap();
+                    assert_eq!(events.harvest, [snow.0]);
+                    assert_eq!(events.speed, [snow.0]);
+                    assert_eq!(events.vanilla, [2.0 / 0.6 / 30.0]);
+                    assert_eq!(slowed, 2.0 / 0.2 / 30.0);
+                    *events = Events::default();
+                }
+                game.lan_guest_packet(
+                    1,
+                    S::PlayerAction(play::PlayerAction {
+                        action: 0,
+                        pos,
+                        direction: 1,
+                        sequence: 1,
+                    }),
+                );
+                game.tick_guests();
+                assert_eq!(snow_part.0.lock().unwrap().vanilla.last(), Some(&real));
+                assert!(game.res.facts().is_air(game.world.block(0, 100, 0)));
+            },
+        );
+    });
+}

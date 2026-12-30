@@ -1,0 +1,2 @@
+# A stack's own minimum_attack_charge, on the server side; needs prepared resources.
+horizon-client game::lan_actions::attack_checks::tests::an_attack_waits_for_the_charge_its_stack_asks_for lib daily resources

@@ -331,10 +331,43 @@ impl AngerManagement {
     pub fn suspects(&self) -> &[Who] {
         &self.suspects
     }
+    /// The anger at player `uuid`, seen this tick or not.
+    fn player_anger(&self, uuid: [i32; 4]) -> i32 {
+        if self.player == Some(uuid) {
+            self.anger_of(Who::Player)
+        } else {
+            self.unloaded.get(&uuid).copied().unwrap_or(0)
+        }
+    }
+    /// `increaseAnger` for a player the tick does not see: their anger waits under their UUID.
+    fn increase_unseen(&mut self, uuid: [i32; 4], amount: i32) -> i32 {
+        let anger = self.unloaded.entry(uuid).or_default();
+        *anger = anger.saturating_add(amount).min(MAX_ANGER);
+        *anger
+    }
+    /// The tick now sees player `uuid`: the anger kept under their UUID is live.
+    fn seen(&mut self, uuid: [i32; 4]) {
+        let Some(anger) = self.unloaded.remove(&uuid) else {
+            return;
+        };
+        self.player = Some(uuid);
+        if !self.anger.contains_key(&Who::Player) {
+            self.suspects.push(Who::Player);
+        }
+        *self.anger.entry(Who::Player).or_default() += anger;
+        self.sort_and_update_highest();
+    }
     /// The UUID of the player `Who::Player` stands for in [`Self::suspects`].
     pub fn player(&self) -> Option<[i32; 4]> {
         self.player
     }
+}
+
+/// `AngerManagement.Sorter` between two players: whether `anger` puts one before a player
+/// with `other` (equal anger keeps the order).
+fn comes_first(anger: i32, other: i32) -> bool {
+    let angry = |a| AngerLevel::by_anger(a).is_angry();
+    (angry(anger), anger) > (angry(other), other)
 }
 
 /// The warden's state: anger, its vibration listener and its brain.
@@ -382,6 +415,20 @@ impl Warden {
             }
             self.anger.player = None;
             self.anger.hurt_player = None;
+        }
+    }
+
+    /// Give the live player slot to `selected`, the player this tick sees. The one who had it
+    /// keeps their anger under their UUID.
+    fn bind_player(&mut self, selected: Option<[i32; 4]>) {
+        let bound = self.anger.hurt_player;
+        self.release_absent_player(selected);
+        if let Some(uuid) = bound
+            && selected == Some(uuid)
+        {
+            // `see_angriest_player` chose the player this tick sees.
+            self.anger.seen(uuid);
+            self.anger.hurt_player = Some(uuid);
         }
     }
 }
@@ -476,8 +523,19 @@ pub fn can_target(w: &MobWorld, warden: u32, who: Who) -> bool {
             .seen(id)
             .is_some_and(|s| s.alive && s.species != Species::Warden && !s.invulnerable),
     };
+    let allied = match who {
+        Who::Player => {
+            let selected_team = w
+                .selected_player()
+                .and_then(|p| p.team.as_ref().map(|(name, _)| name.as_ref()));
+            let warden_team = w.teams.mobs.get(&warden).map(|team| team.name.as_str());
+            selected_team.zip(warden_team).is_some_and(|(a, b)| a == b)
+                || (selected_team.is_none() && warden_brain::allied(&w.teams, warden, Some(who)))
+        }
+        Who::Mob(_) => warden_brain::allied(&w.teams, warden, Some(who)),
+    };
     targetable
-        && !warden_brain::allied(&w.teams, warden, Some(who))
+        && !allied
         && w.target_info(who)
             .is_some_and(|t| warden_brain::box_within_border(w.border, t.bounds))
 }
@@ -526,9 +584,103 @@ pub(super) fn increase_anger(
         warden_brain::mem(m).attack_target.set_opt(target);
     }
     if play_sound && pose(m) != Pose::Roaring {
-        let level = anger_level_in(m, w);
+        let level = level_with_unseen(m, w);
         let pitch = m.voice_pitch();
         sound(m, level.listening_sound(), 10.0, pitch, events);
+    }
+}
+/// Run `f` as if the tick saw player `uuid`; `None` when they are not in the level.
+fn as_named_player<R>(
+    m: &mut Mob,
+    w: &MobWorld,
+    uuid: [i32; 4],
+    f: impl FnOnce(&mut Mob, &MobWorld) -> R,
+) -> Option<R> {
+    let (key, _) = w.level_players().find(|(_, p)| p.uuid == uuid)?;
+    Some(w.as_player(m, key, f))
+}
+/// `Warden.increaseAngerAt` a player the tick does not see (#28901): `Who::Player` stands for
+/// one player, so the anger goes under this one's UUID, and the warden's next tick sees them
+/// once they come first ([`see_angriest_player`]).
+fn increase_unseen_anger(
+    m: &mut Mob,
+    w: &MobWorld,
+    uuid: [i32; 4],
+    amount: i32,
+    events: &mut Vec<MobEvent>,
+) {
+    if m.no_ai || as_named_player(m, w, uuid, |m, w| can_target(w, m.id, Who::Player)) != Some(true)
+    {
+        return;
+    }
+    warden_brain::set_dig_cooldown(m);
+    let maybe_switch = valid_brain_target(m, w) != Some(Who::Player);
+    let Some(st) = m.extra.warden.as_mut() else {
+        return;
+    };
+    let new = st.anger.increase_unseen(uuid, amount);
+    if maybe_switch
+        && AngerLevel::by_anger(new).is_angry()
+        && warden_brain::mem(m).attack_target.present()
+        && let TargetChange::Set(target) = w.change_target(m, true, None)
+    {
+        warden_brain::mem(m).attack_target.set_opt(target);
+    }
+    see_angriest_player(m, w);
+    if pose(m) != Pose::Roaring {
+        let level = level_with_unseen(m, w);
+        let pitch = m.voice_pitch();
+        sound(m, level.listening_sound(), 10.0, pitch, events);
+    }
+}
+/// `Warden.getActiveAnger` with the players in the level whom the tick does not see: without a
+/// target it is the highest anger of all suspects.
+fn active_anger_with_unseen(m: &Mob, w: &MobWorld) -> i32 {
+    let Some(st) = m.extra.warden.as_ref() else {
+        return 0;
+    };
+    let target = valid_brain_target(m, w);
+    let seen = st.anger.active_anger(target);
+    if target.is_some() {
+        return seen;
+    }
+    w.level_players()
+        .map(|(_, p)| st.anger.player_anger(p.uuid))
+        .fold(seen, i32::max)
+}
+/// `Warden.getAngerLevel` over [`active_anger_with_unseen`].
+fn level_with_unseen(m: &Mob, w: &MobWorld) -> AngerLevel {
+    AngerLevel::by_anger(active_anger_with_unseen(m, w))
+}
+/// Bind the next tick (`lan_mobs::player_for`) to the player who comes first in
+/// `AngerManagement.suspects`. A player it roars at or attacks stays its target, whoever is
+/// angriest.
+fn see_angriest_player(m: &mut Mob, w: &MobWorld) {
+    let keeps_target = valid_brain_target(m, w) == Some(Who::Player)
+        || warden_brain::mem(m).roar_target.value() == Some(Who::Player);
+    if keeps_target {
+        return;
+    }
+    let Some(st) = m.extra.warden.as_ref() else {
+        return;
+    };
+    // `getTopSuspect` skips a suspect it cannot target, so their anger sets no bar.
+    let live = if can_target(w, m.id, Who::Player) {
+        st.anger.anger_of(Who::Player)
+    } else {
+        0
+    };
+    let mut first = (None, live);
+    let unseen: Vec<([i32; 4], i32)> = st.anger.unloaded().collect();
+    for (uuid, anger) in unseen {
+        if comes_first(anger, first.1)
+            && as_named_player(m, w, uuid, |m, w| can_target(w, m.id, Who::Player)) == Some(true)
+        {
+            first = (Some(uuid), anger);
+        }
+    }
+    if let (Some(uuid), Some(st)) = (first.0, m.extra.warden.as_mut()) {
+        st.anger.hurt_player = Some(uuid);
     }
 }
 /// `Warden.getEntityAngryAt`.
@@ -583,7 +735,7 @@ fn handle_hurt(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         return;
     };
     let selected = w.selected_player().map(|p| p.uuid);
-    st.release_absent_player(selected);
+    st.bind_player(selected);
     let hurt = std::mem::take(&mut st.hurt_by);
     let amount = AngerLevel::Angry.minimum() + ON_HURT_ANGER_BOOST;
     for (who, direct, player) in hurt {
@@ -796,6 +948,10 @@ pub fn hear_mob_events(
 }
 /// `Warden.VibrationUser.onReceiveVibration`.
 fn receive_vibration(m: &mut Mob, w: &MobWorld, info: Info, events: &mut Vec<MobEvent>) {
+    // The vibration arrives before the AI step: the live slot can still be the last tick's player.
+    if let Some(st) = m.extra.warden.as_mut() {
+        st.bind_player(w.selected_player().map(|p| p.uuid));
+    }
     if !m.alive() {
         return;
     }
@@ -815,58 +971,105 @@ fn receive_vibration(m: &mut Mob, w: &MobWorld, info: Info, events: &mut Vec<Mob
         info.pos[2].floor() as i32,
     ];
     let mut suspicious = origin;
-    // A player named by UUID (`source_uuid`, a guest boat driver's splash):
-    // anger raised against `Who::Player` is read against the player this
-    // tick sees, so when that is a different player the anger is not the
-    // source's to take. The mob tick binds the named player as the one it
-    // sees while the vibration travels; this keeps a tick that could not
-    // (a resumed context, another lane) from angering the wrong guest.
-    let names_other_player = |who: Option<Who>, uuid: Option<[i32; 4]>| {
-        who == Some(Who::Player)
-            && uuid.is_some_and(|u| w.selected_player().is_some_and(|p| p.uuid != u))
+    // A player named by UUID (`source_uuid`) who is not the one this tick sees: their anger
+    // is their own, never `Who::Player`'s.
+    let unseen = |who: Option<Who>, uuid: Option<[i32; 4]>| {
+        uuid.filter(|u| {
+            who == Some(Who::Player) && w.selected_player().is_some_and(|p| p.uuid != *u)
+        })
+    };
+    let source = info.source.and_then(|s| s.actor());
+    let named = if info.owner.is_some() {
+        unseen(info.owner, info.owner_uuid)
+    } else {
+        unseen(source, info.source_uuid)
     };
     if let Some(owner) = info.owner {
-        if !names_other_player(Some(owner), info.owner_uuid)
-            && let Some(p) = position_of(w, owner)
+        let at = match named {
+            Some(uuid) => w.player_by_uuid(uuid).map(|p| p.position),
+            None => position_of(w, owner),
+        };
+        if let Some(p) = at
             && m.distance_sqr(p) < 900.0
         {
-            if warden_brain::mem(m).recent_projectile.present() {
-                if can_target(w, m.id, owner)
-                    && let Some(t) = w.target_info(owner)
-                {
-                    suspicious = [
-                        t.position.x.floor() as i32,
-                        t.position.y.floor() as i32,
-                        t.position.z.floor() as i32,
-                    ];
+            let amount = if warden_brain::mem(m).recent_projectile.present() {
+                let targetable = match named {
+                    Some(uuid) => {
+                        as_named_player(m, w, uuid, |m, w| can_target(w, m.id, owner)) == Some(true)
+                    }
+                    None => can_target(w, m.id, owner),
+                };
+                if targetable {
+                    suspicious = [p.x, p.y, p.z].map(|v| v.floor() as i32);
                 }
-                increase_anger(m, w, Some(owner), DEFAULT_ANGER, true, events);
+                DEFAULT_ANGER
             } else {
-                increase_anger(m, w, Some(owner), PROJECTILE_ANGER, true, events);
+                PROJECTILE_ANGER
+            };
+            match named {
+                Some(uuid) => increase_unseen_anger(m, w, uuid, amount, events),
+                None => increase_anger(m, w, Some(owner), amount, true, events),
             }
         }
         warden_brain::mem(m).recent_projectile.set_ttl((), 100);
-    } else if !names_other_player(info.source.and_then(|s| s.actor()), info.source_uuid) {
-        increase_anger(
-            m,
-            w,
-            info.source.and_then(|s| s.actor()),
-            DEFAULT_ANGER,
-            true,
-            events,
-        );
+    } else {
+        match named {
+            Some(uuid) => increase_unseen_anger(m, w, uuid, DEFAULT_ANGER, events),
+            None => increase_anger(m, w, source, DEFAULT_ANGER, true, events),
+        }
     }
-    if !anger_level_in(m, w).is_angry() {
-        let active = m
-            .extra
+    let unseen_anger = named.map_or(0, |uuid| {
+        m.extra
             .warden
             .as_ref()
-            .and_then(|st| st.anger.active_entity(|e| can_target(w, m.id, e)));
-        if info.owner.is_some() || active.is_none() || active == info.source.and_then(|s| s.actor())
-        {
+            .map_or(0, |st| st.anger.player_anger(uuid))
+    });
+    if !level_with_unseen(m, w).is_angry() {
+        let anger = m.extra.warden.as_ref().map(|st| &st.anger);
+        let active = anger.and_then(|a| a.active_entity(|e| can_target(w, m.id, e)));
+        // `getActiveEntity() == responsibleEntity`: calm players come before calm mobs.
+        let responsible = match (named, active) {
+            (Some(_), Some(Who::Player)) => {
+                comes_first(unseen_anger, other_targetable_player_anger(m, w, named))
+            }
+            (Some(_), _) => unseen_anger > other_targetable_player_anger(m, w, named),
+            (None, _) => active == source,
+        };
+        if info.owner.is_some() || active.is_none() || responsible {
             warden_brain::set_disturbance(m, w, suspicious);
         }
     }
+}
+
+/// The strongest targetable player suspect other than `excluded`, including
+/// players currently outside the selected live slot.
+fn other_targetable_player_anger(m: &mut Mob, w: &MobWorld, excluded: Option<[i32; 4]>) -> i32 {
+    let mut highest = if w
+        .selected_player()
+        .is_some_and(|p| Some(p.uuid) != excluded)
+        && can_target(w, m.id, Who::Player)
+    {
+        m.extra
+            .warden
+            .as_ref()
+            .map_or(0, |st| st.anger.anger_of(Who::Player))
+    } else {
+        0
+    };
+    let unseen: Vec<_> = m
+        .extra
+        .warden
+        .as_ref()
+        .map_or_else(Vec::new, |st| st.anger.unloaded().collect());
+    for (uuid, anger) in unseen {
+        if Some(uuid) != excluded
+            && anger > highest
+            && as_named_player(m, w, uuid, |m, w| can_target(w, m.id, Who::Player)) == Some(true)
+        {
+            highest = anger;
+        }
+    }
+    highest
 }
 
 // ---- the server tick ----
@@ -907,6 +1110,50 @@ pub fn pre_tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         warden_brain::set_dig_cooldown(m);
     }
 }
+/// The periodic anger update. Other players in this level share the UUID map
+/// with absent suspects, but only the absent ones keep decaying unconditionally.
+fn tick_anger(m: &mut Mob, w: &MobWorld) {
+    for (key, player) in w.level_players() {
+        let Some(st) = m.extra.warden.as_ref() else {
+            return;
+        };
+        if st.anger.unloaded.is_empty() {
+            break;
+        }
+        if st.anger.unloaded.contains_key(&player.uuid)
+            && !w.as_player(m, key, |m, w| can_target(w, m.id, Who::Player))
+            && let Some(st) = m.extra.warden.as_mut()
+        {
+            st.anger.unloaded.remove(&player.uuid);
+        }
+    }
+    if let Some(st) = m.extra.warden.as_mut() {
+        st.anger.tick(
+            |who| can_target(w, m.id, who),
+            |uuid| {
+                if w.selected_player().is_some_and(|p| p.uuid == uuid) {
+                    Some(Who::Player)
+                } else {
+                    w.who_by_uuid(uuid).filter(|who| *who != Who::Player)
+                }
+            },
+        );
+        if st.anger.anger_of(Who::Player) > 0 {
+            st.anger.player = w.selected_player().map(|p| p.uuid);
+            st.anger.hurt_player = st.anger.player;
+        } else if st.target() != Some(Who::Player) {
+            st.anger.player = None;
+            st.anger.hurt_player = None;
+        }
+    }
+    // `syncClientAngerLevel` reads `getActiveAnger`, which asks the validated `getTarget`.
+    let anger = active_anger_with_unseen(m, w);
+    if let Some(st) = m.extra.warden.as_mut() {
+        st.client_anger = anger;
+    }
+    see_angriest_player(m, w);
+}
+
 /// `Warden.customServerAiStep`: the brain, the darkness pulse, anger and
 /// the activity.
 pub fn server_ai_step(
@@ -928,30 +1175,7 @@ pub fn server_ai_step(
         });
     }
     if m.age.is_multiple_of(20) {
-        // `syncClientAngerLevel` reads `getActiveAnger`, which asks the
-        // validated `getTarget`; computing it cannot borrow the state the
-        // anger tick mutates, and `can_target` does not read anger.
-        let target = valid_brain_target(m, w);
-        if let Some(st) = m.extra.warden.as_mut() {
-            st.anger.tick(
-                |who| can_target(w, m.id, who),
-                |uuid| {
-                    if w.selected_player().is_some_and(|p| p.uuid == uuid) {
-                        Some(Who::Player)
-                    } else {
-                        w.who_by_uuid(uuid).filter(|who| *who != Who::Player)
-                    }
-                },
-            );
-            if st.anger.anger_of(Who::Player) > 0 {
-                st.anger.player = w.selected_player().map(|p| p.uuid);
-                st.anger.hurt_player = st.anger.player;
-            } else if st.target() != Some(Who::Player) {
-                st.anger.player = None;
-                st.anger.hurt_player = None;
-            }
-            st.client_anger = st.anger.active_anger(target);
-        }
+        tick_anger(m, w);
     }
     let target_change = m.extra.warden.as_ref().and_then(|st| {
         st.brain
@@ -1266,6 +1490,8 @@ mod tests;
 
 #[cfg(test)]
 mod digging_tests;
+#[cfg(test)]
+mod two_player_tests;
 
 #[cfg(test)]
 mod warden_target_tests;

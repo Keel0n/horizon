@@ -18,7 +18,7 @@ MinMaxBounds.Ints.matchesSqr	skip:other		no caller in vanilla 26.3
 MobEffectsPredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	gap: minor: ambient and visible flags are not checked; no vanilla advancement uses them
 MobEffectsPredicate.Builder.and	skip:java		builder for effect predicates in code
 MobEffectsPredicate.MobEffectInstancePredicate.matches	inline	crates/horizon-client/src/advancements.rs::entity	gap: minor: ambient and visible flags are not checked; amplifier and duration are
-NbtPredicate.matches	missing		minor: custom_data and entity NBT predicates are not read; no vanilla advancement uses them
+NbtPredicate.matches	port	crates/horizon-world/src/item_predicate.rs::eval_sub_predicate	the commands and loot filters test it; minor: advancements read neither custom_data nor entity NBT predicates; no vanilla advancement uses them
 SingleComponentItemPredicate.matches	inline	crates/horizon-client/src/advancements.rs::item	gap: minor: enchantments, damage and potion contents are read from components and predicates; adventure/play_jukebox_in_meadows asks for minecraft:jukebox_playable, which is ignored, so any tool passes that match_tool test
 SlotsPredicate.matches	port	crates/horizon-world/src/loot.rs::LootData::entity_matches	the loot reader's minecraft:slots arm: every range needs a matching item, over the equipment ranges; container and inventory ranges have no slot source here
 SlotsPredicate.matchSlots	inline	crates/horizon-world/src/loot.rs::LootData::entity_matches	the any-slot-of-the-range test inside the minecraft:slots arm
@@ -79,12 +79,12 @@ BeeNestDestroyedTrigger.TriggerInstance.destroyedBeeNest	skip:java		builder
 BeeNestDestroyedTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_bee_nest_destroyed	the criterion fires from there; its test is the closure given to `trigger`
 BredAnimalsTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_bred	parent, partner and child contexts
 BredAnimalsTrigger.TriggerInstance.bredAnimals	skip:java		builder
-BredAnimalsTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_bred	parent and partner in either order, then child
+BredAnimalsTrigger.TriggerInstance.matches	port	crates/horizon-client/src/advancements/player_triggers.rs::bred_animals	the player, parent and partner in either order, then child
 BredAnimalsTrigger.TriggerInstance.validate	skip:data		load-time validation
 BrewedPotionTrigger.TriggerInstance.matches	port	crates/horizon-client/src/advancements.rs::potions	the potion test
 ChangeDimensionTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_dimension	from and to dimensions
 ChangeDimensionTrigger.TriggerInstance.changedDimension	skip:java		builder
-ChangeDimensionTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_dimension	from and to test
+ChangeDimensionTrigger.TriggerInstance.matches	port	crates/horizon-client/src/advancements/player_triggers.rs::changed_dimension	the player, from and to
 ChanneledLightningTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_channeled_lightning
 ChanneledLightningTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_channeled_lightning	the criterion fires from there; its test is the closure given to `trigger`
 ConstructBeaconTrigger.TriggerInstance.constructedBeacon	skip:java		builder
@@ -129,7 +129,7 @@ ItemUsedOnLocationTrigger.trigger	port	crates/horizon-client/src/game/interface/
 ItemUsedOnLocationTrigger.TriggerInstance.placedBlock	skip:java		builder
 ItemUsedOnLocationTrigger.TriggerInstance.placedBlockWithProperties	skip:java		builder
 ItemUsedOnLocationTrigger.TriggerInstance.itemUsedOnLocation	skip:java		builder
-ItemUsedOnLocationTrigger.TriggerInstance.matches	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_block	the location test
+ItemUsedOnLocationTrigger.TriggerInstance.matches	port	crates/horizon-client/src/advancements/player_triggers.rs::used_on_block	the player and the location
 ItemUsedOnLocationTrigger.TriggerInstance.validate	skip:data		load-time validation
 KilledByArrowTrigger.trigger	port	crates/horizon-client/src/game/interface/advancements/mod.rs::Game::trigger_killed_by_arrow	victims and the weapon
 KilledByArrowTrigger.TriggerInstance.crossbowKilled	skip:java		builder

@@ -446,6 +446,7 @@ fn game_inputs() -> GameInputs {
         clouds: Some(terrain.clone()),
         weather: Some(terrain.clone()),
         lines: Some(terrain.clone()),
+        lines_widened_by_pack: Some(terrain.clone()),
         hand: Some(GbuffersInputs {
             item_id_declared: true,
             ..terrain.clone()

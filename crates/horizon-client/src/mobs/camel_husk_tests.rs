@@ -110,7 +110,7 @@ fn an_unsaddled_camel_sits_down_under_its_rider() {
                     level: &mut lr.level(),
                     events: &mut events,
                 };
-                started = (0..64).any(|_| RandomSitting.can_use(&mut m, &mut cx));
+                started = RandomSitting.can_use(&mut m, &mut cx);
             }),
             "vanilla data is missing"
         );

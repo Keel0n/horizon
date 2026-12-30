@@ -184,7 +184,8 @@ pub fn declared_bucket_fluid<T>(item: &str, resolve: impl FnOnce(&str) -> Option
     resolve(looks.by_bucket.get(item)?.as_deref()?)
 }
 
-/// Registers the world fluids the mods declare, before any block table is read from the root.
+/// Registers the world fluids the mods declare and how fluids react, before any block table is
+/// read from the root.
 /// Returns their registry names, source and flowing, for the fluid keys.
 pub fn register_world_fluids(
     mods: &[ContentMod],
@@ -207,6 +208,7 @@ pub fn register_world_fluids(
             },
         })?;
     }
+    fluid_declarations::set_fluid_interactions(mods);
     Ok(names)
 }
 
@@ -1292,6 +1294,14 @@ pub fn accept_mod(
     {
         return Err(error.into());
     }
+    for rule in &candidate.content.fluid_interactions {
+        for m in mods.iter() {
+            let mut declared = m.content.fluid_interactions.iter();
+            if let Some(e) = declared.find_map(|other| rule.clash(other)) {
+                return Err(format!("{e}, first by {}", m.id).into());
+            }
+        }
+    }
     mods.push(candidate);
     Ok(())
 }
@@ -1433,6 +1443,121 @@ impl Plan<'_> {
         out.push(b'}');
         Ok(out)
     }
+
+    /// `attributes.json` with the default attribute supplier of each living
+    /// content type (horizon-rust/horizon#32017). The live attribute map reads
+    /// this table, not the type's spawn fields in `entity-types.json`.
+    fn entity_attribute_rows(&self, doc: &mut J) -> Result<()> {
+        let rows = doc.at("entities").ok_or("attributes.json: no entities")?;
+        if !matches!(rows, J::Obj(_)) {
+            return Err("attributes.json: entities is not an object".into());
+        }
+        for t in self.entity_types.iter().filter(|t| t.is_living()) {
+            if rows.get(&t.id).is_some() {
+                continue;
+            }
+            let mut row = rows
+                .get(&t.template)
+                .filter(|row| matches!(row, J::Obj(_)))
+                .cloned()
+                .ok_or_else(|| format!("{}: no attribute supplier for {}", t.id, t.template))?;
+            for (id, value) in &t.attributes {
+                // The export stores the exact double bits, not JSON numbers.
+                let base = row.get_mut(id).ok_or_else(|| {
+                    format!("{}: attribute {id} is not one of {}'s", t.id, t.template)
+                })?;
+                *base = J::Str(format!("{:016x}", value.to_bits()));
+            }
+            rows.set(&t.id, row);
+        }
+        Ok(())
+    }
+
+    /// Which of the base's generated tables this plan changes. A table left
+    /// out keeps the base root's link instead of being parsed and written.
+    fn table_mask(&self, base: &Path) -> Result<TableMask> {
+        let mut mask = TableMask::default();
+        let blocks = !self.blocks.is_empty();
+        if blocks {
+            for name in [
+                "facts.json",
+                "gameplay-facts.json",
+                "block-behaviours.json",
+                "model-states.json",
+                "render-definitions.json",
+                "landing-definitions.json",
+                "registries.json",
+                "command-registries.json",
+                "mob-data.json",
+                "worldgen/block_flags.json",
+                "worldgen/blocks/structure-blocks.json",
+                "worldgen/blocks/survival-rules.json",
+                "worldgen/blocks/survival-extra-definitions.json",
+                "worldgen/blocks/placement-definitions.json",
+                "occlusion.nbt",
+                "cached-collision.nbt",
+                "movement-properties.nbt",
+                "worldgen/blocks/block-properties.nbt",
+                "worldgen/blocks/cached-support.nbt",
+                "worldgen/blocks/cached-collision.nbt",
+            ] {
+                mask.insert(name);
+            }
+        }
+        // Block items generated for blocks are in `items`; a block that only
+        // validates an existing `block_item`/`pick_item` still needs the table.
+        if blocks
+            && self
+                .blocks
+                .iter()
+                .any(|b| b.decl.block_item.is_some() || b.decl.pick_item.is_some())
+        {
+            mask.insert("items.json");
+        }
+        if !blocks && !self.items.is_empty() && items_touch_behaviours(base, &self.items) {
+            mask.insert("block-behaviours.json");
+        }
+        if !self.items.is_empty() {
+            for name in [
+                "items.json",
+                "registries.json",
+                "creative-inventory.json",
+                "command-registries.json",
+            ] {
+                mask.insert(name);
+            }
+        }
+        if !self.tabs.is_empty() {
+            mask.insert("creative-inventory.json");
+        }
+        if !self.effects.is_empty() || !self.potions.is_empty() || !self.fluids.is_empty() {
+            mask.insert("registries.json");
+            mask.insert("command-registries.json");
+        }
+        if !self.block_entity_types.is_empty() || !self.menu_types.is_empty() {
+            mask.insert("registries.json");
+        }
+        if !self.entity_types.is_empty() {
+            mask.insert("entity-types.json");
+            mask.insert("registries.json");
+            mask.insert("command-registries.json");
+        }
+        if self.entity_types.iter().any(|t| t.is_living()) {
+            mask.insert("attributes.json");
+        }
+        if !self.vanilla_contexts.is_empty() {
+            for name in [
+                "occlusion.nbt",
+                "cached-collision.nbt",
+                "worldgen/blocks/block-properties.nbt",
+                "worldgen/blocks/cached-support.nbt",
+                "worldgen/blocks/cached-collision.nbt",
+            ] {
+                mask.insert(name);
+            }
+        }
+        Ok(mask)
+    }
 }
 
 mod block_rules;
@@ -1464,34 +1589,67 @@ impl<'a> Plan<'a> {
 
     /// `owner` is the mod whose declarations are being read when an error returns.
     fn new_owned(base: &Path, mods: &'a [ContentMod], owner: &mut Option<&'a str>) -> Result<Self> {
-        let vanilla_items = match base.join("items.json").exists() {
-            true => match read_json(&base.join("items.json"))? {
-                J::Obj(entries) => entries.into_iter().map(|(id, _)| id).collect(),
-                _ => return Err("items.json is not an object".into()),
-            },
-            false => BTreeSet::new(),
+        let any_blocks = mods.iter().any(|m| !m.content.blocks.is_empty());
+        let any_block_entity_types = mods
+            .iter()
+            .any(|m| !m.content.block_entity_types.is_empty());
+        let any_vanilla_shapes = mods.iter().any(|m| !m.content.vanilla_shapes.is_empty());
+        let any_tabs = mods.iter().any(|m| !m.content.creative_tabs.is_empty());
+        let item_places_block = mods
+            .iter()
+            .any(|m| m.content.items.iter().any(|i| i.block.is_some()));
+        let needs_facts =
+            any_blocks || any_block_entity_types || any_vanilla_shapes || item_places_block;
+        let vanilla_items = if any_tabs {
+            match base.join("items.json").exists() {
+                true => match read_json(&base.join("items.json"))? {
+                    J::Obj(entries) => entries.into_iter().map(|(id, _)| id).collect(),
+                    _ => return Err("items.json is not an object".into()),
+                },
+                false => BTreeSet::new(),
+            }
+        } else {
+            BTreeSet::new()
         };
-        let rules = block_rules::read_template_rules(base)?;
-        let mut facts = read_json(&base.join("facts.json"))?;
-        let names: Vec<String> = match facts.at("states") {
-            Some(J::Arr(states)) => states
-                .iter()
-                .map(|s| match s {
-                    J::Arr(row) => match row.first() {
-                        Some(J::Str(name)) => Ok(name.clone()),
-                        _ => Err("facts.json: a state without a name"),
-                    },
-                    _ => Err("facts.json: a state that is not a row"),
-                })
-                .collect::<std::result::Result<_, _>>()?,
-            _ => return Err("facts.json: no states".into()),
+        let rules = if any_blocks {
+            block_rules::read_template_rules(base)?
+        } else {
+            block_rules::TemplateRules::default()
         };
-        let defaults: BTreeMap<String, u32> = match facts.at("defaults") {
-            Some(J::Obj(o)) => o
-                .iter()
-                .filter_map(|(k, v)| Some((k.clone(), v.as_u32()?)))
-                .collect(),
-            _ => return Err("facts.json: no defaults".into()),
+        let facts_doc = if needs_facts {
+            Some(read_json(&base.join("facts.json"))?)
+        } else {
+            None
+        };
+        let empty_facts = J::Obj(Vec::new());
+        let facts = facts_doc.as_ref().unwrap_or(&empty_facts);
+        let names: Vec<String> = if needs_facts {
+            match facts.get("states") {
+                Some(J::Arr(states)) => states
+                    .iter()
+                    .map(|s| match s {
+                        J::Arr(row) => match row.first() {
+                            Some(J::Str(name)) => Ok(name.clone()),
+                            _ => Err("facts.json: a state without a name"),
+                        },
+                        _ => Err("facts.json: a state that is not a row"),
+                    })
+                    .collect::<std::result::Result<_, _>>()?,
+                _ => return Err("facts.json: no states".into()),
+            }
+        } else {
+            Vec::new()
+        };
+        let defaults: BTreeMap<String, u32> = if needs_facts {
+            match facts.get("defaults") {
+                Some(J::Obj(o)) => o
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_u32()?)))
+                    .collect(),
+                _ => return Err("facts.json: no defaults".into()),
+            }
+        } else {
+            BTreeMap::new()
         };
         let range = |name: &str| -> Option<Range<u32>> {
             let start = names.iter().position(|n| n == name)?;
@@ -1654,7 +1812,7 @@ impl<'a> Plan<'a> {
                     }
                 }
                 let declared_waterlogged =
-                    block_rules::validate_waterlogged(decl, &states, &rules)?;
+                    block_rules::validate_waterlogged(decl, &decl_label, &states, &rules)?;
                 let combos = combinations(&decl.state_properties, &decl.default_state)
                     .map_err(|e| format!("{decl_label}: {e}"))?;
                 // A `default_state` key the block itself declares is its own,
@@ -1859,10 +2017,17 @@ impl<'a> Plan<'a> {
             .into());
         }
         // Block items copy the template block's item.
-        let gameplay = read_json(&base.join("gameplay-facts.json"))?;
-        let rows = match gameplay.get("states") {
-            Some(J::Arr(rows)) if rows.len() == names.len() => rows,
-            _ => return Err("gameplay-facts.json does not match facts.json".into()),
+        let gameplay = if blocks.is_empty() {
+            None
+        } else {
+            Some(read_json(&base.join("gameplay-facts.json"))?)
+        };
+        let rows: &[J] = match &gameplay {
+            Some(gameplay) => match gameplay.get("states") {
+                Some(J::Arr(rows)) if rows.len() == names.len() => rows,
+                _ => return Err("gameplay-facts.json does not match facts.json".into()),
+            },
+            None => &[],
         };
         let mut sounds = BTreeMap::new();
         for s in wanted_sounds {
@@ -2012,7 +2177,11 @@ impl<'a> Plan<'a> {
             }
         }
         let lang = lang_names::for_mods(&sorted);
-        let (vanilla_contexts, mut warnings) = vanilla_contexts(base, &sorted, &facts, &range)?;
+        let (vanilla_contexts, mut warnings) = if any_vanilla_shapes {
+            vanilla_contexts(base, &sorted, facts, &range)?
+        } else {
+            (VanillaContexts::new(), Vec::new())
+        };
         warnings.extend(tab_warnings);
         Ok(Plan {
             blocks,
@@ -2367,6 +2536,7 @@ impl<'a> Plan<'a> {
             }
         };
         match name {
+            "attributes.json" => self.entity_attribute_rows(doc)?,
             "facts.json" => {
                 states(doc, "states", false, false)?;
                 block_rules::patch_facts(&self.blocks, doc);
@@ -2383,8 +2553,12 @@ impl<'a> Plan<'a> {
             "gameplay-facts.json" => states(doc, "states", false, true)?,
             "creative-inventory.json" => self.creative_tabs(doc)?,
             "block-behaviours.json" => {
-                states(doc, "states", false, false)?;
-                block_rules::patch_behaviours_states(&self.blocks, doc);
+                // Item-only copies rewrite items without adding blocks; their plan did not load
+                // facts (states == 0), so base state rows are neither checked nor rewritten.
+                if !self.blocks.is_empty() || self.states != 0 {
+                    states(doc, "states", false, false)?;
+                }
+                block_rules::patch_behaviours_states(&self.blocks, doc)?;
                 if let Some(J::Arr(state_rows)) = doc.at("states") {
                     for b in &self.blocks {
                         let Some(instrument) = b.decl.properties.instrument else {
@@ -2841,7 +3015,7 @@ impl<'a> Plan<'a> {
     /// The creative inventory (`creative-inventory.json`): each mod tab after
     /// vanilla's, ten to a page (the top row's first
     /// five columns, then the bottom row's), with only the items the game has;
-    /// the mods' new items join the search tab under their English names.
+    /// keep the new items in registry order for the search fallback.
     fn creative_tabs(&self, doc: &mut J) -> Result<()> {
         let Some(J::Arr(tabs)) = doc.at("tabs") else {
             return Err("no tabs".into());
@@ -2856,9 +3030,6 @@ impl<'a> Plan<'a> {
         };
         // Blocks' items are among `items` already.
         let new: Vec<&str> = self.items.iter().map(|i| i.rename.to.as_str()).collect();
-        let search = tabs
-            .iter()
-            .position(|t| matches!(t.get("type"), Some(J::Str(k)) if k == "SEARCH"));
         let known = |id: &str| new.contains(&id) || self.vanilla_items.contains(id);
         for (i, tab) in self.tabs.iter().enumerate() {
             let slot = i % 10;
@@ -2883,7 +3054,7 @@ impl<'a> Plan<'a> {
             row.set("items", J::Arr(items));
             tabs.push(row);
         }
-        if let Some(search) = search {
+        if !new.is_empty() {
             let name = |id: &str| {
                 let (ns, path) = id.split_once(':').unwrap_or(("", id));
                 ["item", "block"]
@@ -2892,22 +3063,16 @@ impl<'a> Plan<'a> {
                     .cloned()
                     .unwrap_or_else(|| path.to_owned())
             };
-            let tab = &mut tabs[search];
-            for (key, add) in [
-                ("items", new.iter().map(|id| stack(id)).collect::<Vec<_>>()),
-                (
-                    "lines",
-                    new.iter()
-                        .map(|id| J::Arr(vec![J::Str(name(id))]))
+            // Keep these separate from vanilla's permission-indexed Search export.
+            // Only the built tabs tell us which items still need a bare stack.
+            doc.set(
+                "mod_items",
+                J::Arr(
+                    new.into_iter()
+                        .map(|id| J::Arr(vec![J::Str(id.to_owned()), J::Str(name(id))]))
                         .collect(),
                 ),
-                // shortcut: a mod item's tags aren't searched by (#tag) yet.
-                ("tags", new.iter().map(|_| J::Arr(Vec::new())).collect()),
-            ] {
-                if let Some(J::Arr(list)) = tab.get_mut(key) {
-                    list.extend(add);
-                }
-            }
+            );
         }
         Ok(())
     }
@@ -2985,9 +3150,10 @@ impl<'a> Plan<'a> {
 }
 
 /// The JSON and NBT tables rewritten for new blocks and items.
-const JSON_TABLES: [&str; 17] = [
+const JSON_TABLES: [&str; 18] = [
     "facts.json",
     "entity-types.json",
+    "attributes.json",
     "creative-inventory.json",
     "registries.json",
     "gameplay-facts.json",
@@ -3012,6 +3178,69 @@ const NBT_TABLES: [&str; 6] = [
     "worldgen/blocks/cached-support.nbt",
     "worldgen/blocks/cached-collision.nbt",
 ];
+
+/// Which of [`JSON_TABLES`] and [`NBT_TABLES`] a plan changes.
+///
+/// Tables outside the mask keep the base root's link/copy and are never read
+/// or serialized.
+#[derive(Clone, Copy, Debug, Default)]
+struct TableMask(u32);
+impl TableMask {
+    fn insert(&mut self, name: &str) {
+        let index = JSON_TABLES
+            .iter()
+            .chain(&NBT_TABLES)
+            .position(|table| *table == name)
+            .unwrap_or_else(|| panic!("unknown generated table {name}"));
+        self.0 |= 1 << index;
+    }
+    fn contains(&self, name: &str) -> bool {
+        JSON_TABLES
+            .iter()
+            .chain(&NBT_TABLES)
+            .position(|table| *table == name)
+            .is_some_and(|index| self.0 & (1 << index) != 0)
+    }
+}
+
+/// Whether an item-only plan can change `block-behaviours.json`: an item that
+/// places a block writes its own row, and an item copying a block item's
+/// template renames that template's row.
+fn items_touch_behaviours(base: &Path, items: &[NewItem]) -> bool {
+    if items
+        .iter()
+        .any(|item| item.block.is_some() || item.wall_pair.is_some())
+    {
+        return true;
+    }
+    let templates: BTreeSet<&str> = items
+        .iter()
+        .filter(|item| item.generated_block.is_none())
+        .map(|item| item.rename.from.as_str())
+        .collect();
+    if templates.is_empty() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(base.join("block-behaviours.json")) else {
+        return false;
+    };
+    use serde::de::IgnoredAny;
+    use serde_json::value::RawValue;
+    // Only the keys of the `items` object matter; skip building the rest of the table.
+    let Ok(table) = serde_json::from_slice::<BTreeMap<String, Box<RawValue>>>(&bytes) else {
+        return false;
+    };
+    let Some(raw) = table.get("items") else {
+        return false;
+    };
+    let Ok(bindings) = serde_json::from_str::<BTreeMap<String, IgnoredAny>>(raw.get()) else {
+        return false;
+    };
+    templates
+        .iter()
+        .any(|template| bindings.contains_key(*template))
+}
+
 use horizon_items::content_namespaces::MARKER;
 pub use horizon_items::content_namespaces::{namespaces, tag_namespaces};
 /// Block states a world can hold. Chunk sections widen their global palette
@@ -3676,8 +3905,14 @@ impl Overlay<'_> {
         Ok(overlay)
     }
     fn link_children(&self, rel: &Path) -> Result<()> {
-        let Ok(read) = fs::read_dir(self.base.join(rel)) else {
-            return Ok(());
+        let dir = self.base.join(rel);
+        let read = match fs::read_dir(&dir) {
+            Ok(read) => read,
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(448) => {
+                return Err(format!("{}: {e}", dir.display()).into());
+            }
+            Err(_) => return Ok(()),
         };
         for entry in read.flatten() {
             let rel = rel.join(entry.file_name());
@@ -3743,19 +3978,25 @@ fn out_path(overlay: &Overlay<'_>, rel: &str) -> PathBuf {
 use std::os::unix::fs::symlink as link;
 #[cfg(not(unix))]
 fn link(target: &Path, at: &Path) -> std::io::Result<()> {
-    if target.is_dir() {
-        // A whole directory in one junction, as unix links it with one symlink.
+    let context = |e: std::io::Error| {
+        std::io::Error::new(
+            e.kind(),
+            format!("{} → {}: {e}", target.display(), at.display()),
+        )
+    };
+    if fs::metadata(target).map_err(context)?.is_dir() {
         #[cfg(windows)]
-        if !at.exists() && horizon_mod_package::junction::junction(target, at).is_ok() {
+        if horizon_mod_package::junction::try_overlay_link(target, at)? {
             return Ok(());
         }
-        fs::create_dir_all(at)?;
-        for entry in fs::read_dir(target)?.flatten() {
+        fs::create_dir_all(at).map_err(context)?;
+        for entry in fs::read_dir(target).map_err(context)? {
+            let entry = entry.map_err(context)?;
             link(&entry.path(), &at.join(entry.file_name()))?;
         }
         Ok(())
     } else {
-        link_file(target, at, |target, at| fs::hard_link(target, at))
+        link_file(target, at, |target, at| fs::hard_link(target, at)).map_err(context)
     }
 }
 /// A file of the overlay where symlinks need a privilege: a hard link to the base's file, which costs a name where
@@ -3811,14 +4052,42 @@ struct Known {
 }
 impl Known {
     fn new(base: &Path, plan: &Plan, tags: &BTreeMap<String, TagMerge>) -> Result<Self> {
+        let has = |kind: &str| tags.keys().any(|file| file.contains(kind));
+        let (has_block, has_item, has_biome) = (
+            has("/tags/block/"),
+            has("/tags/item/"),
+            has("/tags/worldgen/biome/"),
+        );
         let mut blocks: std::collections::BTreeSet<String> =
             plan.defaults.keys().cloned().collect();
         blocks.extend(plan.blocks.iter().map(|b| b.decl.id.clone()));
-        let mut items = std::collections::BTreeSet::new();
-        if let J::Obj(o) = read_json(&base.join("items.json"))? {
-            items.extend(o.into_iter().map(|(k, _)| k));
+        if has_block && blocks.is_empty() {
+            // The plan skipped the facts table for a mod without blocks; the
+            // base block registry still names the vanilla blocks a tag may keep.
+            let registry = base.join("registries.json");
+            if registry.exists()
+                && let Some(J::Obj(entries)) = read_json(&registry)?
+                    .get("minecraft:block")
+                    .and_then(|r| r.get("entries"))
+            {
+                blocks.extend(entries.iter().map(|(id, _)| id.clone()));
+            }
+            if blocks.is_empty() {
+                let facts = base.join("facts.json");
+                if facts.exists()
+                    && let Some(J::Obj(defaults)) = read_json(&facts)?.get("defaults")
+                {
+                    blocks.extend(defaults.iter().map(|(id, _)| id.clone()));
+                }
+            }
         }
-        items.extend(plan.items.iter().map(|i| i.rename.to.clone()));
+        let mut items = std::collections::BTreeSet::new();
+        if has_item {
+            if let J::Obj(o) = read_json(&base.join("items.json"))? {
+                items.extend(o.into_iter().map(|(k, _)| k));
+            }
+            items.extend(plan.items.iter().map(|i| i.rename.to.clone()));
+        }
         let keys = |name: &str| -> Result<std::collections::BTreeSet<String>> {
             Ok(match base.join(name).exists() {
                 true => match read_json(&base.join(name))? {
@@ -3830,7 +4099,10 @@ impl Known {
         };
         let mut vanilla_tags = BTreeMap::new();
         let mut tag_files: std::collections::BTreeSet<_> = tags.keys().cloned().collect();
-        for kind in ["block", "item"] {
+        for (kind, present) in [("block", has_block), ("item", has_item)] {
+            if !present {
+                continue;
+            }
             for (id, _) in horizon_core::convention_tags::defaults(kind) {
                 let (ns, path) = id.split_once(':').unwrap();
                 tag_files.insert(format!("data/{ns}/tags/{kind}/{path}.json"));
@@ -3845,8 +4117,16 @@ impl Known {
         Ok(Known {
             blocks,
             items,
-            biomes: keys("worldgen/biomes.json")?,
-            biome_tags: keys(BIOME_TAGS)?,
+            biomes: if has_biome {
+                keys("worldgen/biomes.json")?
+            } else {
+                Default::default()
+            },
+            biome_tags: if has_biome {
+                keys(BIOME_TAGS)?
+            } else {
+                Default::default()
+            },
             tag_files,
             vanilla_tags,
         })
@@ -3922,10 +4202,15 @@ const TABLE_THREADS: usize = 3;
 
 /// The base's per-state tables, the largest first, with their directories
 /// made real in the overlay: [`tables`]' threads then only write files.
-fn table_jobs(base: &Path, overlay: &Overlay<'_>) -> Result<Vec<(&'static str, u64)>> {
+fn table_jobs(
+    base: &Path,
+    overlay: &Overlay<'_>,
+    mask: TableMask,
+) -> Result<Vec<(&'static str, u64)>> {
     let mut jobs: Vec<(&str, u64)> = JSON_TABLES
         .iter()
         .chain(&NBT_TABLES)
+        .filter(|name| mask.contains(name))
         .filter_map(|name| Some((*name, fs::metadata(base.join(name)).ok()?.len())))
         .collect();
     jobs.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
@@ -3941,6 +4226,9 @@ fn table_jobs(base: &Path, overlay: &Overlay<'_>) -> Result<Vec<(&'static str, u
 /// the mods' states into the overlay. They are independent:
 /// [`TABLE_THREADS`] threads take them, the largest first.
 fn tables(base: &Path, plan: &Plan, overlay: &Overlay<'_>, jobs: &[(&str, u64)]) -> Result<()> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
     let table = |name: &str| -> Result<()> {
         let path = base.join(name);
         let bytes = if name == "entity-types.json" {
@@ -3955,7 +4243,12 @@ fn tables(base: &Path, plan: &Plan, overlay: &Overlay<'_>, jobs: &[(&str, u64)])
             let (mut named, _) = nbt::read_named(&fs::read(&path)?, Limits::tables())
                 .map_err(|e| format!("{name}: {e}"))?;
             plan.nbt(&mut named.tag);
-            if name == "cached-collision.nbt" || name == "worldgen/blocks/cached-collision.nbt" {
+            if matches!(
+                name,
+                "cached-collision.nbt"
+                    | "worldgen/blocks/cached-collision.nbt"
+                    | "worldgen/blocks/cached-support.nbt"
+            ) {
                 plan.declared_shapes(&mut named.tag, true)?;
             } else if name == "occlusion.nbt" {
                 plan.declared_shapes(&mut named.tag, false)?;
@@ -4268,6 +4561,7 @@ pub fn live_switch(content: &Content) -> std::result::Result<(), &'static str> {
         || !content.effects.is_empty()
         || !content.potions.is_empty()
         || !content.fluids.is_empty()
+        || !content.fluid_interactions.is_empty()
         || !content.entity_types.is_empty()
         || !content.menu_types.is_empty()
         || !content.creative_tabs.is_empty()
@@ -4358,10 +4652,28 @@ fn stamp(
         ))
     };
     let mut parts = vec![
-        "horizon mod content 8".to_owned(),
+        "horizon mod content 10".to_owned(),
         serde_json::to_string(inventory)?,
     ];
-    parts.push(meta(&std::env::current_exe()?)?);
+    // Separate roots use the usual locks and pruning. A policy change isn't cache damage:
+    // another game can still be reading the root whose junctions this process can't open.
+    #[cfg(windows)]
+    if horizon_mod_package::junction::redirection_guard() {
+        parts.push("RedirectionGuard".into());
+    }
+    // The path is not part of the build: the same game binary moved to another
+    // path keeps the roots it built.
+    let exe = std::env::current_exe()?;
+    let exe_meta = fs::metadata(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    let exe_modified = exe_meta
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    parts.push(format!(
+        "exe {} {}",
+        exe_meta.len(),
+        exe_modified.as_nanos()
+    ));
     // Which mods' density functions decode depends on the registered types.
     let types = mod_api::__private::density_function_type_declarations();
     parts.extend(
@@ -4374,9 +4686,12 @@ fn stamp(
         horizon_protocol::item::custom::entries().map(|(_, name)| format!("component {name}")),
     );
     let base = std::path::absolute(base)?;
-    parts.push(
-        String::from_utf8_lossy(&fs::read(base.join("horizon-resources.json"))?).into_owned(),
-    );
+    let manifest = base.join("horizon-resources.json");
+    let bytes = fs::read(&manifest);
+    #[cfg(windows)]
+    let bytes = bytes.map_err(|e| format!("{}: {e}", manifest.display()));
+    let bytes = bytes?;
+    parts.push(String::from_utf8_lossy(&bytes).into_owned());
     for name in JSON_TABLES.iter().chain(&NBT_TABLES).chain(&TAG_BUNDLES) {
         if base.join(name).exists() {
             parts.push(meta(&base.join(name))?);

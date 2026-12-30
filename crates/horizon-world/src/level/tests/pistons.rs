@@ -789,3 +789,40 @@ fn a_piston_reports_the_states_it_affects() {
         if *s == moving && *p == at
     )));
 }
+
+/// A block event is queued at its stored position and runs at the alias nearest the players, where
+/// its sound and its packet are for them: a note block stored at x 3 plays at x 67.
+#[test]
+#[ignore = "daily"]
+fn a_block_event_runs_at_the_alias_nearest_the_players() {
+    let mut w = world!();
+    w.ticks
+        .set_alias(horizon_core::chunk_alias::LevelAlias::new(Some(
+            std::sync::Arc::new(horizon_core::chunk_alias::RepeatX(4)),
+        )));
+    w.ticks.set_viewers([[70.0, 0.0]]);
+    let note = w.id("note_block", &[]);
+    let (stored, seen) = (BlockPos::new(3, 5, 1), BlockPos::new(67, 5, 1));
+    // This level has no alias of its own: the block is at both places.
+    w.put(stored, note);
+    w.put(seen, note);
+    let block = w.b().block(note);
+    w.ticks.queue_block_event(BlockEventData {
+        pos: seen,
+        block,
+        param_a: 0,
+        param_b: 0,
+        note_override: None,
+    });
+    w.b().run_block_events(&mut w.level, &mut w.ticks);
+    let at: Vec<BlockPos> = w
+        .level
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            LevelEvent::BlockEntityEvent { pos, .. } => Some(*pos),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(at, [seen]);
+}

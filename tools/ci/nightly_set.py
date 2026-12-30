@@ -14,6 +14,7 @@ its owner renames or deletes the account, an ID is never reused (docs/release-fl
     /nightly clear         empties the set: the Nightly is main alone again; builds now
     /nightly status        what the set holds
     /nightly dry-run 2640  builds main + these and signs with a throwaway key; publishes nothing, the set stays
+                           (in a fork: here a Nightly is main's own commit, so it is refused)
 
 The set (set.json on the nightly-state branch) keeps each pull request at the head it had when someone asked for
 it; the scheduled nightly builds them at those heads and drops the merged and closed ones (nightly.py pick).
@@ -36,14 +37,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-OWNER = "ludovic111"  # for messages only: who is Ludovic is decided by OWNER_ID
-# ludovic111's numeric GitHub ID (`gh api users/ludovic111 --jq .id`). None fails closed: nobody is the owner until
-# tools/ci/resolve_reviewer_ids.py has filled it in.
-OWNER_ID: int | None = 136255825
 REVIEWERS = ".github/trusted-reviewers.txt"
-# The council (GOVERNANCE.md, section 11 step 2): every member has the owner's powers here (`/nightly clear` and
-# `remove` that stick, commands while the reviewers are paused, no triage limit). Same `<id> <login>` lines as the
-# reviewers' file, read from main's copy beside this script; a missing file or a line in another form grants nothing.
+# The command workflows check out both rosters from main. Only the council roster grants
+# council permissions, including when the separate trusted reviewer list is paused.
 COUNCIL = ".github/council.txt"
 CODEOWNERS = ".github/CODEOWNERS"
 # What CODEOWNERS guards today, refused even if the file moved: what builds, signs and checks releases.
@@ -57,6 +53,8 @@ STATE_BRANCH = "nightly-state"
 BUILD_PREFIX = "nightly/build-"
 MAX_PRS = 30
 MAX_BUILDS_PER_DAY = 12
+# How long a real build asked for counts toward the day before its branch exists.
+PENDING_SECONDS = 60 * 60
 BOT = ("github-actions[bot]", "41898283+github-actions[bot]@users.noreply.github.com")
 # Git never runs anything of the merged commits; these make sure nothing of the runner's either.
 SAFE_GIT = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "merge.renormalize=false"]
@@ -179,18 +177,13 @@ _COUNCIL_PATH = Path(__file__).resolve().parents[2] / COUNCIL
 COUNCIL_IDS: frozenset[int] = read_council(_COUNCIL_PATH.read_text()) if _COUNCIL_PATH.exists() else frozenset()
 
 
-def is_owner_id(user_id: int | None) -> bool:
-    """The founder (OWNER_ID) or a council member: the same powers, by numeric ID."""
-    return user_id is not None and ((OWNER_ID is not None and user_id == OWNER_ID) or user_id in COUNCIL_IDS)
-
-
-def is_owner(actor: Actor) -> bool:
-    return is_owner_id(actor.id)
+def on_council(user_id: int | None) -> bool:
+    return user_id in COUNCIL_IDS
 
 
 def authorize(actor: Actor, reviewers: Reviewers) -> None:
     """The council always; a listed reviewer unless the list is paused; nobody else."""
-    if is_owner(actor):
+    if on_council(actor.id):
         return
     if not reviewers.listed(actor.id):
         raise Refused(f"Only the council and the trusted reviewers listed in `{REVIEWERS}` can pick the Nightly.")
@@ -232,8 +225,10 @@ def _pattern_regex(pattern: str, *, folder: bool = False) -> re.Pattern:
 
 
 def guarded(path: str, patterns: list[str]) -> bool:
-    p = "/" + path.lstrip("/")
-    for pat in patterns:
+    """Whether CODEOWNERS' `patterns` own `path`, in any case: on Windows and macOS `tools/CI/x.py` and `tools/ci/x.py`
+    are one file, so a second spelling would take the guarded one's place in a checkout."""
+    p = "/" + path.lstrip("/").casefold()
+    for pat in map(str.casefold, patterns):
         if not pat.startswith("/"):
             # A single name (including a trailing directory slash) applies at
             # any depth; a path containing an internal slash is root-relative.
@@ -270,9 +265,7 @@ class PullRequest:
 
 
 def check(pr: PullRequest | None, number: int, patterns: list[str]) -> str | None:
-    """Why `pr` can't go in a Nightly, or None. No review is needed (Ludovic, 2026-10-30, at the Team's request; it
-    needed an approving review at its head from 2026-10-28): a trusted reviewer or Ludovic picks any open pull
-    request to main, unreviewed or not, as long as it leaves the files CODEOWNERS guards alone."""
+    """Any open pull request to main is eligible if it leaves CODEOWNERS paths alone."""
     if pr is None:
         return f"#{number} isn't a pull request here"
     if pr.state != "open":
@@ -323,7 +316,7 @@ def apply(state: dict, cmd: Command, actor: Actor, now: str, lookup: Callable[[i
     st = copy.deepcopy(state)
     prs: list[dict] = st.setdefault("prs", [])
     blocked: list[int] = st.setdefault("blocked", [])
-    owner = is_owner(actor)
+    council = on_council(actor.id)
     if cmd.verb == "status":
         extra = f"\nOnly the council can add these back: {', '.join(f'#{n}' for n in blocked)}." if blocked else ""
         return Result(state, describe(prs) + extra, False)
@@ -331,13 +324,13 @@ def apply(state: dict, cmd: Command, actor: Actor, now: str, lookup: Callable[[i
         st["prs"] = []
     elif cmd.verb == "remove":
         absent = [n for n in cmd.prs if n not in [e["number"] for e in prs]]
-        if absent and len(absent) == len(cmd.prs) and not owner:
+        if absent and len(absent) == len(cmd.prs) and not council:
             raise Refused(f"{', '.join(f'#{n}' for n in absent)} isn't in the set. " + describe(prs))
         st["prs"] = [e for e in prs if e["number"] not in cmd.prs]
-        if owner:
+        if council:
             st["blocked"] = blocked + [n for n in cmd.prs if n not in blocked]
     else:  # set, add, dry-run
-        if not owner and (held := [n for n in cmd.prs if n in blocked]):
+        if not council and (held := [n for n in cmd.prs if n in blocked]):
             raise Refused(f"The council took {', '.join(f'#{n}' for n in held)} out of the Nightly; only a council "
                           "member can put it back.")
         problems, asked = [], []
@@ -359,10 +352,31 @@ def apply(state: dict, cmd: Command, actor: Actor, now: str, lookup: Callable[[i
         if cmd.verb == "dry-run":
             return Result(state, describe(new, "Dry run, the saved set stays as it is. It builds"), True,
                           dry_run=new)
-        if owner:
+        if council:
             st["blocked"] = [n for n in blocked if n not in cmd.prs]
         st["prs"] = new
     return Result(st, describe(st["prs"]), True)
+
+
+def seconds_since(at: str, now: str) -> float:
+    return (dt.datetime.fromisoformat(now) - dt.datetime.fromisoformat(at)).total_seconds()
+
+
+def counted(state: dict, builds: str, now: str) -> list[dict]:
+    """The requests that take a place in the day without a build branch to show for it: the day's dry runs, and the
+    real ones still on their way. One of those is done once builds.jsonl has its request. One that never gets there
+    (it was stopped, or a newer one took its turn) lets its place go after PENDING_SECONDS."""
+    built = {json.loads(line).get("request") for line in builds.splitlines() if line.strip()}
+    return [r for r in state.get("requests", [])
+            if (r["at"][:10] >= now[:10] if r["dry_run"] else
+                r["request"] not in built and seconds_since(r["at"], now) < PENDING_SECONDS)]
+
+
+def reserve(state: dict, builds: str, request: str, dry_run: bool, now: str) -> dict:
+    """The state with this request's place taken; the ones that no longer count go."""
+    st = copy.deepcopy(state)
+    st["requests"] = counted(state, builds, now) + [{"at": now, "request": request, "dry_run": dry_run}]
+    return st
 
 
 def log_command(state: dict, cmd: Command, login: str, now: str, issue: str, url: str) -> dict:
@@ -644,27 +658,43 @@ def command() -> None:
         return
     if cmd is None:
         return
-    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    # The command's own run: two of the same second are two requests.
+    request = f"{issue}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
     try:
         actor = actor_from_env()
         login = actor.login
         reviewers = read_reviewers(Path(REVIEWERS).read_text() if Path(REVIEWERS).exists() else "")
         authorize(actor, reviewers)
         patterns = guarded_patterns(Path(CODEOWNERS).read_text() if Path(CODEOWNERS).exists() else "")
-        if cmd.verb != "status":
-            today = now[:10]
-            done = builds_today(today)
-            if len(done) >= MAX_BUILDS_PER_DAY:
-                raise Refused(f"{len(done)} Nightly builds today already, the most a day takes: the next scheduled "
-                              "one (20:17 UTC) builds the set.")
+        if cmd.verb == "dry-run" and repo == "horizon-rust/horizon":  # nightly.py pick stops it
+            raise Refused("a Nightly here builds main's commit, the one its SDK is built for, so a dry run of pull "
+                          "requests can't be built. Try it in a fork.")
+        capped = ""
         results: list[Result] = []
 
         def change(state: dict, builds: str):
+            nonlocal capped
+            # Each try has its own time: one that waited past midnight belongs to the new day.
+            now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+            if cmd.verb != "status":
+                # Counted on the state being changed, so two asked for at once both count.
+                total = len(builds_today(now[:10])) + len(counted(state, builds, now))
+                capped = ""
+                if total >= MAX_BUILDS_PER_DAY:
+                    capped = f"{total} Nightly builds today already, with the dry runs and the ones about to start, the most a day takes"
+                    # The council can always take something out, or the next build would still ship it.
+                    if cmd.verb not in ("clear", "remove") or not on_council(actor.id):
+                        raise Refused(f"{capped}: the next scheduled one (20:17 UTC) builds the set.")
             result = apply(state, cmd, actor, now, lookup(repo), patterns)
             results.append(result)
-            if result.state is state:  # status, dry run: nothing to save
+            if result.dry_run is not None:  # the set stays, the run counts
+                return reserve(state, builds, request, True, now), builds, f"{cmd.text()} by {login}"
+            if result.state is state:  # status: nothing to save
                 return None
-            return log_command(result.state, cmd, login, now, issue, url), builds, f"{cmd.text()} by {login}"
+            new = log_command(result.state, cmd, login, now, issue, url)
+            if result.build and not capped:
+                new = reserve(new, builds, request, False, now)
+            return new, builds, f"{cmd.text()} by {login}"
 
         update_state(change, token)
         result = results[-1]
@@ -672,8 +702,22 @@ def command() -> None:
         answer(repo, issue, str(e))
         return
     text = result.answer
-    if result.build:
-        run = dispatch(repo, issue, f"{issue}-{int(time.time())}", result.dry_run)
+    if result.build and capped:
+        text += f"\n\nSaved, but no build started: {capped}."
+    elif result.build:
+        try:
+            run = dispatch(repo, issue, request, result.dry_run)
+        except RuntimeError as e:
+            # The set is saved already, so asking for the same change again can be refused: say what starts it.
+            # A dry run keeps its place in the day's count: GitHub may have started it before the error.
+            numbers = " ".join(str(entry["number"]) for entry in result.state.get("prs", []))
+            retry = (f"It counts toward the day's {MAX_BUILDS_PER_DAY} builds all the same; while there is room, "
+                     f"`{cmd.text()}` tries again." if result.dry_run is not None else
+                     "The set is saved and the next scheduled build (20:17 UTC) takes it. To build now, "
+                     f"`/nightly {numbers or 'clear'}` asks for the same set again"
+                     + (", at its newest heads and with every pull request still open." if numbers else "."))
+            answer(repo, issue, f"{text}\n\nThe build didn't start ({plain(str(e))}). {retry}")
+            raise SystemExit(1) from e
         text += f"\n\nBuilding: {run}. I'll answer here when it's {'done' if result.dry_run else 'published'}."
     answer(repo, issue, text)
 

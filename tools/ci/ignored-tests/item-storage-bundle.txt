@@ -1,0 +1,2 @@
+# Bundle ITEM_STORAGE transfer tests need prepared resources.
+horizon-client game::native_item_bundle_tests::bundle_item_storage_transfers_by_kind_and_weight_refusal_is_partial lib daily resources

@@ -24,6 +24,57 @@ pub(super) struct MoveCheck {
     pub(super) vertical_collision: Option<(bool, bool)>,
 }
 
+impl Guest {
+    pub fn sees_icicles_as_dripstone(&self) -> bool {
+        self.sender
+            .client_release()
+            .is_some_and(|version| version.at_most(horizon_protocol::adapter::ServerVersion::V26_3))
+    }
+
+    /// Capture the client's shape choice before the replay borrows the guest.
+    pub fn replay_motion<F>(
+        &self,
+        mut run: F,
+    ) -> impl FnMut(&mut crate::motion::PlayerMotion, crate::sprint::Keys, bool) -> crate::Result<()>
+    + use<F>
+    where
+        F: FnMut(&mut crate::motion::PlayerMotion, crate::sprint::Keys, bool) -> crate::Result<()>,
+    {
+        let dripstone = self.sees_icicles_as_dripstone();
+        move |body, keys, sprinting| {
+            horizon_world::dynamic_support::with_icicle_as_dripstone(dripstone, || {
+                run(body, keys, sprinting)
+            })
+        }
+    }
+
+    pub fn safe_setback(
+        &self,
+        world: &World,
+        collision: &BlockCollisionRegistry,
+        border: &horizon_core::geometry::border::BorderGeometry,
+        at: [f64; 3],
+    ) -> [f64; 3] {
+        self.with_client_collisions(|| {
+            crate::lan::prediction::setback::safe_setback_position(
+                world,
+                collision,
+                Some(border),
+                self.dimensions(),
+                &self.collision_exclusions,
+                at,
+            )
+        })
+    }
+
+    pub(crate) fn with_client_collisions<T>(&self, run: impl FnOnce() -> T) -> T {
+        horizon_world::dynamic_support::with_icicle_as_dripstone(
+            self.sees_icicles_as_dripstone(),
+            run,
+        )
+    }
+}
+
 impl Hub {
     /// The collision part of handlePlayerPositionChange: whether the move
     /// counts as moved wrongly (logged), and what refused it, if anything (the
@@ -40,7 +91,7 @@ impl Hub {
     }
 
     pub(super) fn collide_move(&self, i: usize, to: [f64; 3], ctx: &TickCtx) -> MoveCheck {
-        let mut check = self.collide_shapes(i, to, ctx);
+        let mut check = self.guests[i].with_client_collisions(|| self.collide_shapes(i, to, ctx));
         let g = &self.guests[i];
         if check.refusal.is_none()
             && !g.spectator()
@@ -76,13 +127,16 @@ impl Hub {
         // Entity.collide: the level's blocks, the entities that `canBeCollidedWith` the
         // player and the world border's walls (`CollisionGetter.borderCollision`, at the
         // player's x and z before the move).
+        let entities = self
+            .solids
+            .for_player(&self.entity_colliders, g.entity_id as u32);
         let scene = EntityCollisions {
             blocks: SceneCollisions {
                 world: ctx.world,
                 binding,
                 subject: None,
             },
-            entities: &self.entity_colliders,
+            entities: &entities,
             border: Some((ctx.border.geometry(), [g.position[0], g.position[2]])),
         };
         // A Player-cause move through the move gate (arismoko/horizon#2414); the gate records the movement
@@ -139,14 +193,18 @@ impl Hub {
             })
             .map(|(_, part)| part)
             .collect();
-        let boats = check.refusal != Some(Cause::Block)
-            && self.entity_colliders.iter().any(|b| b.intersects(reach));
+        let boats =
+            check.refusal != Some(Cause::Block) && entities.iter().any(|b| b.intersects(reach));
         if lids.is_empty() && !boats {
             return check;
         }
-        let certain = self
-            .solids
-            .certain(&g.dimension, &self.entity_colliders, heard, &reach);
+        let certain = self.solids.certain(
+            &g.dimension,
+            &self.entity_colliders,
+            heard,
+            &reach,
+            g.entity_id as u32,
+        );
         let scene = EntityCollisions {
             blocks: SceneCollisions {
                 world: ctx.world,
@@ -171,6 +229,16 @@ impl Hub {
         )
     }
 
+    pub(in crate::lan) fn mod_box_supports(&self, g: &Guest, at: [f64; 3]) -> bool {
+        !self.solids.mod_roots.is_empty()
+            && self.solids.mod_support(
+                &self.entity_colliders,
+                g.entity_id as u32,
+                at,
+                g.dimensions().width,
+            )
+    }
+
     /// Whether guest `i`'s box at `at` rests on something: the same collision as a move's,
     /// exclusions included, cuts a little fall from there short. Unlike [`Self::collide`]'s
     /// `stands`, it doesn't need the move to have come down onto it: a client sends a landing
@@ -180,23 +248,28 @@ impl Hub {
         let Some(binding) = ctx.collision else {
             return false;
         };
+        if self.mod_box_supports(g, at) {
+            return true;
+        }
         let mut scene = SceneCollisions {
             world: ctx.world,
             binding,
             subject: None,
         };
-        if g.collision_exclusions.is_empty() {
-            return rests(g, at, &mut scene);
-        }
-        let boxes = g.collision_exclusions.boxes();
-        rests(
-            g,
-            at,
-            &mut Excluding {
-                world: &mut scene,
-                boxes,
-            },
-        )
+        g.with_client_collisions(|| {
+            if g.collision_exclusions.is_empty() {
+                return rests(g, at, &mut scene);
+            }
+            let boxes = g.collision_exclusions.boxes();
+            rests(
+                g,
+                at,
+                &mut Excluding {
+                    world: &mut scene,
+                    boxes,
+                },
+            )
+        })
     }
 
     /// A relative teleport by `delta` to `to`, keeping the player's rotation and motion
@@ -225,10 +298,11 @@ impl Hub {
         let ticks = self.ticks;
         self.guests.update(i, |g| {
             g.teleport_tick = ticks;
+            g.moves_before_teleport = g.moves.len();
             g.held_ticket_chunk = Some(g.ticket_chunk()); // teleport has no move
             g.pending_move = None;
-            g.movement_boundary = None;
-            g.clear_player_displacements();
+            g.movement.boundary = None;
+            g.displacements.clear();
             if let Some(p) = position {
                 g.position = p;
                 (g.previous_position, g.first_good) = (p, p); // connection.resetPosition
@@ -269,7 +343,7 @@ impl Hub {
         &mut self,
         conn: u32,
         world: &World,
-        binding: &BlockCollisionRegistry<'_>,
+        binding: &BlockCollisionRegistry,
         border: &horizon_core::geometry::border::BorderGeometry,
     ) {
         let Some(i) = self.guests.connection_index(conn) else {
@@ -285,20 +359,26 @@ impl Hub {
         if g.spectator() {
             return;
         }
+        let entities = self
+            .solids
+            .for_player(&self.entity_colliders, g.entity_id as u32);
         let scene = EntityCollisions {
             blocks: SceneCollisions {
                 world,
                 binding,
                 subject: None,
             },
-            entities: &self.entity_colliders,
+            entities: &entities,
             border: Some((border, [x, z])),
         };
-        let mut check =
-            check_scene_move(g, to, requested, requested, false, &|_| false, &[], scene);
-        if check.refusal.is_none() && enters_a_base(g, to, world, binding) {
-            check.refusal = Some(Cause::Block);
-        }
+        let check = g.with_client_collisions(|| {
+            let mut check =
+                check_scene_move(g, to, requested, requested, false, &|_| false, &[], scene);
+            if check.refusal.is_none() && enters_a_base(g, to, world, binding) {
+                check.refusal = Some(Cause::Block);
+            }
+            check
+        });
         self.guests.update(i, |g| {
             if let Some(pending) = g.pending_move.as_mut() {
                 if check.refusal.is_some() {
@@ -364,12 +444,7 @@ fn body(g: &Guest, at: [f64; 3]) -> Aabb {
 
 /// Whether guest `g` goes to `to` into or through a shulker box whose lid it is in: the box always
 /// blocks, whatever its lid does.
-fn enters_a_base(
-    g: &Guest,
-    to: [f64; 3],
-    world: &World,
-    binding: &BlockCollisionRegistry<'_>,
-) -> bool {
+fn enters_a_base(g: &Guest, to: [f64; 3], world: &World, binding: &BlockCollisionRegistry) -> bool {
     if world.shulkers.is_empty() {
         return false;
     }

@@ -36,8 +36,8 @@ fn rows() -> EntityTypeRows {
     )
 }
 
-/// The species of each living type drawn as a mob, where layers run: not the armour stand or the
-/// ender dragon.
+/// The species of each living type drawn as a mob: not the armour stand, whose own draw runs its
+/// layers, or the ender dragon, whose draw doesn't.
 fn species_of(id: &str) -> Option<Species> {
     match id {
         "minecraft:zombie" | "ruby:golem" => Some(Species::Zombie),
@@ -177,14 +177,11 @@ fn a_target_that_is_no_living_entity_type_is_refused_by_name() {
         Err("the entity layer for minecraft:player is refused: a player takes layers through its model (wide or slim)".into())
     );
     assert_eq!(
-        add("minecraft:armor_stand"),
-        Err("the entity layer for minecraft:armor_stand is refused: it draws through a route of its own, which does not run layers yet".into())
-    );
-    assert_eq!(
         add("minecraft:ender_dragon"),
         Err("the entity layer for minecraft:ender_dragon is refused: it draws through a route of its own, which does not run layers yet".into())
     );
     assert_eq!(add("minecraft:zombie"), Ok(()));
+    assert_eq!(add("minecraft:armor_stand"), Ok(()), "no mob, but living");
     assert_eq!(add("ruby:golem"), Ok(()), "a mod's living type");
     assert_eq!(
         event.add(LayerTarget::Player(PlayerModel::Slim), Raised::new(1.0)),
@@ -305,6 +302,14 @@ fn hiding_stock_layers_validates_target_and_supported_layers() {
             )
             .unwrap_err()
             .contains("minecraft:oak_boat")
+    );
+    let stand = LayerTarget::Entity("minecraft:armor_stand".into());
+    assert!(event.stock_layers(&stand).is_empty());
+    assert!(
+        event
+            .hide(stand, StockLayer::CustomHead)
+            .unwrap_err()
+            .contains("can't be hidden yet")
     );
     assert!(
         event

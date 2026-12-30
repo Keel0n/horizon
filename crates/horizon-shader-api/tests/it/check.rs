@@ -286,28 +286,37 @@ fn post(input: PostInput) -> vec4<f32> {
     check(&Pack::from_files(files).unwrap()).unwrap();
 }
 
-#[test]
-fn naming_either_end_flash_field_exposes_the_pair() {
-    let manifest = r#"
+fn post_manifest(id: &str, name: &str) -> String {
+    format!(
+        r#"
 schema = 1
-id = "end_flash"
-name = "End flash"
+id = "{id}"
+name = "{name}"
 version = "1"
 api = "0.2"
 [[post]]
 file = "post.wgsl"
-"#;
+"#
+    )
+}
+
+fn compose_post(manifest: &str, post: &str) -> String {
+    let files = [(MANIFEST, manifest), ("post.wgsl", post)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    let pack = Pack::from_files(files).unwrap();
+    check(&pack).unwrap();
+    horizon_shader_api::compose(&pack, StageKind::Post, "post.wgsl").text
+}
+
+#[test]
+fn naming_either_end_flash_field_exposes_the_pair() {
+    let manifest = post_manifest("end_flash", "End flash");
     for expression in ["frame.end_flash", "frame.end_flash_direction.y"] {
         let post = format!(
             "fn post(input: PostInput) -> vec4<f32> {{ return input.color * {expression}; }}"
         );
-        let files = [(MANIFEST, manifest), ("post.wgsl", post.as_str())]
-            .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
-            .into();
-        let pack = Pack::from_files(files).unwrap();
-        check(&pack).unwrap();
-        let composed =
-            horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+        let composed = compose_post(&manifest, &post);
         assert!(composed.contains("end_flash: f32"));
         assert!(composed.contains("end_flash_direction: vec3<f32>"));
     }
@@ -315,26 +324,13 @@ file = "post.wgsl"
 
 #[test]
 fn naming_either_block_selection_field_declares_both() {
-    let manifest = r#"
-schema = 1
-id = "selection"
-name = "Selection"
-version = "1"
-api = "0.2"
-[[post]]
-file = "post.wgsl"
-"#;
+    let manifest = post_manifest("selection", "Selection");
     for expression in [
         "frame.selected_block",
         "vec4<f32>(f32(frame.selected_block_material))",
     ] {
         let post = format!("fn post(input: PostInput) -> vec4<f32> {{ return {expression}; }}");
-        let files = [(MANIFEST, manifest), ("post.wgsl", post.as_str())]
-            .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
-            .into();
-        let pack = Pack::from_files(files).unwrap();
-        check(&pack).unwrap();
-        let composed = horizon_shader_api::compose(&pack, StageKind::Post, "post.wgsl").text;
+        let composed = compose_post(&manifest, &post);
         assert!(composed.contains("selected_block: vec4<f32>"));
         assert!(composed.contains("selected_block_material: u32"));
     }
@@ -342,46 +338,20 @@ file = "post.wgsl"
 
 #[test]
 fn naming_boss_battle_exposes_the_field() {
-    let manifest = r#"
-schema = 1
-id = "boss_battle"
-name = "Boss battle"
-version = "1"
-api = "0.2"
-[[post]]
-file = "post.wgsl"
-"#;
+    let manifest = post_manifest("boss_battle", "Boss battle");
     let post =
         "fn post(input: PostInput) -> vec4<f32> { return input.color * f32(frame.boss_battle); }";
-    let files = [(MANIFEST, manifest), ("post.wgsl", post)]
-        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
-        .into();
-    let pack = Pack::from_files(files).unwrap();
-    check(&pack).unwrap();
-    let composed = horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+    let composed = compose_post(&manifest, post);
     assert!(composed.contains("boss_battle: u32"));
 
     let plain = "fn post(input: PostInput) -> vec4<f32> { return input.color; }";
-    let files = [(MANIFEST, manifest), ("post.wgsl", plain)]
-        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
-        .into();
-    let pack = Pack::from_files(files).unwrap();
-    check(&pack).unwrap();
-    let composed = horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+    let composed = compose_post(&manifest, plain);
     assert!(!composed.contains("boss_battle: u32"));
 }
 
 #[test]
 fn naming_any_player_field_exposes_the_group() {
-    let manifest = r#"
-schema = 1
-id = "player_state"
-name = "Player state"
-version = "1"
-api = "0.2"
-[[post]]
-file = "post.wgsl"
-"#;
+    let manifest = post_manifest("player_state", "Player state");
     for expression in [
         "frame.health",
         "frame.mood",
@@ -391,13 +361,7 @@ file = "post.wgsl"
         let post = format!(
             "fn post(input: PostInput) -> vec4<f32> {{ return input.color * {expression}; }}"
         );
-        let files = [(MANIFEST, manifest), ("post.wgsl", post.as_str())]
-            .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
-            .into();
-        let pack = Pack::from_files(files).unwrap();
-        check(&pack).unwrap();
-        let composed =
-            horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+        let composed = compose_post(&manifest, &post);
         assert!(composed.contains("health: f32"));
         assert!(composed.contains("max_health: f32"));
         assert!(composed.contains("food: f32"));
@@ -421,22 +385,9 @@ file = "post.wgsl"
 
 #[test]
 fn a_pack_can_read_lightning_without_requesting_end_flash() {
-    let manifest = r#"
-schema = 1
-id = "lightning"
-name = "Lightning"
-version = "1"
-api = "0.2"
-[[post]]
-file = "post.wgsl"
-"#;
+    let manifest = post_manifest("lightning", "Lightning");
     let post = "fn post(input: PostInput) -> vec4<f32> { return frame.lightning; }";
-    let files = [(MANIFEST, manifest), ("post.wgsl", post)]
-        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
-        .into();
-    let pack = Pack::from_files(files).unwrap();
-    check(&pack).unwrap();
-    let composed = horizon_shader_api::compose(&pack, StageKind::Post, "post.wgsl").text;
+    let composed = compose_post(&manifest, post);
     assert!(composed.contains("lightning: vec4<f32>"));
     assert!(!composed.contains("end_flash: f32"));
 }
@@ -458,12 +409,7 @@ file = "post.wgsl"
     let post = "fn post(input: PostInput) -> vec4<f32> {\
         return vec4<f32>(f32(frame.biome_key) / 255.0);\
     }";
-    let files = [(MANIFEST, manifest), ("post.wgsl", post)]
-        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
-        .into();
-    let pack = Pack::from_files(files).unwrap();
-    check(&pack).unwrap();
-    let composed = horizon_shader_api::compose(&pack, StageKind::Post, "post.wgsl").text;
+    let composed = compose_post(manifest, post);
     assert!(composed.contains("biome_key: u32"));
 }
 
@@ -490,26 +436,13 @@ fn biome_key_is_the_first_entry_naming_the_biome() {
 
 #[test]
 fn naming_either_dynamic_light_field_declares_both() {
-    let manifest = r#"
-schema = 1
-id = "dynamic_lights"
-name = "Dynamic lights"
-version = "1"
-api = "0.2"
-[[post]]
-file = "post.wgsl"
-"#;
+    let manifest = post_manifest("dynamic_lights", "Dynamic lights");
     for expression in [
         "vec4<f32>(f32(frame.dynamic_light_count))",
         "frame.dynamic_lights[0]",
     ] {
         let post = format!("fn post(input: PostInput) -> vec4<f32> {{ return {expression}; }}");
-        let files = [(MANIFEST, manifest), ("post.wgsl", post.as_str())]
-            .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
-            .into();
-        let pack = Pack::from_files(files).unwrap();
-        check(&pack).unwrap();
-        let composed = horizon_shader_api::compose(&pack, StageKind::Post, "post.wgsl").text;
+        let composed = compose_post(&manifest, &post);
         assert!(composed.contains("dynamic_lights: array<vec4<f32>, 16>"));
         assert!(composed.contains("dynamic_light_count: u32"));
         assert!(!composed.contains("end_flash: f32"));
@@ -517,33 +450,25 @@ file = "post.wgsl"
 }
 
 #[test]
+fn held_light_does_not_require_item_ids_or_dynamic_lights() {
+    let manifest = post_manifest("hands", "Hands");
+    let post = "fn post(i: PostInput) -> vec4f { return vec4f(vec2f(frame.held_light), 0., 1.); }";
+    let composed = compose_post(&manifest, post);
+    assert!(composed.contains("held_light: vec2<u32>"));
+    assert!(!composed.contains("held_item: vec2<u32>"));
+    assert!(!composed.contains("dynamic_light_count: u32"));
+}
+
+#[test]
 fn naming_held_item_exposes_the_field() {
-    let manifest = r#"
-schema = 1
-id = "held_item"
-name = "Held item"
-version = "1"
-api = "0.2"
-[[post]]
-file = "post.wgsl"
-"#;
+    let manifest = post_manifest("held_item", "Held item");
     let post = "fn post(input: PostInput) -> vec4<f32> { return input.color * vec4<f32>(vec2<f32>(frame.held_item), 0.0, 1.0); }";
-    let files = [(MANIFEST, manifest), ("post.wgsl", post)]
-        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
-        .into();
-    let pack = Pack::from_files(files).unwrap();
-    check(&pack).unwrap();
-    let composed = horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+    let composed = compose_post(&manifest, post);
     assert!(composed.contains("held_item: vec2<u32>"));
     assert!(!composed.contains("boss_battle: u32"));
 
     let plain = "fn post(input: PostInput) -> vec4<f32> { return input.color; }";
-    let files = [(MANIFEST, manifest), ("post.wgsl", plain)]
-        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
-        .into();
-    let pack = Pack::from_files(files).unwrap();
-    check(&pack).unwrap();
-    let composed = horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+    let composed = compose_post(&manifest, plain);
     assert!(!composed.contains("held_item: vec2<u32>"));
 }
 
@@ -595,6 +520,129 @@ fn texture_reads_have_a_budget() {
             "override saturation: f32 = 1.1;\noverride tonemap: u32 = 1u;\nfn post(input: PostInput) -> vec4<f32> {{\n    var c = input.color;\n{reads}    return c;\n}}\n"
         ),
         "texture reads; a stage may write 64",
+    );
+}
+
+const GRADE_OPTIONS: &str = "override saturation: f32 = 1.1;\noverride tonemap: u32 = 1u;\n";
+
+fn grade_warnings(shader: &str) -> Vec<Problem> {
+    let mut files = sample().files;
+    files.insert(GRADE.into(), shader.as_bytes().to_vec());
+    let pack = Pack::from_files(files).unwrap();
+    let (_, warnings) = check::check_with_warnings(&pack).expect("valid shader API 0.2 pack");
+    warnings.into_iter().filter(|p| p.file == GRADE).collect()
+}
+
+fn warning(shader: &str, expected: &str) {
+    let warnings = grade_warnings(shader);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].message.contains(expected), "{warnings:?}");
+}
+
+#[test]
+fn a_loop_without_a_proven_bound_is_advisory() {
+    for body in [
+        "var i = 0u; while i < tonemap { i++; }",
+        "for (var i = 0u; i < tonemap; i++) {}",
+        "for (var i = 0; i < 4; i++) { i += 1; }",
+        "for (var i: i32 = 2147483646; i <= 2147483647; i++) {}",
+    ] {
+        let shader = format!(
+            "{GRADE_OPTIONS}fn post(input: PostInput) -> vec4<f32> {{\n    {body}\n    return input.color;\n}}\n"
+        );
+        warning(&shader, "cannot bound this loop");
+    }
+    // Only Horizon's helper promises the renderer's per-cell limit.
+    let shader = "fn ray_lights_near(p: vec3<f32>) -> vec2<u32> { return vec2<u32>(u32(p.x)); }
+fn post(input: PostInput) -> vec4<f32> {
+    let near = ray_lights_near(input.color.rgb);
+    var color = input.color;
+    for (var i = 0u; i < near.y; i++) { color *= 0.5; }
+    return color;
+}
+";
+    warning(
+        &format!("{GRADE_OPTIONS}{shader}"),
+        "cannot bound this loop",
+    );
+}
+
+#[test]
+fn sampling_cost_follows_the_loops_that_actually_run() {
+    // 7 × 7 reads, then 15 on either branch. The renderer itself also
+    // reads the input color and depth, outside the pack's function.
+    let shader = "const taps: i32 = 7;
+fn tap(x: i32, y: i32) -> vec4<f32> {
+    return textureLoad(previous, vec2<i32>(x, y), 0);
+}
+fn post(input: PostInput) -> vec4<f32> {
+    var color = input.color;
+    for (var x = 0; x < taps; x++) {
+        for (var y = 0; y < taps; y++) { color += tap(x, y); }
+    }
+    if input.uv.x > 0.5 {
+        for (var j = 14; j >= 0; j--) { color += textureLoad(previous, vec2<i32>(0, j), 0); }
+    } else {
+        for (var j = 0; 30 > j; j += 2) { color += tap(j, 0); }
+    }
+    return color / 65.0;
+}
+";
+    let shader = format!("{GRADE_OPTIONS}{shader}");
+    assert!(
+        grade_warnings(&shader).is_empty(),
+        "exactly 64 texture reads"
+    );
+    for init in ["for (var j = 15;", "var j = 14; j = 15; for (;"] {
+        warning(
+            &shader.replace("for (var j = 14;", init),
+            "65 texture reads after expanding calls and loops",
+        );
+    }
+}
+
+#[test]
+fn an_early_return_skips_the_following_texture_read() {
+    let shader = "fn tap(k: i32) -> vec4<f32> {
+    if k > 30 { return textureLoad(previous, vec2<i32>(k, 0), 0); }
+    return textureLoad(previous, vec2<i32>(0, k), 0);
+}
+fn post(input: PostInput) -> vec4<f32> {
+    var color = input.color;
+    for (var i = 0; i < 64; i++) { color += tap(i); }
+    return color / 65.0;
+}
+";
+    let shader = format!("{GRADE_OPTIONS}{shader}");
+    assert!(
+        grade_warnings(&shader).is_empty(),
+        "one texture read per call"
+    );
+    warning(
+        &shader.replace("i < 64", "i < 65"),
+        "65 texture reads after expanding calls and loops",
+    );
+}
+
+#[test]
+fn each_helper_invocation_counts_toward_the_budgets() {
+    let reads = "    color += tap();\n".repeat(65);
+    warning(
+        &format!(
+            "{GRADE_OPTIONS}fn tap() -> vec4<f32> {{ return textureLoad(previous, vec2<i32>(0), 0); }}\n\
+             fn post(input: PostInput) -> vec4<f32> {{\n    var color = input.color;\n{reads}    return color;\n}}\n"
+        ),
+        "65 texture reads after expanding calls and loops",
+    );
+
+    let work = "    value += 1.0;\n".repeat(100);
+    let calls = "    value += grade(input.color.r);\n".repeat(200);
+    warning(
+        &format!(
+            "{GRADE_OPTIONS}fn grade(start: f32) -> f32 {{\n    var value = start;\n{work}    return value;\n}}\n\
+             fn post(input: PostInput) -> vec4<f32> {{\n    var value = 0.0;\n{calls}    return input.color + vec4<f32>(value);\n}}\n"
+        ),
+        "expressions after expanding calls and loops",
     );
 }
 
@@ -669,6 +717,64 @@ fn a_vertex_stage_checks_alone_and_joins_the_material() {
     };
     assert!(source(StageKind::Vertex));
     assert!(source(StageKind::Material));
+}
+
+#[test]
+fn quad_uv_center_is_opt_in_and_shared_with_the_material() {
+    let mut files = sample().files;
+    let manifest = String::from_utf8(files[MANIFEST].clone()).unwrap();
+    files.insert(
+        MANIFEST.into(),
+        format!("{manifest}\n[vertex]\nfile = \"corner.wgsl\"\n").into_bytes(),
+    );
+    for (input, enabled) in [
+        ("i.position", false),
+        ("i.position /* quad_uv_center: vec3<f32> */", false),
+        ("i.position // quad_uv_center: vec3<f32>\n", false),
+        ("i.quad_uv_center", true),
+    ] {
+        files.insert(
+            "corner.wgsl".into(),
+            format!("fn vertex(i: VertexInput) -> vec3<f32> {{ return {input}; }}").into_bytes(),
+        );
+        let report = check(&Pack::from_files(files.clone()).unwrap()).unwrap();
+        for kind in [StageKind::Vertex, StageKind::Material] {
+            let stage = report.stages.iter().find(|s| s.kind == kind).unwrap();
+            assert_eq!(
+                horizon_shader_api::stages::has_quad_uv_input(&stage.source),
+                enabled
+            );
+        }
+    }
+}
+
+#[test]
+fn block_emission_is_opt_in_and_shared_with_the_material() {
+    let mut files = sample().files;
+    let manifest = String::from_utf8(files[MANIFEST].clone()).unwrap();
+    files.insert(
+        MANIFEST.into(),
+        format!("{manifest}\n[vertex]\nfile = \"corner.wgsl\"\n").into_bytes(),
+    );
+    for (input, enabled) in [
+        ("i.position", false),
+        ("i.position /* block_emission: f32 */", false),
+        ("i.position // block_emission: f32\n", false),
+        ("i.position * i.block_emission", true),
+    ] {
+        files.insert(
+            "corner.wgsl".into(),
+            format!("fn vertex(i: VertexInput) -> vec3<f32> {{ return {input}; }}").into_bytes(),
+        );
+        let report = check(&Pack::from_files(files.clone()).unwrap()).unwrap();
+        for kind in [StageKind::Vertex, StageKind::Material] {
+            let stage = report.stages.iter().find(|s| s.kind == kind).unwrap();
+            assert_eq!(
+                horizon_shader_api::stages::has_block_emission_input(&stage.source),
+                enabled
+            );
+        }
+    }
 }
 
 #[test]
@@ -1170,6 +1276,45 @@ fn a_traced_post_stage_is_checked_without_the_scene_and_with_it() {
     );
 }
 
+#[test]
+fn post_hit_tint_and_optional_frame_fields_do_not_expand_the_pixel_input() {
+    let report = lit("fn post(input: PostInput) -> vec4<f32> {
+            let hit = trace(view_position(input.uv, input.depth), frame.sun_direction, 16.0);
+            return hit.shaded_tint * (frame.previous_jitter.x + f32(frame.boss_battle));
+        }")
+    .unwrap();
+    let post = &report.stages[0];
+    assert!(!post.traces_lights() && !post.traces_entities() && !post.traces_looks());
+    let has = |module: &naga::Module, ty: &str, field: &str| {
+        let (_, ty) = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some(ty))
+            .unwrap();
+        let naga::TypeInner::Struct { members, .. } = &ty.inner else {
+            panic!("expected a struct");
+        };
+        members.iter().any(|m| m.name.as_deref() == Some(field))
+    };
+    for module in [&post.module, post.scene.as_ref().unwrap()] {
+        assert!(has(module, "RayHit", "shaded_tint"));
+        assert!(!has(module, "PostInput", "shaded_tint"));
+    }
+    let tonemap = &report.stages[1];
+    assert!(tonemap.scene.is_none());
+    for module in [&post.module, post.scene.as_ref().unwrap(), &tonemap.module] {
+        for field in [
+            "has_ray_tracing",
+            "jitter",
+            "previous_jitter",
+            "boss_battle",
+        ] {
+            assert!(has(module, "Frame", field), "{field}");
+        }
+        assert!(!has(module, "Frame", "moon_phase"));
+    }
+}
+
 /// Spec #16011 item 5: turning its rays off is the pack's choice. A bool option's `override` may
 /// guard `trace`: the stage is taken with the option off and on, without the scene and with it.
 #[test]
@@ -1602,6 +1747,18 @@ fn a_ray_from_a_vertex_shader_is_refused() {
     let plain = "fn vertex(input: VertexInput) -> vec3<f32> { return input.position; }\n";
     let keys = format!("{keys}[displacement]\n");
     traced_material(&both, &keys, &[("vertex.wgsl", plain)]).unwrap();
+}
+
+#[test]
+fn vertex_pass_is_available_with_and_without_shaded_tint() {
+    let keys = "[vertex]\nfile = \"vertex.wgsl\"\n";
+    for tint in ["tint", "shaded_tint"] {
+        let vertex = format!(
+            "fn vertex(i: VertexInput) -> vec3f {{\n\
+             return i.position + select(vec3f(0.), i.{tint}.rgb * i.section_visibility, i.translucent);\n}}\n"
+        );
+        traced_material(MATERIAL, keys, &[("vertex.wgsl", &vertex)]).unwrap();
+    }
 }
 
 /// A post pass that reads the entity layer: what of an entity the sun's ray meets first.
@@ -2132,6 +2289,263 @@ fn looks_are_read_through_pointers_copies_and_other_files() {
     assert!(missed.is_empty(), "missed: {missed:?}");
     let plain = "fn vertex(input: VertexInput) -> vec3<f32> { return input.position; }\n";
     assert!(!reads_looks(PLAIN, &[], Some(plain)));
+}
+
+#[test]
+fn shadow_outputs_must_match_the_target_count() {
+    let build = |count: u32| {
+        let manifest = format!(
+            r#"schema = 1
+id = "p"
+name = "P"
+version = "1"
+api = "0.2"
+[[post]]
+file = "post.wgsl"
+[shadow]
+file = "caster.wgsl"
+extra_outputs = {count}
+"#
+        );
+        let caster = "fn preserve(t: f32) -> bool { return t >= 0.0; }
+        fn shadow(input: ShadowInput) -> ShadowOutput {
+            if !preserve(input.time) { discard; }
+            return ShadowOutput(input.transmission, input.sprite, vec4<f32>(input.tint, 1.0));
+        }";
+        let post = "fn post(input: PostInput) -> vec4<f32> {
+            return textureLoad(horizon_shadow_extra_1, vec2<i32>(0), 0);
+        }";
+        let files = [
+            (MANIFEST, manifest.as_str()),
+            ("post.wgsl", post),
+            ("caster.wgsl", caster),
+        ]
+        .map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()))
+        .into();
+        Pack::from_files(files)
+    };
+    let Err(error) = build(3) else {
+        panic!("manifest must reject a third output");
+    };
+    assert!(error.contains("accepts 0..=2"), "{error}");
+    let report = check(&build(2).unwrap()).unwrap();
+    assert!(report.shadow_animated);
+    assert!(
+        report
+            .shadow_source
+            .unwrap()
+            .contains("horizon_caster_ShadowOutput")
+    );
+    for invalid in [0, 1] {
+        assert!(check(&build(invalid).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn entity_shadow_function_is_checked_in_isolation() {
+    let manifest = "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n\
+                    [[post]]\nfile = \"post.wgsl\"\n[shadow]\nentity_file = \"caster.wgsl\"\n";
+    let build = |source: &str| {
+        let files = [
+            (MANIFEST, manifest),
+            ("post.wgsl", POST),
+            ("caster.wgsl", source),
+        ]
+        .map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()))
+        .into();
+        check(&Pack::from_files(files).unwrap())
+    };
+    let good = "fn entity_shadow(input: EntityShadowInput) -> bool {
+        return input.covered && input.sprite.a * input.alpha > 0.7;
+    }";
+    assert!(build(good).unwrap().entity_shadow_source.is_some());
+    assert!(build(&format!("// alias Frame = f32;\n{good}")).is_ok());
+    for bad in [
+        format!("alias Frame = f32;\n{good}"),
+        format!("alias Frame = EntityShadowInput;\n{good}"),
+        good.replace("entity_shadow(", "wrong("),
+        good.replace("bool", "vec3<f32>"),
+        format!("@group(0) @binding(0) var t: texture_2d<f32>;\n{good}"),
+        format!("@compute @workgroup_size(1) fn extra() {{}}\n{good}"),
+    ] {
+        assert!(build(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn both_shadow_files_reach_the_report() {
+    let manifest = "schema=1\nid=\"p\"\nname=\"P\"\nversion=\"1\"\napi=\"0.2\"\n[[post]]\nfile=\"post.wgsl\"\n[shadow]\nfile=\"terrain.wgsl\"\nentity_file=\"entity.wgsl\"";
+    let files = [
+        (MANIFEST, manifest),
+        ("post.wgsl", POST),
+        (
+            "terrain.wgsl",
+            "fn shadow(i: ShadowInput) -> vec4f { if i.time < 0.0 { discard; } return i.transmission; }",
+        ),
+        (
+            "entity.wgsl",
+            "fn entity_shadow(i: EntityShadowInput) -> bool { return i.covered; }",
+        ),
+    ]
+    .map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()))
+    .into();
+    let report = check(&Pack::from_files(files).unwrap()).unwrap();
+    assert!(report.shadow_animated);
+    assert!(report.shadow_source.unwrap().contains("i.transmission"));
+    assert!(report.entity_shadow_source.unwrap().contains("i.covered"));
+}
+
+#[test]
+fn shadow_helpers_with_unicode_names_do_not_collide_with_vertex_helpers() {
+    let manifest = r#"schema = 1
+id = "p"
+name = "P"
+version = "1"
+api = "0.2"
+[material]
+file = "material.wgsl"
+[vertex]
+file = "vertex.wgsl"
+[shadow]
+file = "caster.wgsl"
+"#;
+    for name in ["lumière", "日光", "a\u{301}", "_빛2"] {
+        let helper = format!("fn {name}(v: f32) -> f32 {{ return v; }}");
+        let vertex = format!(
+            "{helper} fn vertex(i: VertexInput) -> vec3f {{ return i.position * {name}(1.0); }}"
+        );
+        let caster = format!(
+            "{helper} fn shadow(i: ShadowInput) -> vec4f {{ return i.transmission * {name}(1.0); }}"
+        );
+        let files = [
+            (MANIFEST, manifest),
+            (
+                "material.wgsl",
+                "fn material(i: MaterialInput) -> Surface { return Surface(i.albedo); }",
+            ),
+            ("vertex.wgsl", &vertex),
+            ("caster.wgsl", &caster),
+        ]
+        .map(|(file, text)| (file.to_owned(), text.as_bytes().to_vec()))
+        .into();
+        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+        let stage = report
+            .stages
+            .iter()
+            .find(|s| s.kind == StageKind::Vertex)
+            .unwrap();
+        let joined = format!("{}\n{}", stage.source, report.shadow_source.unwrap());
+        naga::front::wgsl::parse_str(&joined).unwrap_or_else(|err| panic!("{name}: {err}"));
+    }
+}
+
+#[test]
+fn shadow_helpers_can_use_the_clock_and_a_shadow_only_option() {
+    let manifest = r#"schema = 1
+id = "p"
+name = "P"
+version = "1"
+api = "0.2"
+[[post]]
+file = "post.wgsl"
+[shadow]
+file = "caster.wgsl"
+[[options]]
+id = "cutoff"
+name = "Cutoff"
+type = "float"
+default = 0.5
+min = 0.0
+max = 1.0
+"#;
+    let build = |source: &str| {
+        let files = [
+            (MANIFEST, manifest),
+            ("post.wgsl", POST),
+            ("caster.wgsl", source),
+        ]
+        .map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()))
+        .into();
+        check(&Pack::from_files(files).unwrap())
+    };
+    let source = "override cutoff: f32;
+        fn keep(t: f32) -> bool { return fract(t) >= cutoff; }
+        fn shadow(input: ShadowInput) -> vec4<f32> {
+            if !keep(input.time) { discard; }
+            return input.transmission;
+        }";
+    let joined = build(source).unwrap().shadow_source.unwrap();
+    assert!(joined.contains("horizon_caster_keep"));
+    assert!(joined.contains("horizon_caster_cutoff"));
+    assert!(build(&source.replace("cutoff", "missing")).is_err());
+    assert!(build(&source.replace("override", "@id(0) override")).is_err());
+}
+
+#[test]
+fn terrain_shadow_function_is_checked_in_isolation() {
+    let manifest = "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n\
+                    [[post]]\nfile = \"post.wgsl\"\n[shadow]\nfile = \"caster.wgsl\"\n";
+    let build = |source: &str| {
+        let files = [
+            (MANIFEST, manifest),
+            ("post.wgsl", POST),
+            ("caster.wgsl", source),
+        ]
+        .map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()))
+        .into();
+        check(&Pack::from_files(files).unwrap())
+    };
+    let good = "fn shadow(input: ShadowInput) -> vec4<f32> {
+        if !input.covered && input.sprite.a < 0.3 { discard; }
+        return input.transmission;
+    }";
+    assert!(build(good).unwrap().shadow_source.is_some());
+    for constructor in [
+        "ShadowInput()",
+        "ShadowInput(input.sprite, input.tint, input.uv, input.material, input.translucent, input.fluid, input.covered, input.transmission, input.time)",
+    ] {
+        let file = good.replace(
+            "return input.transmission;",
+            &format!("return {constructor}.transmission;"),
+        );
+        assert!(
+            build(&file)
+                .err()
+                .unwrap()
+                .iter()
+                .any(|p| p.message.contains("don't construct"))
+        );
+    }
+    assert!(build(&format!("// alias Frame = f32;\n{good}")).is_ok());
+    for bad in [
+        format!("alias Frame = f32;\n{good}"),
+        format!("alias Frame = ShadowInput;\n{good}"),
+        good.replace("shadow(", "wrong("),
+        good.replace("vec4<f32>", "vec3<f32>"),
+        format!("@group(0) @binding(0) var t: texture_2d<f32>;\n{good}"),
+        format!("@compute @workgroup_size(1) fn extra() {{}}\n{good}"),
+    ] {
+        assert!(build(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn shadow_sprite_is_opt_in_and_keeps_the_transmission_map() {
+    let source = "fn post(input: PostInput) -> vec4<f32> {
+        let p = vec2<i32>(input.uv * vec2<f32>(textureDimensions(shadow_color)));
+        return textureLoad(shadow_color, p, 0) + textureLoad(horizon_shadow_sprite, p, 0);
+    }";
+    for settings in ["", "[shadow]\n", "[shadow]\nsprite = false\n"] {
+        assert!(post_pack(source, TONEMAP, settings).is_err());
+    }
+    let report = post_pack(source, TONEMAP, "[shadow]\nsprite = true\n").unwrap();
+    assert!(
+        report
+            .stages
+            .iter()
+            .any(|s| s.reads("horizon_shadow_sprite") && s.reads("shadow_color"))
+    );
+    assert!(!report.looks());
 }
 
 /// What doesn't read a look field leaves the looks off, however near it comes: a post pass

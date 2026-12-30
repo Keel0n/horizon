@@ -11,8 +11,11 @@ mod draw;
 #[path = "stations/tooltip.rs"]
 mod tooltip;
 use super::smithing_icons::smithing_slot_icons;
+pub(super) use tooltip::HoveredTooltip;
 
 thread_local! {
+    #[cfg(test)]
+    static TOOLTIP_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Nesting depth of tooltip mod callbacks on this thread; re-entrant `ItemResource::tooltip`
     /// queries fall back to base lines while non-zero.
     static IN_TOOLTIP_CALLBACK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -720,6 +723,14 @@ impl Game<'_> {
         }
         s.result = result;
     }
+    /// Recreate the result on a rename, discarding the mod's answer for
+    /// the previous name (`AnvilMenu.setItemName`).
+    pub(super) fn refresh_open_anvil(&mut self) {
+        if let Some(s) = self.station.as_mut().filter(|s| s.kind == Kind::Anvil) {
+            s.anvil_answer = None;
+            self.station_changed();
+        }
+    }
     /// `slotsChanged` / `createResult` for the open station.
     pub(super) fn station_changed(&mut self) {
         let Some(mut s) = self.station.take() else {
@@ -758,18 +769,20 @@ impl Game<'_> {
                     .as_ref()
                     .map(|i| self.stack_hover_name(i))
                     .unwrap_or_default();
+                // The preview is the server's answer shown early: read the
+                // authoritative item tags, not the owner's prepared table.
+                let preview_items = self.anvil_preview_items();
                 s.anvil = stations::anvil_result(
                     &enchantments,
-                    items,
+                    &preview_items,
                     s.inputs[0].as_ref(),
                     s.inputs[1].as_ref(),
                     Some(&name),
                     &hover,
                     creative,
                 );
-                // AnvilUpdateEvent on a server's client menu, as on the
-                // server: asked when an input or the name changed (this
-                // recomputes on every click), its answer kept until then.
+                // AnvilUpdateEvent keeps its answer until an input or the
+                // name changes, just as on the server.
                 // An empty left slot has no result and forgets the answer.
                 if s.inputs[0].is_none() {
                     s.anvil_answer = None;
@@ -1089,6 +1102,9 @@ impl Game<'_> {
         };
         let (pos, kind) = (s.pos, s.kind);
         if kind == Kind::Anvil {
+            // `createResult` ran even if a swap left identical inputs.
+            // Ask the hook again using the current tags, as the server does.
+            s.anvil_answer = None;
             s.anvil.cost = menu.data[0];
             s.anvil.repair_item_count_cost = menu.anvil.repair_count;
             s.anvil.only_renaming = menu.anvil.only_renaming;
@@ -1327,14 +1343,7 @@ impl Game<'_> {
         if self.station.is_none() && (!self.brewing_open() || self.remote.is_some()) {
             return false;
         }
-        let Some(size) = self
-            .renderer
-            .as_ref()
-            .map(|r| [r.config.width, r.config.height])
-        else {
-            return true;
-        };
-        let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
+        let batch = HudBatch::new(self.slot_viewport(), self.settings.gui_scale_inputs());
         let (ox, oy) = self.inventory_origin(&batch);
         let local = (cursor.0 - ox, cursor.1 - oy);
         let shift = self.has_shift_down();
@@ -1545,9 +1554,7 @@ impl Game<'_> {
         } else if let Some(t) = text {
             s.rename.insert_text(t);
         }
-        s.name.clone_from(&s.rename.value);
-        self.station_changed();
-        self.remote_anvil_rename();
+        self.anvil_name_edited();
     }
     /// `AnvilScreen.keyPressed`: the rename box handles the key.
     pub(super) fn station_key(&mut self, key: winit::keyboard::KeyCode) -> bool {
@@ -1560,9 +1567,7 @@ impl Game<'_> {
         if !s.rename.key(key, ctrl, shift) {
             return false;
         }
-        s.name.clone_from(&s.rename.value);
-        self.station_changed();
-        self.remote_anvil_rename();
+        self.anvil_name_edited();
         true
     }
     /// Ctrl+A/C/V/X in the anvil's rename box (an `EditBox` of 50) or the
@@ -1576,8 +1581,25 @@ impl Game<'_> {
             return;
         };
         if s.rename.shortcut(shortcut, &mut self.clipboard) {
-            s.name.clone_from(&s.rename.value);
-            self.station_changed();
+            self.anvil_name_edited();
+        }
+    }
+    /// `AnvilScreen.onNameChanged`: caret movement and selection leave
+    /// the result alone. The item's default name is sent as an empty name.
+    fn anvil_name_edited(&mut self) {
+        let Some(mut s) = self
+            .station
+            .take_if(|s| s.kind == Kind::Anvil && s.name != s.rename.value)
+        else {
+            return;
+        };
+        // A predicted input change can reset the box before its name is sent.
+        let previous = self.anvil_item_name(&s);
+        s.name.clone_from(&s.rename.value);
+        let changed = self.anvil_item_name(&s) != previous;
+        self.station = Some(s);
+        if changed {
+            self.refresh_open_anvil();
             self.remote_anvil_rename();
         }
     }
@@ -1648,8 +1670,8 @@ impl Game<'_> {
         };
         let cell = sheet.texels((atlas.width, atlas.height)).0 / 16;
         let (px, py) = (
-            (sheet.u0 * atlas.width as f32) as u32,
-            (sheet.v0 * atlas.height as f32) as u32,
+            (sheet.u0 * atlas.width as f32).round() as u32,
+            (sheet.v0 * atlas.height as f32).round() as u32,
         );
         let mut cursor = x;
         for ch in text.chars() {
@@ -1827,6 +1849,8 @@ impl Game<'_> {
         advanced: bool,
         mod_callbacks: bool,
     ) -> Vec<(horizon_client::text::Text, u32)> {
+        #[cfg(test)]
+        TOOLTIP_BUILDS.with(|n| n.set(n.get() + 1));
         let _tooltip_callback_guard = mod_callbacks.then(TooltipCallbackGuard::enter);
         let e: &Enchantments = self.active_enchantment_definitions();
         let color = self.rarity_color(stack);
@@ -1866,7 +1890,6 @@ impl Game<'_> {
         // HangingEntityItem.appendHoverText: a painting's variant, its title,
         // author and size, or in a creative tab "Random variant".
         if &*stack.item == "minecraft:painting" && display.shows("minecraft:painting/variant") {
-            use horizon_client::text::Text;
             if let Some(v) = self.painting_variants().of_stack(stack) {
                 for part in [&v.title, &v.author].into_iter().flatten() {
                     let text = horizon_client::component::to_text(part, &mut |_| Text::empty());
@@ -1892,11 +1915,8 @@ impl Game<'_> {
             lines.extend(own);
         }
         // The component details, marked for the placements of the registered appenders.
-        let appenders = if mod_callbacks {
-            mod_api::__private::tooltip_appenders()
-        } else {
-            &[]
-        };
+        let appenders = mod_callbacks.then(mod_api::__private::tooltip_appenders);
+        let appenders = appenders.as_deref().unwrap_or_default();
         let mut details = horizon_client::item_tooltip::DetailMarks::new(!appenders.is_empty());
         details.start("minecraft:tropical_fish/pattern", lines.len());
         // TropicalFish.Pattern.addToTooltip.
@@ -2223,7 +2243,7 @@ impl Game<'_> {
             // would answer for the types it knows.
             match block_entity_item::spawner_entity(stack, |id| {
                 !self.entity_types_loaded()
-                    || self.entity_type_exists(id)
+                    || self.exported_entity_type_exists(id)
                     || self.res.mob_types().get(id).is_some()
             }) {
                 Some(id) => {
@@ -2463,8 +2483,11 @@ impl Game<'_> {
         };
         let atlas = &self.gui.atlas;
         let (x, y, w, h) = Self::tooltip_geometry(atlas, &lines, at, screen, [0.0; 2]);
-        self.tooltip_box(batch, None, x, y, w, h);
-        Self::tooltip_text(batch, atlas, &lines, x, y);
+        let (scale, offset) = self.tooltip_transform(None, [x, y, w, h], screen);
+        batch.draw_transformed([x, y], scale, offset, |batch| {
+            self.tooltip_box(batch, None, x, y, w, h);
+            Self::tooltip_text(batch, atlas, &lines, x, y);
+        });
     }
     /// A tooltip's lines with their legacy codes resolved and their colours.
     fn resolved<T: Clone + Into<horizon_client::text::Text>>(
@@ -2706,7 +2729,25 @@ impl Game<'_> {
             return;
         }
         if let Some(stack) = stack {
-            self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
+            if slot
+                .checked_sub(300)
+                .is_some_and(|slot| self.playing_next_slot() == Some(slot))
+            {
+                // `JukeboxScreen.createSlotTooltip`.
+                let mut lines = self.stack_tooltip(&stack);
+                lines.push((
+                    horizon_client::text::Text::tr("record.playingNext", &[]),
+                    u32::MAX,
+                ));
+                self.draw_item_tooltip(batch, &stack, lines, cursor, true);
+                return;
+            }
+            let lines = self.hovered_slot_lines(&stack);
+            if !lines.is_empty()
+                || horizon_client::item_tooltip::tooltip_display(&stack).name_visible(false)
+            {
+                self.draw_item_tooltip(batch, &stack, lines, cursor, true);
+            }
         } else if let Some(text) = self.crafter_tooltip(slot) {
             self.draw_tooltip_lines(
                 batch,
@@ -2834,14 +2875,14 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    use mod_api::{ItemTooltipEvent, ModEntry, Mods};
+    use std::sync::{Arc, atomic::Ordering};
+
     #[test]
     #[ignore = "daily"]
     fn anvil_subscriber_probe_and_answer_cache() {
-        use mod_api::{self, AnvilUpdateEvent, Flow, HookId, Hooks, HostSide, ModEntry};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
+        use mod_api::{self, AnvilUpdateEvent, Flow, HookId, Hooks, HostSide};
+        use std::sync::atomic::AtomicUsize;
 
         struct DefaultMod;
         #[mod_api::__subscriptions]
@@ -2911,13 +2952,9 @@ mod tests {
     #[ignore = "daily"]
     fn a_mods_anvil_menu_runs_the_anvil_update_listeners() {
         use mod_api::{
-            self, AnvilUpdateEvent, AnvilUpdateInputs, Flow, Hooks, HostSide, ItemStack, ModEntry,
-            PlayerRef,
+            self, AnvilUpdateEvent, AnvilUpdateInputs, Flow, Hooks, HostSide, ItemStack, PlayerRef,
         };
-        use std::sync::{
-            Arc, Mutex,
-            atomic::{AtomicBool, Ordering},
-        };
+        use std::sync::{Mutex, atomic::AtomicBool};
 
         let api_stack = |id: &str, count: u32| -> ItemStack {
             crate::game::api_values::test_snapshot(&super::ItemStack::new(id, count))
@@ -3114,8 +3151,110 @@ mod tests {
     }
     #[test]
     #[ignore = "daily"]
+    fn hovered_plain_block_tracks_live_tooltip_inputs() {
+        use horizon_client::lang::{Language, scoped};
+        use horizon_client::options_file::V;
+        use horizon_core::nbt::Tag;
+        use mod_api::{ClientHost, Hooks};
+        use std::sync::atomic::AtomicUsize;
+
+        struct Listener(Arc<AtomicUsize>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Listener {
+            fn item_tooltip(&self, _: &dyn ClientHost, event: &mut ItemTooltipEvent<'_>) {
+                let frame = self.0.fetch_add(1, Ordering::Relaxed);
+                event
+                    .lines
+                    .push((mod_api::Text::literal(frame.to_string()), u32::MAX));
+            }
+        }
+
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let stone = super::ItemStack::new("minecraft:stone", 1);
+            game.settings
+                .file
+                .set("advancedItemTooltips", V::Bool(false));
+            let compare = |game: &mut super::Game<'_>, stack: &super::ItemStack| {
+                let expected = game.stack_tooltip(stack);
+                assert_eq!(game.hovered_slot_lines(stack), expected);
+                assert_eq!(game.hovered_slot_lines(stack), expected);
+            };
+            game.screen = super::Screen::Inventory;
+            game.inventory[0] = Some(stone.clone());
+            let batch = super::HudBatch::scratch([640, 480]);
+            let (x, y) = game.inventory_origin(&batch);
+            let (sx, sy) = game.slot_position(0);
+            game.cursor = (x + sx + 8.0, y + sy + 8.0).into();
+            // Compare the same stationary hover with a cold entry on every
+            // draw and with one entry shared across the draws.
+            for cold in [true, false] {
+                game.hovered_tooltip = None;
+                super::TOOLTIP_BUILDS.with(|n| n.set(0));
+                for _ in 0..240 {
+                    if cold {
+                        game.hovered_tooltip = None;
+                    }
+                    let mut batch = super::HudBatch::scratch([640, 480]);
+                    game.draw_slot_tooltip(&mut batch);
+                    assert!(!batch.vertices.is_empty());
+                }
+                let builds = super::TOOLTIP_BUILDS.with(|n| n.get());
+                eprintln!("240 slot draws cold={cold} builds {builds}");
+                assert_eq!(builds, if cold { 240 } else { 1 });
+            }
+            for label in ["Stone", "Pierre"] {
+                let language =
+                    Language::of("en_us", [("block.minecraft.stone".into(), label.into())]);
+                scoped(language, || compare(game, &stone));
+            }
+            compare(game, &stone);
+            let mut custom = stone.clone();
+            custom.data_mut().custom_name = Some(Tag::String("Named".into()));
+            compare(game, &custom);
+            custom.data_mut().set_other(
+                "minecraft:tooltip_display",
+                Some(Tag::compound([("hide_tooltip", Tag::Byte(1))])),
+            );
+            compare(game, &custom);
+            game.level.enabled_features = ["example:only".into()].into();
+            compare(game, &stone);
+            game.level.enabled_features = Default::default();
+            game.settings
+                .file
+                .set("advancedItemTooltips", V::Bool(true));
+            compare(game, &stone);
+            let mut map = super::ItemStack::new("minecraft:filled_map", 1);
+            map.data_mut().map_id = Some(7);
+            compare(game, &map);
+            game.maps.data.insert(
+                7,
+                crate::game::maps::MapData::fresh(0.0, 0.0, 2, "minecraft:overworld"),
+            );
+            compare(game, &map);
+            game.maps.data.get_mut(7).unwrap().locked = true;
+            compare(game, &map);
+            game.settings
+                .file
+                .set("advancedItemTooltips", V::Bool(false));
+            compare(game, &stone);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mods = vec![ModEntry::new("hover", Box::new(Listener(calls.clone())))].into();
+            let mut expected = game.stack_tooltip(&stone);
+            mod_platform::testing::with_mods(mods, || {
+                for frame in 0..3 {
+                    expected.push((super::Text::literal(frame.to_string()), u32::MAX));
+                    assert_eq!(game.hovered_slot_lines(&stone), expected);
+                    expected.pop();
+                }
+            });
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn resource_tooltip_uses_inventory_lines_and_explicit_flags() {
-        use mod_api::{ItemResource, TooltipElement};
+        use mod_api::ItemResource;
 
         crate::game::native_entity_refs::tests::with_client_game(|game| {
             let stack = super::ItemStack::new("minecraft:iron_sword", 1);
@@ -3144,11 +3283,10 @@ mod tests {
     #[ignore = "daily"]
     fn resource_tooltip_includes_mod_edits_and_falls_back_to_base_lines_reentrantly() {
         use mod_api::{
-            self, ClientHost, Hooks, ItemPart, ItemResource, ItemTooltipEvent, ModEntry, Mods,
-            Registrar, TooltipAppendContext, TooltipAppender, TooltipElement, TooltipEvent,
-            TooltipPlacement,
+            self, ClientHost, Hooks, ItemPart, ItemResource, Registrar, TooltipAppendContext,
+            TooltipAppender, TooltipEvent, TooltipPlacement,
         };
-        use std::sync::{Arc, Mutex};
+        use std::sync::Mutex;
 
         #[derive(Clone)]
         struct PartLine;
@@ -3265,10 +3403,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn tooltip_part_lines_come_after_the_name_and_never_for_a_hidden_tooltip() {
-        use mod_api::{
-            self, ClientHost, Hooks, ItemPart, ItemTooltipEvent, ModEntry, Mods, Registrar,
-            TooltipEvent,
-        };
+        use mod_api::{self, ClientHost, Hooks, ItemPart, Registrar, TooltipEvent};
 
         #[derive(Clone)]
         struct Lore;
@@ -3374,7 +3509,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_mod_can_annotate_enchantments_by_their_description_key() {
-        use mod_api::{ClientHost, Hooks, ItemTooltipEvent, ModEntry, Mods, text::TextContent};
+        use mod_api::{ClientHost, Hooks, text::TextContent};
 
         struct DescriptionMod;
         #[mod_api::__subscriptions]
@@ -3415,10 +3550,9 @@ mod tests {
     #[ignore = "daily"]
     fn attribute_tooltip_hooks_hide_modifiers_and_add_lines_after_them() {
         use mod_api::{
-            self, AddAttributeTooltipsEvent, ClientHost, GatherSkippedAttributeTooltipsEvent,
-            Hooks, ModEntry, Mods,
+            self, AddAttributeTooltipsEvent, ClientHost, GatherSkippedAttributeTooltipsEvent, Hooks,
         };
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::AtomicBool;
 
         static HIDE: AtomicBool = AtomicBool::new(false);
         struct Mod;
@@ -3477,12 +3611,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn gathered_tooltip_components_wrap_only_when_a_mod_sets_the_width() {
-        use horizon_client::text::Text;
-        use mod_api::{
-            self, ClientHost, Hooks, ModEntry, Mods, RenderTooltipGatherComponentsEvent,
-            TooltipElement, TooltipImage,
-        };
-        use std::sync::atomic::{AtomicU8, Ordering};
+        use mod_api::{self, ClientHost, Hooks, RenderTooltipGatherComponentsEvent};
+        use std::sync::atomic::AtomicU8;
 
         static MODE: AtomicU8 = AtomicU8::new(0);
         struct Mod;
@@ -3824,10 +3954,7 @@ mod cycling_tests {
     #[test]
     #[ignore = "daily"]
     fn a_tooltip_pre_answer_moves_or_cancels_the_tooltip() {
-        use horizon_client::text::Text;
-        use mod_api::{
-            self, ClientHost, Hooks, ModEntry, Mods, RenderTooltipPreEvent, TooltipElement,
-        };
+        use mod_api::{self, ClientHost, Hooks, ModEntry, Mods, RenderTooltipPreEvent};
         use std::sync::atomic::{AtomicU8, Ordering};
 
         static MODE: AtomicU8 = AtomicU8::new(0);
@@ -3924,14 +4051,9 @@ mod stonecutter_scroll_tests;
 
 #[cfg(test)]
 mod quirk_tests {
-    use super::{Game, Kind, Station};
-    use std::sync::Arc;
+    use super::{Kind, Station};
+    use crate::game::editbox_quirk_tests::{hold_edit_modifier, test_game};
     use winit::keyboard::KeyCode;
-
-    fn test_game(resources: &mut Option<Arc<crate::game::Resources>>) -> Option<Game<'_>> {
-        std::env::var_os("HORIZON_TEST_RESOURCES")?;
-        Some(crate::game::game_tests::tests::server_game(resources))
-    }
 
     /// `EditBox.keyPressed` on the anvil's rename box word-steps on
     /// `hasControlDownWithQuirk`, so a physically held edit modifier (no
@@ -3948,12 +4070,7 @@ mod quirk_tests {
         station.rename.editable = true;
         station.rename.set_value("hello world");
         game.station = Some(station);
-        game.modifiers = winit::keyboard::ModifiersState::empty();
-        if cfg!(target_os = "macos") {
-            game.physical_keys.insert(KeyCode::SuperLeft);
-        } else {
-            game.physical_keys.insert(KeyCode::ControlLeft);
-        }
+        hold_edit_modifier(&mut game);
         assert!(game.station_key(KeyCode::Backspace));
         assert_eq!(game.station.as_ref().unwrap().rename.value, "hello ");
     }

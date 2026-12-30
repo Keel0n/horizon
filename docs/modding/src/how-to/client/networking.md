@@ -2,6 +2,33 @@
 
 Call `host.disconnect(reason)` through `ClientHost` to leave the joined server or world at the end of the frame, outside hooks. Pass `Some(Text)` to show a disconnect reason or `None` for the normal leave flow. The disconnect screen renders the reason in the player's language, like other translatable text: a translatable component shows its translated text and a plain-text reason is unchanged. The call returns `Result<(), DisconnectError>`: `Unavailable` means no world is joined, it is closing, or a save is pending, and `Text` reports an invalid reason (a malformed or too-deep component is refused by that name and nothing changes). A pending request belongs to its current world epoch and cannot leave a later world. Server code continues to use the separate player disconnect operation.
 
+## Before joining a server
+
+`client_connect_pre` runs once before the client attempts a multiplayer connection.
+It covers saved servers, Direct Connection, LAN games, quick play, retries and
+server transfers. A server-list ping or a single-player memory connection skips it.
+You can cancel a join even if the address would fail to resolve.
+
+```rust,ignore
+fn client_connect_pre(
+    &self,
+    _host: &dyn ClientHost,
+    event: &mut ClientConnectPreEvent<'_>,
+) -> Flow {
+    if event.name == Some("Retired test server") && event.address == "localhost:25570" {
+        return Flow::Cancel;
+    }
+    Flow::Continue
+}
+```
+
+Each listener receives the original address with friend-invite secrets redacted.
+`name` is the display name of the selected saved row. It is absent for invites
+and joins without a saved row. Only the cancellation decision affects the
+connection. Cancelling leaves the current menu open. On transfer the previous
+connection has ended, so the client leaves that server. Use
+`client_connection_init` for initialization after successful configuration.
+
 ## Typed payloads
 
 A typed payload sends a value of your own type on a registered channel. Its body is the value's
@@ -99,6 +126,27 @@ pair so the client handles them in order without interleaving:
 
 ## Raw play packets
 
+On the client, `Hooks::client_packet` gives you a decoded play packet's type and any custom
+payload. Use `Hooks::client_packet_body` when you also need the re-encoded bytes after the
+packet id. A native or wasm mod that needs pings and player positions can select just those
+bodies on its listener.
+
+```rust,ignore
+#[listener(packets = ["minecraft:ping", "player_position"])]
+fn client_packet_body(&self, _: &mut dyn ClientHost, event: &mut ClientPacketBodyEvent<'_>) {
+    // Read event.packet.id and event.body here.
+}
+```
+
+A single string works too. Bare names use the `minecraft` namespace. An empty list selects
+nothing. Omitting `packets` selects everything, as a replay recorder usually needs. Other
+listeners keep their own selections and priorities, and `client_packet` still hears each
+packet. Horizon skips the encode and copy when no body listener selects that type.
+
+The wasm build stores the selection in the member's `horizon.client_packet_body` custom
+section. Keep that section when repackaging a mod. Hosts that predate this option send
+every packet body. A current host accepts up to 64 KiB of selection metadata per member.
+
 On the server, `host.player_send_packet(player, ClientboundPlayPacket::new(id, body))` sends one clientbound play packet to one player as it is: `body` is the vanilla packet body, without the packet id, length prefix or compression framing. The body must decode whole as the named packet, or the call returns `Result<(), SendPacketError>` with `InvalidBody` and nothing is sent. `UnknownPacket` names a packet that is not clientbound play, `PayloadTooLarge` a custom payload past vanilla's limit, and `NotConnected` a stale, offline or fake player and any call from a client. Nothing on the server changes; a custom payload on a `horizon:` channel is refused. `host.player_send_packets(player, packets, bundle)` sends a list in order after validating the whole list, so a refused packet sends none of it; only presentation packets are allowed (entities, sounds, particles, text and titles, Tab-list, teams, objectives and scores, boss bars, time, maps, waypoints, block updates and events), and connection or gameplay transitions and custom payloads stay behind their existing APIs. With `bundle`, two or more packets go between bundle delimiters, up to vanilla's 4096-packet bundle limit; the delimiters carry no same-frame promise.
 
 `Hooks::serverbound_packet` is the other direction on the server: a `ServerboundPacketEvent` with the sender's `player` (UUID) and the same read-only `ClientPacket` view `client_packet_send` gives a client mod, the packet's protocol type id and, for a custom payload, its channel and bytes. It is heard for each play packet a player's client sent, in order, before the server handles it (movement, digging, placing, the end of the client tick, pongs). Return `Flow::Cancel` and the packet is dropped as if it had never arrived; nothing is rewritten and no decoded field is exposed, so a mod reads state through the host and uses the id for what it counts or filters. The packet is held at the head of the player's queue while the mods rule on it, in the same tick, and the player's later packets wait behind it. With no listener nothing is held; with one, every packet of every player costs one view and one pause of that player's turn. Not heard: a custom payload on a channel a mod registered (it goes to its handler) and the acknowledgements read while a player is frozen in a handover.
@@ -116,3 +164,27 @@ to a side channel of the server; the manifest declares `[native] udp_socket`. `p
 again on every send and blocks the calling thread until the name server answers, so look it up once,
 on a thread of a native mod's own, or send to the address the server gave the mod. Tests build the
 datagram a mod would receive with `UdpDatagram::new`.
+
+## A server's status
+
+`client.ping_server(address)` asks a server for the status the Multiplayer screen shows: description,
+players, version and ping. It returns at once and `client.server_ping(address)` reads the answer
+later, on the title screen as well as in a world:
+
+```rust
+fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
+    match host.server_ping("play.example.org") {
+        Some(ServerPing::Answered(status)) => self.show(status.players),
+        Some(ServerPing::Failed(_)) => self.show_offline(),
+        _ => {}
+    }
+    if self.minute_passed() {
+        let _ = host.ping_server("play.example.org");
+    }
+}
+```
+
+Only servers in the player's own list, by the address it has there, and the one they are on can be
+asked, each at most once every five seconds and eight at a time for all mods together; anything else
+gives a `ServerPingRefusal` and sends nothing. No permission is needed. The numbers are what the
+server says about itself.

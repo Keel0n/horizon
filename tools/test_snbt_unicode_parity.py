@@ -79,7 +79,8 @@ def main():
     build.mkdir(parents=True, exist_ok=True)
     report = build / 'report.json'
     report.unlink(missing_ok=True)
-    paths = ['crates/horizon-world/src/snbt_text.rs', 'crates/horizon-core/src/nbt.rs',
+    paths = ['crates/horizon-core/src/snbt_text.rs', 'crates/horizon-core/src/nbt.rs',
+             'crates/horizon-core/src/nbt_snbt.rs',
              'crates/horizon-world/tests/it/snbt_unicode_order.rs',
              'crates/horizon-world/examples/probe/main.rs',
              'crates/horizon-world/examples/probe/snbt_unicode_fixture.rs',
@@ -94,9 +95,12 @@ def main():
     classes, dependencies, _ = h.compile_oracle(build, 'VanillaSnbtUnicodeOracle',
         {'client': jars['server']}, libraries, lock['minecraft']['java_major'])
     h.java_run(build, classes, dependencies, 'VanillaSnbtUnicodeOracle', [inputs, build / 'java.txt'], 'java')
+    # Hosted parity may have prebuilt world_probe only in the fast profile. Avoid holding the dev lock at two jobs.
+    cargo_env = os.environ.copy()
+    if cargo_env.get('GITHUB_WORKFLOW') != 'parity-hosted':
+        cargo_env['CARGO_BUILD_JOBS'] = '2'
     h.run_logged(['cargo', 'build', '--offline', '--locked', '-p', 'horizon-world',
-                  '--example', 'world_probe'], build, 'compile-rust',
-                 env=dict(os.environ, CARGO_BUILD_JOBS='2'))
+                  '--example', 'world_probe'], build, 'compile-rust', env=cargo_env)
     metadata = json.loads(subprocess.check_output(
         ['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT))
     binary = Path(metadata['target_directory']) / 'debug/examples' / (

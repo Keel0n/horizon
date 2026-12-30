@@ -18,8 +18,8 @@ pub struct EntityAttributeDeclaration {
 }
 
 /// The entity attribute sets mods declared.
-pub fn entity_attribute_declarations() -> &'static [EntityAttributeDeclaration] {
-    installed().map_or(&[], |installed| &installed.entity_attributes)
+pub fn entity_attribute_declarations() -> Lookup<[EntityAttributeDeclaration]> {
+    installed_field(&[], |installed| &installed.entity_attributes)
 }
 
 /// Attributes a mod adds to an existing entity type's default set (NeoForge's
@@ -40,8 +40,11 @@ pub struct EntityAttributeModification {
 
 /// The attribute additions mods made to existing entity types, in
 /// registration order.
-pub fn entity_attribute_modifications() -> &'static [EntityAttributeModification] {
-    installed().map_or(&[], |installed| &installed.entity_attribute_modifications)
+pub fn entity_attribute_modifications()
+-> impl std::ops::Deref<Target = [EntityAttributeModification]> {
+    installed_field(&[][..], |installed| {
+        &installed.entity_attribute_modifications
+    })
 }
 
 /// Registrar operations for entity attributes.
@@ -70,10 +73,9 @@ pub trait EntityAttributesRegistrar {
     /// Add attributes to an existing entity type's default set (NeoForge's
     /// `EntityAttributeModificationEvent`): `entity` is any type with an
     /// attribute row (`minecraft:zombie`; a bare name is in `minecraft`): a
-    /// vanilla type, or a mod's type with a declared set. A living type that
-    /// only a content file defines has no row of its own yet; declare its set
-    /// with [`declare_entity_attributes`](Self::declare_entity_attributes)
-    /// first, and the additions apply on top of it. Each attribute's id
+    /// vanilla type, a mod's type with a declared set, or a living type defined
+    /// only by a content file (its row is supplied by the template and content
+    /// overrides, so no code declaration is required). Each attribute's id
     /// (`minecraft:luck`) takes its base, or with none the attribute's own
     /// default, as the event's one-argument `add`. An attribute the type
     /// already has takes the new base. The change is the type's default:

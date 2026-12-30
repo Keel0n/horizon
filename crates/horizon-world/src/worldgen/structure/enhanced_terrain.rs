@@ -285,7 +285,7 @@ mod tests {
     }
 
     fn piece(element: &Arc<PoolElement>, x: i32, junction: [i32; 3]) -> Piece {
-        Piece::Pool(PoolPiece {
+        Piece::from(PoolPiece {
             element: element.clone(),
             position: [x, 64, 0],
             ground_level_delta: 1,

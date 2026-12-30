@@ -59,6 +59,10 @@ fn input_table(s: &Struct, shaded: bool) -> String {
         .chain(crate::inputs::light_source(s))
         .chain(lit)
         .chain(shaded)
+        .chain((s.name == "VertexInput").then_some(&crate::inputs::VERTEX_TRANSLUCENT))
+        .chain((s.name == "VertexInput").then_some(&crate::inputs::SECTION_VISIBILITY))
+        .chain((s.name == "VertexInput").then_some(&crate::inputs::VERTEX_QUAD_UV))
+        .chain((s.name == "VertexInput").then_some(&crate::inputs::VERTEX_BLOCK_EMISSION))
     {
         out += &format!("| `{}` | `{}` | {} |\n", f.name, f.ty, one_line(f.doc));
     }
@@ -179,6 +183,33 @@ a pixel. Rebuild points from `scene_depth` with `vec4<f32>(ndc.xy - frame.jitter
 `view_position` leaves the offset in, half a pixel at most), and reproject with `frame.previous_jitter`. Motion vectors
 stay unjittered. Under a pack the renderer resolves (no `[[post]]`, gamma light) the key changes nothing: the player's
 TAA jitters the world already.
+
+## `[frame] option`
+
+`option = \"<id>\"` names an option that switches the whole pack: while its value is 0 (a bool off) the pack doesn't
+run, and the picture is the game's own, HDR lighting included, as with no pack picked. The pick and the options stay.
+A strength slider wants it: a pass that hands its input back at 0 still draws in a pack's frame, without Horizon's HDR
+light.
+
+## `[frame] antialiasing`
+
+`antialiasing = \"engine\"`, only beside `[[post]]` (the check refuses it otherwise): the player's TAA resolves the
+picture the last `[[post]]` pass draws, as it resolves the world of a pack without a chain. With `taa` on, the world
+and the whole chain draw at the `upscaling` ratio's share of the scaled window, jittered by TAA's offset
+(`frame.jitter`), which `view_position` leaves in; the last pass draws at that size too, and TAA, or an upscaler a
+native mod hooked, rebuilds its picture at the scaled window's size before the `[tonemap]` reads it as `previous`. Its
+input is the chain's linear light, blended by a tone-mapped weight. Upscaled, the picture is not sharpened. With
+`taa` off the last pass draws the picture at the window's size, as without the key. So neither that pass nor a
+`[tonemap]` that reads `previous` may assume its size: work in `input.uv` or `input.color`.
+
+A pack with the key must not move the picture in a `[[post]]` pass (lens distortion, a wobble, a screen shake, a zoom):
+TAA and a mod's upscaler find each pixel's last place from the world's depth and motion, which stay where the world
+drew them. Such an effect goes in the `[tonemap]`, which runs after the resolve. Negative and NaN colours reach TAA as
+black.
+
+Without the key the engine anti-aliases nothing under a chain, for a pack that does it itself. That is the default in
+0.2; the next API version's is `\"engine\"`. The design's `\"spatial\"` and `\"temporal\"`
+(docs/design/shader-api-frame.md) are not read yet.
 
 ";
 
@@ -591,8 +622,10 @@ fn blocks() -> String {
         "### Blocks around the camera\n\n\
          With `blocks = true` at the manifest root (it needs a `[[post]]` or `[[before_world]]` pass), the post, compute\n\
          and `[[before_world]]` stages whose files name one of the names below get them all; the others, and a pack\n\
-         without the key, have none of them, and pay nothing for the grid. They read a grid of {BLOCK_GRID}³ blocks around the\n\
-         player's camera, one cell a block, moved in steps of 16 blocks so the camera stays near its middle. The game\n\
+         without the key, have none of them, and pay nothing for the grid. The default is {BLOCK_GRID}³ blocks.\n\
+         At the root, `block_grid_size = [192, 96, 192]` sets width, height and depth. Each must be a multiple of\n\
+         32 from 32 to 256, with at most 4,194,304 cells in all. Use `textureDimensions(block_ids)` for the size.\n\
+         Each cell holds one block. The grid moves in steps of 16 blocks with the camera near its middle. The game\n\
          builds it off the render thread when the camera moves on to another step and, at most every 100 ms, when blocks\n\
          change or chunks load, and uploads the 16-block slices that changed; the grid can lag a frame or two behind an\n\
          edit.\n\n\
@@ -784,7 +817,7 @@ pub fn markdown() -> String {
         }
         if kind == StageKind::Post {
             out += "A `[[post]]` entry with `output = \"<name>\"` writes a target of the pack's own, at its `scale` of the\n\
-                    world's size (1, 0.5 or 0.25), instead of the next pass's `previous`; the prelude of every pass declares\n\
+                    world's size (1 through 1/128 in powers of two), instead of the next pass's `previous`; the prelude of every pass declares\n\
                     `var <name>: texture_2d<f32>` (group 3 from binding 32), which holds last frame's until written again (a\n\
                     pass reads a blank one in place of the target it writes).\n\n";
             out += "With `post_opaque = true` at the manifest root, raster and compute `[[post]]` passes may also read:\n\n";
@@ -797,12 +830,44 @@ pub fn markdown() -> String {
             out += "Both are at the world's render size. Use the pass's UV and the texture's dimensions when the pass runs\n\
                     at a different size. The engine captures them only when a stage reads them. `scene_color` and\n\
                     `scene_depth` still contain the scene after translucency.\n\n";
+            out += &format!(
+                "With `sprite = true` in `[shadow]`, raster and compute post passes can also read `horizon_shadow_sprite` (binding {},\n\
+                 `texture_2d<f32>`). While `frame.has_shadow` is 1, it holds the nearest translucent terrain sprite sample\n\
+                 before vertex tint, colour conversion and fluid alpha encoding, or transparent black where none passed.\n\
+                 Use the same texel as `shadow_color`. The additional map costs 8 bytes per shadow texel.\n\n",
+                crate::stages::POST_SHADOW_SPRITE_BINDING,
+            );
             out += &ray_tracing();
             out += &kept();
             out += &blocks();
             out += &MOTION_NOTES.replace("{binding}", &MOTION_BINDING.to_string());
         }
     }
+    out += r#"## Terrain shadow fragments
+
+A `file` under `[shadow]` supplies `fn shadow(input: ShadowInput) -> vec4<f32>`.
+Use `discard` to reject the fragment. Otherwise it writes depth. For translucent terrain its return value also
+writes `shadow_color` (linear RGB and pack-defined alpha). For solid and cutout terrain the value is ignored.
+Entity shadows and which displaced grid owns a point stay with the renderer.
+
+`ShadowInput` provides `sprite` (sampled RGBA), `tint` (vertex RGB), `uv` (sprite coordinates), `material`
+(the pack's u32 material ID or zero), `translucent` and `fluid` (bool), `covered` (the engine's usual coverage,
+including forced opaque leaves and solid materials), and `transmission` (the usual shadow colour).
+`sprite.rgb` and `tint` are in vanilla's gamma. The engine decodes their product with a power of 2.2
+to obtain `transmission.rgb`. Return linear RGB. Alpha needs no colour conversion.
+The file can also declare helper functions and named WGSL overrides matching pack options.
+`input.time` is `frame.time` in seconds, wrapping every hour. Reading it disables terrain shadow caching.
+No shared files, resource bindings, module variables, numeric override IDs or extra entry points.
+Omit `file` for the engine rules. Older 0.2 builds reject the key.
+
+With `extra_outputs = 1` or `2` under `[shadow]`, return `ShadowOutput(transmission, extra_0)`
+or `ShadowOutput(transmission, extra_0, extra_1)` instead. All arguments are `vec4<f32>`.
+Raster and compute post passes after the world can read `horizon_shadow_extra_0` and, for two,
+`horizon_shadow_extra_1` (group 3, bindings 88 and 89) when `frame.has_shadow != 0u`.
+Each is an RGBA16Float texture cleared to zero, costing 32 MiB at 2048². The nearest surviving
+translucent fragment writes all colours together. Solid casters only write depth.
+
+"#;
     out += "## The frame\n\n";
     // Every field, with those only a `[ray_tracing]`, `[[resource]]` or `[frame] fog = "pack"`
     // pack declares.
@@ -811,7 +876,8 @@ pub fn markdown() -> String {
             While a pack's `[[post]]` chain draws the frame, the player's anti-aliasing settings do not run: `taa`, `fxaa`\n\
             and `upscaling` in `horizon-graphics.txt` have no effect, and the frame's projection is not jittered unless the\n\
             pack asks (`[frame] jitter`), because the last post pass draws the picture itself and Horizon's own resolve, which\n\
-            does TAA, FXAA and TAA upscaling, is the step it replaces. The world is still rendered at `resolutionScale` before the pack reads it.\n\n\
+            does TAA, FXAA and TAA upscaling, is the step it replaces. The world is still rendered at `resolutionScale` before the pack reads it.\n\
+            A pack that asks for it with `[frame] antialiasing = \"engine\"` gets the player's TAA and upscaling back, after its chain.\n\n\
             A pack that wants smooth edges draws them itself, in a post pass: a spatial filter (FXAA, SMAA and the like) works on\n\
             `previous` as it is. A temporal pass cannot do what TAA does here, even though a kept resource and\n\
             `frame.previous_view_projection` give it the last frame: nothing moves the camera by a fraction of a texel from one\n\
@@ -840,7 +906,7 @@ pub fn markdown() -> String {
          ## Limits\n\n\
          - {MAX_POST_PASSES} post passes, {MAX_OPTIONS} options, `budget.gpu_ms` up to {MAX_GPU_MS}.\n\
          - Post targets: {MAX_POST_TARGETS} `output`s, and {POST_TARGET_BUDGET} render-size `rgba16float` textures of memory with the\n  \
-         R-relative kept textures: an `output` takes its `scale`² (1, 0.25 or 0.0625), an R-relative kept texture its two\n  \
+         R-relative kept textures: an `output` takes its `scale`², an R-relative kept texture its two\n  \
          versions at their size, `2 × scale² × bytes a texel / 8` (`rgba16float` at scale 0.5 takes 0.5, `r32uint` at\n  \
          scale 1 takes 1, `rgba32float` at scale 1 takes 4).\n\
          - The device: each pass binds the earlier `output`s beside the frame's textures, so a device's sampled textures a\n  \
@@ -848,7 +914,12 @@ pub fn markdown() -> String {
          16); the game then refuses the pack with the device's error.\n\
          - {} KiB per WGSL file, {} MiB per pack, besides {} MiB of `[[resource]]` files.\n\
          - Per stage: {MAX_EXPRESSIONS} naga expressions over all its functions, {MAX_TEXTURE_READS} texture reads (samples,\n  \
-         gathers and loads, the prelude's included).\n\n\
+         gathers and loads, the prelude's included).\n\
+         - The stage limits count the written shader. `horizon-shader check` also estimates work per pack function after\n  \
+         expanding calls and loops. It warns when that estimate exceeds the same counts or a loop has no proven bound.\n  \
+         Warnings appear separately in `--json` output and do not prevent loading or publishing an API 0.2 pack.\n  \
+         Sequential loops add, nested loops multiply and branches count the more expensive path. The estimate counts\n  \
+         one pass through Horizon's device-dependent ray traversal and atomic retry loops.\n\n\
          ## The check\n\n\
          A pack runs only after it passes `horizon_shader_api::check` (the game when it loads a pack, the launcher before it\n\
          installs one, the registry's CI): each stage is parsed and validated by naga, checked against its signature and\n\

@@ -705,6 +705,8 @@ struct BlockFile {
     components: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     menu: Option<String>,
+    #[serde(default)]
+    without_mod: Option<String>,
 }
 fn yes() -> bool {
     true
@@ -1030,12 +1032,17 @@ impl FluidLook {
                 .unwrap_or_else(|| format!("{}_bucket", self.id))
         })
     }
-    /// The block a world fluid is in the world: water's behaviour and states under its own id.
+    /// The block a world fluid is in the world: water's behaviour and states under its own id,
+    /// emitting the fluid's `light_level`.
     pub fn world_block(&self) -> Option<Block> {
-        self.world.as_ref().map(|_| Block {
-            id: self.id.clone(),
-            template: "minecraft:water".into(),
-            ..Block::default()
+        self.world.as_ref().map(|_| {
+            let mut block = Block {
+                id: self.id.clone(),
+                template: "minecraft:water".into(),
+                ..Block::default()
+            };
+            block.properties.light = (self.light_level > 0).then_some(self.light_level);
+            block
         })
     }
     /// The item its bucket is: a water bucket's under its own id, leaving the empty bucket.
@@ -1061,6 +1068,8 @@ pub struct FluidModel {
     pub flowing: Option<String>,
     /// The sprite on sides against glass and leaves, as water's overlay; `flowing` when unset.
     pub overlay: Option<String>,
+    /// `0xRRGGBB` over the sprites; the look's tint when unset.
+    pub tint: Option<u32>,
 }
 
 /// One item listed on a creative tab: a plain id, or a stack with components.
@@ -1160,6 +1169,7 @@ struct ItemFile {
     block: Option<String>,
     arm_pose: Option<ArmPose>,
     shrink_after_ticks: Option<std::num::NonZeroU16>,
+    without_mod: Option<String>,
 }
 
 /// An item the mod adds: a vanilla template item's components under a new
@@ -1397,8 +1407,10 @@ pub const LIVING_TEMPLATES: [&str; 46] = [
 
 pub mod entity_sounds;
 mod entity_type;
+mod fluid_interactions;
 pub mod references;
 pub use entity_type::EntityType;
+pub use fluid_interactions::{FluidContact, FluidInteraction};
 
 /// A block entity type declared in code, with the blocks it supports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1629,6 +1641,11 @@ pub struct Content {
     /// for each file-declared block, keyed by block id. Code-declared blocks have none.
     pub block_files: BTreeMap<String, String>,
     pub items: Vec<Item>,
+    /// The vanilla block each block file's `without_mod` names, by the mod block's id: what a
+    /// world reads it as when the mod is not loaded.
+    pub blocks_without_mod: BTreeMap<String, String>,
+    /// [`Content::blocks_without_mod`] for item files, by the mod item's id.
+    pub items_without_mod: BTreeMap<String, String>,
     pub effects: Vec<MobEffect>,
     /// Its potions, by id.
     pub potions: Vec<Potion>,
@@ -1636,6 +1653,8 @@ pub struct Content {
     pub creative_tabs: Vec<CreativeTab>,
     /// How its fluids look, by id.
     pub fluids: Vec<FluidLook>,
+    /// What fluids make of what they touch, in file order.
+    pub fluid_interactions: Vec<FluidInteraction>,
     pub entity_types: Vec<EntityType>,
     /// Block entity types declared by native code, not content files.
     pub block_entity_types: Vec<BlockEntityType>,
@@ -1770,10 +1789,13 @@ impl Content {
             blocks: Vec::new(),
             block_files: BTreeMap::new(),
             items: Vec::new(),
+            blocks_without_mod: BTreeMap::new(),
+            items_without_mod: BTreeMap::new(),
             effects: Vec::new(),
             potions: Vec::new(),
             creative_tabs: Vec::new(),
             fluids: Vec::new(),
+            fluid_interactions: Vec::new(),
             entity_types: Vec::new(),
             block_entity_types: Vec::new(),
             menu_types: Vec::new(),
@@ -1794,10 +1816,13 @@ impl Content {
             blocks: Vec::new(),
             block_files: BTreeMap::new(),
             items: Vec::new(),
+            blocks_without_mod: BTreeMap::new(),
+            items_without_mod: BTreeMap::new(),
             effects: Vec::new(),
             potions: Vec::new(),
             creative_tabs: Vec::new(),
             fluids: Vec::new(),
+            fluid_interactions: Vec::new(),
             entity_types: Vec::new(),
             block_entity_types: Vec::new(),
             menu_types: Vec::new(),
@@ -1908,14 +1933,16 @@ impl Content {
         self.files.is_empty()
     }
 
-    /// The refusal of a `side = "server"` package whose files declare registry content
-    /// (`data/<owned namespace>/horizon/`), naming the mod and the first such file: every client
-    /// must have that content. Assets and data vanilla syncs itself (recipes, loot, tags) are
-    /// allowed. None for a package of any other side.
+    /// The refusal of a `side = "server"` or `side = "both_optional"` package whose files declare
+    /// registry content (`data/<owned namespace>/horizon/`), naming the mod and the first such
+    /// file: every client must have that content. Assets and data vanilla syncs itself (recipes,
+    /// loot, tags) are allowed. None for a package of any other side.
     pub fn server_only_refusal(&self, manifest: &Manifest) -> Option<String> {
-        if manifest.side != crate::manifest::Side::Server {
-            return None;
-        }
+        let label = match manifest.side {
+            crate::manifest::Side::Server => "server",
+            crate::manifest::Side::BothOptional => "both_optional",
+            _ => return None,
+        };
         let name = self.files.iter().find(|name| {
             let mut parts = name.splitn(3, '/');
             let (top, namespace, rest) = (parts.next(), parts.next(), parts.next());
@@ -1926,7 +1953,7 @@ impl Content {
                     .any(|owned| Some(owned) == namespace)
         })?;
         Some(format!(
-            "{}: a side = \"server\" mod carries {name}, which every client must have; \
+            "{}: a side = \"{label}\" mod carries {name}, which every client must have; \
              declare side = \"both\"",
             manifest.id
         ))
@@ -1957,6 +1984,7 @@ impl Content {
         let mut potions = Vec::new();
         let mut tabs = Vec::new();
         let mut fluids = Vec::new();
+        let mut fluid_interactions = Vec::new();
         let mut types = Vec::new();
         let mut menus = Vec::new();
         let mut machines = Vec::new();
@@ -1976,10 +2004,13 @@ impl Content {
             else {
                 continue;
             };
-            // A server package's registry declaration refuses the whole package by name
-            // (`server_only_refusal`), so it is not parsed: a malformed one must not turn
+            // A server or both_optional package's registry declaration refuses the whole package
+            // by name (`server_only_refusal`), so it is not parsed: a malformed one must not turn
             // that refusal into a skipped content error.
-            if manifest.side == crate::manifest::Side::Server {
+            if matches!(
+                manifest.side,
+                crate::manifest::Side::Server | crate::manifest::Side::BothOptional
+            ) {
                 continue;
             }
             let parse = |kind: &str| -> Option<String> {
@@ -2001,6 +2032,8 @@ impl Content {
                 tabs.push((tab, name.clone()));
             } else if let Some(fluid) = parse("fluid") {
                 fluids.push((fluid, name.clone()));
+            } else if parse("fluid_interaction").is_some() {
+                fluid_interactions.push(name.clone());
             } else if let Some(kind) = parse("entity_type") {
                 types.push((kind, name.clone()));
             } else if let Some(menu) = parse("menu") {
@@ -2011,7 +2044,7 @@ impl Content {
                 vanilla_shapes.push(name.clone());
             } else {
                 return Err(format!(
-                    "{name}: data/{id}/horizon/ holds block/, item/, mob_effect/, potion/, creative_tab/, fluid/, entity_type/, menu/, machine/ and vanilla_block_shapes/*.json only"
+                    "{name}: data/{id}/horizon/ holds block/, item/, mob_effect/, potion/, creative_tab/, fluid/, fluid_interaction/, entity_type/, menu/, machine/ and vanilla_block_shapes/*.json only"
                 ));
             }
         }
@@ -2024,6 +2057,15 @@ impl Content {
                 serde_json::from_slice(&reader.read(&name)?).map_err(|e| format!("{name}: {e}"))?;
             file.check().map_err(|e| format!("{name}: {e}"))?;
             self.vanilla_shapes.push(file);
+        }
+        for name in fluid_interactions {
+            let rule: FluidInteraction =
+                serde_json::from_slice(&reader.read(&name)?).map_err(|e| format!("{name}: {e}"))?;
+            rule.check().map_err(|e| format!("{name}: {e}"))?;
+            if let Some(e) = (self.fluid_interactions.iter()).find_map(|other| rule.clash(other)) {
+                return Err(format!("{name}: {e}"));
+            }
+            self.fluid_interactions.push(rule);
         }
         let mut ids = BTreeSet::new();
         for (block, name) in blocks {
@@ -2074,6 +2116,10 @@ impl Content {
                 suspicious_stew_effects: file.suspicious_stew_effects,
             };
             check_block(&block).map_err(|e| format!("{name}: {e}"))?;
+            if let Some(without) = file.without_mod {
+                check_without_mod(&without).map_err(|e| format!("{name}: {e}"))?;
+                self.blocks_without_mod.insert(block.id.clone(), without);
+            }
             if block.item {
                 ids.insert(block.id.clone());
             }
@@ -2099,6 +2145,10 @@ impl Content {
                 shrink_after_ticks: file.shrink_after_ticks,
             };
             check_item(&item).map_err(|e| format!("{name}: {e}"))?;
+            if let Some(without) = file.without_mod {
+                check_without_mod(&without).map_err(|e| format!("{name}: {e}"))?;
+                self.items_without_mod.insert(item.id.clone(), without);
+            }
             if !ids.insert(item.id.clone()) {
                 return Err(format!("{name}: {} is also a block's item", item.id));
             }
@@ -2533,6 +2583,16 @@ fn check_components(
         }
     }
     Ok(())
+}
+
+/// A `without_mod` field names a vanilla block or item: the only ones there are without the mod.
+fn check_without_mod(id: &str) -> Result<(), String> {
+    if vanilla_id(id) {
+        return Ok(());
+    }
+    Err(format!(
+        "without_mod {id:?} is not a vanilla id (minecraft:...)"
+    ))
 }
 
 /// An item's fields, as a file or code gives them.
@@ -3034,6 +3094,31 @@ fn walk(
 mod tests {
     use super::*;
     use crate::manifest::Package;
+
+    /// `without_mod` names the vanilla block or item read in place of the mod's when the mod is
+    /// not loaded (horizon-rust/horizon#30612); anything else there is refused.
+    #[test]
+    fn without_mod_names_a_vanilla_block_and_item() {
+        let content = |block: &str, item: &str| {
+            let block = format!(r#"{{"template":"minecraft:barrel","without_mod":"{block}"}}"#);
+            let item = format!(r#"{{"template":"minecraft:stick","without_mod":"{item}"}}"#);
+            let files: &[(&str, &[u8])] = &[
+                ("data/ruby/horizon/block/barrel.json", block.as_bytes()),
+                ("data/ruby/horizon/item/rod.json", item.as_bytes()),
+            ];
+            hmod("without-mod", MANIFEST_TEXT, files)
+        };
+        let ok = content("minecraft:barrel", "minecraft:stick").unwrap();
+        assert_eq!(ok.blocks_without_mod["ruby:barrel"], "minecraft:barrel");
+        assert_eq!(ok.items_without_mod["ruby:rod"], "minecraft:stick");
+        for (block, item) in [
+            ("ruby:barrel", "minecraft:stick"),
+            ("minecraft:barrel", "stick"),
+        ] {
+            let error = content(block, item).unwrap_err();
+            assert!(error.contains("without_mod"), "{error}");
+        }
+    }
 
     #[test]
     fn plain_content_files_over_the_size_limit_are_refused() {
@@ -4382,35 +4467,37 @@ capabilities = ["registries"]
 
     #[test]
     fn a_server_mod_is_refused_for_registry_files_but_not_for_assets() {
-        let server = MANIFEST_TEXT.replace("side = \"both\"", "side = \"server\"");
-        let manifest = Manifest::parse(&server).unwrap();
         let recipe: &[u8] = br#"{"type": "minecraft:crafting_shapeless"}"#;
-        for (file, bytes) in [
-            ("data/ruby/horizon/item/gem.json", ITEM),
-            ("data/ruby/horizon/block/ruby_block.json", BLOCK),
-        ] {
-            let content = hmod("server-refused", &server, &[(file, bytes)]).unwrap();
+        for side in ["server", "both_optional"] {
+            let text = MANIFEST_TEXT.replace("side = \"both\"", &format!("side = \"{side}\""));
+            let manifest = Manifest::parse(&text).unwrap();
+            for (file, bytes) in [
+                ("data/ruby/horizon/item/gem.json", ITEM),
+                ("data/ruby/horizon/block/ruby_block.json", BLOCK),
+            ] {
+                let content = hmod("server-refused", &text, &[(file, bytes)]).unwrap();
+                assert_eq!(
+                    content.server_only_refusal(&manifest).unwrap(),
+                    format!(
+                        "ruby: a side = \"{side}\" mod carries {file}, which every client must have; declare side = \"both\""
+                    )
+                );
+            }
+            let content = hmod(
+                "server-loads",
+                &text,
+                &[
+                    ("assets/ruby/lang/en_us.json", &b"{}"[..]),
+                    ("data/ruby/recipe/gem.json", recipe),
+                ],
+            )
+            .unwrap();
+            assert_eq!(content.server_only_refusal(&manifest), None);
             assert_eq!(
-                content.server_only_refusal(&manifest).unwrap(),
-                format!(
-                    "ruby: a side = \"server\" mod carries {file}, which every client must have; declare side = \"both\""
-                )
+                content.files,
+                ["assets/ruby/lang/en_us.json", "data/ruby/recipe/gem.json"]
             );
         }
-        let content = hmod(
-            "server-loads",
-            &server,
-            &[
-                ("assets/ruby/lang/en_us.json", &b"{}"[..]),
-                ("data/ruby/recipe/gem.json", recipe),
-            ],
-        )
-        .unwrap();
-        assert_eq!(content.server_only_refusal(&manifest), None);
-        assert_eq!(
-            content.files,
-            ["assets/ruby/lang/en_us.json", "data/ruby/recipe/gem.json"]
-        );
     }
 
     #[test]
@@ -5130,6 +5217,20 @@ capabilities = ["registries"]
             let err = hmod("bad-custom-fluid", MANIFEST_TEXT, bad).unwrap_err();
             assert!(err.contains(expected), "{err}");
         }
+    }
+
+    #[test]
+    fn a_world_fluid_block_emits_the_fluids_light() {
+        let look = |light_level| FluidLook {
+            id: "ruby:molten".into(),
+            sprite: None,
+            tint: None,
+            bucket_item: None,
+            light_level,
+            world: Some(WorldFluid::default()),
+        };
+        assert_eq!(look(15).world_block().unwrap().properties.light, Some(15));
+        assert_eq!(look(0).world_block().unwrap().properties.light, None);
     }
 
     #[test]

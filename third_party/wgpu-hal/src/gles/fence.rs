@@ -67,6 +67,20 @@ impl Fence {
         self.last_completed.load(Ordering::Acquire) >= value
     }
 
+    // Read the completion under the lock so maintain cannot retire a newer sync
+    // between the two reads. The guard must drop before the caller takes the GL
+    // context because submit holds that context while writing pending.
+    pub(super) fn known_value(&self) -> Option<crate::FenceValue> {
+        let pending = self.pending.read();
+        let completed = self.last_completed.load(Ordering::Acquire);
+        // The newest submission normally has the highest value.
+        pending
+            .iter()
+            .rev()
+            .all(|fence| fence.value <= completed)
+            .then_some(completed)
+    }
+
     pub fn get_latest(&self, gl: &glow::Context) -> crate::FenceValue {
         let mut max_value = self.last_completed.load(Ordering::Acquire);
 
@@ -195,4 +209,29 @@ impl Fence {
             }
         }
     }
+}
+
+#[cfg(all(test, native))]
+#[test]
+fn a_poll_needs_gl_only_while_a_sync_can_advance_the_fence() {
+    let fence = Fence::new(&wgt::GlBackendOptions::default());
+    assert_eq!(fence.known_value(), Some(0));
+
+    // Only the values matter here. No handle is passed to a GL call.
+    let pending = |value| GLFence {
+        sync: Arc::new(glow::NativeFence(core::ptr::null_mut())),
+        value,
+    };
+    fence.pending.write().extend([pending(2), pending(5)]);
+    fence.last_completed.store(2, Ordering::Release);
+    assert_eq!(fence.known_value(), None);
+    // A later signal at the completed value cannot hide the outstanding one.
+    fence.pending.write().push(pending(2));
+    assert_eq!(fence.known_value(), None);
+
+    // A successful wait updates last_completed before the next submit retires the syncs.
+    fence.last_completed.store(5, Ordering::Release);
+    assert_eq!(fence.known_value(), Some(5));
+    fence.pending.write().clear();
+    assert_eq!(fence.known_value(), Some(5));
 }

@@ -31,13 +31,15 @@ impl Game<'_> {
             || a.air_supply < 300
             || a.fall_flying
             || a.fire_ticks > 0
+            // The key does not hold the attribute.
+            || a.air_drag_modifier() != 1.0
             || (0..horizon_items::equipment::SLOT_NAMES.len()).any(|s| a.equipment[s].is_some())
         {
             return None;
         }
         // A turtle egg under the stand rolls the level's random every tick.
         let (cells, n) = a.on_pos_candidates();
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         if cells[..n].iter().any(|c| {
             registry
                 .state(self.world.block(c.x, c.y, c.z))
@@ -60,6 +62,8 @@ impl Game<'_> {
             ],
         )?;
         let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        // The region stamp covers the same box that powder snow contacts reads,
+        // so a block change wakes the stand without a second contact scan here.
         Some(horizon_client::entities::StandRestKey {
             position: bits(a.position),
             velocity: bits(a.velocity),
@@ -67,7 +71,7 @@ impl Game<'_> {
             fire_ticks: a.fire_ticks,
             health: a.health.to_bits(),
             fall_distance: a.enchantment_fall_distance.to_bits(),
-            gravity: horizon_client::entity_rules::EntityRules::get_gravity(a).to_bits(),
+            gravity: a.effective_gravity(a.velocity.y <= 0.0).to_bits(),
             support: a.support,
             flags: [
                 a.marker,

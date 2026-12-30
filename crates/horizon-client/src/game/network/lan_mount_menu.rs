@@ -223,8 +223,7 @@ impl Game<'_> {
         if closed
             && let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn)
             && !self.guest_return_held_cursor(gi)
-            && let Some(host) = self.lan.as_mut()
-            && let Some(carried) = host.hub.guests.update(gi, |g| g.carried.take())
+            && let Some(carried) = self.guest_take_carried(gi)
         {
             self.lan_place_back(gi, vec![carried]);
         }

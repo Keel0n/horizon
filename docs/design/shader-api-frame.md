@@ -59,6 +59,10 @@ Add fields to the existing input structs. Do not add constructors or overload `F
 | `TonemapInput.pixel`, new `output_size` | Pixel centre and dimensions of this output, O. `previous` is the resolved/composed pre-curve scene at O; `input.color` samples it. |
 
 Declare AA ownership as `[frame] antialiasing = "engine"` (default), `"spatial"`, or `"temporal"`.
+In API 0.2 a pack with `[[post]]` gets the engine's only by writing `"engine"`: published packs that anti-alias
+themselves must not change under their users. The default becomes `"engine"` with the next shader API version.
+Under `"engine"` a post pass must not displace the picture, which depth and motion would no longer match; the
+`[tonemap]`, after the resolve, may.
 `spatial` and `temporal` mean the **pack** does AA: skip engine TAA/FXAA and its temporal upscaler.
 Resolution Scale, spatial resampling to O and the separate sharpening setting remain available.
 `temporal` requests the engine's sub-pixel sequence even with engine TAA off. `spatial` requests no jitter.

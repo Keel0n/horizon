@@ -119,21 +119,11 @@ impl Game<'_> {
         candidate: &SlotCandidate,
         selected: &mut usize,
         stack: Option<&ItemStack>,
-        nonempty: bool,
     ) -> bool {
-        if *selected >= candidate.limit || (nonempty && stack.is_none()) {
-            return false;
-        }
         let air = ItemStack::new("minecraft:air", 0);
-        if !candidate
-            .filters
-            .iter()
-            .all(|f| self.loot_item_filter(f, stack.unwrap_or(&air)))
-        {
-            return false;
-        }
-        *selected += 1;
-        true
+        self.select_slot(candidate, selected, |g, f| {
+            g.loot_item_filter(f, stack.unwrap_or(&air))
+        })
     }
     fn contents_can_grow(&self, component: Component, slots: &[Option<ItemStack>]) -> bool {
         match component {
@@ -173,6 +163,42 @@ impl Game<'_> {
         horizon_client::bundle::Contents::from_items(self.res.items(), rest)
             .is_some_and(|contents| contents.room_for(self.res.items(), item) >= item.count)
     }
+    /// `SlotCollection.FlatMapped` gives the component collection the live
+    /// parent stack. Editing it never calls the parent container's setItem
+    /// or setChanged, even when the saved stack exceeds its current limit.
+    pub(super) fn store_contents_parent(&mut self, parent: &Slot, stack: ItemStack) -> bool {
+        match parent {
+            Slot::Block(pos, index) => {
+                let key = (pos[0], pos[1], pos[2]);
+                if *index == 0
+                    && let Some(mut tag) = self.pot_tag(*pos)
+                {
+                    self.pot_store(key, &mut tag, Some(stack));
+                    return true;
+                }
+                let Some(live) = self
+                    .world
+                    .block_entities
+                    .get_mut(&key)
+                    .and_then(|entity| entity.slots_mut().get_mut(*index))
+                    .and_then(Option::as_mut)
+                else {
+                    return false;
+                };
+                live.extra = stack.extra;
+                self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
+                true
+            }
+            Slot::Ender(i) => self.store_ender_slot(*i, Some(stack)),
+            Slot::Guest(conn, slot) => self
+                .for_player(super::Target::Guest(*conn), |g| {
+                    g.store_contents_parent(slot, stack)
+                })
+                .unwrap_or(false),
+            _ => self.slot_set(parent, Some(stack)),
+        }
+    }
+
     /// ComponentSlotCollection.modifySlots: SimpleMutableContainer visits
     /// every slot in the list (empty placeholders included) and the 26.4
     /// TrackingSlotSelector accepts them all, so an empty slot the modifier
@@ -192,7 +218,7 @@ impl Game<'_> {
         let mut changed = 0;
         let mut mints = Vec::new();
         for i in 0..slots.len() {
-            if !self.select_contents_item(candidate, selected, slots[i].as_ref(), false) {
+            if !self.select_contents_item(candidate, selected, slots[i].as_ref()) {
                 continue;
             }
             let current = slots[i]
@@ -212,8 +238,13 @@ impl Game<'_> {
                 changed += 1;
             }
         }
+        if changed == 0 {
+            return 0;
+        }
         component.store(&mut stack, slots);
-        if self.with_command_mints(parent, mints, |game| game.slot_set(parent, Some(stack))) {
+        if self.with_command_mints(parent, mints, |game| {
+            game.store_contents_parent(parent, stack)
+        }) {
             changed
         } else {
             0
@@ -243,7 +274,7 @@ impl Game<'_> {
             if !has_next(items, *position, mode) {
                 break;
             }
-            if !self.select_contents_item(candidate, selected, slots[i].as_ref(), false) {
+            if !self.select_contents_item(candidate, selected, slots[i].as_ref()) {
                 continue;
             }
             let mut next = next_item(items, position, mode);
@@ -258,7 +289,7 @@ impl Game<'_> {
             }
         }
         while has_next(items, *position, mode) && self.contents_can_grow(component, &slots) {
-            if !self.select_contents_item(candidate, selected, None, false) {
+            if !self.select_contents_item(candidate, selected, None) {
                 break;
             }
             if component != Component::Container && !find_nonempty(items, position, mode) {
@@ -282,8 +313,13 @@ impl Game<'_> {
         if original.is_none() {
             return changed;
         }
+        if changed == 0 {
+            return 0;
+        }
         component.store(&mut stack, slots);
-        if self.with_command_mints(parent, mints, |game| game.slot_set(parent, Some(stack))) {
+        if self.with_command_mints(parent, mints, |game| {
+            game.store_contents_parent(parent, stack)
+        }) {
             changed
         } else {
             0

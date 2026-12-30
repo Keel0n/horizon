@@ -43,8 +43,8 @@ impl Game<'_> {
         // (no pickup delay).
         let (dx, dz) = (f64::from(dx), f64::from(dz));
         let table = "minecraft:carve/pumpkin";
-        let mut drops = self.sequence_loot(table, table, Some(shears));
         let origin = pos.map(|c| f64::from(c) + 0.5);
+        let mut drops = self.sequence_loot(table, table, Some(shears), origin);
         let player = Some(self.native_acting_id());
         self.native_use_drops(
             table,
@@ -76,7 +76,7 @@ impl Game<'_> {
             1.0,
             1.0,
         );
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         let carved = registry
             .default_state("minecraft:carved_pumpkin")
             .and_then(|d| {

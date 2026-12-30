@@ -50,30 +50,37 @@ def names(path):
         if end > len(data):
             sys.exit(f"{path}: section {section} ends at byte {end}, past the file's {len(data)}")
         if section in (2, 7):
-            count, pos = leb(data, pos)
-            for _ in range(count):
-                if section == 2:
-                    module, pos = name(data, pos)
-                    field, pos = name(data, pos)
-                    kind = data[pos]
-                    pos += 1
-                    if kind == 0:
-                        _, pos = leb(data, pos)
-                    elif kind == 1:
-                        pos = limits(data, pos + 1)
-                    elif kind == 2:
-                        pos = limits(data, pos)
-                    elif kind == 3:
-                        pos += 2
-                    elif kind == 4:
-                        _, pos = leb(data, pos + 1)
+            # Read only the declared payload, never the following section.
+            payload = data[pos:end]
+            try:
+                count, cursor = leb(payload, 0)
+                for _ in range(count):
+                    if section == 2:
+                        module, cursor = name(payload, cursor)
+                        field, cursor = name(payload, cursor)
+                        kind = payload[cursor]
+                        cursor += 1
+                        if kind == 0:
+                            _, cursor = leb(payload, cursor)
+                        elif kind == 1:
+                            cursor = limits(payload, cursor + 1)
+                        elif kind == 2:
+                            cursor = limits(payload, cursor)
+                        elif kind == 3:
+                            cursor += 2
+                        elif kind == 4:
+                            _, cursor = leb(payload, cursor + 1)
+                        else:
+                            sys.exit(f"{path}: import kind {kind}")
+                        found.add(("import", module, field))
                     else:
-                        sys.exit(f"{path}: import kind {kind}")
-                    found.add(("import", module, field))
-                else:
-                    export, pos = name(data, pos)
-                    _, pos = leb(data, pos + 1)
-                    found.add(("export", export))
+                        export, cursor = name(payload, cursor)
+                        _, cursor = leb(payload, cursor + 1)
+                        found.add(("export", export))
+            except (IndexError, UnicodeDecodeError):
+                sys.exit(f"{path}: section {section} has truncated or invalid symbol entries")
+            if cursor != len(payload):
+                sys.exit(f"{path}: section {section} decoded {cursor} of {len(payload)} bytes")
         pos = end
     return found
 

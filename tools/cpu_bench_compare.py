@@ -39,6 +39,7 @@ unless --stop-on-error).  Results land in <out-dir>/summary.json.
 import argparse
 import base64
 import json
+import math
 import re
 import statistics
 import subprocess
@@ -427,19 +428,99 @@ def _walk(data, key: str):
     return cur
 
 
+def _json_container_end(text: str, start: int):
+    """Scan one candidate container, including malformed/nested values, once."""
+    closers = []
+    in_string = escaped = False
+    for i in range(start, len(text)):
+        char = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "{":
+            closers.append("}")
+        elif char == "[":
+            closers.append("]")
+        elif char in "}]":
+            if not closers or closers.pop() != char:
+                return None  # a mismatched closer does not end the candidate
+            if not closers:
+                return i + 1
+    return None
+
+
+def _json_quoted_first_token(line: str, separators: str) -> bool:
+    """An incomplete quoted token could be truncated JSON; a complete one needs a separator."""
+    try:
+        _, end = json.JSONDecoder().raw_decode(line)
+    except json.JSONDecodeError:
+        return True
+    suffix = line[end:].lstrip()
+    return not suffix or suffix[0] in separators
+
+
+def _json_array_first_line(line: str) -> bool:
+    """Distinguish a possible JSON array from bracket-prefixed diagnostic text."""
+    if not line or line[0] in "{[]":
+        return True
+    if line[0] == '"':
+        return _json_quoted_first_token(line, ",]")
+    # A complete primitive must end at a separator or the end of the line.
+    # Otherwise "[false alarm" or an unclosed timestamp is just a log line.
+    number = r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+    if re.match(rf"(?:true|false|null|{number})[ \t]*(?:[,\]]|$)", line):
+        return True
+    # Still treat an unfinished primitive at end of line as a truncated
+    # candidate; its nested fragments must not become top-level reports.
+    token = line.rstrip()
+    return (any(word.startswith(token) for word in ("true", "false", "null"))
+            or token == "-"
+            or bool(re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.|(?:\.[0-9]+)?[eE][+-]?)", token)))
+
+
 def _find_json(text: str):
     text = text.strip()
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        for line in reversed(text.splitlines()):
-            line = line.strip()
-            if line.startswith("{"):
-                try:
-                    return json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-    return None
+        pass
+
+    # Logs can surround a pretty-printed JSON report as well as a compact one.
+    # Scan complete line-bounded containers in order, never their inner objects.
+    result = None
+    end = 0
+    for match in re.finditer(r"(?m)^[ \t]*([\{\[])", text):
+        start = match.start(1)
+        if start < end:
+            continue
+        opening = match.group(1)
+        # A plain log line such as "{debug ..." or "[INFO ..." isn't a report.
+        line_end = text.find("\n", start + 1)
+        first_line = text[start + 1:len(text) if line_end < 0 else line_end].lstrip()
+        if first_line and opening == "{":
+            if first_line[0] not in '"}' or (
+                first_line[0] == '"' and not _json_quoted_first_token(first_line, ":")
+            ):
+                continue
+        if opening == "[" and not _json_array_first_line(first_line):
+            continue
+        end = _json_container_end(text, start)
+        if end is None:
+            break  # a truncated or mismatched outer container cannot supply a nested report
+        line_end = text.find("\n", end)
+        if opening != "{" or text[end:len(text) if line_end < 0 else line_end].strip():
+            continue
+        try:
+            result = json.loads(text[start:end])
+        except json.JSONDecodeError:
+            continue
+    return result
 
 
 def _json_value(candidates, key):
@@ -474,19 +555,32 @@ def extract_value(run_dir: Path, stem: str, cfg: dict, what: str):
         key = cfg.get("metric_json_key")
         if key:
             try:
-                return float(_json_value((json_text, text), key))
+                raw = _json_value((json_text, text), key)
             except KeyError:
                 raise ValueError(f"{stem}: metric key {key!r} not found") from None
-        if cfg.get("metric_regex"):
+        elif cfg.get("metric_regex"):
             m = re.search(cfg["metric_regex"], text)
             if not m:
                 raise ValueError(f"{stem}: metric regex no match")
-            return float(m.group("value"))
-        timing = run_dir / f"{stem}.timing"
-        if timing.is_file():
+            raw = m.group("value")
+        else:
+            timing = run_dir / f"{stem}.timing"
+            if not timing.is_file():
+                raise ValueError(f"{stem}: no metric configured and no .timing file")
             a, b = timing.read_text().split()
-            return float(b) - float(a)
-        raise ValueError(f"{stem}: no metric configured and no .timing file")
+            raw = float(b) - float(a)
+        # A metric is a duration/cost: non-finite or non-positive values are
+        # invalid evidence, not samples. NaN/inf slip through float() and the
+        # JSON parser, a regex can capture a negative, and the .timing
+        # difference can go negative -- and a negative base flips the sign of
+        # delta_pct, so a worse branch would "win". Raising here makes
+        # analyze() mark the run invalid (incomplete evidence).
+        if isinstance(raw, bool):
+            raise ValueError(f"{stem}: metric is not a number: {raw!r}")
+        value = float(raw)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{stem}: metric must be finite and positive, got {value!r}")
+        return value
     else:
         key = cfg.get("checksum_json_key")
         regex = cfg.get("checksum_regex")
@@ -515,11 +609,17 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
         m = RUN_RE.match(path.name)
         if not m:
             continue
-        pair, side = int(m.group(1)), m.group(2)
+        pair, side, repeat = int(m.group(1)), m.group(2), int(m.group(3))
         stem = path.name[: -len(".out")]
         exit_file = runs_dir / f"{stem}.exit"
-        rc = int(exit_file.read_text().strip()) if exit_file.is_file() else None
-        entry = {"stem": stem, "exit": rc}
+        try:
+            if not exit_file.is_file():
+                raise ValueError("expected a regular file")
+            rc = int(exit_file.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError) as exc:
+            print(f"invalid run status in {exit_file}: {exc}", file=sys.stderr)
+            rc = None
+        entry = {"stem": stem, "repeat": repeat, "exit": rc}
         # Failed executions are invalid evidence, never faster samples:
         # their metric/checksum are not accepted at all.
         if rc != 0:
@@ -554,17 +654,19 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
             vals = [e["metric"] for e in entries if "metric" in e]
             row[side] = vals
             row[f"{side}_valid"] = len(entries)
+            row[f"{side}_valid_repeats"] = sorted(e["repeat"] for e in entries)
             (base_vals if side == "base" else branch_vals).extend(vals)
             valid_runs += len(entries)
             for e in entries:
                 if e.get("checksum"):
                     checksums.add(e["checksum"])
                     checksum_present += 1
+        if row["base"]:
+            row["base_mean"] = statistics.fmean(row["base"])
+        if row["branch"]:
+            row["branch_mean"] = statistics.fmean(row["branch"])
         if row["base"] and row["branch"]:
-            b = statistics.fmean(row["base"])
-            n = statistics.fmean(row["branch"])
-            row["base_mean"] = b
-            row["branch_mean"] = n
+            b, n = row["base_mean"], row["branch_mean"]
             row["delta"] = n - b
             row["delta_pct"] = (n - b) / b * 100.0 if b else None
         pairs_out.append(row)
@@ -573,15 +675,17 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
         if len(vals) < 2:
             return 0.0
         med = statistics.median(vals)
-        return (max(vals) - min(vals)) / med * 100.0 if med else 0.0
+        return (max(vals) - min(vals)) / abs(med) * 100.0 if med else 0.0
 
     spread = max(spread_pct(base_vals), spread_pct(branch_vals))
     expected_pairs = int(cfg.get("pairs") or len(pairs_out))
-    # Complete evidence: every requested pair, both repetitions per side valid.
-    complete = len(pairs_out) == expected_pairs and all(
-        r.get("base_valid") == 2 and r.get("branch_valid") == 2
+    # Offline analysis accepts smoke runs, but a win needs at least four pairs
+    # and every requested pair number (1..n), covering both ABBA and BAAB orders.
+    # Each side must have its two actual repetitions, not just two valid files.
+    complete = expected_pairs >= 4 and len(pairs_out) == expected_pairs and all(
+        r["pair"] == number and r["base_valid_repeats"] == [1, 2] and r["branch_valid_repeats"] == [1, 2]
         and r.get("delta_pct") is not None
-        for r in pairs_out
+        for number, r in enumerate(pairs_out, 1)
     )
     pair_deltas = [r["delta_pct"] for r in pairs_out if r.get("delta_pct") is not None]
     every_better = bool(pair_deltas) and len(pair_deltas) == len(pairs_out) and all(d < 0 for d in pair_deltas)
@@ -596,10 +700,25 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
         oracle_identical = len(checksums) == 1
     oracle_mismatch = oracle_identical is False
     oracle_missing = checksum_configured and oracle_identical is None
-    if complete and beyond_spread and not oracle_mismatch and not oracle_missing:
+    sha_lines = []
+    sha_file = results_dir / "sha256.txt"
+    if sha_file.is_file():
+        sha_lines = [ln.strip() for ln in sha_file.read_text().splitlines() if ln.strip()]
+    binaries_differ = (sha_lines[0].split()[0] != sha_lines[1].split()[0]
+                       if len(sha_lines) == 2 else None)
+    # require_differ defaults true (the CLI default); only an explicit false
+    # (base-vs-base smoke test) waives it. Identical binaries gate WIN like a
+    # checksum mismatch does; unknown (no usable sha256.txt) does not, since
+    # the remote job already refuses to run in that state when required.
+    require_differ = cfg.get("require_differ") is not False
+    binaries_identical = require_differ and binaries_differ is False
+    if complete and beyond_spread and not oracle_mismatch and not oracle_missing \
+            and not binaries_identical:
         verdict = "WIN"
     elif not complete:
         verdict = "INCONCLUSIVE (incomplete evidence)"
+    elif binaries_identical:
+        verdict = "INCONCLUSIVE (binaries identical)"
     elif oracle_mismatch:
         verdict = "INCONCLUSIVE (checksum oracle mismatch)"
     elif oracle_missing:
@@ -613,18 +732,21 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
     elif verdict.startswith("INCONCLUSIVE (incomplete"):
         evidence = (
             "incomplete evidence: failed/missing runs excluded, WIN requires "
-            "every requested pair with both repetitions per side"
+            "at least four pairs, every requested pair number (1..n) "
+            "with exactly repetitions 1 and 2 valid per side"
         )
+    elif verdict == "INCONCLUSIVE (binaries identical)":
+        evidence = "base and branch binaries are identical (sha256) and require_differ is set; identical binaries cannot win (pass --no-require-differ for a base-vs-base smoke test)"
     elif verdict == "INCONCLUSIVE (checksum oracle mismatch)":
         evidence = "checksum oracle readings differ across valid runs; a faster run that changes output is not a win"
     elif verdict == "INCONCLUSIVE (checksum oracle unavailable)":
         evidence = "checksum oracle configured but missing on some valid runs; WIN requires every valid run to produce a checksum"
     else:
         evidence = "no win: not every pair lower beyond spread"
-    sha_lines = []
-    sha_file = results_dir / "sha256.txt"
-    if sha_file.is_file():
-        sha_lines = [ln.strip() for ln in sha_file.read_text().splitlines() if ln.strip()]
+    summary_config = {k: cfg.get(k) for k in (
+        "package", "example", "profile", "base_ref", "pairs", "bench_args",
+        "metric_json_key", "metric_regex", "checksum_json_key", "box_id")}
+    summary_config["require_differ"] = require_differ
     summary = {
         "verdict": verdict,
         "evidence": evidence,
@@ -637,15 +759,12 @@ def analyze(results_dir: Path, cfg: dict) -> dict:
         "spread_pct": spread,
         "base_median": statistics.median(base_vals) if base_vals else None,
         "branch_median": statistics.median(branch_vals) if branch_vals else None,
-        "binaries_differ": (sha_lines[0].split()[0] != sha_lines[1].split()[0]
-                            if len(sha_lines) == 2 else None),
+        "binaries_differ": binaries_differ,
         "sha256": sha_lines,
         "checksums": sorted(checksums),
         "checksum_present": checksum_present,
         "oracle_checksum_identical": oracle_identical,
-        "config": {k: cfg.get(k) for k in (
-            "package", "example", "profile", "base_ref", "pairs", "bench_args",
-            "metric_json_key", "metric_regex", "checksum_json_key", "box_id")},
+        "config": summary_config,
     }
     return summary
 
@@ -669,11 +788,11 @@ def print_table(summary: dict) -> None:
     print("\npair  order      base mean      branch mean    delta %")
     for row in summary["pairs"]:
         order = "ABBA" if row["pair"] % 2 == 1 else "BAAB"
-        delta = row.get("delta_pct", float("nan"))
+        delta = row.get("delta_pct")
         delta_text = "n/a" if delta is None else f"{delta:.3f}"
         print(
-            f"{row['pair']:>4}  {order}  {row.get('base_mean', float('nan')):>12.6g} "
-            f"{row.get('branch_mean', float('nan')):>14.6g}  {delta_text:>8}"
+            f"{row['pair']:>4}  {order}  {_fmt_med(row.get('base_mean')):>12} "
+            f"{_fmt_med(row.get('branch_mean')):>14}  {delta_text:>8}"
         )
 
 

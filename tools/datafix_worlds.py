@@ -13,6 +13,7 @@ so that player data exists. The saved world is kept in datafix/worlds/VERSION in
 import argparse
 import hashlib
 import json
+import os
 import queue
 import re
 import shutil
@@ -20,13 +21,42 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
 import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from functools import cache
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+# Include the lazy imports used only by older scenes and the spawn decoder.
+RECIPE_FILES = (
+    'tools/datafix_worlds.py', 'tools/datafix_scene.py', 'tools/datafix_scene_12.py', 'tools/datafix_scene_old.py',
+    'tools/anvil_dump.py', 'tools/modified_utf8.py', 'tools/lab.py', 'tools/datafix_paths.py', 'tools/file_lock.py',
+    'research-lock.json',
+)
+
+
+def recipe():
+    digest = hashlib.sha256()
+    for name in RECIPE_FILES:
+        digest.update(hashlib.sha256((ROOT / name).read_bytes()).digest())
+    return digest.hexdigest()
+
+
+# Pin the sources before loading the scenes and runtime pins. An edit on disk
+# won't update Python's imported modules, even between two builds in this process.
+INITIAL_RECIPE = recipe()
+
+
+def check_recipe():
+    if recipe() != INITIAL_RECIPE:
+        raise ValueError('datafix generator changed during this run, restart it')
+
 
 _saved_path = sys.path[:]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -34,9 +64,9 @@ import datafix_scene as scene  # noqa: E402
 import datafix_scene_12 as scene12  # noqa: E402
 import lab  # noqa: E402
 import datafix_paths  # noqa: E402
+import file_lock  # noqa: E402
 sys.path[:] = _saved_path  # importing must not leave tools/ shadowing unittest discovery
 
-ROOT = Path(__file__).resolve().parent.parent
 writable_root = datafix_paths.writable_root
 
 LOCAL = writable_root()
@@ -64,42 +94,114 @@ VARIANTS = {
                                  '{"chunk_generator":{"type":"minecraft:surface"},"biome_source":{"type":"minecraft:fixed","options":'
                                  '{"biomes":["minecraft:desert"]}}}'}),
 }
-# A world another one's build makes: name -> that one.
+# The standalone generator also makes the flat save when asked for 1.12.2.
 MADE_WITH = {'1.12.2-flat': '1.12.2'}
 WORLDS = sorted([*VERSIONS, *VARIANTS, *MADE_WITH])
 MANIFEST = 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json'
 LOCK = json.loads((ROOT / 'research-lock.json').read_text())['java_runtimes']
 BOT = 'Upgrader'
 UUID_BASE = 0x6000
+LEGACY_ORIGIN = scene12.BX, scene12.BZ
+
+
+@contextmanager
+def locked(key):
+    directory = LOCAL / 'locks'
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / (key + '.lock')).open('a') as handle:
+        file_lock.lock(handle)
+        yield
+
+
+def publish(path, data):
+    partial = path.with_name(path.name + '.partial')
+    partial.write_bytes(data)
+    partial.replace(path)
+
+
+# Downloads come from URLs in Mojang's unpinned manifests, so every fetch is
+# streamed with a timeout and a size cap enforced while reading, never after
+# the whole body is in RAM. The timeout matches tools/lab.py's download.
+DOWNLOAD_TIMEOUT = 120
+# Version and runtime manifests are well under a megabyte; 16 MiB is headroom,
+# not a target.
+MANIFEST_LIMIT = 16 << 20
+# Hard ceiling for a single file (server jar, runtime file) when the manifest
+# gives no size, and the most a stated size may claim: the largest real file
+# (a server jar or rt.jar) is under 100 MiB.
+FILE_LIMIT = 512 << 20
+
+
+def _limit(entry):
+    """The byte cap for a manifest file entry: its stated size, bounded."""
+    size = entry.get('size')
+    if size is None:
+        return FILE_LIMIT
+    if isinstance(size, bool) or not isinstance(size, int) or not 0 <= size <= FILE_LIMIT:
+        raise ValueError(f'invalid download size: {size!r}')
+    return size
+
+
+def _fetch(url, limit, sink):
+    """Stream url to sink(chunk) in bounded chunks; return the body's sha1.
+
+    Raises ValueError as soon as more than limit bytes arrive, so an oversize
+    or endless body is refused during the read, not after it.
+    """
+    digest = hashlib.sha1()
+    total = 0
+    with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as response:
+        while chunk := response.read(1 << 16):
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f'{url}: download exceeds {limit} bytes')
+            digest.update(chunk)
+            sink(chunk)
+    return digest.hexdigest()
+
+
+def _fetch_bytes(url, limit):
+    body = bytearray()
+    digest = _fetch(url, limit, body.extend)
+    return bytes(body), digest
+
+
+@cache
+def manifest():
+    data, _ = _fetch_bytes(MANIFEST, MANIFEST_LIMIT)
+    return {entry['id']: entry for entry in json.loads(data)['versions']}
+
+
+def download(path, entry):
+    with locked('download-' + path.parent.name + '-' + path.name):
+        if path.is_file() and lab.digest(path, 'sha1') == entry['sha1']:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(path.name + '.partial')
+        try:
+            with partial.open('wb') as out:
+                digest = _fetch(entry['url'], _limit(entry), out.write)
+            if digest != entry['sha1']:
+                sys.exit(f'{path}: checksum mismatch')
+            partial.replace(path)
+        finally:
+            partial.unlink(missing_ok=True)
 
 
 def version_meta(version):
     path = LOCAL / 'servers' / version / 'version.json'
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        manifest = json.load(urllib.request.urlopen(MANIFEST))
-        entry = next(v for v in manifest['versions'] if v['id'] == version)
-        data = urllib.request.urlopen(entry['url']).read()
-        if hashlib.sha1(data).hexdigest() != entry['sha1']:
-            sys.exit(f'{version}: version metadata checksum mismatch')
-        path.write_bytes(data)
+    download(path, manifest()[version])
     return json.loads(path.read_text())
 
 
 def server_jar(version):
     """The server jar, its DataVersion (None before 1.9: no DataVersion) and protocol."""
     path = LOCAL / 'servers' / version / 'server.jar'
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        download = version_meta(version)['downloads']['server']
-        data = urllib.request.urlopen(download['url']).read()
-        if hashlib.sha1(data).hexdigest() != download['sha1']:
-            sys.exit(f'{version}: server.jar checksum mismatch')
-        path.write_bytes(data)
-    jar = zipfile.ZipFile(path)
-    if 'version.json' in jar.namelist():
-        info = json.loads(jar.read('version.json'))
-        return path, info['world_version'], info['protocol_version']
+    download(path, version_meta(version)['downloads']['server'])
+    with zipfile.ZipFile(path) as jar:
+        if 'version.json' in jar.namelist():
+            info = json.loads(jar.read('version.json'))
+            return path, info['world_version'], info['protocol_version']
     return path, OLD_VERSIONS[version][0], OLD_VERSIONS[version][1]
 
 
@@ -128,44 +230,119 @@ def java(version):
     if component not in runtimes:
         component = 'java-runtime-gamma'
     pin = runtimes[component]
-    home = LOCAL / 'java' / f'{component}-{platform()}'
-    stamp = home / '.complete'
-    if not stamp.exists() or stamp.read_text() != pin['manifest_sha1']:
-        install_runtime(pin, home)
-        stamp.write_text(pin['manifest_sha1'])
+    home = LOCAL / 'java' / f'{component}-{platform()}-{pin["manifest_sha1"]}'
+    # One 16-download pool at a time. Never replace a runtime a server is using.
+    with locked('runtime'):
+        if not home.exists():
+            partial = home.with_name(home.name + '.partial')
+            install_runtime(pin, partial)
+            (partial / '.complete').write_text(pin['manifest_sha1'])
+            partial.rename(home)
+        if (home / '.complete').read_text() != pin['manifest_sha1']:
+            raise ValueError(f'{home}: incomplete Java runtime')
     exe = next(home.glob('**/bin/java'))
     return str(exe)
 
 
+def _confined(root, name):
+    """root/name, refusing absolute names and .. or symlink escapes from root.
+
+    root is the already-resolved runtime home, pinned before validation.
+    Resolving name afresh on every call is the point: callers re-check at
+    creation time, so a symlink planted since validation, or an earlier
+    link in a chain, cannot redirect the write outside root.
+    """
+    if not name:
+        raise ValueError(f'{name!r}: empty path in runtime manifest')
+    target = (root / name).resolve()
+    if target != root and root not in target.parents:
+        raise ValueError(f'{name}: escapes the runtime directory {root}')
+    return target
+
+
 def install_runtime(pin, home):
-    data = urllib.request.urlopen(pin['manifest_url']).read()
-    if hashlib.sha1(data).hexdigest() != pin['manifest_sha1']:
+    data, digest = _fetch_bytes(pin['manifest_url'], MANIFEST_LIMIT)
+    if digest != pin['manifest_sha1']:
         sys.exit(f'{pin["manifest_url"]}: checksum mismatch')
-    shutil.rmtree(home, ignore_errors=True)
-    links, files = [], []
+    if home.is_symlink():
+        raise ValueError(f'{home}: runtime directory is a link, refusing to install through it')
+    if home.exists():
+        shutil.rmtree(home)
+    root = home.resolve()
+    # Validate every name and link target before writing or downloading
+    # anything, so a hostile manifest cannot leave a half-installed escape.
+    # That check alone is not enough: links are created last, so a chain
+    # (sub -> ., then x -> sub/../escape) only walks out once the earlier
+    # links exist, and a symlink swapped in after validation would redirect
+    # a later write. Every creation below therefore re-resolves and
+    # re-validates its path against the pinned root first.
+    dirs, links, files = [], [], []
     for name, entry in sorted(json.loads(data)['files'].items()):
-        target = home / name
+        target = _confined(root, name)
         if entry['type'] == 'directory':
-            target.mkdir(parents=True, exist_ok=True)
+            dirs.append(name)
         elif entry['type'] == 'link':
-            links.append((target, entry['target']))
+            if target == root:
+                raise ValueError(f'{name}: link over the runtime directory itself')
+            # A link target is read relative to the link's own directory.
+            dest = Path(entry['target'])
+            if not dest.is_absolute():
+                dest = target.parent / dest
+            dest = dest.resolve()
+            if dest != root and root not in dest.parents:
+                raise ValueError(f'{name}: link target {entry["target"]!r} escapes the runtime directory {root}')
+            links.append((name, entry['target']))
         else:
-            files.append((name, target, entry))
+            if target == root:
+                raise ValueError(f'{name}: file over the runtime directory itself')
+            files.append((name, entry))
+    for name in dirs:
+        _confined(root, name).mkdir(parents=True, exist_ok=True)
 
     def fetch(file):
-        name, target, entry = file
+        name, entry = file
         raw = entry['downloads']['raw']
-        body = urllib.request.urlopen(raw['url']).read()
-        if hashlib.sha1(body).hexdigest() != raw['sha1']:
-            raise SystemExit(f'{name}: checksum mismatch')
+        target = _confined(root, name)
+        if target == root:
+            raise ValueError(f'{name}: file over the runtime directory itself')
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(body)
-        if entry.get('executable'):
-            target.chmod(0o755)
+        target = _confined(root, name)
+        # A unique temp in the same directory: a fixed name + '.partial'
+        # collides with a manifest entry literally named that, and under
+        # the pool one file could publish the other's unverified bytes.
+        fd, partial_name = tempfile.mkstemp(dir=target.parent, prefix=target.name + '.', suffix='.partial')
+        partial = Path(partial_name)
+        try:
+            with os.fdopen(fd, 'wb') as out:
+                # mkstemp makes 0600; keep the modes a plain create gave.
+                # Windows takes an open file here only from Python 3.13 on.
+                os.chmod(fd if os.chmod in os.supports_fd else partial, 0o755 if entry.get('executable') else 0o644)
+                digest = _fetch(raw['url'], _limit(raw), out.write)
+            if digest != raw['sha1']:
+                raise SystemExit(f'{name}: checksum mismatch')
+            if _confined(root, name) != target:
+                raise ValueError(f'{name}: path changed during download, refusing to publish')
+            partial.replace(target)
+            partial = None
+        finally:
+            if partial is not None:
+                partial.unlink(missing_ok=True)
     with ThreadPoolExecutor(max_workers=16) as pool:  # hundreds of small files: minutes one after the other
         list(pool.map(fetch, files))
-    for target, to in links:
+    for name, to in links:
+        target = _confined(root, name)
+        if target == root:
+            raise ValueError(f'{name}: link over the runtime directory itself')
         target.parent.mkdir(parents=True, exist_ok=True)
+        # Re-check with the earlier links in place: both where this link
+        # lands and where its target now resolves through them.
+        target = _confined(root, name)
+        dest = Path(to)
+        if not dest.is_absolute():
+            dest = target.parent / dest
+        dest = dest.resolve()
+        if dest != root and root not in dest.parents:
+            raise ValueError(f'{name}: link target {to!r} escapes the runtime directory {root}')
         target.symlink_to(to)
 
 
@@ -222,17 +399,27 @@ class Server:
         return [re.sub(r'^\[[0-9:]+\] \[[^\]]*\]: ', '', l) for l in out[:-1]]
 
     def stop(self):
+        if self.process.stdin.closed:  # scene12.populate already killed and reaped it after save-all
+            return
         try:
             self.process.stdin.write('stop\n')
             self.process.stdin.flush()
-            self.process.wait(120)
+            status = self.process.wait(120)
         except Exception:
             self.process.kill()
+            self.process.wait()
+            raise
+        if status:
+            raise RuntimeError(f'server stopped with exit {status}')
 
 
 def failed(lines):
-    return [l for l in lines if re.search(r'(Unknown|Expected|Incorrect|Invalid|Could not|Unable|Failed|That block|'
-                                          r'error|Malformed|Can\'t)', l, re.I)]
+    # Vanilla's overload warning ("Can't keep up! Is the server overloaded?") is
+    # asynchronous log noise on slow hosts, not a failed scene command; the
+    # legacy builder excludes it the same way (datafix_scene_12.FINE).
+    return [l for l in lines if "can't keep up" not in l.lower()
+            and re.search(r'(Unknown|Expected|Incorrect|Invalid|Could not|Unable|Failed|That block|No entity was found|'
+                          r'error|Malformed|Can\'t)', l, re.I)]
 
 
 # ------------------------------------------------------------------ minimal bot
@@ -321,10 +508,21 @@ class Bot:
             return False
 
     def idle(self):
+        # The pre-1.17 scene visits the End and Nether over 35 seconds. Echo
+        # the play keep-alive or the server kicks the bot before the second tp.
+        keep_alive = {
+            404: (0x21, 0x0E),  # 1.13.2
+            498: (0x20, 0x0F),  # 1.14.4
+            578: (0x21, 0x0F),  # 1.15.2
+            736: (0x20, 0x10),  # 1.16.1
+            754: (0x1F, 0x10),  # 1.16.5
+        }.get(self.protocol)
         self.sock.settimeout(1.0)
         while not self.stop.is_set():
             try:
-                self.receive()
+                pid, data = self.receive()
+                if keep_alive and pid == keep_alive[0]:
+                    self.send(keep_alive[1], data)
             except socket.timeout:
                 continue
             except (EOFError, OSError):
@@ -414,19 +612,62 @@ def build_scene(server, run, Bot, port, protocol, props, era, data_version):
     return bot
 
 
-def build(name, force=False):
+def check_debug_spawn(world):
+    """1.13.2's debug generator must leave a complete spawn area before scene commands."""
+    import anvil_dump
+
+    data = anvil_dump.read_dat(str(world / 'level.dat'))['Data']
+    if data['DataVersion'] != 1631 or data['generatorName'] != 'debug_all_block_states':
+        raise ValueError(f'{world}: expected a 1.13.2 debug level')
+    # The server loads 25 by 25 full chunks around (0,0), surrounded by
+    # unfinished generation stages. A protochunk cannot substitute for one.
+    missing = {(x, z) for x in range(-12, 13) for z in range(-12, 13)}
+    for path in (world / 'region').glob('*.mca'):
+        for chunk in anvil_dump.region_chunks(str(path)).values():
+            level = chunk['Level']
+            if chunk['DataVersion'] == 1631 and level['Status'] in ('fullchunk', 'postprocessed'):
+                missing.discard((level['xPos'], level['zPos']))
+    if missing:
+        raise ValueError(f'{world}: missing {len(missing)} full debug spawn chunks, including {min(missing)}')
+
+
+def check_dimension_visit(world):
+    """Logout saves the player again after save-all. Check the actual input to the upgrade."""
+    import anvil_dump
+
+    path = world / 'playerdata' / f'{lab.offline_uuid(BOT)}.dat'
+    player = anvil_dump.plain(anvil_dump.read_dat(str(path)), full=True)
+    if player['Dimension'] not in (-1, 'minecraft:the_nether'):
+        raise ValueError(f'{path}: {BOT} did not reach the Nether')
+    if player['Health'] <= 0 or not player['Inventory']:
+        raise ValueError(f'{path}: {BOT} did not survive the dimension visits with its inventory')
+
+
+def build(name):
+    # Older protocols probe the spawn and the available items into module
+    # globals. 1.12.2 relies on the defaults; build_flat sets its own origin.
+    scene12.VALID_ITEMS = None
+    scene12.set_origin(*LEGACY_ORIGIN)
+    if name == '1.12.2-flat':
+        return scene12.build_flat(sys.modules[__name__], force=True)
     version, props = VARIANTS.get(name, (name, None))
     jar, data_version, protocol = server_jar(version)
     data_version = data_version or 0   # 1.8 saves have no DataVersion
     target = worlds_dir(name) / name
-    if target.exists() and not force:
-        print(f'{version}: kept {target}')
-        return []
     era = scene.era(data_version)
     work = LOCAL / 'gen' / name
-    shutil.rmtree(work, ignore_errors=True)
+    if work.exists():
+        shutil.rmtree(work)
+    runtime = java(version)
+    if name == '1.13.2-debug':
+        # First generation leaves moving pistons without block entities. In
+        # 1.13.2 the temporary protochunk save then throws, but the subsequent
+        # full chunk save works. Check that save and reopen the same level
+        # before running any commands, including the checked save-all flush.
+        Server(work, jar, lab.free_port(), java=runtime, props_override=props).stop()
+        check_debug_spawn(work / 'world')
     port = lab.free_port()
-    server = Server(work, jar, port, scene.experiments(data_version), java(version), props)
+    server = Server(work, jar, port, scene.experiments(data_version), runtime, props)
     problems = []
 
     def run(command):
@@ -436,15 +677,19 @@ def build(name, force=False):
             problems.append((command[:160], bad[:2]))
         return out
 
-    if data_version < 1631 and not props:   # 1.12 and older: tools/datafix_scene_12.py builds the scene and saves the world itself
-        bot = scene12.populate(server, Bot, port, protocol, BOT, problems)
-    else:
-        bot = build_scene(server, run, Bot, port, protocol, props, era, data_version)
-    bot.leave()
-    time.sleep(2)
-    server.stop()
+    try:
+        if data_version < 1631 and not props:   # 1.12 and older: tools/datafix_scene_12.py builds the scene and saves the world itself
+            bot = scene12.populate(server, Bot, port, protocol, BOT, problems)
+        else:
+            bot = build_scene(server, run, Bot, port, protocol, props, era, data_version)
+        bot.leave()
+        time.sleep(2)
+    finally:
+        server.stop()
     if data_version < 1631 and not props:
         scene12.fixtures(work / 'world')   # the few statistics a passive bot cannot cause, written by hand
+    elif not props and not problems and scene.world_commands(data_version):
+        check_dimension_visit(work / 'world')
     # Copy aside, then rename: an interrupted copy must not look like a finished world.
     partial = target.with_name(target.name + '.partial')
     shutil.rmtree(partial, ignore_errors=True)
@@ -460,15 +705,99 @@ def build(name, force=False):
     return problems
 
 
+def source_digest(world):
+    """Include every file, even metadata and files ignored by the upgrade comparison."""
+    def fail(error):
+        raise error
+
+    if world.is_symlink() or not all((world / name).is_file() for name in ('level.dat', 'datafix-source.json')):
+        raise ValueError(f'{world}: incomplete datafix source')
+    digest = hashlib.sha256()
+    for root, dirs, files in os.walk(world, onerror=fail):
+        dirs.sort()
+        for name in [*dirs, *sorted(files)]:
+            path = Path(root) / name
+            if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                raise ValueError(f'{path}: link or special file in datafix source')
+            digest.update(os.fsencode(path.relative_to(world)) + b'\0')
+            digest.update(b'D' if path.is_dir() else b'F' + bytes.fromhex(lab.digest(path, 'sha256')))
+    return digest.hexdigest()
+
+
+def prepared_source(name, stamp, force):
+    """Called under the source lock. The receipt lives outside the vanilla input."""
+    world = worlds_dir(name) / name
+    prefix = f'{name}:{INITIAL_RECIPE}:'.encode()
+    if world.exists():
+        saved = stamp.read_bytes() if stamp.is_file() else b''
+        if saved.startswith(prefix):
+            if not force:
+                return world, saved[len(prefix):].decode('ascii')
+        else:
+            # An old recipe, an unstamped save, a rejected build (pending stamp)
+            # or a stop between rename and stamp. Keep it outside discovery and
+            # the hosted oracle archive (gen is disposable there) — also on a
+            # forced retry, which must not delete the rejected save.
+            scratch = LOCAL / 'gen'
+            scratch.mkdir(exist_ok=True)
+            backup = Path(tempfile.mkdtemp(prefix='unverified-', dir=scratch)) / name
+            world.rename(backup)
+            print(f'{name}: kept unverified source at {backup}')
+    # Even outside WORLDS a failed replacement must remain recognizable as
+    # generated. Only a genuinely hand-supplied save has no receipt.
+    publish(stamp, b'pending')
+    problems = build(name)  # both builders rename a complete .partial tree into place
+    if problems:
+        # A failed scene command means missing content: never stamp such a
+        # world valid. The stamp stays pending, so the next attempt keeps
+        # this save aside as unverified (its datafix-source.json lists the
+        # problems) and rebuilds instead of reusing it.
+        raise ValueError(f'{name}: scene generation reported {len(problems)} problem(s), '
+                         f'refusing to stamp the world valid: {problems[0]!r}')
+    expected = source_digest(world)
+    check_recipe()
+    publish(stamp, prefix + expected.encode())
+    return world, expected
+
+
+@contextmanager
+def source(name, force=False, generate=False):
+    """Pin one save through both upgrades. The standalone generator takes the same lock."""
+    if not name or Path(name).name != name or name == '..' or name.endswith('.partial'):
+        raise ValueError(f'invalid datafix source name: {name!r}')
+    with locked('source-' + name):
+        check_recipe()
+        stamp = LOCAL / 'locks' / (name + '.sha256')
+        if generate or name in WORLDS or stamp.exists():
+            world, before = prepared_source(name, stamp, force)
+            if source_digest(world) != before:
+                raise ValueError(f'{world}: damaged datafix source, run tools/datafix_worlds.py --force {name}')
+        else:
+            # Additional worlds supplied by hand have no generator.
+            legacy = LOCAL / 'worlds-pre-1.17' / name
+            world = legacy if legacy.is_dir() else LOCAL / 'worlds' / name
+            if not world.is_dir():
+                raise SystemExit(f'no generated source world or generator for {name}')
+            before = source_digest(world)
+        check_recipe()
+        try:
+            yield world
+        finally:
+            if source_digest(world) != before:
+                raise ValueError(f'{world}: datafix source changed during upgrade')
+            check_recipe()
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('versions', nargs='*')
     p.add_argument('--force', action='store_true')
     args = p.parse_args()
     for version in args.versions or [*VERSIONS, *VARIANTS]:
-        build(version, args.force)
-        if version == '1.12.2':
-            scene12.build_flat(sys.modules[__name__], args.force)   # and the flat world 1.12.2-flat
+        for name in (version, *(also for also, by in MADE_WITH.items() if by == version)):
+            with source(name, args.force, generate=True):
+                pass
+            print(f'{name}: ready')
 
 
 if __name__ == '__main__':

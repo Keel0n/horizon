@@ -218,6 +218,8 @@ pub(crate) fn cached_rustc_version(project: &Path) -> Option<String> {
 /// A fetched, verified SDK.
 #[derive(Debug)]
 pub(crate) struct PinnedSdk {
+    /// Retain the checked inventory; never reopen a replaceable cache file for notes or pins.
+    pub(crate) index: Index,
     /// The build id: the game's full commit sha.
     pub(crate) build: String,
     /// The form people read: `nightly-2026-11-13 (afe471c)`, or the short sha.
@@ -234,15 +236,15 @@ pub(crate) struct PinnedSdk {
 }
 
 /// The SDK the project at `project` pins, in its `.horizon/sdk/`, fetched first when the folder is
-/// missing or holds another build.
-pub(crate) fn ensure_sdk(project: &Path) -> Result<PinnedSdk, String> {
+/// missing or holds another build. `missing` when every host answered it has no such SDK.
+pub(crate) fn ensure_sdk(project: &Path) -> Result<PinnedSdk, Unread> {
     ensure_sdk_from(&Base::from_env(), project)
 }
 
-fn ensure_sdk_from(base: &Base, project: &Path) -> Result<PinnedSdk, String> {
+fn ensure_sdk_from(base: &Base, project: &Path) -> Result<PinnedSdk, Unread> {
     let build = pin(project)?;
     let dir = project.join(DIR);
-    fetch(base, &Trust::read_for(base, &build)?, &build, &dir, true)
+    fetch_or_missing(base, &Trust::read_for(base, &build)?, &build, &dir, true)
 }
 
 /// The SDK the project at `project` pins, already prepared in its `.horizon/sdk/`: verified
@@ -300,7 +302,7 @@ pub(crate) fn prepared_sdk_with(trust: &Trust, project: &Path) -> Result<PinnedS
             dir.display()
         )
     })?;
-    Ok(pinned(&index, &dir, surface))
+    Ok(pinned(index, &dir, surface))
 }
 
 /// The game checkout the project at `project` builds against, when its `horizon-mod-api`
@@ -418,13 +420,6 @@ fn release_index_from(base: &Base, trust: &Trust, text: &str) -> Result<Index, S
     let build = resolve(base, trust, text)?;
     let trust = trust.refreshed_if_missing(base, &build)?;
     Ok(verified_index(base, &trust, &build)?.1)
-}
-
-/// The index a fetch verified and left in `sdk`'s folder.
-pub(crate) fn index_of(sdk: &PinnedSdk) -> Result<Index, String> {
-    let path = sdk.dir.join(sdk::INDEX);
-    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Index::read(&bytes, &sdk.build).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The build id `text` names: a full sha as written; `nightly` or `nightly-<date>` through the newest
@@ -854,8 +849,8 @@ impl Host<'_> {
 /// connection, a server error or a wrong copy.
 #[derive(Debug)]
 pub(crate) struct Unread {
-    why: String,
-    missing: bool,
+    pub(crate) why: String,
+    pub(crate) missing: bool,
 }
 
 impl From<String> for Unread {
@@ -1116,21 +1111,16 @@ fn verify_kept(
     dir: &Path,
     api: bool,
 ) -> Result<(Index, Vec<u8>), String> {
-    let read = |name: &str| {
-        let path = dir.join(name);
-        fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
-    };
-    let stamp = read(STAMP)?;
-    if stamp != build.as_bytes() {
+    let stamp = crate::bounded::read(&dir.join(STAMP), 40)?;
+    if stamp != build {
         return Err(format!(
-            "{} is for build {}, not {build}",
-            dir.display(),
-            String::from_utf8_lossy(&stamp)
+            "{} is for build {stamp}, not {build}",
+            dir.display()
         ));
     }
-    let bytes = read(sdk::INDEX)?;
-    still_trusted(trust, true, build, dir, &bytes)?;
-    let index = Index::read(&bytes, build).map_err(|e| format!("sdk-{build}: {e}"))?;
+    let bytes = crate::bounded::read(&dir.join(sdk::INDEX), SMALL)?;
+    still_trusted(trust, true, build, dir, bytes.as_bytes())?;
+    let index = Index::read(bytes.as_bytes(), build).map_err(|e| format!("sdk-{build}: {e}"))?;
     let listed = (trust.list.as_ref()).and_then(|list| list.tag(&format!("sdk-{build}")));
     agrees(listed, &index, SURFACE)?;
     let surface_path = dir.join(SURFACE);
@@ -1167,17 +1157,27 @@ pub(crate) fn fetch(
     dir: &Path,
     api: bool,
 ) -> Result<PinnedSdk, String> {
+    Ok(fetch_or_missing(base, trust, build, dir, api)?)
+}
+
+fn fetch_or_missing(
+    base: &Base,
+    trust: &Trust,
+    build: &str,
+    dir: &Path,
+    api: bool,
+) -> Result<PinnedSdk, Unread> {
     if let Some((index, surface)) = kept(trust, build, dir, api) {
-        return Ok(pinned(&index, dir, surface));
+        return Ok(pinned(index, dir, surface));
     }
     let trust = trust.refreshed_if_missing(base, build)?;
     if matches!(trust, Cow::Owned(_))
         && let Some((index, surface)) = kept(&trust, build, dir, api)
     {
-        return Ok(pinned(&index, dir, surface));
+        return Ok(pinned(index, dir, surface));
     }
     let (index, surface) = fresh(base, &trust, build, dir, api)?;
-    Ok(pinned(&index, dir, surface))
+    Ok(pinned(index, dir, surface))
 }
 
 /// `build`'s SDK fetched whole into a staging folder of this call's own, checked there, and only
@@ -1227,8 +1227,8 @@ fn verified_index(base: &Base, trust: &Trust, build: &str) -> Result<VerifiedInd
 
 /// `build`'s SDK verified into the empty folder `dir`, stamped last: its index and the verified
 /// surface bytes (read no larger than the size that index lists). `missing` when every host
-/// answered it has no such release: no `sdk.json` where the releases list pins one, else no
-/// `SHA256SUMS` to fetch it by name.
+/// answered it has no such release (no `sdk.json` where the releases list pins one, else no
+/// `SHA256SUMS` to fetch it by name) or, with `api`, no API source of it.
 fn fetch_into(
     base: &Base,
     trust: &Trust,
@@ -1258,7 +1258,7 @@ fn fetch_into(
     write(SURFACE, &surface)?;
     if api {
         agrees(listed, &index, API_SOURCE)?;
-        unpack(&hosts, &index, API_SOURCE, dir, "api", API_LIMIT).map_err(String::from)?;
+        unpack(&hosts, &index, API_SOURCE, dir, "api", API_LIMIT)?;
     }
     if let Some((sums, signature)) = proof {
         // Kept so a later download for this SDK checks it again under the roles of that day.
@@ -1391,13 +1391,13 @@ fn still_trusted(
             .ok_or_else(|| format!("{tag}: Horizon's releases list pins no {}", sdk::INDEX))?;
         return matches_pin(&tag, pin, bytes);
     }
-    let read = |name: &str| fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"));
+    let read = |name: &str| crate::bounded::read(&dir.join(name), MAX_SUMS);
     signed_index(
         trust,
         kept,
         &tag,
-        &read(horizon_release_sign::SUMS)?,
-        &read(horizon_release_sign::SIGNATURE)?,
+        read(horizon_release_sign::SUMS)?.as_bytes(),
+        read(horizon_release_sign::SIGNATURE)?.as_bytes(),
         bytes,
     )
 }
@@ -1441,7 +1441,7 @@ fn unpack(
     })
 }
 
-fn pinned(index: &Index, dir: &Path, surface_bytes: Vec<u8>) -> PinnedSdk {
+fn pinned(index: Index, dir: &Path, surface_bytes: Vec<u8>) -> PinnedSdk {
     let build = index.build.commit.clone();
     let short = &build[..7];
     PinnedSdk {
@@ -1449,6 +1449,7 @@ fn pinned(index: &Index, dir: &Path, surface_bytes: Vec<u8>) -> PinnedSdk {
             Some(nightly) => format!("{nightly} ({short})"),
             None => short.to_owned(),
         },
+        index,
         build,
         dir: dir.to_owned(),
         surface: dir.join(SURFACE),
@@ -1469,6 +1470,23 @@ pub(crate) fn fetch_build(project: &Path, text: &str) -> Result<PinnedSdk, Strin
     let trust = trust.or_refreshed(&build, || Trust::read(&base, true));
     let dir = project.join(CACHE).join(&build);
     fetch(&base, &trust, &build, &dir, false)
+}
+
+/// Reuse an authenticated build cache, but never publish a history-only fetch there.
+/// A catalog command may finish unpacking its archive while this report is downloading.
+pub(crate) fn fetch_predecessor(
+    base: &Base,
+    trust: &Trust,
+    project: &Path,
+    build: &str,
+) -> Result<PinnedSdk, String> {
+    let cache = project.join(CACHE);
+    let entry = cache.join(build);
+    if let Some((index, surface)) = kept(trust, build, &entry, false) {
+        return Ok(pinned(index, &entry, surface));
+    }
+    let history = cache.join("history").join(build);
+    fetch(base, trust, build, &history, false)
 }
 
 /// Load a Wasm boundary on demand. Older SDKs may have no calls.json. Never substitute

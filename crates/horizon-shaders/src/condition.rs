@@ -7,6 +7,10 @@
 use crate::Macros;
 use crate::macros::{Budget, MAX_LINE_TOKENS, is_ident, is_ident_start};
 
+// A single directive can be large even without any macro replacements or nesting.
+pub(crate) const MAX_CONDITION_BYTES: usize = 64 << 10;
+const MAX_CONDITION_TOKENS: usize = 1024;
+
 /// The value of a condition; `Err` says what is wrong with it.
 pub fn eval_condition(expr: &str, macros: &Macros) -> Result<i64, String> {
     eval_condition_within(expr, macros, &Budget::new(MAX_LINE_TOKENS))
@@ -18,6 +22,9 @@ pub(crate) fn eval_condition_within(
     macros: &Macros,
     budget: &Budget,
 ) -> Result<i64, String> {
+    if expr.len() > MAX_CONDITION_BYTES {
+        return Err("the condition is too long".into());
+    }
     let tokens = tokens(&resolve_defined(expr, macros)?, macros, budget)?;
     let mut parser = Parser {
         tokens: &tokens,
@@ -209,9 +216,15 @@ fn tokens(expr: &str, macros: &Macros, budget: &Budget) -> Result<Vec<Token>, St
     if budget.over() {
         return Err("macro expansion is too large".into());
     }
+    if expanded.len() > MAX_CONDITION_BYTES {
+        return Err("the expanded condition is too long".into());
+    }
     let mut out = Vec::new();
     let mut rest = expanded.trim_start();
     while let Some(c) = rest.chars().next() {
+        if out.len() == MAX_CONDITION_TOKENS {
+            return Err("the condition has too many tokens".into());
+        }
         let fraction = c == '.' && rest[1..].starts_with(|c: char| c.is_ascii_digit());
         if c.is_ascii_digit() || fraction {
             let hex = rest.starts_with("0x") || rest.starts_with("0X");
@@ -527,8 +540,25 @@ mod tests {
     }
 
     #[test]
+    fn flat_conditions_are_bounded_before_and_after_expansion() {
+        let at_limit = format!("!{}0", "0+".repeat((MAX_CONDITION_TOKENS - 2) / 2));
+        assert_eq!(eval(&at_limit), Ok(1));
+        assert!(eval(&format!("{at_limit}+1")).is_err());
+        let padded = format!("{}1", " ".repeat(MAX_CONDITION_BYTES - 1));
+        assert_eq!(eval(&padded), Ok(1));
+        assert!(eval(&format!(" {padded}")).is_err());
+
+        let mut macros = Macros::default();
+        macros.define("SUM", format!("{at_limit}+1"));
+        assert!(eval_condition("SUM", &macros).is_err());
+        macros.define("NAME", "a".repeat(MAX_CONDITION_BYTES + 1));
+        assert!(eval_condition("NAME", &macros).is_err());
+    }
+
+    #[test]
     fn deeply_nested_conditions_are_errors_not_a_stack_overflow() {
         for body in [
+            format!("{}1", "!".repeat(NESTING + 1)),
             format!("{}1{}", "(".repeat(100_000), ")".repeat(100_000)),
             format!("{}1", "-".repeat(100_000)),
             format!("{}1", "!".repeat(100_000)),

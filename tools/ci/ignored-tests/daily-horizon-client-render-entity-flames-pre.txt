@@ -1,0 +1,2 @@
+# The render_entity_flames_pre hook test boots a client Game with prepared resources.
+horizon-client game::native_hooks::render_entity_flames_pre::tests::a_mod_hides_the_flames_of_one_type_of_entity lib daily resources

@@ -149,6 +149,130 @@ pub fn compare(server: &[Entry], client: &[Entry]) -> Difference {
     difference
 }
 
+/// Vanilla 26.4's diagnostic mod-list channel (`ModListPayload`): every
+/// vanilla client sends it once, right after brand at login-finished, always
+/// with an empty entry map. This channel is a read-only mirror for servers:
+/// Horizon's own [`CHANNEL`] join check above stays authoritative and this
+/// one never gates a join.
+pub const VANILLA_CHANNEL: &str = "minecraft:mod_list";
+/// `ModListPayload.MAX_MOD_ENTRY_COUNT`.
+pub const VANILLA_MAX_ENTRIES: usize = 8192;
+/// `ModListPayload.MAX_MOD_ID_SIZE`.
+pub const VANILLA_MAX_ID_SIZE: usize = 256;
+/// `PropertyMap.MAX_PROPERTY_COUNT`.
+pub const VANILLA_MAX_PROP_COUNT: usize = 32;
+/// `PropertyMap.MAX_PROPERTY_ID_SIZE`.
+pub const VANILLA_MAX_PROP_ID_SIZE: usize = 64;
+/// `PropertyMap.MAX_PROPERTY_VALUE_SIZE`.
+pub const VANILLA_MAX_PROP_VALUE_SIZE: usize = 128;
+
+/// One entry of vanilla's mod list: a mod identifier and its properties.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VanillaEntry {
+    pub id: String,
+    pub properties: Vec<(String, String)>,
+}
+
+/// Vanilla's identifier rules (`Identifier.parse`): at most one colon,
+/// lowercase/digits/`_.-` in the namespace and those plus `/` in the path. An
+/// absent or empty namespace defaults to `minecraft` on decode. Vanilla's
+/// parser permits an empty path, too.
+fn valid_vanilla_identifier(value: &str) -> bool {
+    let (namespace, path) = match value.split_once(':') {
+        Some((namespace, path)) => {
+            if path.contains(':') {
+                return false;
+            }
+            (namespace, path)
+        }
+        None => ("", value),
+    };
+    namespace != ".."
+        && namespace
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c))
+        && path
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-/".contains(&c))
+}
+
+fn read_vanilla_identifier(r: &mut Reader, max: usize) -> Result<String> {
+    let value = r.string(max)?;
+    canonical_vanilla_identifier(&value)
+        .ok_or_else(|| Error::new("vanilla mod list: invalid identifier"))
+}
+
+fn canonical_vanilla_identifier(value: &str) -> Option<String> {
+    if !valid_vanilla_identifier(value) {
+        return None;
+    }
+    let (namespace, path) = value.split_once(':').unwrap_or(("", value));
+    Some(if namespace.is_empty() {
+        format!("minecraft:{path}")
+    } else {
+        value.to_owned()
+    })
+}
+
+/// A vanilla mod list as payload bytes: a varint entry count, then per entry
+/// the mod identifier and its property map (varint count, identifier keys,
+/// string values). The empty list is the single byte `0x00`, exactly what a
+/// vanilla client sends. Valid identifiers are written in vanilla's canonical
+/// form, while invalid values remain encodable so [`decode_vanilla`] can test
+/// their rejection.
+pub fn encode_vanilla(entries: &[VanillaEntry]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.varint(entries.len() as i32);
+    for entry in entries {
+        w.string(&canonical_vanilla_identifier(&entry.id).unwrap_or_else(|| entry.id.clone()));
+        w.varint(entry.properties.len() as i32);
+        for (key, value) in &entry.properties {
+            w.string(&canonical_vanilla_identifier(key).unwrap_or_else(|| key.clone()));
+            w.string(value);
+        }
+    }
+    w.data
+}
+
+/// A vanilla mod list payload's entries, or an error for anything outside
+/// vanilla's limits (entry count, identifier sizes and validity, property
+/// count and value size, all counted in UTF-16 units like vanilla's
+/// `stringUtf8`).
+pub fn decode_vanilla(data: &[u8]) -> Result<Vec<VanillaEntry>> {
+    let mut r = Reader::new(data);
+    let count = r.varint()?;
+    if !(0..=VANILLA_MAX_ENTRIES as i32).contains(&count) {
+        return Err(Error::new(format!("vanilla mod list: {count} entries")));
+    }
+    let mut entries = std::collections::BTreeMap::new();
+    for _ in 0..count {
+        let id = read_vanilla_identifier(&mut r, VANILLA_MAX_ID_SIZE)?;
+        let prop_count = r.varint()?;
+        if !(0..=VANILLA_MAX_PROP_COUNT as i32).contains(&prop_count) {
+            return Err(Error::new(format!(
+                "vanilla mod list: {prop_count} properties"
+            )));
+        }
+        let mut properties = std::collections::BTreeMap::new();
+        for _ in 0..prop_count {
+            let key = read_vanilla_identifier(&mut r, VANILLA_MAX_PROP_ID_SIZE)?;
+            let value = r.string(VANILLA_MAX_PROP_VALUE_SIZE)?;
+            properties.insert(key, value);
+        }
+        entries.insert(id, properties);
+    }
+    if r.remaining() > 0 {
+        return Err(Error::new("vanilla mod list: trailing bytes"));
+    }
+    Ok(entries
+        .into_iter()
+        .map(|(id, properties)| VanillaEntry {
+            id,
+            properties: properties.into_iter().collect(),
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,5 +421,99 @@ mod tests {
                 "m0 1", "m1 1", "m2 1", "m3 1", "m4 1", "m5 1", "m6 1", "m7 1", "m8 1"
             ]
         );
+    }
+
+    fn vanilla_entry(id: &str, properties: &[(&str, &str)]) -> VanillaEntry {
+        VanillaEntry {
+            id: id.into(),
+            properties: properties
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn vanilla_empty_list_is_one_zero_byte() {
+        assert_eq!(encode_vanilla(&[]), vec![0]);
+        assert_eq!(decode_vanilla(&[0]).unwrap(), []);
+    }
+
+    #[test]
+    fn vanilla_entries_round_trip_with_properties() {
+        let entries = vec![
+            vanilla_entry(
+                "example:ruby",
+                &[
+                    ("minecraft:authors", "someone"),
+                    ("minecraft:version", "1.2.0"),
+                ],
+            ),
+            vanilla_entry("minecraft:plain", &[]),
+        ];
+        assert_eq!(decode_vanilla(&encode_vanilla(&entries)).unwrap(), entries);
+    }
+
+    #[test]
+    fn vanilla_maps_canonicalize_and_keep_the_last_value() {
+        let mut wire = Writer::new();
+        wire.varint(2);
+        wire.string("mod");
+        wire.varint(2);
+        wire.string("version");
+        wire.string("v1");
+        wire.string("minecraft:version");
+        wire.string("v2");
+        wire.string("minecraft:mod");
+        wire.varint(1);
+        wire.string("minecraft:version");
+        wire.string("v3");
+
+        assert_eq!(
+            decode_vanilla(&wire.data).unwrap(),
+            [vanilla_entry(
+                "minecraft:mod",
+                &[("minecraft:version", "v3")]
+            )]
+        );
+    }
+
+    #[test]
+    fn vanilla_limits_are_refused() {
+        let mut w = Writer::new();
+        w.varint(VANILLA_MAX_ENTRIES as i32 + 1);
+        assert!(decode_vanilla(&w.data).is_err());
+        let long_id = vanilla_entry(&"a".repeat(VANILLA_MAX_ID_SIZE + 1), &[]);
+        assert!(decode_vanilla(&encode_vanilla(&[long_id])).is_err());
+        let many_props: Vec<(String, String)> = (0..VANILLA_MAX_PROP_COUNT + 1)
+            .map(|i| (format!("p{i}"), String::new()))
+            .collect();
+        let many = VanillaEntry {
+            id: "ruby".into(),
+            properties: many_props,
+        };
+        assert!(decode_vanilla(&encode_vanilla(&[many])).is_err());
+        let long_key = vanilla_entry("ruby", &[(&"p".repeat(VANILLA_MAX_PROP_ID_SIZE + 1), "1")]);
+        assert!(decode_vanilla(&encode_vanilla(&[long_key])).is_err());
+        let long_value = vanilla_entry(
+            "ruby",
+            &[("version", &"v".repeat(VANILLA_MAX_PROP_VALUE_SIZE + 1))],
+        );
+        assert!(decode_vanilla(&encode_vanilla(&[long_value])).is_err());
+        let invalid = vanilla_entry("Bad Id", &[]);
+        assert!(decode_vanilla(&encode_vanilla(&[invalid])).is_err());
+        let mut trailing = encode_vanilla(&[]);
+        trailing.push(0);
+        assert!(decode_vanilla(&trailing).is_err());
+    }
+
+    #[test]
+    fn vanilla_identifier_matches_parser_boundaries() {
+        for value in ["ruby", ":ruby", "minecraft:"] {
+            assert!(valid_vanilla_identifier(value), "{value}");
+        }
+        for value in ["..:ruby", "bad:id:again"] {
+            assert!(!valid_vanilla_identifier(value), "{value}");
+        }
     }
 }

@@ -1,0 +1,5 @@
+# #28183: a boat or minecart item places the vehicle its `entity_data` names.
+horizon-client game::boats::tests::a_used_boat_item_places_the_type_its_entity_data_names lib daily resources
+horizon-client game::dispenser::tests::a_dispensed_vehicle_is_the_type_its_entity_data_names lib daily resources
+horizon-client game::minecarts::tests::a_used_minecart_item_places_the_type_its_entity_data_names lib daily resources
+horizon-client game::remote::tests::sync_parity_tests::a_minecart_used_on_a_rail_ends_a_connected_players_click lib daily resources

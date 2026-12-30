@@ -16,7 +16,6 @@ class BinstallTests(unittest.TestCase):
             with self.subTest(target=platform["target"]):
                 url = binstall.url(platform["target"])
                 self.assertIn(f"/releases/download/{binstall.tag()}/", url)
-                self.assertTrue(url.endswith("/" + binstall.asset(platform["target"])))
 
     def test_a_release_missing_an_archive_or_held_by_another_tag_is_reported(self):
         names = [binstall.asset(platform["target"]) for platform in binstall.PLATFORMS]

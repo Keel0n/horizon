@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 from tools import pr_ready
 from tools.ci import pr_labels as pl
@@ -89,7 +90,6 @@ class AreaTests(unittest.TestCase):
             "crates/horizon-client/src/title/worlds.rs": "ui",
             "crates/horizon-client-render/src/options_ui.rs": "ui",
             "docs/api/shaders.md": "website",
-            "roadmap/roadmap.toml": "website",
             "crates/horizon-client/assets/horizon/lang/en_us.json": "translations",
             "launcher/lang/de.json": "translations",
             "crowdin.yml": "translations",
@@ -151,9 +151,11 @@ class FakeApi:
 
     def add(self, n, names):
         self.calls.append(("add", n, names))
+        self.now.update(names)
 
     def remove(self, n, name):
         self.calls.append(("remove", n, name))
+        self.now.discard(name)
 
     def open_pulls(self):
         return self.pulls
@@ -194,8 +196,9 @@ class SizeTests(unittest.TestCase):
         self.assertEqual(pl.size_change({"size: XS", "size: M", "size: XL"}, files),
                          (None, ["size: XL", "size: XS"]))
 
-    def run_event(self, api, action):
-        ev = event(body("bug"), labels=("bug", "size: XS"), action=action)  # older than now
+    def run_event(self, api, action, ev=None):
+        if ev is None:
+            ev = event(body("bug"), labels=("bug", "size: XS"), action=action)  # older than now
         with tempfile.TemporaryDirectory() as d:
             path = Path(d, "event.json")
             path.write_text(json.dumps(ev))
@@ -211,6 +214,73 @@ class SizeTests(unittest.TestCase):
         api = FakeApi(labels={"bug", "size: L"}, files=[("crates/a/src/lib.rs", 200)])
         self.run_event(api, "edited")
         self.assertEqual(api.calls, [])
+
+    def test_event_preserves_a_kind_set_after_webhook_snapshot(self):
+        for action in ("opened", "synchronize"):
+            with self.subTest(action=action):
+                ev = event(body("perf"), action=action)
+                api = FakeApi(labels={"bug", "size: XS"})
+                self.run_event(api, action, ev)
+                self.assertEqual(api.calls, [])
+
+    def test_event_edit_preserves_a_replaced_kind_after_webhook_snapshot(self):
+        ev = event(body("perf"), body("bug"), labels=("bug",))
+        api = FakeApi(labels={"documentation", "size: XS"})
+        self.run_event(api, "edited", ev)
+        self.assertEqual(api.calls, [])
+
+    def test_event_edit_only_swaps_a_kind_corroborated_by_the_snapshot(self):
+        for snapshot in ((), ("documentation",), ("bug", "documentation"), ("bug",)):
+            with self.subTest(snapshot=snapshot):
+                ev = event(body("perf"), body("bug"), labels=snapshot)
+                ev["pull_request"]["title"] = "perf(launcher): faster"
+                api = FakeApi(labels={"bug", "size: XS"})
+                self.run_event(api, "edited", ev)
+                kind = "perf" if snapshot == ("bug",) else "bug"
+                self.assertEqual(api.now, {kind, "size: XS", "launcher"})
+
+        # A concurrent removal of all kinds does not block adding the stated kind.
+        api = FakeApi(labels={"size: XS"})
+        self.run_event(api, "edited", event(body("perf"), body("bug"), labels=("bug",)))
+        self.assertEqual(api.now, {"perf", "size: XS"})
+
+    def test_event_title_edit_preserves_a_kind_set_after_webhook_snapshot(self):
+        ev = event(body(), labels=("documentation",))
+        ev["pull_request"]["title"] = "perf(launcher): faster"
+        ev["changes"] = {"title": {"from": "bug: earlier title"}}
+        api = FakeApi(labels={"bug", "size: XS"})
+        self.run_event(api, "edited", ev)
+        self.assertEqual(api.now, {"bug", "size: XS", "launcher"})
+
+    def test_event_does_not_add_an_area_already_present_live(self):
+        ev = event(body("perf"), action="synchronize")
+        ev["pull_request"]["title"] = "perf(launcher): faster"
+        api = FakeApi(labels={"perf", "launcher", "size: XS"}, files=[("launcher/src/a.rs", 10)])
+        self.run_event(api, "synchronize", ev)
+        self.assertEqual(api.calls, [])
+
+    def test_event_without_stale_labels_still_adds_and_swaps_kind(self):
+        api = FakeApi()
+        self.run_event(api, "opened", event(body("perf"), action="opened"))
+        self.assertEqual(api.calls, [("add", 9, ["perf", "size: XS"])])
+        api = FakeApi(labels={"bug", "size: XS"})
+        self.run_event(api, "edited", event(body("perf"), body("bug"), labels=("bug", "size: XS")))
+        self.assertEqual(api.calls, [("remove", 9, "bug"), ("add", 9, ["perf"])])
+
+    def test_api_labels_reads_all_pages(self):
+        def labels(*args):
+            endpoint = next((urlsplit(arg) for arg in args if urlsplit(arg).path == "repos/o/r/issues/7/labels"),
+                            None)
+            if endpoint is None:
+                return ""
+            first_page = "size: XS\nlauncher"
+            page = parse_qs(endpoint.query).get("page", ["1"])[0]
+            if "--paginate" in args and page == "1":
+                return first_page + "\nbug"
+            return {"1": first_page, "2": "bug"}.get(page, "")
+
+        with mock.patch.object(pl, "gh", side_effect=labels):
+            self.assertEqual(pl.Api("o/r").labels(7), {"size: XS", "launcher", "bug"})
 
     def test_remove_encodes_the_name_and_ignores_a_missing_label(self):
         with mock.patch.object(pl, "gh") as gh:

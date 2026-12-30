@@ -3,25 +3,35 @@ use super::*;
 /// The immutable declarations installed after schema validation.
 // hidden: the game builds engine registries from the installed declaration snapshot.
 #[doc(hidden)]
-pub fn game_rules() -> &'static [crate::GameRuleDecl] {
-    installed().map_or(&[], |parts| &parts.game_rules)
+pub fn game_rules() -> Lookup<[crate::GameRuleDecl]> {
+    installed_field(&[], |parts| &parts.game_rules)
 }
 /// The immutable category declarations installed by mods.
 // hidden: the game builds engine registries from the installed category snapshot.
 #[doc(hidden)]
-pub fn game_rule_categories() -> &'static [String] {
-    installed().map_or(&[], |parts| &parts.game_rule_categories)
+pub fn game_rule_categories() -> impl std::ops::Deref<Target = [String]> {
+    installed_field(&[][..], |parts| &parts.game_rule_categories)
 }
 /// Dense position for a validated rule key.
 // hidden: the game resolves load-owned keys to dense positions.
 #[doc(hidden)]
 pub fn game_rule_bool_slot(key: crate::BoolGameRuleKey) -> Option<u32> {
+    if !requested_keys().is_game_rule(
+        key.0,
+        horizon_mod_runtime::registry_keys::GameRuleKind::Bool,
+    ) {
+        return None;
+    }
     installed()?.game_rule_slots.get(key.0 as usize).copied()
 }
 /// Dense position for a validated integer rule key.
 // hidden: the game resolves load-owned keys to dense positions.
 #[doc(hidden)]
 pub fn game_rule_int_slot(key: crate::IntGameRuleKey) -> Option<u32> {
+    if !requested_keys().is_game_rule(key.0, horizon_mod_runtime::registry_keys::GameRuleKind::Int)
+    {
+        return None;
+    }
     installed()?.game_rule_slots.get(key.0 as usize).copied()
 }
 

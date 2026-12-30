@@ -71,6 +71,7 @@ impl Launcher {
             .max_h(px(840.))
             .child(aside)
             .child(main);
+        let card = crate::a11y::dialog("create-card", card, tr("Create a server"));
         Some(
             div()
                 .id("create-dialog")
@@ -782,7 +783,7 @@ impl Launcher {
             None
         };
         let fix = self.servers.problem.as_ref().and_then(|p| match &p.fix {
-            Some(fix @ Fix::Prepare) => Some(fix.clone()),
+            Some(fix @ Fix::Prepare(_)) => Some(fix.clone()),
             _ => None,
         });
         let cancel = keyboard(
@@ -849,10 +850,14 @@ impl Launcher {
                     this.servers.problem = None;
                     cx.notify();
                 })))
-                .child(create.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.create_server();
-                    cx.notify();
-                })))
+                .child(if self.servers.busy.is_some() {
+                    create.opacity(0.5)
+                } else {
+                    create.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.create_server();
+                        cx.notify();
+                    }))
+                })
         };
         create_foot_row(agree, read.flex_none(), status, buttons)
     }

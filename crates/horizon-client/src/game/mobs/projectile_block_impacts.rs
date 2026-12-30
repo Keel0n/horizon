@@ -1,10 +1,9 @@
-//! Block callbacks shared by thrown projectiles and fishing bobbers.
+//! Block callbacks shared by thrown projectiles, firework rockets and fishing bobbers.
 use super::{Game, creatures::ProjectileHitter};
 use horizon_client::{
     Result,
-    arrows::{ArrowEvent, BlockReaction, OwnerLookup, burning_reaction},
+    arrows::{ArrowEvent, BlockReaction, burning_reaction},
     mobs::Who,
-    projectiles::Projectile,
 };
 use horizon_core::{geometry::Vec3, position::BlockPos};
 use horizon_world::level::classes::Class;
@@ -35,14 +34,19 @@ impl Game<'_> {
     }
 
     /// `onProjectileHit` of TNT, campfires and candles: the burning `p` lights the block at `pos`.
-    pub(super) fn burning_projectile_hit(&mut self, p: &Projectile, pos: [i32; 3]) {
+    pub(super) fn burning_projectile_hit(
+        &mut self,
+        p: &ProjectileHitter,
+        owner_uuid: Option<[i32; 4]>,
+        pos: [i32; 3],
+    ) {
         let state = self.world.block(pos[0], pos[1], pos[2]);
-        let Some(reaction) = burning_reaction(self.pack.assets.registry, state) else {
+        let Some(reaction) = burning_reaction(&self.pack.assets.registry, self.res.facts(), state)
+        else {
             return;
         };
         let pos = BlockPos::new(pos[0], pos[1], pos[2]);
-        if let Some(event) =
-            self.projectile_reaction((p.owner, p.guest, p.owner_uuid), pos, reaction)
+        if let Some(event) = self.projectile_reaction((p.owner, p.guest, owner_uuid), pos, reaction)
         {
             self.arrow_event(p.position, event);
         }
@@ -56,11 +60,12 @@ impl Game<'_> {
         pos: BlockPos,
         reaction: BlockReaction,
     ) -> Option<ArrowEvent> {
-        let may_interact = match (owner, owner_uuid) {
-            (Some(Who::Mob(owner)), _) => self.can_entity_grief(Some(owner)),
-            (None, Some(uuid)) if self.non_player_entity(uuid) => self.can_entity_grief(None),
-            _ => true,
+        let shooter = match owner {
+            Some(Who::Mob(owner)) => Some(owner),
+            Some(Who::Player) => None,
+            None => self.non_player_owner(owner_uuid),
         };
+        let may_interact = shooter.is_none_or(|id| self.can_entity_grief(Some(id)));
         (may_interact || matches!(reaction, BlockReaction::LightCandle(_))).then_some(
             ArrowEvent::Block {
                 pos,
@@ -104,24 +109,76 @@ impl Game<'_> {
 }
 
 #[cfg(test)]
+mod candle_tests {
+    use horizon_client::{
+        arrows::{BlockReaction, burning_reaction},
+        blocks::BlockFacts,
+    };
+
+    /// `onProjectileHit` lights an `AbstractCandleBlock`, whatever its id says. The lamp stands
+    /// in for a mod's candle, and the candle for a mod's block that only has such a name.
+    #[test]
+    #[ignore = "daily"]
+    fn a_burning_projectile_knows_a_candle_by_its_class_not_its_id() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            let registry = &game.pack.assets.registry;
+            for (block, class, lights) in [
+                ("minecraft:redstone_lamp", "AbstractCandleBlock", true),
+                ("minecraft:candle", "RedstoneLampBlock", false),
+            ] {
+                let block_state = registry.default_state(block).unwrap();
+                let mut states = game.res.facts().states.iter().cloned().collect::<Vec<_>>();
+                states[block_state.0 as usize].classes = [class.into()].into();
+                let facts = BlockFacts {
+                    states: states.into(),
+                    air: game.res.facts().air,
+                    woods: Default::default(),
+                    sign_texts: Default::default(),
+                    experience: Default::default(),
+                    contacts: Default::default(),
+                };
+                let lit = matches!(
+                    burning_reaction(registry, &facts, block_state),
+                    Some(BlockReaction::LightCandle(_))
+                );
+                assert_eq!(lit, lights, "{block}");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::game::{native_entity_refs::tests::with_game, trident::ThrownTrident};
-    use horizon_client::projectiles::{Hit, ProjectileKind};
+    use horizon_client::projectiles::{Hit, Projectile, ProjectileKind};
 
     const POS: [i32; 3] = [8, 64, 8];
 
     /// `onProjectileHit` of TNT, campfires and candles takes any burning projectile; all but the
-    /// candles ask `Projectile.mayInteract`, which is mob_griefing for a mob's.
+    /// candles ask `Projectile.mayInteract`, which is mob_griefing for a mob's, or a mod's answer
+    /// for that mob, also when only the saved `Owner` names it.
     #[test]
     #[ignore = "daily"]
     fn burning_tridents_and_fireballs_light_tnt_campfires_and_candles() {
-        with_game(|game| {
+        struct DenyPig;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for DenyPig {
+            fn entity_mob_griefing(
+                &self,
+                _: &dyn mod_api::Host,
+                event: &mut mod_api::EntityMobGriefingEvent,
+            ) {
+                event.can_grief &= event.entity.id() != 72;
+            }
+        }
+        let mods = vec![mod_api::ModEntry::new("deny", Box::new(DenyPig))].into();
+        let run = |game: &mut Game<'_>| {
             let empty = horizon_client::chunk::Chunk::empty(0, 0);
             game.world.chunks.insert((0, 0), std::sync::Arc::new(empty));
             // The forced chunk ticks entities once its ticket is applied.
             game.tickets.update(None);
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let lights = |game: &mut Game<'_>, name: &str, hit: &dyn Fn(&mut Game<'_>)| {
                 let state = registry.default_state(name).unwrap();
                 let mut unlit = registry.state(state).unwrap().clone();
@@ -176,6 +233,27 @@ mod tests {
                 let lit = lights(game, name, &fireball("false"));
                 assert_eq!(lit, without_griefing, "{name}, no mob_griefing");
             }
-        });
+            assert!(game.ui.rules.set_string("mob_griefing", "true"));
+            for (id, denied) in [(72, true), (73, false)] {
+                let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+                let at = Vec3::new(2.5, 64.0, 2.5);
+                game.mobs
+                    .push(horizon_client::mobs::Mob::new(id, pig, at, 0.0));
+                let uuid = [1, 2, 3, id as i32];
+                game.persist.uuids.insert(id, uuid);
+                let mut p = Projectile::new(ProjectileKind::Snowball, at, None);
+                p.owner_uuid = Some(uuid);
+                let burns = |game: &mut Game<'_>| {
+                    game.burning_projectile_hit(&ProjectileHitter::of(&p), p.owner_uuid, POS);
+                };
+                assert_eq!(lights(game, "minecraft:tnt", &burns), !denied, "{id}, TNT");
+                let pot = registry.default_state("minecraft:decorated_pot").unwrap();
+                game.world.set(POS[0], POS[1], POS[2], pot).unwrap();
+                game.projectile_breaks_block(&p, POS);
+                let stays = game.world.block(POS[0], POS[1], POS[2]) == pot;
+                assert_eq!(stays, denied, "{id}, pot");
+            }
+        };
+        mod_platform::testing::with_mods(mods, || with_game(run));
     }
 }

@@ -415,6 +415,13 @@ impl Coordinates {
             Coordinates::Local(_) | Coordinates::LocalXZ(_) => rot,
         }
     }
+    /// `Coordinates.isYRelative`, `isXRelative` of a RotationArgument: (yaw, pitch).
+    pub fn relative_rotation(&self) -> [bool; 2] {
+        match self {
+            Coordinates::World(c) => [c[0].relative, c[1].relative],
+            Coordinates::Local(_) | Coordinates::LocalXZ(_) => [true; 2],
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sort {

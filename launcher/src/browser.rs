@@ -1,4 +1,4 @@
-//! The mod browser's sources: search Modrinth (CurseForge support is coming soon) for what
+//! The mod browser's sources: search Modrinth and Horizon's registry for what
 //! Horizon loads, say how well each result runs, and download a file only after its checksum
 //! matches (docs/mod-browser.md).
 //!
@@ -6,7 +6,6 @@
 //! checked before install ([`java`]), modpacks (imported and ported), resource packs
 //! (`resourcepacks/`) and data packs (into a world, [`installed::install_datapack`]). Java code
 //! itself doesn't run in Horizon (docs/modding/src/how-to/content-mods.md).
-pub mod curseforge;
 pub mod details;
 pub mod download;
 pub mod horizon;
@@ -88,6 +87,16 @@ impl SourceId {
         }
     }
 
+    /// The one project search `text` names, by its slug or id, on a source that looks one up:
+    /// `#pvc-plus`, `#oKsOeGEg`. It finds unlisted projects, which a search leaves out. A `#`
+    /// alone names nothing.
+    pub fn named(self, text: &str) -> Option<&str> {
+        match self {
+            SourceId::Modrinth => horizon_modrinth::parse_named(text),
+            SourceId::CurseForge | SourceId::Horizon => None,
+        }
+    }
+
     /// The source a list names after the author ("from {source}") for project `id`: Modrinth and
     /// CurseForge always, Horizon's registry only for Horizon's own projects
     /// ([`horizon::official`]), so a contributor's project reads "by <author>" alone.
@@ -150,13 +159,17 @@ pub struct Project {
     pub game_versions: Vec<String>,
     pub loaders: Vec<String>,
     /// The build or API targeted by the registry version offered for installation.
-    pub built_for: Option<String>,
+    pub built_for: Option<horizon::BuildTarget>,
     /// Why no version of it can be installed here, when its source says so (a registry project
     /// whose versions for this game were taken down or made for the earlier mod system).
     pub blocked: Option<String>,
 }
 
 impl Project {
+    pub fn built_for(&self) -> Option<String> {
+        self.built_for.as_ref().map(horizon::BuildTarget::label)
+    }
+
     pub fn support(&self) -> Support {
         self.support_for(&self.game_versions)
     }
@@ -173,7 +186,9 @@ impl Project {
     pub fn as_datapack(self) -> Project {
         Project {
             page: match self.source {
-                SourceId::Modrinth => format!("https://modrinth.com/datapack/{}", self.slug),
+                SourceId::Modrinth => {
+                    horizon_modrinth::project_page_url(modrinth::SITE, "datapack", &self.slug)
+                }
                 _ => self.page,
             },
             kind: Kind::DataPack,
@@ -340,15 +355,15 @@ pub trait Source: Send + Sync {
 }
 
 /// What the launcher says wherever CurseForge would be.
-pub const CURSEFORGE_SOON: &str = "CurseForge support is coming soon.";
+pub const CURSEFORGE_UNAVAILABLE: &str =
+    "CurseForge search and downloads are unavailable in the mod browser.";
 /// What another source answers for shader packs: Horizon's own are on its registry only.
 pub const SHADERS_ON_HORIZON: &str =
     "Horizon's shader packs are on Horizon's registry: pick Horizon.";
 const SHADER_LOADERS: [&str; 2] = ["iris", "optifine"];
 
-/// The sources this launcher uses: Modrinth and Horizon's registry. CurseForge support is coming
-/// soon: its API needs a paid key, so no search or install goes to it; `curseforge` is kept for
-/// then.
+/// The sources this launcher uses: Modrinth and Horizon's registry. CurseForge is retained
+/// as a recognized source ID, but is not available for search or install.
 pub fn sources() -> Vec<Box<dyn Source>> {
     vec![Box::new(modrinth::Modrinth), Box::new(horizon::Registry)]
 }
@@ -364,13 +379,14 @@ fn previous_registry_game(kind: Kind, game: &str) -> bool {
 
 /// How well a project of `kind` made for `game_versions` and `loaders` runs in Horizon.
 pub fn support(kind: Kind, game_versions: &[String], loaders: &[String]) -> Support {
+    use crate::i18n::{tr, trf};
+
     if loaders.iter().any(|l| l == horizon::LOADER) {
         if !game_versions.iter().any(|v| v == GAME)
             && game_versions
                 .iter()
                 .any(|v| previous_registry_game(kind, v))
         {
-            use crate::i18n::tr;
             return match kind {
                 Kind::ResourcePack => Support::Partial(tr("Made for an older Minecraft version. Some resources may look wrong.").into()),
                 Kind::DataPack => Support::Partial(tr("Made for an older Minecraft version. Confirm the compatibility warning before enabling it.").into()),
@@ -380,13 +396,12 @@ pub fn support(kind: Kind, game_versions: &[String], loaders: &[String]) -> Supp
         return match newest_release(game_versions)
             .filter(|_| !game_versions.iter().any(|v| v == GAME))
         {
-            Some(other) => Support::No(format!("Made for Horizon on {other}.")),
+            Some(other) => Support::No(trf("Made for Horizon on {other}.", &[("other", other)])),
             None => Support::Works,
         };
     }
     match kind {
         Kind::ResourcePack => {
-            use crate::i18n::{tr, trf};
             let mut warnings = Vec::new();
             if !game_versions.iter().any(|v| v == GAME) {
                 warnings.push(match newest_release(game_versions) {
@@ -408,30 +423,33 @@ pub fn support(kind: Kind, game_versions: &[String], loaders: &[String]) -> Supp
             }
         }
         Kind::Modpack => {
-            Support::Partial("Horizon runs the mods it can port, from your own downloads.".into())
+            Support::Partial(tr("Horizon runs the mods it can port, from your own downloads.").into())
         }
         Kind::Shader => Support::Partial(
-            crate::i18n::tr("Horizon's shader loader can open Iris and OptiFine packs. Some effects may differ.").into(),
+            tr("Horizon's shader loader can open Iris and OptiFine packs. Some effects may differ.").into(),
         ),
         Kind::DataPack => {
+            if game_versions.iter().any(|v| v == GAME) {
+                return Support::Partial(datapack_support().into());
+            }
             let made_for = match newest_release(game_versions) {
-                _ if game_versions.iter().any(|v| v == GAME) => String::new(),
-                Some(newest) => format!("Made for {newest}: the game may refuse it. "),
-                None => "Lists no Minecraft version. ".into(),
+                Some(newest) => trf("Made for {newest}: the game may refuse it.", &[("newest", newest)]),
+                None => tr("Lists no Minecraft version.").into(),
             };
-            Support::Partial(format!("{made_for}{}", datapack_support()))
+            Support::Partial(format!("{made_for} {}", datapack_support()))
         }
         Kind::Mod => {
             if !loaders.iter().any(|l| java::LOADERS.contains(&l.as_str())) {
-                Support::No("Not a Fabric, NeoForge or Forge mod.".into())
+                Support::No(tr("Not a Fabric, NeoForge or Forge mod.").into())
             } else if !game_versions.iter().any(|v| portable_version(v)) {
-                let newest = newest_release(game_versions).unwrap_or("an unknown version");
-                Support::No(format!(
-                    "Made for {newest}: Horizon ports mods made for 1.21 and later."
+                let newest = newest_release(game_versions).unwrap_or_else(|| tr("an unknown version"));
+                Support::No(trf(
+                    "Made for {newest}: Horizon ports mods made for 1.21 and later.",
+                    &[("newest", newest)],
                 ))
             } else {
                 Support::Partial(
-                    "Not checked yet: the launcher reads its jar to say what of it ports.".into(),
+                    tr("Not checked yet: the launcher reads its jar to say what of it ports.").into(),
                 )
             }
         }

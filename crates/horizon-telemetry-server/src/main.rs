@@ -19,7 +19,10 @@ async fn main() {
                 std::process::exit(1);
             });
     let store = Store::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let config = Config::from_env();
+    let config = Config::from_env().unwrap_or_else(|why| {
+        eprintln!("horizon-telemetry-server: {why}");
+        std::process::exit(1);
+    });
     if let Some(why) = config.client_ip_refusal() {
         eprintln!("horizon-telemetry-server: {why}");
         std::process::exit(1);
@@ -48,7 +51,7 @@ async fn main() {
                 Err(e) => eprintln!("horizon-telemetry-server: upkeep stopped: {e}"),
                 Ok(Ok(_)) => {}
             }
-            // The hub's reports GitHub refused before: their issues, off the async workers.
+            // Game reports GitHub refused before: their issues, off the async workers.
             let filing = upkeep.clone();
             let _ = tokio::task::spawn_blocking(move || filing.file_pending()).await;
         }

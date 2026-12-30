@@ -25,6 +25,8 @@ type Key = [i32; 3];
 
 /// Vertices the store starts with: a few hundred chests.
 const FIRST_STORE: u64 = 1 << 14;
+/// Frames over which the tail must stay free before the store may shrink.
+const SHRINK_FRAMES: u32 = 120;
 /// Quads the store holds at most: an instance's custom data holds its first quad in 24 bits.
 const MOST_QUADS: u64 = 1 << 24;
 
@@ -42,12 +44,48 @@ struct Section {
 pub(super) struct Retained {
     sections: FxHashMap<Key, Section>,
     slots: Slots<Key>,
+    usage: StoreUsage,
     /// The sections' quads of the layer, in the stream's layout, four vertices a quad.
     store: wgpu::Buffer,
     /// The sections built this frame and their geometry's size.
     built: Vec<(Key, wgpu::BlasTriangleGeometrySizeDescriptor)>,
     /// Whether the log said the store is full.
     full_logged: bool,
+}
+
+/// Track the last live vertex, including any gaps before it. Moving a section
+/// into a gap would change the first quad its TLAS instance tells rays to read.
+#[derive(Default)]
+struct StoreUsage {
+    frames: u32,
+    peak_end: u64,
+}
+
+impl StoreUsage {
+    fn shrink(&mut self, slots: &mut Slots<Key>, replace: impl FnOnce(u64, u64) -> bool) -> bool {
+        if slots.capacity <= FIRST_STORE {
+            return false;
+        }
+        let end = match slots.free.last() {
+            Some(&(at, len)) if at + len == slots.capacity => at,
+            _ => slots.capacity,
+        };
+        self.peak_end = self.peak_end.max(end);
+        self.frames += 1;
+        if self.frames < SHRINK_FRAMES {
+            return false;
+        }
+        // Keep half the peak again for new sections. Only copy to save at least
+        // half the buffer. A store empty throughout has nothing to copy.
+        let peak = std::mem::take(self).peak_end;
+        let capacity = (peak + peak / 2).max(FIRST_STORE).next_multiple_of(4);
+        if (peak != 0 && capacity > slots.capacity / 2) || !replace(capacity, end) {
+            return false;
+        }
+        slots.take((capacity, slots.capacity - capacity));
+        slots.capacity = capacity;
+        true
+    }
 }
 
 /// What a frame does with the retained sections: the BLAS it drops, and the snapshots (by their
@@ -146,6 +184,7 @@ impl Retained {
             sections: FxHashMap::default(),
             store: store_buffer(device, slots.capacity),
             slots,
+            usage: StoreUsage::default(),
             built: Vec::new(),
             full_logged: false,
         }
@@ -254,6 +293,26 @@ impl Retained {
             }
         }
         grown
+    }
+
+    /// The frame's writes to the old store precede this copy. The BLAS builds
+    /// that follow it read the same slots from the new store.
+    pub(super) fn shrink(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> bool {
+        self.usage.shrink(&mut self.slots, |capacity, end| {
+            let Some(store) = super::out_of_memory_free(device, || store_buffer(device, capacity))
+            else {
+                return false;
+            };
+            if end != 0 {
+                encoder.copy_buffer_to_buffer(&self.store, 0, &store, 0, end * ENTITY_STRIDE);
+            }
+            self.store = store;
+            true
+        })
     }
 
     /// The most quads a section built this frame has: the shared quad indices cover them.

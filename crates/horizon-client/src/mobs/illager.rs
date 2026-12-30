@@ -83,12 +83,12 @@ pub fn register_vindicator(m: &mut Mob) {
     // any living entity, other raiders included. The flag is a latch
     // (`Vindicator.setCustomName` sets it and never clears it), not the name in
     // front of the mob now, so a rename keeps the goal.
-    m.ai.targets.add(
-        4,
-        NearestTarget::new(Prey::Filter(|_| true), true)
-            .interval(0)
-            .when(|m, _| m.extra.johnny),
-    );
+    m.ai.targets.add(4, johnny_target_goal());
+}
+fn johnny_target_goal() -> NearestTarget {
+    NearestTarget::new(Prey::Filter(|_| true), true)
+        .interval(0)
+        .when(|m, _| m.extra.johnny)
 }
 /// `Vindicator.customServerAiStep`: its navigation opens doors while a raid
 /// is at its position.

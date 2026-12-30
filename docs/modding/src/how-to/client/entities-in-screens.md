@@ -5,6 +5,8 @@ page in a recipe viewer, an entity icon, the mob of a data model. This is vanill
 `InventoryScreen.renderEntityInInventoryFollowsMouse` and `renderEntityInInventory`. Draw it with
 `DrawContext::entity` from a drawing hook (`screen_draw`, `gui_render_post`). Native and wasm mods draw the same way.
 
+To draw one in the world, posed by the mod, see [a mob posed in the world](model-drawing.md#a-mob-posed-in-the-world).
+
 ```rust,ignore
 use mod_api::*;
 
@@ -47,6 +49,28 @@ For another Minecraft profile use `GuiPlayerProfile::ById(uuid)` or
 `GuiPlayerProfile::ByName(name)`. The client uses its profile and skin caches. It draws once the
 skin is ready, including at the title screen. Retry on a later frame after
 `GuiPlayerProfileError::Pending`. A resolved profile with no skin texture uses its default skin.
+
+### A preview wearing chosen equipment
+
+`draw.player_skin_equipped(&texture, model, &equipment, view)` and
+`draw.player_profile_equipped(&profile, &equipment, view)` draw the same previews with armor, an
+elytra, a head item and held items. Nobody's inventory is read or changed.
+
+```rust,ignore
+let stack = |id: &str| ItemStack::new(host.item_key(&Identifier::parse(id).ok()?)?, 1);
+let mut outfit = PlayerPreviewEquipment::new();
+outfit.head = stack("minecraft:diamond_helmet");
+outfit.chest = stack("minecraft:elytra");
+outfit.main_hand = stack("minecraft:trident");
+match draw.player_profile_equipped(&GuiPlayerProfile::Local, &outfit, view) {
+    Ok(()) | Err(PlayerEquippedPreviewError::Pending) => {}
+    Err(refused) => log::debug!("no preview: {refused}"),
+}
+```
+
+A stack its slot can't show draws nothing. The preview has no cape, and mods' entity layers and
+renderers do not run for it. A stack the game can't read refuses the whole preview with
+`BadEquipment`.
 
 ## How it is drawn
 

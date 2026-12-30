@@ -193,6 +193,15 @@ exit {diff_exit}
             code, text = surface_report.report(tool, work / "base", work / "head", work, gate_on, layouts)
             return code, text, (work / "calls").read_text()
 
+    def test_breaking_gate_still_leaves_both_surfaces_for_mod_warnings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory, "impact")
+            with patched_environment({"MOD_IMPACT_DIR": str(dest)}):
+                code, _, _ = self.run_report(diff_exit=1, gate_on=True)
+            self.assertEqual(code, 1)
+            for name in ("base.json", "head.json"):
+                self.assertEqual((dest / name).read_text().strip(), "{}")
+
     def test_a_stub_path_with_shell_metacharacters_runs_without_cmd_splitting(self):
         code, text, calls = self.run_report(subdir="a&b")
         self.assertEqual(code, 0)
@@ -332,6 +341,22 @@ class LayoutsTests(unittest.TestCase):
         self.assertIsNone(surface_report.stored_layouts(self.store, "other"))
         self.assertIsNone(surface_report.stored_layouts(None, "base"))
 
+    def test_a_stored_base_with_invalid_utf8_is_a_miss(self):
+        (self.store / "base.json").write_bytes(LAYOUTS.encode("utf-8").replace(b"c0", b"\xff"))
+        self.assertIsNone(surface_report.stored_layouts(self.store, "base"))
+
+    def test_a_stored_base_with_invalid_utf8_is_rebuilt_and_the_head_restored(self):
+        (self.store / "base.json").write_bytes(LAYOUTS.encode("utf-8").replace(b"c0", b"\xff"))
+        head, base = LAYOUTS, layouts_text(calls=3)
+        builds = iter([head, base])
+        done = surface_report.compiled_layouts("base", self.work, self.store, build=lambda: next(builds),
+                                               run_git=self.git())
+        self.assertEqual(done, (True, "The base's compiled layouts: built.\n"))
+        self.assertEqual(self.checkouts(), [("checkout", "-q", "--detach", "base"),
+                                            ("checkout", "-q", "-f", "--detach", "head")])
+        self.assertEqual((self.work / "base-layouts.json").read_text(), base)
+        self.assertEqual((self.work / "head-layouts.json").read_text(), head)
+
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_symlinked_store_or_entry_is_a_miss(self):
         (self.store / "real.json").write_text(LAYOUTS)
@@ -394,6 +419,14 @@ class LayoutsTests(unittest.TestCase):
     def test_unreadable_head_layouts_are_refused(self):
         with self.assertRaisesRegex(ValueError, "no readable layouts"):
             surface_report.compiled_layouts("base", self.work, None, build=lambda: "error\n", run_git=self.git())
+
+    def test_stored_layouts_roundtrip_non_ascii_as_utf8(self):
+        layouts = LAYOUTS.rstrip("\n").replace("K0", "K\u00e9")
+        main = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}
+        with patched_environment(main):
+            stored = surface_report.store_layouts(self.store, build=lambda: layouts, run_git=lambda *args: "base\n")
+        self.assertEqual(stored.read_bytes(), layouts.encode("utf-8"))
+        self.assertEqual(surface_report.stored_layouts(self.store, "base"), layouts)
 
     def test_only_a_push_to_main_stores_and_the_newest_are_kept(self):
         store = self.dir / "kept"

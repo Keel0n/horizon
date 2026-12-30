@@ -28,7 +28,7 @@ impl Game<'_> {
     /// How brightly each item glows, built on first use.
     pub(super) fn luminance(&self) -> &Luminance {
         self.luminance
-            .get_or_init(|| Luminance::new(self.res.facts(), self.pack.assets.registry))
+            .get_or_init(|| Luminance::new(self.res.facts(), &self.pack.assets.registry))
     }
     /// The player's, mobs' and dropped items' sources in their original order, with borrowed
     /// item names (none for fire). Nothing, including luminance, is visited while disabled.
@@ -75,7 +75,7 @@ impl Game<'_> {
                     if level == 0 {
                         return None;
                     }
-                    let at = m.previous.lerp(m.position, alpha);
+                    let at = m.render_pose(alpha as f32).origin(DVec3::ZERO);
                     Some((
                         Source {
                             at: DVec3::new(at.x, at.y + f64::from(m.height()) * 0.6, at.z),

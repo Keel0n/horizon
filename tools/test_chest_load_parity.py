@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Compare chest inventory loading with the pinned client, without unpacking loot."""
-import json
 import os
 from pathlib import Path
 try:

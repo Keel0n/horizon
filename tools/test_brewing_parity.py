@@ -25,7 +25,6 @@ input and reagent are accepted in the bottle and reagent slots.
 """
 import json
 import os
-from pathlib import Path
 import sys
 try:
     from . import lab, oracle_harness as harness
@@ -45,17 +44,22 @@ def stack(item, potion=None, count=1):
 
 def recipes(resources):
     out = []
+    potion_ids = {'minecraft:water', 'minecraft:awkward'}
     for path in sorted((resources / 'data/minecraft/recipe/brewing').glob('*.json')):
         data = json.loads(path.read_text())
         if data.get('type') != 'minecraft:brewing':
             continue
         potion = data['input'].get('potion_contents', {}).get('potions')
+        result = data['output'].get('components', {}).get('minecraft:potion_contents', {}).get('potion')
+        if potion:
+            potion_ids.add(potion)
+        if result:
+            potion_ids.add(result)
         out.append({
             'input': stack(data['input']['item'], potion),
             'reagent': stack(data['reagent']['item']),
-            'output': data['output'],
         })
-    return out
+    return out, sorted(potion_ids)
 
 
 def potion(kind='potion', name='water', count=1):
@@ -153,13 +157,7 @@ def make_cases(build):
         'output': {'id': 'minecraft:emerald'}}))
     os.environ['HORIZON_DATAPACKS'] = str(build / 'outside-datapacks')
     catalog = json.loads((resources / 'items.json').read_text())
-    all_recipes = recipes(resources)
-    potions = sorted({p for r in all_recipes
-                      for p in (r['output'].get('components', {})
-                                .get('minecraft:potion_contents', {}).get('potion', ''),)
-                      if p})
-    potion_ids = sorted({r['input'].split('"potion":"')[1].split('"')[0]
-                         for r in all_recipes if '"potion":"' in r['input']})
+    all_recipes, potion_ids = recipes(resources)
     reagents = sorted({r['reagent'] for r in all_recipes})
     cases = []
     # The baseline corpus: each bundled recipe's exact pair with each of the
@@ -180,12 +178,12 @@ def make_cases(build):
         # Every potion item and potion id against every reagent, plus a few
         # mismatches and empty sides.
         for item in POTION_ITEMS:
-            for potion in potion_ids + ['minecraft:water', 'minecraft:awkward']:
+            for potion in potion_ids:
+                inp = stack('minecraft:' + item, potion)
                 for reagent in reagents:
-                    inp = stack('minecraft:' + item, potion)
                     cases.append(f"{inp} {reagent} {inp}")
-                cases.append(f"{stack('minecraft:' + item, potion)} {stack('minecraft:stick')} -")
-                cases.append(f"- {stack('minecraft:stick')} {stack('minecraft:' + item, potion)}")
+                cases.append(f"{inp} {stack('minecraft:stick')} -")
+                cases.append(f"- {stack('minecraft:stick')} {inp}")
         # Every item as a filter candidate, so the slot rules are compared on
         # the whole registry and not only on the recipe inputs.
         for item in sorted(catalog):

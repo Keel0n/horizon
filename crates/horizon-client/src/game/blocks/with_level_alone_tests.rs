@@ -6,10 +6,20 @@ use horizon_client::chunk::Chunk;
 use horizon_core::position::ChunkPos;
 
 fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
-    let root = PathBuf::from(
+    game_at(prepared_root(), resources)
+}
+
+fn prepared_root() -> PathBuf {
+    PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
-    );
+    )
+}
+
+fn game_at<'a>(
+    root: PathBuf,
+    resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+) -> Game<'a> {
     let settings = Settings::default();
     let loaded = load_resources(
         horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
@@ -154,5 +164,63 @@ fn a_part_s_level_answers_whether_a_block_is_solid_render() {
         assert_eq!(solid([6, 64, 6]), Some(false), "leaves");
         assert_eq!(solid([0, 70, 0]), Some(false), "air");
         assert_eq!(solid([8, 64, 3_000_000]), None, "unloaded");
+    });
+}
+
+/// A mod block on a template whose shape changes (a shulker box) answers the live question from
+/// the shape it declares; without one of its own it still answers as its template does.
+#[test]
+#[ignore = "daily"]
+fn a_declared_shape_answers_face_support_on_a_changing_template() {
+    use mod_api::{BlockFace, LevelHost, SupportType};
+    let scratch = tempfile::tempdir().unwrap();
+    let module = scratch.path().join("module");
+    let blocks = module.join("data/shelf/horizon/block");
+    std::fs::create_dir_all(&blocks).unwrap();
+    std::fs::write(
+        module.join("horizon-mod.toml"),
+        "id = 'shelf'\nname = 'Shelf'\nversion = '1.0'\napi = '0.2'\nside = 'both'\ncapabilities = ['registries']\n",
+    )
+    .unwrap();
+    std::fs::write(
+        blocks.join("tray.json"),
+        r#"{"template": "minecraft:shulker_box", "shapes": {"default": [[0, 0, 0, 1, 0.25, 1]]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        blocks.join("box.json"),
+        r#"{"template": "minecraft:shulker_box"}"#,
+    )
+    .unwrap();
+    let package = horizon_mod_package::Package::read(&module).unwrap();
+    let content = horizon_mod_package::Content::read(&module, &package.manifest).unwrap();
+    let root = scratch.path().join("resources");
+    horizon_client::mod_content::build(
+        &prepared_root(),
+        std::path::Path::new(""),
+        &[horizon_client::mod_content::ContentMod {
+            id: "shelf".into(),
+            content,
+            jars: Vec::new(),
+        }],
+        &root,
+        &horizon_mod_package::enabled::EnabledMods::new([("shelf".into(), mod_api::Side::Both)]),
+    )
+    .unwrap();
+    let mut resources = None;
+    let mut game = game_at(root, &mut resources);
+    for command in [
+        "setblock 2 64 2 shelf:tray",
+        "setblock 4 64 4 shelf:box",
+        "setblock 6 64 6 minecraft:shulker_box",
+    ] {
+        assert!(game.run_command(command), "{command}");
+    }
+    game.with_level_alone(|_, level, _| {
+        let full = |pos, face| level.face_sturdy(pos, face, SupportType::Full);
+        assert_eq!(full([2, 64, 2], BlockFace::Up), Some(false), "tray");
+        assert_eq!(full([2, 64, 2], BlockFace::Down), Some(true), "tray");
+        assert_eq!(full([4, 64, 4], BlockFace::Up), Some(true), "box");
+        assert_eq!(full([6, 64, 6], BlockFace::Up), Some(true), "vanilla");
     });
 }

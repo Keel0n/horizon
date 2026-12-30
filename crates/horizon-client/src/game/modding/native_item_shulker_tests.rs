@@ -242,3 +242,38 @@ fn shulker_box_before_game_provider_wins_over_the_game_default() {
         })
     });
 }
+
+#[test]
+#[ignore = "daily"]
+fn shulker_box_item_storage_aggregates_amount_and_pages_contents() {
+    use mod_api::{ITEM_STORAGE, StoragePage};
+    with_game(|game| {
+        let mut filled = ItemStack::new("minecraft:shulker_box", 1);
+        filled.data_mut().container = vec![
+            (0, ItemStack::new("minecraft:stone", 10)),
+            (2, ItemStack::new("minecraft:stone", 5)),
+            (4, ItemStack::new("minecraft:dirt", 3)),
+        ];
+        hold(game, filled);
+        let storage = hand().capability(game, &ITEM_STORAGE).unwrap();
+        let stone = resource("minecraft:stone");
+        let dirt = resource("minecraft:dirt");
+        assert_eq!(storage.amount(game, &stone), Ok(15));
+        assert_eq!(storage.amount(game, &dirt), Ok(3));
+        let mut page = StoragePage::new(8).unwrap();
+        assert_eq!(storage.page(game, 0, &mut page), Ok(None));
+        assert_eq!(
+            page.entries()
+                .iter()
+                .map(|(_, amount)| *amount)
+                .sum::<u64>(),
+            18
+        );
+        let shulker = game
+            .item_key(&mod_api::Identifier::parse("minecraft:shulker_box").unwrap())
+            .unwrap();
+        assert!(ITEM_STORAGE.covers(game, shulker));
+        hold(game, ItemStack::new("minecraft:stone", 1));
+        assert!(hand().capability(game, &ITEM_STORAGE).is_none());
+    });
+}

@@ -42,7 +42,6 @@ class GenVersionConstsTests(unittest.TestCase):
                 time.tzset()
             self.assertEqual(gen.java_date(naive), expected)
             self.assertEqual(gen.java_date(aware), expected)
-            self.assertEqual(gen.java_date(naive), gen.java_date(aware))
         finally:
             if original_tz is None:
                 os.environ.pop("TZ", None)

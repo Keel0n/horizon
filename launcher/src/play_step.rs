@@ -87,10 +87,10 @@ pub(crate) fn track(stop: &Arc<AtomicBool>) {
     *STARTING.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(stop);
 }
 
-/// Closing the window stops the start under way: a game whose run folder is still being set up
-/// is not started once the window is gone (`backend::start_game`). One already started, or
-/// being created right then (`backend::stop_start` waits for it), keeps running, as a game does
-/// when the launcher closes.
+/// Closing the window stops the start under way: a game whose run folder is still being set up,
+/// or that has not answered yet, is not started once the window is gone (`backend::start_game`,
+/// `backend::stop_start`). One already started keeps running, as a game does when the launcher
+/// closes.
 pub(crate) fn stop_on_quit() {
     let starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(stop) = starting.upgrade() {

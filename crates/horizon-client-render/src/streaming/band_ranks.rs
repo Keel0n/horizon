@@ -6,6 +6,8 @@ use super::{Band, Streaming};
 /// that strip's own, and hold back the rows above it from the moment the band reaches it: whether
 /// they are decorated by then is up to the workers' timing.
 const REACH: i32 = 2;
+/// The ranks behind the band are forgotten every this many rows.
+const FORGET_ROWS: i32 = 32;
 
 impl Streaming {
     /// Rank the chunks `band` newly reaches after every chunk ranked before.
@@ -22,6 +24,30 @@ impl Streaming {
             }
         }
         self.band_ranked = Some((x0, x1, end.max(first - 1) + 1));
+        // Whether the band went on, and past a multiple of `FORGET_ROWS`.
+        if first > band.z0 - REACH && band.z0.rem_euclid(FORGET_ROWS) <= end - first {
+            self.forget_ranks_behind(band);
+        }
+    }
+
+    /// Forget the ranks of the rows `band` left: otherwise a pregeneration keeps one for every
+    /// chunk of its area. All those rows are decorated, and only a chunk within two of another
+    /// asks for its rank. The columns at the sides keep theirs, as a band beside this one reaches
+    /// them; so do chunks another area still wants.
+    fn forget_ranks_behind(&mut self, band: Band) {
+        if self.alias.is_some() {
+            return;
+        }
+        let mut order = std::mem::take(&mut self.decoration_order);
+        let ranges = self.ranges();
+        order.retain(|x, z| {
+            z >= band.z0 - 2 * REACH
+                || !(band.x0 + 2 * REACH..=band.x1 - 2 * REACH).contains(&x)
+                || ranges.in_range(x, z, 4)
+                || ranges.near_finished(x, z, 2)
+                || self.protos.contains_key(&(x, z))
+        });
+        self.decoration_order = order;
     }
 }
 
@@ -180,7 +206,8 @@ mod tests {
                 );
                 let band = band(x0, x1, row);
                 streaming.set_band(Some(band));
-                if (x0, row) == (STRIPS[1].0, LATE.1 - DEPTH) {
+                // The row before waits for the light of this one, which reads the late column's.
+                if (x0, row) == (STRIPS[1].0, LATE.1 - DEPTH - 1) {
                     *generator.held.lock().unwrap() = None;
                     generator.released.notify_all();
                 }
@@ -244,5 +271,40 @@ mod tests {
             assert!(ranks[0].is_some() && ranks.is_sorted(), "from row {z0}");
             streaming.set_band(None);
         }
+    }
+
+    /// The ranks behind the sweep go, and none that a band beside it still meets changes.
+    #[test]
+    fn the_ranks_behind_the_band_are_forgotten_and_no_other() {
+        const LAST: i32 = 299;
+        let mut streaming = streamer(&Default::default());
+        let mut all = DecorationOrder::default();
+        for (x0, x1) in [(-20, 19), (20, 49)] {
+            for z0 in 0..=LAST {
+                let z1 = (z0 + DEPTH - 1).min(LAST);
+                streaming.set_band(Some(Band {
+                    x0,
+                    x1,
+                    z0,
+                    z1,
+                    circle: None,
+                }));
+                for z in -REACH..=z1 + REACH {
+                    for x in x0 - REACH..=x1 + REACH {
+                        all.rank_or_append(x, z);
+                    }
+                }
+                // Decoration asks for ranks within two of the chunks it reaches.
+                for z in z0 - 2 * REACH..=z1 + 2 * REACH {
+                    for x in x0 - 2 * REACH..=x1 + 2 * REACH {
+                        let kept = streaming.decoration_order.rank(x, z);
+                        assert_eq!(kept, all.rank(x, z), "{x} {z} at row {z0} of {x0}");
+                    }
+                }
+            }
+        }
+        let kept = streaming.decoration_order.ordered().len();
+        let all = all.ordered().len();
+        assert!(kept * 2 < all, "{kept} of {all} ranks kept");
     }
 }

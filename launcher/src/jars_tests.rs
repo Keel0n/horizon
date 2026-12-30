@@ -6,12 +6,16 @@ use std::{cell::Cell, io::Write, path::PathBuf};
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("launcher-jars-{}-{nonce}", std::process::id()));
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "launcher-jars-{}-{nonce}-{serial}",
+            std::process::id()
+        ));
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -81,6 +85,53 @@ fn package(root: &Path, id: &str, jars: Vec<JarRef>, native: bool) -> PathBuf {
     }
     fs::write(path.join("horizon-mod.toml"), text).unwrap();
     path
+}
+
+#[test]
+fn isolated_launch_copies_only_verified_native_dependencies_without_updating_the_cache() {
+    let home = Scratch::new();
+    let run = Scratch::new();
+    let program = run.0.join("game");
+    fs::write(&program, b"").unwrap();
+    let mut cmd = std::process::Command::new(program);
+    cmd.current_dir(&run.0)
+        .args(["--agent-session", "rendered"]);
+    let cache = home.0.join("jars");
+    fs::create_dir(&cache).unwrap();
+    let (extra, bytes) = source(b"unrelated");
+    fs::write(extra.cache_path(&cache), bytes).unwrap();
+    package(&home.0.join(mod_list::DIR), "personal", vec![extra], false);
+    assert!(stage_isolated(&cmd, &home.0).unwrap().is_none());
+    let (jar, bytes) = source(b"required");
+    package(
+        &run.0.join(mod_list::NATIVE_DIR),
+        "owned",
+        vec![jar.clone()],
+        true,
+    );
+    let path = jar.cache_path(&cache);
+    let failure = || {
+        serde_json::from_str::<serde_json::Value>(&stage_isolated(&cmd, &home.0).unwrap_err())
+            .unwrap()
+    };
+    let missing = failure();
+    assert_eq!(missing["error"], "jar_unavailable");
+    assert_eq!(missing["required_by"][0], "owned");
+    assert_eq!(missing["jar"]["sha512"], jar.sha512());
+    fs::write(&path, &bytes).unwrap();
+    let staged = stage_isolated(&cmd, &home.0).unwrap().unwrap();
+    assert_eq!(fs::read_dir(staged.path()).unwrap().count(), 1);
+    fs::write(&path, b"changed").unwrap();
+    assert_eq!(fs::read(jar.cache_path(staged.path())).unwrap(), bytes);
+    assert_eq!(failure()["error"], "jar_hash_mismatch");
+    assert_eq!(fs::read(&path).unwrap(), b"changed");
+    assert!(!cache.join(HASHES).exists());
+    #[cfg(unix)]
+    {
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(jar.cache_path(staged.path()), &path).unwrap();
+        assert!(stage_isolated(&cmd, &home.0).is_err());
+    }
 }
 
 #[test]

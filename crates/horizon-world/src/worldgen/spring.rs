@@ -10,9 +10,9 @@ use super::{
 };
 use crate::{
     fluid::{FluidBlockBindings, FluidKind, FluidState},
-    registry::BlockStateId,
+    registry::{BlockStateId, StateSet},
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct SpringFeature {
     state: BlockStateId,
@@ -20,11 +20,11 @@ pub struct SpringFeature {
     requires_below: bool,
     rocks: i32,
     holes: i32,
-    valid: Arc<BTreeSet<BlockStateId>>,
+    valid: Arc<StateSet>,
     air: [BlockStateId; 3],
 }
 impl SpringFeature {
-    pub fn from_json(json: &str, bindings: &FeatureBlockBindings<'_>) -> Result<Self, DecodeError> {
+    pub fn from_json(json: &str, bindings: &FeatureBlockBindings) -> Result<Self, DecodeError> {
         let object: Object = serde_json::from_str(json)?;
         let fluid = FluidState::from_json(required(&object, "state")?.get())
             .map_err(|e| DecodeError::Registry(e.to_string()))?;

@@ -152,7 +152,7 @@ pub(super) fn mod_holder(game: &mut super::Game<'_>) -> mod_api::BlockEntityRef 
     game.world
         .block_entities
         .insert((1, 64, 1), BlockEntity::Mod(Box::new(holder)));
-    let level = game.level("minecraft:overworld").unwrap();
+    let level = game.level(game.dim.id()).unwrap();
     game.block_entity(level, [1, 64, 1]).unwrap()
 }
 
@@ -318,7 +318,7 @@ fn a_declared_type_ticks_once_whichever_path_named_it() {
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let press = registry.default_state(BOTH_BLOCK).unwrap();
             let bare = registry.default_state(BARE_BLOCK).unwrap();
             game.world.set(1, 64, 1, press).unwrap();

@@ -1,0 +1,3 @@
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities.
+horizon-client-lib mod_content::tests::shapes_tests::declared_shapes_decide_which_faces_are_sturdy lib daily resources
+horizon-client game::with_level_alone_tests::a_declared_shape_answers_face_support_on_a_changing_template lib daily resources

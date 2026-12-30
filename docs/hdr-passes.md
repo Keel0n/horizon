@@ -46,7 +46,9 @@ pack's `[tonemap]`, if it has one, never reads `previous` (`Capabilities::engine
 world's size, its upscaling and sharpening off. `world_post` resolves the world in the frame's encoding, FXAA onto a
 target of the world's size and TAA into its history, which it sharpens onto a target of the history's size where it
 upscales, and the pack's output decodes that in the world's place (`WorldOutput::resolved`), before the `[tonemap]`.
-Under any other pack TAA is off.
+A 0.2 pack with `[[post]]` and `[frame] antialiasing = "engine"` gets step 2 after its chain
+(`Capabilities::chain_resolve`): TAA, or a hooked upscaler, reads the last pass's linear picture in the world's place,
+and TAA weighs it by a tone curve for its blend. Under any other pack TAA is off.
 
 A pass on the world's light belongs in steps 2 and 3, before the tone curve, and never sees the HUD. After the tone
 curve the frame is what the display will show, so no pass there treats it as light. Frame generation interpolates

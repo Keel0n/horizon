@@ -169,7 +169,14 @@ impl crate::Adapter for super::Adapter {
                 }
             }
 
-            let queue = device.newCommandQueueWithDescriptor(&cq_desc).unwrap();
+            // Horizon #30050: let device selection try another adapter if Metal gives us no queue.
+            let Some(queue) = device.newCommandQueueWithDescriptor(&cq_desc) else {
+                log::warn!(
+                    "Metal could not create a command queue on {}",
+                    device.name()
+                );
+                return Err(crate::DeviceError::Lost);
+            };
 
             // Acquiring the meaning of timestamp ticks is hard with Metal!
             // The only thing there is a method correlating cpu & gpu timestamps (`device.sample_timestamps`).
@@ -881,7 +888,9 @@ impl super::CapabilitiesQuery {
         //
         // Devices that crash on the probe instead of failing it are excluded up
         // front; see `render_icb_probe_allowed`.
-        let probe_allowed = render_icb_probe_allowed(is_virtual, os_type, argument_buffers);
+        // The iOS Simulator's driver aborts on the probe's ICB descriptor too.
+        let probe_allowed = !cfg!(target_abi = "sim")
+            && render_icb_probe_allowed(is_virtual, os_type, argument_buffers);
         let indirect_command_buffers_rendering = probe_allowed
             && available!(
                 macos = 10.15,

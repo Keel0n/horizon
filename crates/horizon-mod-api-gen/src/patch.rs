@@ -10,6 +10,7 @@
 use quote::{ToTokens, format_ident, quote};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use syn::visit::Visit;
 use syn::{ImplItem, Item};
 
@@ -125,7 +126,8 @@ const PLACE_MACROS: &[&str] = &[
 
 /// One source module: its items, from its file or its inline `mod` block.
 pub(crate) struct Module {
-    pub(crate) items: Vec<Item>,
+    /// Shared: a path is followed by reading its modules' items while more modules are parsed.
+    pub(crate) items: Rc<Vec<Item>>,
 }
 
 /// The game crate's modules by path, parsed lazily from the pinned source.
@@ -331,6 +333,7 @@ impl Source {
                     })
                     .ok_or_else(|| format!("no module {path}"))?
             };
+            let items = Rc::new(items);
             self.parsed.insert(path.to_owned(), Module { items });
         }
         Ok(&self.parsed[path])
@@ -355,7 +358,7 @@ impl Source {
         };
         let items = module.items.clone();
         let mut out = module_macros(&items);
-        for item in &items {
+        for item in items.iter() {
             if let Item::Mod(child) = item
                 && child.attrs.iter().any(|a| a.path().is_ident("macro_use"))
             {
@@ -542,7 +545,7 @@ pub(crate) fn find(source: &mut Source, target: &str) -> Result<Found, (&'static
         .items
         .clone();
     let mut found = Vec::new();
-    for item in &items {
+    for item in items.iter() {
         match item {
             Item::Fn(function) if owner.is_empty() && function.sig.ident == name => {
                 found.push(Found {
@@ -1057,6 +1060,7 @@ pub fn generate(
         }
     }
     let mut bridge_traits = Vec::new();
+    let mut bridge_names = Vec::new();
     for bridge in &extras.bridges {
         match bridge_trait(&mut source, bridge) {
             Ok((path, trait_name, tokens)) => {
@@ -1070,6 +1074,7 @@ pub fn generate(
                     syn::parse_str(&path.replacen("horizon_client", "crate", 1))
                         .expect("a module path");
                 bridge_traits.push(quote!(pub use #mirror::#trait_name;));
+                bridge_names.push(trait_name);
             }
             Err((code, why)) => refusals.push(refuse(&bridge.id, code, why)),
         }
@@ -1097,7 +1102,11 @@ pub fn generate(
     }
     let mut libs = Vec::new();
     for (source_crate, tree) in &mut trees {
-        let bridges = source_crate == "horizon_client" && !bridge_traits.is_empty();
+        let bridges: &[syn::Ident] = if source_crate == "horizon_client" {
+            &bridge_names
+        } else {
+            &[]
+        };
         let (used, roots) = if source_crate != "horizon_client" {
             let mut used = extras.idents.clone();
             idents_in(&tree_tokens(tree), &mut used);
@@ -1133,7 +1142,7 @@ pub fn generate(
                     .collect());
             }
         };
-        let bridge_module = bridges.then(|| {
+        let bridge_module = (!bridges.is_empty()).then(|| {
             quote! {
                 /// The bridges' traits, which every mirror module imports.
                 #[doc(hidden)]
@@ -1651,7 +1660,7 @@ fn crate_mirror(
     source: &mut Source,
     krate: &str,
     tree: &mut Tree,
-    bridges: bool,
+    bridges: &[syn::Ident],
     used: Option<&BTreeSet<String>>,
 ) -> Result<proc_macro2::TokenStream, String> {
     crate_mirror_rooted(source, krate, tree, bridges, used, None)
@@ -1662,7 +1671,7 @@ fn crate_mirror_rooted(
     source: &mut Source,
     krate: &str,
     tree: &mut Tree,
-    bridges: bool,
+    bridges: &[syn::Ident],
     used: Option<&BTreeSet<String>>,
     roots: Option<&BTreeSet<String>>,
 ) -> Result<proc_macro2::TokenStream, String> {
@@ -1679,7 +1688,7 @@ fn mirror(
     source: &mut Source,
     path: &str,
     tree: &Tree,
-    bridges: bool,
+    bridges: &[syn::Ident],
     used: Option<&BTreeSet<String>>,
     files: Option<&[PathBuf]>,
 ) -> Result<proc_macro2::TokenStream, String> {
@@ -1692,7 +1701,7 @@ fn mirror_rooted(
     source: &mut Source,
     path: &str,
     tree: &Tree,
-    bridges: bool,
+    bridges: &[syn::Ident],
     used: Option<&BTreeSet<String>>,
     roots: Option<&BTreeSet<String>>,
     files: Option<&[PathBuf]>,
@@ -1708,7 +1717,7 @@ fn mirror_rooted(
                         .items,
                 );
             }
-            items
+            Rc::new(items)
         }
         None => source.module(path)?.items.clone(),
     };
@@ -1828,9 +1837,12 @@ fn mirror_rooted(
             || !matches!(syn::parse2::<Item>((*copy).clone()),
                 Ok(Item::Fn(item)) if !functions.contains(&item.sig.ident.to_string()))
     });
-    let bridge_import = bridges.then(|| {
+    // By name, and as `_` since only the methods are called: horizon-mixins takes a glob as one
+    // that may shadow `format!`/`vec!`/`matches!`, and would refuse every mod's mixin into a
+    // function that calls one of them.
+    let bridge_import = (!bridges.is_empty()).then(|| {
         quote!(
-            use crate::__fnr_bridges::*;
+            use crate::__fnr_bridges::{#(#bridges as _),*};
         )
     });
     // The explicit re-exports name every item the module defines; the glob is there only for
@@ -2456,7 +2468,8 @@ mod tests {
                 Module {
                     items: syn::parse_file("fn private_helper() {} pub fn public_helper() {}")
                         .unwrap()
-                        .items,
+                        .items
+                        .into(),
                 },
             )]),
             ..Default::default()
@@ -2465,7 +2478,7 @@ mod tests {
             &mut source,
             "lower::ancestor",
             &Tree::default(),
-            false,
+            &[],
             None,
             None,
         )
@@ -2477,14 +2490,14 @@ mod tests {
         target.copies.push(quote!(
             pub fn copy() {}
         ));
-        let target = mirror(&mut source, "lower::ancestor", &target, false, None, None)
+        let target = mirror(&mut source, "lower::ancestor", &target, &[], None, None)
             .unwrap()
             .to_string();
         assert!(target.contains("private_helper"));
         source.parsed.insert(
             "horizon_client::game".to_owned(),
             Module {
-                items: syn::parse_file("fn game_helper() {}").unwrap().items,
+                items: syn::parse_file("fn game_helper() {}").unwrap().items.into(),
             },
         );
         assert!(
@@ -2492,7 +2505,7 @@ mod tests {
                 &mut source,
                 "horizon_client::game",
                 &Tree::default(),
-                false,
+                &[],
                 None,
                 None
             )
@@ -2511,7 +2524,8 @@ mod tests {
                 Module {
                     items: syn::parse_file("pub mod render {} pub fn render() {}")
                         .unwrap()
-                        .items,
+                        .items
+                        .into(),
                 },
             )]),
             ..Default::default()
@@ -2520,7 +2534,7 @@ mod tests {
             &mut source,
             "lower::mobs",
             &Tree::default(),
-            false,
+            &[],
             None,
             None,
         )
@@ -2553,7 +2567,7 @@ mod tests {
             &mut source,
             "fixture",
             &Tree::default(),
-            false,
+            &[],
             Some(&used),
             None,
         )
@@ -2580,7 +2594,7 @@ mod tests {
             files: BTreeMap::from([("fixture".to_owned(), vec![outer, included])]),
             ..Default::default()
         };
-        let out = mirror(&mut source, "fixture", &Tree::default(), false, None, None).unwrap();
+        let out = mirror(&mut source, "fixture", &Tree::default(), &[], None, None).unwrap();
         let parsed: syn::File = syn::parse2(out).unwrap();
         let imports: Vec<String> = uses(&parsed.items)
             .iter()
@@ -2588,6 +2602,72 @@ mod tests {
             .collect();
         assert_eq!(imports, ["std :: sync :: Arc", "std :: rc :: Rc"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// horizon-mixins refuses a bare `format!`, `vec!` or `matches!` in a module with a glob
+    /// import, so one mod's bridge must not put one into the modules other mods' mixins target.
+    #[test]
+    fn bridges_are_imported_by_name_into_every_mirror_module() {
+        let mut source = Source {
+            parsed: BTreeMap::from(
+                [
+                    ("horizon_client::game", "pub mod hud {} pub struct Game;"),
+                    (
+                        "horizon_client::game::hud",
+                        "fn lines() -> Vec<u8> { vec![1] }",
+                    ),
+                ]
+                .map(|(path, text)| {
+                    let items = syn::parse_file(text).unwrap().items.into();
+                    (path.to_owned(), Module { items })
+                }),
+            ),
+            ..Default::default()
+        };
+        let mut tree = Tree::default();
+        let hud = tree.children.entry("hud".to_owned()).or_default();
+        hud.own.insert("lines".to_owned());
+        hud.copies.push(quote!(
+            fn lines() -> Vec<u8> {
+                vec![1]
+            }
+        ));
+        let bridges = [
+            format_ident!("__Fnr_Bridge_first"),
+            format_ident!("__Fnr_Bridge_second"),
+        ];
+        let out = mirror(
+            &mut source,
+            "horizon_client::game",
+            &tree,
+            &bridges,
+            None,
+            None,
+        )
+        .unwrap();
+        let game: syn::File = syn::parse2(out).unwrap();
+        let hud = game
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Mod(item) if item.ident == "hud" => item.content.clone(),
+                _ => None,
+            })
+            .unwrap()
+            .1;
+        for items in [&game.items, &hud] {
+            let imports: Vec<String> = items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Use(item) => Some(item.tree.to_token_stream().to_string()),
+                    _ => None,
+                })
+                .collect();
+            let bridged = "crate :: __fnr_bridges :: \
+                           { __Fnr_Bridge_first as _ , __Fnr_Bridge_second as _ }";
+            assert!(imports.iter().any(|i| i == bridged), "{imports:?}");
+            assert!(!imports.iter().any(|i| i.contains('*')), "{imports:?}");
+        }
     }
 
     #[test]
@@ -2631,7 +2711,11 @@ mod tests {
         assert!(lib.contains(
             "pubmod__fnr_bridges{pubusecrate::game::__Fnr_Bridge___horizon_mixins_m_ticks;}"
         ));
-        assert!(lib.contains("usecrate::__fnr_bridges::*;"));
+        assert!(
+            lib.contains("usecrate::__fnr_bridges::__Fnr_Bridge___horizon_mixins_m_ticksas_;"),
+            "{}",
+            crate_.libs[0].1
+        );
         let error = generate_here(
             &[],
             &Extras {

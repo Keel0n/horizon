@@ -336,6 +336,12 @@ fn carried(work: &Path, key: &str) -> Option<(Status, String)> {
 
 /// A data-only jar: on in new worlds, partial because nobody compared it with the Java pack.
 fn data_pack(installed: &Installed) -> (Status, String) {
+    if installed.disabled {
+        return (
+            Status::NotNeeded,
+            "data pack disabled by its config; not installed in new worlds".into(),
+        );
+    }
     if !installed.error.is_empty() {
         return (
             Status::NotYet,
@@ -594,7 +600,7 @@ pub fn markdown(pack: &str, rows: &[Row]) -> String {
     out += &table(rows, "tier", |r| &r.tier);
     out += "\n";
     out += &table(rows, "licence", |r| &r.license_kind);
-    out += "\nPorts stay local. Only permissive or copyleft ports could ever be published, and only after Ludovic asks the authors.\n\n";
+    out += "\nPorts stay local. Publication requires a licence that permits redistribution of derivatives or the author's written permission. The council decides whether to contact authors or publish a port.\n\n";
     out += "| mod | class | tier | licence | status | why | in plain words |\n|---|---|---|---|---|---|---|\n";
     let mut sorted: Vec<&Row> = rows.iter().collect();
     sorted.sort_by(|a, b| (a.status, &a.key).cmp(&(b.status, &b.key)));
@@ -713,6 +719,33 @@ mod tests {
             "{md}"
         );
         std::fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn disabled_data_pack_is_not_reported_as_installed() {
+        let work = std::env::temp_dir().join(format!(
+            "horizon-report-disabled-data-pack-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(
+            work.join("datapacks.json"),
+            serde_json::to_vec(&BTreeMap::from([(
+                "tectonic".to_owned(),
+                Installed {
+                    disabled: true,
+                    ..Installed::default()
+                },
+            )]))
+            .unwrap(),
+        )
+        .unwrap();
+        let rows = build(&[record("tectonic", "content", "data", &[])], &work);
+        assert_eq!(rows[0].status, Status::NotNeeded);
+        assert!(rows[0].reason.contains("disabled by its config"));
+        assert!(!rows[0].reason.contains("on in new worlds"));
+        std::fs::remove_dir_all(work).unwrap();
     }
 
     #[test]

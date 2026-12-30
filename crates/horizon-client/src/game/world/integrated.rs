@@ -90,7 +90,7 @@ const PLAYER_CHUNKS: usize = 49;
 
 /// What the window tells its server thread.
 #[derive(Default)]
-struct Flags {
+pub(in crate::game) struct Flags {
     #[cfg(test)]
     fail_tick: AtomicBool,
     /// `Minecraft.pause`: a single-player pause screen is open.
@@ -145,6 +145,47 @@ struct Flags {
 }
 
 impl Flags {
+    /// Whether splitscreen players are joined: a terrain swap would reach one window only.
+    pub(in crate::game) fn has_split_players(&self) -> bool {
+        self.split_players
+            .lock()
+            .map(|players| !players.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Asks for the debug entries' server lines at `at`, clearing an old response when the
+    /// request changes (so a response for another place cannot be shown meanwhile).
+    fn request_debug(&self, at: Option<(Dim, [i32; 3])>, load_map: bool) {
+        if let Ok(mut want) = self.debug_at.lock() {
+            let next = at.map(|(dim, feet)| (dim, feet, load_map));
+            if *want != next {
+                *want = next;
+                if let Ok(mut debug) = self.debug.lock() {
+                    *debug = Default::default();
+                }
+            }
+        }
+    }
+
+    /// The debug entries' server lines, only when they answer the current request.
+    fn debug_flags(&self) -> super::debug_lines::ServerDebug {
+        let wanted = self
+            .debug_at
+            .lock()
+            .ok()
+            .and_then(|want| want.map(|(dim, feet, _)| (dim, feet)));
+        let lines = self
+            .debug
+            .lock()
+            .map(|debug| debug.clone())
+            .unwrap_or_default();
+        if lines.at == wanted {
+            lines
+        } else {
+            Default::default()
+        }
+    }
+
     fn run_tick(&self, tick: impl FnOnce() -> Result<()>) -> std::result::Result<(), String> {
         let message = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(tick)) {
             Ok(Ok(())) => return Ok(()),
@@ -386,17 +427,11 @@ impl Integrated {
     /// Asks for the debug entries' server lines at `at`, or stops asking; `load_map` for the
     /// chunk statuses around it too.
     pub(super) fn request_debug(&self, at: Option<(Dim, [i32; 3])>, load_map: bool) {
-        if let Ok(mut want) = self.flags.debug_at.lock() {
-            *want = at.map(|(dim, feet)| (dim, feet, load_map));
-        }
+        self.flags.request_debug(at, load_map);
     }
-    /// The debug entries' server lines of the last tick.
+    /// The debug entries' server lines of the last tick, when they answer the current request.
     pub(super) fn debug(&self) -> super::debug_lines::ServerDebug {
-        self.flags
-            .debug
-            .lock()
-            .map(|d| d.clone())
-            .unwrap_or_default()
+        self.flags.debug_flags()
     }
     /// `MinecraftServer.isCurrentlySaving`.
     pub fn is_saving(&self) -> bool {
@@ -593,6 +628,11 @@ struct LoadPhase {
     done: bool,
 }
 impl Serving {
+    /// The window's shared flags, for a region game to publish the F3 server values it holds.
+    pub(in crate::game) fn debug_flags(&self) -> Arc<Flags> {
+        Arc::clone(&self.flags)
+    }
+
     /// The window reads this as `MinecraftServer.isCurrentlySaving`.
     pub(super) fn set_saving(&self, saving: bool) {
         self.flags.saving.store(saving, Ordering::Relaxed);
@@ -744,6 +784,8 @@ impl Game<'_> {
         horizon_client::command::vanilla::set_horizon_commands(
             self.options.pregen || horizon_hooks::engine::pregen_command(),
         );
+        // `IntegratedServer.forceSynchronousWrites`.
+        horizon_world::region::set_sync_chunk_writes(self.settings.file.bool("syncChunkWrites"));
         let auth = horizon_client::auth::current();
         let player = auth
             .as_ref()
@@ -997,16 +1039,30 @@ impl Game<'_> {
             last_attempt: None,
         });
         self.integrated = Some(handle);
+        self.release_after_join = Some(Instant::now());
         Ok(())
     }
 
     /// `WorldOpenFlows.openWorldLoadLevelStem`'s failure: the datapack failure screen, or
-    /// its safe mode's own. A world without data packs, or a run without a title, fails with
-    /// `error`.
+    /// its safe mode's own. Any other `error` is told on the title, which stays open; a run
+    /// without a title fails with it.
     fn open_failed(&mut self, failed: Starting, error: OpenFailure) -> Result<()> {
         let offered = failed.safe_mode
             || (failed.offers_safe_mode && matches!(error, OpenFailure::DataPacks(_)));
-        if !offered || (self.title.is_none() && self.window.is_none()) {
+        if !offered {
+            // A harness's `--world` run ends with the error.
+            let harness = self.options.world.is_some() && super::synchronous_startup(&self.options);
+            let Some(title) = self.title.as_mut().filter(|_| !harness) else {
+                return Err(error.into());
+            };
+            log::warn!("The world does not open: {error}");
+            let reason = error.to_string();
+            title.world_failed_to_open(reason.clone());
+            self.world_refused = Some(reason);
+            self.perf.cancel_world_opening();
+            return Ok(());
+        }
+        if self.title.is_none() && self.window.is_none() {
             return Err(error.into());
         }
         log::warn!(
@@ -1160,6 +1216,14 @@ impl Game<'_> {
         self.integrated_tick_loop(&flags)
     }
 
+    /// Whether the window asked this server to stop: the player quit, or a crash wants the world
+    /// saved. The startup wait ends and the tick loop's ordinary teardown follows.
+    pub(super) fn integrated_stop_requested(&self) -> bool {
+        self.serving
+            .as_ref()
+            .is_some_and(|serving| serving.flags.stop.load(Ordering::Acquire))
+    }
+
     fn integrated_tick_loop(&mut self, flags: &Flags) -> Result<()> {
         let mut next = Instant::now();
         let mut was_paused = false;
@@ -1201,7 +1265,7 @@ impl Game<'_> {
                     // everything (saveEverything, without flushing), as an
                     // autosave does.
                     log::info!("Saving and pausing game...");
-                    self.save_game_if_storage_healthy(false)?;
+                    self.save_on_pause();
                 }
                 was_paused = paused;
                 if paused {
@@ -1275,17 +1339,57 @@ impl Game<'_> {
     /// After the level of `dim` ticked: the window's debug entries' server
     /// lines, when they want them from this level.
     pub(super) fn publish_server_debug(&self, dim: Dim) {
-        let Some(serving) = &self.serving else {
+        let flags = self
+            .serving
+            .as_ref()
+            .map(Serving::debug_flags)
+            .or_else(|| self.serving_flags.clone());
+        let Some(flags) = flags else {
             return;
         };
-        let want = serving.flags.debug_at.lock().ok().and_then(|w| *w);
-        if let Some((at, feet, load_map)) = want
-            && at == dim
-        {
-            let lines = self.server_debug_lines(feet, load_map);
-            if let Ok(mut debug) = serving.flags.debug.lock() {
-                *debug = lines;
+        let want = flags.debug_at.lock().ok().and_then(|w| *w);
+        let Some((at, feet, load_map)) = want else {
+            return;
+        };
+        if at != dim {
+            return;
+        }
+        let key = (feet[0] >> 4, feet[2] >> 4);
+        let holds = self.world.chunks.contains_key(&key);
+        if !holds {
+            let owner = self
+                .regions
+                .link
+                .as_ref()
+                .and_then(|link| link.shared.map.owner_of_chunk(key).map(|o| (o.id, link.id)));
+            if self.regions.worker {
+                // An owning region publishes the unloaded fallback for its own unloaded chunk;
+                // any other worker leaves the response to the game that owns it.
+                if !owner.is_some_and(|(owner, mine)| owner == mine) {
+                    return;
+                }
+            } else if owner.is_some()
+                || self
+                    .regions
+                    .resident
+                    .get(&dim)
+                    .is_some_and(|set| set.shared.map.owner_of_chunk(key).is_some())
+            {
+                // A resident region owns this chunk: it publishes loaded or unloaded values.
+                return;
             }
+        }
+        let lines = self.server_debug_lines(feet, load_map);
+        let current = flags
+            .debug_at
+            .lock()
+            .ok()
+            .and_then(|want| want.map(|(dim, feet, _)| (dim, feet)));
+        if current != Some((dim, feet)) {
+            return;
+        }
+        if let Ok(mut debug) = flags.debug.lock() {
+            *debug = lines;
         }
     }
 
@@ -1337,7 +1441,7 @@ impl Game<'_> {
             view_distance,
             simulation_distance: self.settings.simulation_distance.max(2),
             dimension: self.dim.id().to_owned(),
-            levels: self.level_shapes,
+            levels: self.level_shapes.clone(),
             level_seeds: self.levels.runtime.seeds(),
             seed: self.level.seed,
             max_players: MAX_PLAYERS,
@@ -1382,7 +1486,7 @@ impl Game<'_> {
                 )
                 .then(|| translatable("multiplayer.disconnect.not_whitelisted", &[]))
             })),
-            levels: self.level_shapes,
+            levels: self.level_shapes.clone(),
             owner_profile: launch.owner_profile.clone(),
             // `IntegratedServer.getSingleplayerProfile`: the window's own player logs in
             // through memory as the account's profile, whatever the hello says.
@@ -1675,7 +1779,7 @@ impl Game<'_> {
     /// one) and announce the world. The socket is bound at once so a busy
     /// port fails here; the hub starts listening once it is at hand.
     pub(super) fn publish(&mut self, settings: LanSettings) -> std::result::Result<u16, String> {
-        if self.options.developer_single_player {
+        if self.options.developer_single_player || self.options.agent_session.is_some() {
             return Err(horizon_client::lang::get(
                 "horizon.developer_offline.single_player",
             ));
@@ -1727,9 +1831,11 @@ impl Game<'_> {
             // The server's own view shrank: once it settles, give the peak's
             // memory back as the window does (`update_world`, #19332).
             if view < old {
-                self.release_when_settled = true;
-                // Armed afresh: only the unloads this shrink causes count (`update_world`).
-                self.release_last_unload = None;
+                crate::game::world_update::set_release_pending(
+                    &mut self.release_when_settled,
+                    &mut self.release_last_unload,
+                    true,
+                );
             }
         }
         let simulation = flags.simulation_distance.load(Ordering::Relaxed).max(2);
@@ -2028,6 +2134,47 @@ impl Game<'_> {
 }
 
 #[cfg(test)]
+impl Game<'_> {
+    /// Shares a debug request's flags with a region game for a tick test, without the window handle.
+    pub(in crate::game) fn share_debug_request_for_test(&mut self, feet: [i32; 3], load_map: bool) {
+        let flags = Arc::new(Flags::default());
+        flags.request_debug(Some((self.dim, feet)), load_map);
+        self.serving_flags = Some(flags);
+    }
+
+    /// Changes the shared debug request as the window would when its camera moves.
+    pub(in crate::game) fn change_shared_debug_request_for_test(
+        &mut self,
+        feet: Option<[i32; 3]>,
+        load_map: bool,
+    ) {
+        if let Some(flags) = &self.serving_flags {
+            flags.request_debug(feet.map(|feet| (self.dim, feet)), load_map);
+        }
+    }
+
+    /// Shares another game's debug flags, as a worker region inherited them from the server.
+    pub(in crate::game) fn copy_shared_debug_flags_for_test(&mut self, other: &Game<'_>) {
+        self.serving_flags = other
+            .serving_flags
+            .clone()
+            .or_else(|| other.serving.as_ref().map(Serving::debug_flags));
+    }
+
+    /// Runs the debug publication of this game's dimension outside its tick.
+    pub(in crate::game) fn publish_server_debug_for_test(&self) {
+        self.publish_server_debug(self.dim);
+    }
+
+    /// Whether the shared flags received server heightmaps from a tick.
+    pub(in crate::game) fn shared_debug_has_heights_for_test(&self) -> bool {
+        self.serving_flags
+            .as_ref()
+            .is_some_and(|flags| flags.debug.lock().is_ok_and(|d| d.heights.is_some()))
+    }
+}
+
+#[cfg(test)]
 fn test_server(
     tasks: Sender<Task>,
     flags: Arc<Flags>,
@@ -2195,6 +2342,62 @@ pub(super) mod tests {
             }
         }
         offers
+    }
+
+    /// A world server that refuses to start leaves the game on the title's error screen with the
+    /// reason; without a title, or in a harness's `--world` run, the error ends it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_world_that_fails_to_open_returns_to_the_title() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let root = tempfile::tempdir().unwrap();
+            let fail = |game: &mut crate::game::Game<'_>| {
+                let (ready_tx, ready) = channel();
+                let (tasks, _tasks) = channel();
+                ready_tx
+                    .send(Err(OpenFailure::Other("its high blocks would go".into())))
+                    .unwrap();
+                game.integrated_starting = Some(Starting {
+                    handle: Integrated {
+                        emergency_save: None,
+                        flags: Arc::new(Flags::default()),
+                        thread: None,
+                        tasks,
+                        world_name: String::new(),
+                        save_folder: "World".into(),
+                        rule_registry: Arc::new(crate::game::api_values::game_rule_registry()),
+                    },
+                    ready,
+                    player: "Player".into(),
+                    folder: "World".into(),
+                    new_world: false,
+                    safe_mode: false,
+                    offers_safe_mode: false,
+                });
+                game.poll_integrated_start()
+            };
+            game.title = None;
+            assert!(fail(game).is_err());
+            game.title = Some(horizon_client::title::Title::new(
+                root.path().join("saves"),
+                root.path(),
+                "",
+            ));
+            game.options.world = Some("World".into());
+            game.options.headless = true;
+            assert!(fail(game).is_err(), "a harness's --world run ends");
+            game.options.world = None;
+            fail(game).unwrap();
+            assert!(game.integrated_starting.is_none());
+            let horizon_client::title::Mode::Error {
+                message, return_to, ..
+            } = &game.title.as_ref().unwrap().mode
+            else {
+                panic!("the title does not show the error");
+            };
+            assert_eq!(message, "its high blocks would go");
+            assert!(matches!(**return_to, horizon_client::title::Mode::Main));
+        });
     }
 
     /// `setWorldAllowCommands` sends the owner a tree its new level decides: a path a node grants
@@ -2536,6 +2739,49 @@ pub(super) mod tests {
             assert_eq!(flags.published.load(Ordering::Relaxed), 0);
             assert!(game.session_lock.is_none());
             std::fs::remove_dir_all(&root).ok();
+        });
+    }
+
+    /// A spawn area that never loads (this fixture streams no terrain) holds the open until the
+    /// player quits or a crash asks for the last save; either ends the wait.
+    #[test]
+    #[ignore = "daily"]
+    fn a_stop_ends_the_wait_for_the_spawn_area() {
+        type Stop = fn(&Flags);
+        let stops: [(&str, Stop); 2] = [
+            ("the player quits", Flags::request_stop),
+            ("a worker crashes", |flags| {
+                let server = std::thread::spawn(|| {});
+                let id = server.thread().id();
+                server.join().unwrap();
+                flags.emergency_save(id, Duration::ZERO);
+            }),
+        ];
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            for (why, stop) in stops {
+                let flags = Arc::new(Flags::default());
+                let (_sender, tasks) = channel();
+                game.serving = Some(Serving {
+                    flags: flags.clone(),
+                    tasks,
+                    owner: 1,
+                    pending: None,
+                    load: LoadPhase::default(),
+                });
+                game.player = None;
+                let asked = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let asked = Instant::now();
+                    stop(&flags);
+                    asked
+                });
+                game.settle_spawn().unwrap();
+                let returned = Instant::now();
+                let asked = asked.join().unwrap();
+                assert!(returned >= asked, "{why}: the wait ended on its own");
+                assert!(returned - asked < Duration::from_secs(5), "{why}");
+                game.serving = None;
+            }
         });
     }
 

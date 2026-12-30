@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import random
 import subprocess
 try:
     from . import lab,oracle_folders,test_rust_parity as base

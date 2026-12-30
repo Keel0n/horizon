@@ -15,7 +15,6 @@ reports each scenario's first differing tick.
 import argparse
 import os
 import random
-import subprocess
 
 try:
     from . import fast_bins, lab, oracle_harness, test_rust_parity as base, test_model_baking_parity as baking

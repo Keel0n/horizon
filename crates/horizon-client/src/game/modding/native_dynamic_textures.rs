@@ -2,7 +2,7 @@
 //! `update_dynamic_texture`, `update_dynamic_texture_region`, `free_dynamic_texture` and
 //! `dynamic_texture_budget` (#11138, #19396, #27870): a client mod's dynamic textures (vanilla's
 //! `DynamicTexture` in the `TextureManager`), each owning a standalone `Rgba8Unorm` GPU texture
-//! keyed by id with no atlas slot budget. `game.dynamic_textures` queues commands on the client
+//! keyed by id within the per-mod dynamic texture budget. `game.dynamic_textures` queues commands on the client
 //! thread and shares its GPU store across resource reloads and renderer rebuilds on the same
 //! device until released.
 use super::Game;
@@ -96,7 +96,7 @@ impl Game<'_> {
         Ok(())
     }
 
-    /// Remaining budget for the calling mod (unbounded for standalone GPU dynamic textures).
+    /// Remaining live image and pixel-byte room for the calling mod under its per-mod budget.
     pub(in crate::game) fn dynamic_texture_budget(
         &self,
     ) -> Result<DynamicTextureBudget, DynamicTextureError> {

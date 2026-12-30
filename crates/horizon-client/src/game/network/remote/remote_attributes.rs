@@ -1,5 +1,5 @@
-//! `ClientPacketListener.handleUpdateAttributes` for entity attributes that
-//! affect the client-side nameplate.
+//! `ClientPacketListener.handleUpdateAttributes` for mob and armor stand
+//! attributes, including movement predicted by a mount's rider.
 use super::{Game, snapshot_value};
 use horizon_client::entities::nameplate::NameplateDistances;
 use horizon_client::mobs::Species;
@@ -97,10 +97,12 @@ impl Game<'_> {
             .map(|m| mount_speed_for(m.species()))
             .and_then(|value| self.remote_attribute("minecraft:movement_speed", values, value));
         let jump = self.remote_attribute_value("minecraft:jump_strength", values);
+        let gravity = self.remote_attribute_value("minecraft:gravity", values);
         let nameplate = self.remote_nameplate_values(values);
         let Some(m) = self.mob_index.get_mut(&mut self.mobs, id as u32) else {
             // An armor stand is living too: `minecraft:scale` sizes its box and model.
-            self.armor_stand_attributes(id as u32, scale);
+            let distance = self.remote_attribute_value("minecraft:camera_distance", values);
+            self.armor_stand_attributes(id as u32, scale, distance);
             if let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == id as u32) {
                 if let Some(value) = nameplate.name_tag {
                     a.nameplate.name_tag = Some(value);
@@ -125,6 +127,12 @@ impl Game<'_> {
                 m.extra.vector[0] = jump;
                 m.attrs.jump_strength = jump;
             }
+        }
+        if let Some(gravity) = gravity {
+            m.extra
+                .attributes
+                .get_or_insert_with(Default::default)
+                .remote_gravity = Some(gravity);
         }
         if let Some(max_health) = max_health {
             horizon_client::mobs::finalize::set_base(

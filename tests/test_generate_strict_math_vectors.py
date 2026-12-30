@@ -10,13 +10,6 @@ class AroundBitsTests(unittest.TestCase):
         cases = g.Cases()
         cases.around(0.0, "zero")
 
-        # Every stored bit value must be a valid unsigned 64-bit integer so
-        # generate() can render it as `0x{value:016x}` without a stray minus.
-        for (value,) in cases.rows:
-            self.assertGreaterEqual(value, 0)
-            self.assertLessEqual(value, g.MASK)
-
-        # The valid neighbours are unchanged by the range guard.
         self.assertEqual(set(cases.rows), {(0,), (1,), (2,)})
 
     def test_add_skips_invalid_u64_bits(self):

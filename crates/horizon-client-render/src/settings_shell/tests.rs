@@ -6,6 +6,18 @@ const SIZE: (f32, f32) = (854.0, 480.0);
 const SHORT: (f32, f32) = (480.0, 240.0);
 const CHANGED: Output = Output::Event(Event::Changed);
 
+#[test]
+fn a_long_tab_keeps_its_change_count() {
+    let atlas = crate::hud::test_atlas();
+    let ordinary = (style::CONTROL_W - 12.0) / 0.875;
+    let compact = style::CONTROL_W - 2.0 * tabs::collapsed_inset(&atlas);
+    for room in [ordinary, compact] {
+        let shown = fit_tab(&atlas, "Zaawansowane: 18 changed", room);
+        assert!(shown.ends_with(": 18 changed"), "{shown}");
+        assert!(atlas.font.width(&shown) <= room);
+    }
+}
+
 /// A screen with what Extras doesn't have: two pages, a slider, a value with descriptions of
 /// its own, and a row a wheel steps.
 #[derive(Default)]
@@ -109,12 +121,7 @@ fn middle_of(shell: &mut Shell<Probe>, row: u32, size: (f32, f32)) -> (f32, f32)
     shell.point_at(&Settings::default(), size, row)
 }
 
-fn atlas() -> HudAtlas {
-    HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-        "/nonexistent/horizon-test-assets".into(),
-    ))
-    .unwrap()
-}
+use crate::hud::test_atlas as atlas;
 
 /// What one frame asks of a screen: a draw, then the stick's scroll, an arrow key and the wheel
 /// away from any row, at the size it was drawn at.

@@ -39,13 +39,14 @@ pub(super) fn mesh_section(
         Some((tables, visibility)) if Arc::ptr_eq(&tables, &context.tables) => visibility,
         _ => context.tables.visibility.clone(),
     };
-    let flat = settings.distant && settings.merge_distant;
+    let flat = settings.flat_light && settings.merge_distant;
+    let simple = settings.distant && settings.merge_distant;
     let mut mesher = Mesher {
         nether_shading: settings.nether,
         shader_pack_lighting: settings.shader_pack_lighting,
         separate_ao: settings.separate_ao,
         shader_pack: settings.shader_pack,
-        looks: settings.looks,
+        looks: settings.looks || settings.ray_looks,
         zoom: settings.zoom,
         blend_radius: settings.blend_radius,
         smooth_lighting: settings.smooth_lighting && !flat,
@@ -64,15 +65,15 @@ pub(super) fn mesh_section(
     };
     scratch.better_grass_mode = settings.better_grass_mode;
     scratch.drop_small_plants = settings.distant;
-    scratch.one_variant = flat;
+    scratch.one_variant = simple;
     // Solid leaves beside another column's cutout ones must keep the faces toward them.
     scratch.seal_leaf_borders = settings.distant && settings.cutout_leaves;
     let mut mesh = mesher.mesh_reusing(&borrow(region), sy, recycled, scratch);
     if settings.shader_pack {
         mesh.apply_block_layers(&settings.block_layers, &context.tables);
     }
-    mesh.merge = flat;
-    mesh.sort_solid();
+    mesh.merge = simple || flat;
+    mesh.sort_solid_for_frame(settings.looks);
     *faces = Some((context.tables.clone(), mesher.visibility));
     mesh
 }
@@ -85,7 +86,8 @@ impl Streaming {
             shader_pack_lighting: self.shader_pack_lighting,
             separate_ao: self.separate_ao,
             shader_pack: self.shader_pack,
-            looks: self.looks || self.ray_looks,
+            looks: self.looks,
+            ray_looks: self.ray_looks,
             zoom: self.biome_zoom,
             blend_radius: self.biome_blend,
             smooth_lighting: self.smooth_lighting,
@@ -97,13 +99,14 @@ impl Streaming {
             leaf_culling: self.leaf_culling,
             defer: false,
             distant: false,
-            // A shader pack's decoder and the ray scene's vertices do not take merged quads,
-            // and a pack that reads per-quad looks keeps smooth light.
+            // A shader pack's decoder, the ray scene's vertices and per-quad looks do not take
+            // merged quads.
             merge_distant: !self.shader_pack
                 && !self.looks
                 && !self.ray_looks
                 && packed::packing()
                 && packed::greedy_decodable(),
+            flat_light: false,
         }
     }
 }
@@ -136,11 +139,11 @@ mod tests {
         let assets = Arc::new(Assets::load(&root).unwrap());
         let resources = ResourceRoot::directory(root.clone());
         let render = Arc::new(assets.reload(&resources).unwrap());
-        let facts = BlockFacts::load(&root, assets.registry).unwrap();
-        let visibility = models::load_visibility(&root, assets.registry).unwrap();
+        let facts = BlockFacts::load(&root, &assets.registry).unwrap();
+        let visibility = models::load_visibility(&root, &assets.registry).unwrap();
         let tables = MeshTables::new(&assets, &render, &facts, visibility, None).unwrap();
         WorkerContext {
-            light: Arc::new(LightTables::load(&root, assets.registry, &facts).unwrap()),
+            light: Arc::new(LightTables::load(&root, &assets.registry, &facts).unwrap()),
             tables: Arc::new(tables),
             biomes: Arc::new(Biomes::load(&resources).unwrap()),
             assets,
@@ -157,6 +160,7 @@ mod tests {
             separate_ao: false,
             shader_pack: false,
             looks: false,
+            ray_looks: false,
             zoom: BiomeZoom::new(0),
             blend_radius: 2,
             smooth_lighting: true,
@@ -169,6 +173,7 @@ mod tests {
             defer: false,
             distant,
             merge_distant: false,
+            flat_light: false,
         }
     }
 
@@ -266,7 +271,7 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
-    fn a_distant_floor_is_flat_lit_and_merges_into_one_face_a_side() {
+    fn a_distant_floor_merges_into_one_face_a_side() {
         let context = context();
         let mut column = Chunk::empty(0, 0);
         for x in 4..8 {
@@ -283,5 +288,105 @@ mod tests {
         // Stone turns and mirrors at random, which would keep the faces apart.
         mesh.greedy_merge_solid();
         assert_eq!(mesh.solid.len() / 4, 6);
+    }
+
+    /// Simplify Chunks Past leaves a section's shading as it is (a block on a floor shades the
+    /// corners around it); only Simplify Lighting Past takes it away.
+    #[test]
+    #[ignore = "daily"]
+    fn a_distant_section_keeps_smooth_lighting() {
+        let context = context();
+        let mut column = Chunk::empty(0, 0);
+        for x in 4..8 {
+            for z in 4..8 {
+                set(&context, &mut column, x, z, "minecraft:stone");
+            }
+        }
+        let stone = context.assets.registry.default_state("minecraft:stone");
+        column.set(5, BASE + 1, 5, stone.unwrap().0);
+        let empty = Chunk::empty(1, 0);
+        let shades = |distant, flat_light| {
+            let settings = MeshSettings {
+                merge_distant: true,
+                flat_light,
+                ..settings(true, distant)
+            };
+            let mesh = mesh(&context, &settings, &column, &empty);
+            (mesh.solid.iter())
+                .map(|v| v.color)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(shades(true, false), shades(false, false));
+        assert_ne!(shades(false, true), shades(false, false));
+    }
+
+    /// A floor of dark stone under the open sky, and what is meshed when a client mod has the
+    /// block at (8, 8) of it drawn as `floor` and the air above it as `above`: the quads and the
+    /// sky light of the darkest corner at or above the floor block.
+    fn ghosted(context: &WorkerContext, floor: Option<&str>, above: Option<&str>) -> (usize, u16) {
+        let state = |name: &str| context.assets.registry.default_state(name).unwrap();
+        let mut world = crate::world::World::new(state("minecraft:air"), 0);
+        for z in -1..=1 {
+            for x in -1..=1 {
+                let mut chunk = Chunk::empty(x, z);
+                let mut light = Box::new([0xF0; 4096]);
+                for i in 0..5 * 256 {
+                    chunk.set(
+                        i & 15,
+                        MIN_Y + (i >> 8),
+                        i >> 4 & 15,
+                        state("minecraft:stone").0,
+                    );
+                    light[i as usize] = 0;
+                }
+                Arc::make_mut(&mut chunk.sections[0]).light = crate::chunk::Light::packed(light);
+                chunk.lit = true;
+                world.chunks.insert((x, z), Arc::new(chunk));
+            }
+        }
+        for (y, name) in [(BASE, floor), (BASE + 1, above)] {
+            if let Some(name) = name {
+                let dampening = |state| context.light.dampening(state);
+                assert!(world.set_ghost([8, y, 8], state(name), |s| dampening(s.0)));
+            }
+        }
+        let mesh = mesh_section(
+            context,
+            &settings(true, false),
+            &mut None,
+            &mut MeshScratch::default(),
+            Streaming::region(&world, 0, 0).unwrap().drawn(),
+            &[],
+            0,
+            SectionMesh::default(),
+        );
+        let quads = (mesh.solid.len() + mesh.translucent.len()) / 4;
+        // Not the floor's underside, dark at the bottom of the world.
+        let sky = (mesh.solid.iter())
+            .filter(|v| v.pos[1] >= 4.0)
+            .map(|v| v.light & 0xFF)
+            .min();
+        (quads, sky.unwrap())
+    }
+
+    /// An air ghost takes its block's top face away and shows the five faces around the hole, lit
+    /// from above; ghosts of glass and stone in the air are drawn, lit by the air around them.
+    #[test]
+    #[ignore = "daily"]
+    fn ghost_blocks_are_meshed_with_light_in_the_holes_they_open() {
+        let context = context();
+        let (floor, bright) = ghosted(&context, None, None);
+        // The top, and the floor's underside at the bottom of the world.
+        assert_eq!(floor, 512);
+        let (hole, darkest) = ghosted(&context, Some("minecraft:air"), None);
+        assert_eq!(hole, 512 - 1 + 5);
+        assert!(darkest > 0, "no face around the hole is black");
+        assert!(bright >= darkest);
+        let (glass, _) = ghosted(&context, None, Some("minecraft:glass"));
+        assert!(glass > 512, "the glass is drawn: {glass}");
+        // Stone drawn over the floor hides the face under it and shows its other five.
+        let (stone, lit) = ghosted(&context, None, Some("minecraft:stone"));
+        assert_eq!(stone, 512 - 1 + 5);
+        assert!(lit > 0, "a ghost in the air is lit by the air around it");
     }
 }

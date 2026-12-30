@@ -30,30 +30,8 @@ fn with_driven_horse(test: impl FnOnce(&mut Game<'_>, &mut ConnReader)) {
 
     with_client_game(|game| {
         let (mut reader, _writer) = connect_menu_test(game);
-        game.handle_packet(C::Login(play::Login {
-            player_id: 1,
-            hardcore: false,
-            levels: vec!["minecraft:overworld".into()],
-            max_players: 20,
-            chunk_radius: 8,
-            simulation_distance: 8,
-            reduced_debug_info: false,
-            show_death_screen: true,
-            limited_crafting: false,
-            spawn: play::SpawnInfo {
-                dimension_type: 0,
-                dimension: "minecraft:overworld".into(),
-                game_type: 0,
-                previous_game_type: None,
-                flat: false,
-                last_death: None,
-                portal_cooldown: 0,
-                sea_level: 63,
-            },
-            online_mode: false,
-            enforces_secure_chat: false,
-        }))
-        .unwrap();
+        game.handle_packet(C::Login(crate::game::login_fixture::overworld(1)))
+            .unwrap();
         let remote = game.remote.as_mut().unwrap();
         remote.joined = true;
         remote.first_passenger = true;
@@ -465,6 +443,45 @@ fn driven_boat_eases_while_reporting_the_destination() {
             };
             assert_eq!(report.position, [3.5, 64.0, 0.5]);
             assert_eq!((report.yaw, report.pitch), (60.0, 15.0));
+        }
+    });
+}
+
+/// The rider predicts its horse's motion between server updates. A later
+/// packet for another attribute must not reset its gravity.
+#[test]
+#[ignore = "daily"]
+fn gravity_updates_change_the_mount_move_the_rider_sends() {
+    with_driven_horse(|game, _| {
+        for (name, base, modifiers) in [
+            (
+                "minecraft:gravity",
+                0.125,
+                vec![play::AttributeModifier {
+                    id: "test:half".into(),
+                    amount: -0.5,
+                    operation: 1,
+                }],
+            ),
+            ("minecraft:max_health", 32.0, vec![]),
+        ] {
+            let attribute = game.motion.attributes.id(name).unwrap().registry_id();
+            game.handle_packet(C::UpdateAttributes(play::UpdateAttributes {
+                id: 7,
+                values: vec![play::AttributeSnapshot {
+                    attribute,
+                    base,
+                    modifiers,
+                }],
+            }))
+            .unwrap();
+        }
+        for expected in [64.0, 64.0 - 0.0625 * f64::from(0.98f32)] {
+            game.drive_mount(0, horizon_client::sprint::Keys::default(), 0.0);
+            let S::MoveVehicle(moved) = &game.remote_vehicle_packets()[0] else {
+                panic!("missing driven mount report");
+            };
+            assert_eq!(moved.position[1], expected);
         }
     });
 }

@@ -4,7 +4,6 @@
 //! editor) are not offered.
 use super::{Game, Screen, control};
 use horizon_client::{
-    chat::Commands,
     screen_draw::{Measure, TextField},
     ui::EditBox,
 };
@@ -54,10 +53,7 @@ impl Game<'_> {
         match self.screen {
             Screen::Chat | Screen::CommandBlock => {
                 let measure = Measure(&self.gui.atlas.font);
-                let commands = Commands {
-                    dispatcher: super::chat::chat_tree(&self.remote),
-                    registries: &self.ui.registries,
-                };
+                let commands = super::chat::chat_commands(&self.remote, &self.ui.registries);
                 let screen = if self.screen == Screen::Chat {
                     self.ui.chat_screen.as_mut()?
                 } else {
@@ -94,7 +90,11 @@ impl Game<'_> {
                 Some(state)
             }
             Screen::Inventory if self.recipe_search_focused() => {
-                Some(visit_box(self.recipe_ui.search.as_mut()?, edited))
+                let state = visit_box(self.recipe_ui.search.as_mut()?, edited);
+                if edited.is_some() {
+                    self.recipe_search_responder();
+                }
+                Some(state)
             }
             Screen::Inventory if self.station_typing() => {
                 let state = visit_box(&mut self.station.as_mut()?.rename, edited);
@@ -242,10 +242,7 @@ mod tests {
                 game.ui.registries.players = vec!["Steve".into(), "Steven".into()];
                 game.ui.chat_screen = Some(ChatScreen::new(
                     &Measure(&game.gui.atlas.font),
-                    &Commands {
-                        dispatcher: super::super::chat::chat_tree(&game.remote),
-                        registries: &game.ui.registries,
-                    },
+                    &super::super::chat::chat_commands(&game.remote, &game.ui.registries),
                     "",
                     false,
                     0,

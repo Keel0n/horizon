@@ -141,6 +141,46 @@ class DoCompareTests(unittest.TestCase):
             self.assertEqual(summary["primary_metric"], "load.ns_per_chunk")
             self.assertTrue((root / "compare.json").is_file())
 
+    def test_declared_pairs_must_all_be_acquired(self):
+        for acquired_count in (4, 5, 6):
+            with self.subTest(acquired_count=acquired_count), tempfile.TemporaryDirectory() as folder:
+                root = self.build(Path(folder) / "r", range(acquired_count),
+                                  manifest={"pairs": 5})
+                verdict, code, summary = self.compare(root)
+                self.assertEqual(summary["pairs"], list(range(acquired_count)))
+                if acquired_count == 5:
+                    self.assertEqual((verdict, code), ("WIN", 0))
+                else:
+                    self.assertEqual((verdict, code), ("INCONCLUSIVE", EXIT_INCONCLUSIVE))
+                    self.assertNotIn("metrics", summary)
+
+    def test_declared_pairs_do_not_count_stale_unacquired_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = self.build(Path(folder) / "r", range(5), branch_values={4: 120})
+            acquired = ["exit-code.txt"] + [
+                f"results/pair{pair}-{arm}.json"
+                for pair in range(4) for arm in ("base", "branch")
+            ]
+            bench.write_manifest(root, {"pairs": 5, "acquired_files": acquired})
+            verdict, code, summary = self.compare(root)
+            self.assertEqual(summary["pairs"], list(range(4)))
+            self.assertEqual((verdict, code), ("INCONCLUSIVE", EXIT_INCONCLUSIVE))
+
+            acquired += ["results/pair4-base.json", "results/pair4-branch.json"]
+            bench.write_manifest(root, {"pairs": 5, "acquired_files": acquired})
+            verdict, code, summary = self.compare(root)
+            self.assertEqual(summary["pairs"], list(range(5)))
+            self.assertEqual((verdict, code), ("NO WIN", 0))
+
+    def test_invalid_or_unfulfilled_declared_pair_count_is_inconclusive(self):
+        for declared in (True, False, None, 0, -1, 4.0, "4", [], {}, 10**100):
+            with self.subTest(declared=declared), tempfile.TemporaryDirectory() as folder:
+                root = self.build(Path(folder) / "r", range(4),
+                                  manifest={"pairs": declared})
+                verdict, code, summary = self.compare(root)
+                self.assertEqual((verdict, code), ("INCONCLUSIVE", EXIT_INCONCLUSIVE))
+                self.assertNotIn("metrics", summary)
+
     def test_non_contiguous_pair_ids_are_inconclusive_not_a_win(self):
         with tempfile.TemporaryDirectory() as folder:
             root = self.build(Path(folder) / "r", [0, 2, 4, 6])
@@ -221,7 +261,7 @@ class DoCompareTests(unittest.TestCase):
                 (root / "results" / f"{name}.callgrind.out").write_text("summary: 100\n")
                 (root / name).write_text('{"output_hash": "same"}')
                 acquired.extend((f"results/{name}", f"results/{name}.summary"))
-            bench.write_manifest(root, {"callgrind": True, "acquired_files": acquired})
+            bench.write_manifest(root, {"callgrind": True, "pairs": 5, "acquired_files": acquired})
             verdict, code, summary = self.compare(root)
             self.assertEqual((verdict, code), ("CALLGRIND COMPLETE", 0))
             self.assertEqual(summary["callgrind_ir"], {"base": 200, "branch": 190})

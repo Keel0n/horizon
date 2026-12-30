@@ -18,7 +18,6 @@ out with their motion, level events, sounds and the level random.
 import json
 import os
 import random
-import subprocess
 try:
     from . import block_update_harness as h, fast_bins, lab, test_dispenser_parity as d, test_rust_parity as base
 except ImportError:

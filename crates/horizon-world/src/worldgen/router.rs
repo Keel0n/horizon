@@ -78,7 +78,11 @@ impl NoiseRouter {
             .collect::<Result<Vec<_>, _>>()?
             .try_into()
             .expect("one sampler for each of eight router fields");
-        Ok(RouterSamplers { samplers })
+        let sky = compiler
+            .graph_mut()
+            .sky_bound(self.function(RouterField::FinalDensity))
+            .and_then(|bound| Some((compiler.get_sampler(bound.function).ok()?, bound.cell)));
+        Ok(RouterSamplers { samplers, sky })
     }
     /// Compile only the six climate roots, in vanilla's sampler-binding order.
     pub fn compile_climate(
@@ -97,10 +101,17 @@ impl NoiseRouter {
 #[derive(Debug)]
 pub struct RouterSamplers {
     samplers: [Arc<dyn DensitySampler>; 8],
+    sky: Option<(Arc<dyn DensitySampler>, [i32; 3])>,
 }
 impl RouterSamplers {
     pub fn get(&self, field: RouterField) -> &Arc<dyn DensitySampler> {
         &self.samplers[field as usize]
+    }
+    /// The final density's sky bound and its cell ([`horizon_core::density::graph::SkyBound`]).
+    pub fn sky(&self) -> Option<(&dyn DensitySampler, [i32; 3])> {
+        self.sky
+            .as_ref()
+            .map(|(sampler, cell)| (sampler.as_ref(), *cell))
     }
     pub fn climate_sampler(&self) -> ClimateSampler {
         ClimateSampler::new(std::array::from_fn(|i| self.samplers[i].clone()))

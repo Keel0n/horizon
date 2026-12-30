@@ -31,7 +31,7 @@ impl Game<'_> {
             loop_context: &self.loop_context,
             foreign: None,
             world: &self.world,
-            registry: self.pack.assets.registry,
+            registry: &self.pack.assets.registry,
             facts: self.res.facts(),
             fluid_tables: &self.motion.fluids,
             attributes: &self.motion.attributes,
@@ -42,6 +42,7 @@ impl Game<'_> {
             data: self.res.mob_data(),
             controlling_player_movement: None,
             nearest_player: player.as_ref().filter(|p| !p.spectator).map(|p| p.position),
+            fake_despawn_distance_sqr: None,
             player,
             player_identity: self.player_identity(),
             player_selection: None,
@@ -58,6 +59,7 @@ impl Game<'_> {
             species_slots: None,
             others_solid: None,
             solid_entities: &self.solid_general_entities,
+            vehicles: Some(&self.vehicle_boxes),
             daylight: self.dim != Dim::Nether && self.sky_darken() < 4,
             // day.json: false from tick 12542, true from 23460 (a step track).
             monsters_burn: self.dimension_type().has_timeline("minecraft:day")

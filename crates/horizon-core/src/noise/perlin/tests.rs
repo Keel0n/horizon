@@ -505,6 +505,103 @@ fn all_zero_needed_mask_skips_wide_volume_and_preserves_fallbacks() {
     );
 }
 
+/// A full accepted mask means the same thing as asking for every sample. Padding bits and
+/// extra columns must not change that, and incomplete masks keep their existing contract.
+#[test]
+fn full_needed_masks_match_reference_and_keep_mask_edges() {
+    let noise = PerlinNoise::new(&mut LegacyRandom::new(0x5eed_1234));
+    let isas = Isa::supported_list();
+    for (dims, y_scale) in [
+        ([3, 1, 3], 0.25),
+        ([5, 49, 5], 0.25),
+        ([5, 49, 5], 0.0),
+        ([3, 64, 2], 0.015_625),
+        ([3, 65, 2], 0.25),
+        ([36, 1, 2], 0.25),
+    ] {
+        let volume = DensityVolume::new(dims, [-16, -64, 32], [4, 8, 4]).unwrap();
+        let [sx, sy, sz] = volume.sizes();
+        let columns = sx * sz;
+        let valid = if sy >= 64 {
+            u64::MAX
+        } else {
+            (1_u64 << sy) - 1
+        };
+        let full = vec![valid; columns];
+        let mut padded = vec![u64::MAX; columns];
+        padded.push(0); // The caller can supply unused columns after the volume.
+        let mut empty = vec![!valid; columns];
+        empty.push(u64::MAX);
+        let mut mixed = vec![0; columns];
+        mixed[columns - 1] = 1; // A leading empty column does not mean the whole volume is empty.
+        let mut partial = full.clone();
+        partial[columns - 1] &= !1; // Leading full columns do not make a full volume.
+        let short = vec![0; columns - 1];
+        let masks = [
+            ("full", full),
+            ("padded", padded),
+            ("empty", empty),
+            ("mixed", mixed),
+            ("partial", partial),
+            ("short", short),
+        ];
+        let initial: Vec<_> = (0..volume.size() + 3)
+            .map(|i| [0.0_f32, -0.0, 1.25, f32::from_bits(1)][i % 4])
+            .collect();
+        for fudge in [None, Some(0.125)] {
+            let mut expected = initial.clone();
+            crate::noise::reference::ref_add_to_volume(
+                noise.table(),
+                &mut expected,
+                volume,
+                0.25,
+                y_scale,
+                0.5,
+                fudge,
+            )
+            .unwrap();
+            for &isa in &isas {
+                for (label, mask) in &masks {
+                    let mut got = initial.clone();
+                    noise
+                        .add_volume_with_isa::<true>(
+                            &mut got,
+                            volume,
+                            0.25,
+                            y_scale,
+                            0.5,
+                            fudge,
+                            Some(mask),
+                            isa,
+                        )
+                        .unwrap();
+                    let accepted = sy <= 64 && mask.len() >= columns;
+                    let empty = accepted && mask[..columns].iter().all(|&bits| bits & valid == 0);
+                    for i in 0..got.len() {
+                        let case = (label, dims, y_scale, fudge, isa, i);
+                        let actual = got[i].to_bits();
+                        let init = initial[i].to_bits();
+                        let expected = expected[i].to_bits();
+                        if i >= volume.size() || empty {
+                            assert_eq!(actual, init, "untouched {case:?}");
+                        } else if !accepted || (mask[i / sy] >> (i % sy)) & 1 != 0 {
+                            assert_eq!(actual, expected, "requested {case:?}");
+                        } else {
+                            // Unrequested Ys may be written or left as they were.
+                            assert!(actual == init || actual == expected, "unrequested {case:?}");
+                        }
+                    }
+                }
+            }
+        }
+        let mut short_buffer = vec![0.0; volume.size() - 1];
+        assert_eq!(
+            noise.add_to_needed(&mut short_buffer, volume, 0.25, y_scale, 0.5, &masks[0].1),
+            Err(DensityError::BufferTooShort)
+        );
+    }
+}
+
 /// Directly compares `get2`, `get3`, `get3_y0`, and `NoiseStack` against
 /// `main`'s verbatim scalar reference across seeds, explicitly hitting
 /// `cell_x = 255` (the `perm[256]` mirror), negative cells, and `|x|` near `2^24`.

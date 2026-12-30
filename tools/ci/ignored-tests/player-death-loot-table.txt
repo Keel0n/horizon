@@ -1,0 +1,2 @@
+horizon-client game::player_kill_credit_tests::a_dying_player_drops_what_their_loot_table_gives lib daily resources
+horizon-client game::player_kill_credit_tests::a_dying_players_loot_table_sees_what_hit_them lib daily resources

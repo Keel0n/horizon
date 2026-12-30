@@ -10,7 +10,6 @@ and the vanilla unchecked bare-bracket exception are outside this parser-only co
 import itertools
 import json
 import os
-from pathlib import Path
 import random
 try:
     from . import lab, oracle_harness as h, test_rust_parity as base

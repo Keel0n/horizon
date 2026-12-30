@@ -98,10 +98,18 @@ impl KeyShape {
     }
 }
 
-/// The handler types a published SDK's provider enums lack, by the wire revision that added each.
-/// A mod of such an SDK can't ask for one, so it gets the provider as [`OwnProvider`], which its
-/// lookups pass over. A new key with a handler type of its own needs a line here.
-const ADDED: &[(&str, u32)] = &[("KineticHandler", 3), ("LongEnergyHandler", 4)];
+/// The handler types a published SDK's provider enums lack, by owner and the wire revision that
+/// added each. A mod of such an SDK can't ask for one, so it gets the provider as [`OwnProvider`],
+/// which its lookups pass over. A new key with a handler type of its own needs a line here.
+/// Marks are per owner so a handler already on one enum (block `ItemStorage` since revision 2)
+/// can be new on another (item `ItemStorage`).
+const ADDED: &[(&str, &str, u32)] = &[
+    ("Block", "KineticHandler", 3),
+    ("Block", "LongEnergyHandler", 4),
+    ("Item", "LongEnergyHandler", 4),
+    ("Entity", "LongEnergyHandler", 4),
+    ("Item", "ItemStorage", 6),
+];
 
 /// The wire revision that added the `Extension` case: a mod of an SDK before it (every SDK up to
 /// revision 4's, ee172b7b26) gets such a provider as an [`OwnProvider`] it passes over.
@@ -121,8 +129,8 @@ fn providers_code(shapes: &[KeyShape]) -> String {
             .iter()
             .map(|s| {
                 let mark = (ADDED.iter())
-                    .find(|(handler, _)| *handler == s.handler)
-                    .map(|(handler, since)| {
+                    .find(|(owner, handler, _)| *owner == by && *handler == s.handler)
+                    .map(|(_, handler, since)| {
                         format!("#[wire(since = {since}, absent = Self::Own(OwnProvider::unknown(\"{handler}\")))]\n")
                     });
                 format!("{}{}({}),\n", mark.unwrap_or_default(), s.case(), of(s))
@@ -167,7 +175,7 @@ fn providers_code(shapes: &[KeyShape]) -> String {
         let _ = ctx;
         let since = EXTENSION_SINCE;
         code.push_str(&format!(
-            "/// A {by} capability's provider, by its handler type.\n#[doc(hidden)]\n#[derive(Clone, horizon_mod_api_macros::Wire)]\npub enum {by}ProviderOf {{\n{cases}/// A handler type of a mod's own.\nOwn(OwnProvider),\n/// A handler type of a mod's own, marked `#[mod_api::extension]`: it crosses between native and wasm mods.\n#[wire(since = {since}, absent = Self::Own(OwnProvider::unknown(\"Extension\")))]\nExtension({by}Extension),\n}}\nimpl {by}ProviderOf {{\n/// `provider`, by its handler type.\npub(crate) fn of{params}(provider: Arc<dyn {provider}>) -> Self {{\nlet any: Box<dyn Any + Send + Sync> = Box::new(provider);\n{tries}Self::Own(OwnProvider {{ provider: Arc::from(any), handler: Arc::from(std::any::type_name::<T>()) }})\n}}\n/// Its handler type's name.\npub(crate) fn handler(&self) -> Arc<str> {{\nmatch self {{\n{names}Self::Own(own) => own.handler.clone(),\nSelf::Extension(extension) => extension.handler(),\n}}\n}}\n/// The provider, if it answers with handler type `T`: an extension key's (`crossing`) also takes one of its handler type from the other target or wasm group.\npub(crate) fn get{params}(&self, crossing: Option<&Crossing<Arc<dyn {provider}>, dyn {by}ExtensionProvider>>) -> Option<&Arc<dyn {provider}>> {{\nmatch self {{\n{gets}Self::Own(own) if own.provider.is::<crate::wire::Unsupported>() => None,\nSelf::Own(own) => (*own.provider).downcast_ref(),\nSelf::Extension(extension) => extension.get(crossing),\n}}\n}}\n}}\n"
+            "/// A {by} capability's provider, by its handler type.\n#[doc(hidden)]\n#[non_exhaustive]\n#[derive(Clone, horizon_mod_api_macros::Wire)]\npub enum {by}ProviderOf {{\n{cases}/// A handler type of a mod's own.\nOwn(OwnProvider),\n/// A handler type of a mod's own, marked `#[mod_api::extension]`: it crosses between native and wasm mods.\n#[wire(since = {since}, absent = Self::Own(OwnProvider::unknown(\"Extension\")))]\nExtension({by}Extension),\n}}\nimpl {by}ProviderOf {{\n/// `provider`, by its handler type.\npub(crate) fn of{params}(provider: Arc<dyn {provider}>) -> Self {{\nlet any: Box<dyn Any + Send + Sync> = Box::new(provider);\n{tries}Self::Own(OwnProvider {{ provider: Arc::from(any), handler: Arc::from(std::any::type_name::<T>()) }})\n}}\n/// Its handler type's name.\npub(crate) fn handler(&self) -> Arc<str> {{\nmatch self {{\n{names}Self::Own(own) => own.handler.clone(),\nSelf::Extension(extension) => extension.handler(),\n}}\n}}\n/// The provider, if it answers with handler type `T`: an extension key's (`crossing`) also takes one of its handler type from the other target or wasm group.\npub(crate) fn get{params}(&self, crossing: Option<&Crossing<Arc<dyn {provider}>, dyn {by}ExtensionProvider>>) -> Option<&Arc<dyn {provider}>> {{\nmatch self {{\n{gets}Self::Own(own) if own.provider.is::<crate::wire::Unsupported>() => None,\nSelf::Own(own) => (*own.provider).downcast_ref(),\nSelf::Extension(extension) => extension.get(crossing),\n}}\n}}\n}}\n"
         ));
     }
     code

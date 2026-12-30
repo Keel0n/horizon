@@ -237,7 +237,7 @@ fn matrix(mods: mod_api::Mods) {
         crate::game::api_values::install_parts(&mods).unwrap();
         for client in [false, true] {
             with_interaction_game(client, |game| {
-                let registry = game.pack.assets.registry;
+                let registry = &game.pack.assets.registry;
                 let stone = registry.default_state("minecraft:stone").unwrap();
                 let lever = game
                     .with_props(
@@ -389,7 +389,7 @@ fn wasm_interaction_shared_matrix_on_guest_stack() {
         }],
     );
     assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
-    assert_eq!(loaded.mods.len(), 1);
+    assert_eq!(loaded.manifests().len(), 1);
     loaded.initialize(&[info]).unwrap();
-    matrix(loaded.mods.into());
+    matrix(loaded.into_mods().into());
 }

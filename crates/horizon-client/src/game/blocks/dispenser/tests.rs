@@ -1,4 +1,6 @@
 use super::*;
+use horizon_client::chunk::Chunk;
+use horizon_core::nbt::Tag;
 
 /// What a dispense probe part heard: which part, and the dispenser it was for.
 #[derive(Clone, Default)]
@@ -67,9 +69,6 @@ impl mod_api::Hooks for Probe {
 #[test]
 #[ignore = "daily"]
 fn the_faced_block_answers_before_the_item_and_vanilla_stands_when_no_part_listens() {
-    use horizon_client::chunk::Chunk;
-    use std::sync::Arc;
-
     let heard = Heard::default();
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
         "dispense_probe",
@@ -162,9 +161,6 @@ fn the_faced_block_answers_before_the_item_and_vanilla_stands_when_no_part_liste
 #[test]
 #[ignore = "daily"]
 fn a_dispensed_snowball_gains_no_can_break_but_a_dispensed_arrow_keeps_its_stacks() {
-    use horizon_client::chunk::Chunk;
-    use std::sync::Arc;
-
     super::super::native_entity_refs::tests::with_game(|game| {
         game.options.dedicated = Some(Vec::new());
         game.world
@@ -216,9 +212,6 @@ fn a_dispensed_snowball_gains_no_can_break_but_a_dispensed_arrow_keeps_its_stack
 #[test]
 #[ignore = "daily"]
 fn a_feature_the_level_does_not_enable_drops_instead_of_launching() {
-    use horizon_client::chunk::Chunk;
-    use std::sync::Arc;
-
     super::super::native_entity_refs::tests::with_game(|game| {
         game.options.dedicated = Some(Vec::new());
         game.world
@@ -313,7 +306,7 @@ impl Fits {
 /// zombie's slot that took it, whether the stand took it, and where the two stand.
 fn dress(game: &mut Game<'_>, row: u32, stack: ItemStack) -> (bool, Option<Slot>, bool, [f64; 3]) {
     use horizon_core::geometry::Vec3;
-    (game.world.chunks).insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+    (game.world.chunks).insert((0, 0), Arc::new(Chunk::empty(0, 0)));
     let kind = game
         .res
         .mob_types()
@@ -344,7 +337,6 @@ fn dress(game: &mut Game<'_>, row: u32, stack: ItemStack) -> (bool, Option<Slot>
 
 /// An iron helmet whose `equippable` is removed (`fields` None) or replaced by `fields`.
 fn helmet_with(fields: Option<Vec<(&str, horizon_core::nbt::Tag)>>) -> ItemStack {
-    use horizon_core::nbt::Tag;
     let mut helmet = ItemStack::new("minecraft:iron_helmet", 1);
     let (id, value) = match fields {
         Some(fields) => ("minecraft:equippable", Tag::compound(fields)),
@@ -415,7 +407,6 @@ fn a_can_equip_part_decides_which_entity_a_dispenser_dresses() {
 #[test]
 #[ignore = "daily"]
 fn a_dispenser_reads_the_stacks_own_equippable() {
-    use horizon_core::nbt::Tag;
     super::super::native_entity_refs::tests::with_game(|game| {
         game.options.dedicated = Some(Vec::new());
         let slot = |name: &str| ("slot", Tag::String(name.into()));
@@ -488,7 +479,6 @@ fn a_dispensed_helmet_is_a_guaranteed_drop() {
 #[test]
 #[ignore = "daily"]
 fn a_can_equip_part_decides_whether_a_dispenser_dresses_a_guest() {
-    use horizon_core::nbt::Tag;
     let fits = Fits::new("minecraft:armor_stand");
     fits.installed(|| {
         let mut resources = None;
@@ -533,7 +523,7 @@ fn bucket_ambient_extraction_keeps_the_bound_mob_owner() {
     use horizon_mod_runtime::attachments::{
         AttachmentType, Attachments, HasAttachmentLifetime, Holder, index::AttachmentIndex,
     };
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     static VALUE: AttachmentType<i32> = AttachmentType {
         namespace: "test",
         name: "ambient_lifetime",
@@ -695,10 +685,9 @@ fn a_sulfur_cubes_swallow_posts_an_unequip_each_time() {
 #[ignore = "daily"]
 fn a_dispenser_primes_a_sulfur_cube_once() {
     super::super::native_entity_refs::tests::with_game(|game| {
-        game.world.chunks.insert(
-            (0, 0),
-            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
-        );
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
         let kind = game
             .res
             .mob_types()
@@ -752,10 +741,9 @@ fn a_dispenser_primes_a_sulfur_cube_once() {
 #[ignore = "daily"]
 fn tnt_explodes_off_gates_priming_but_not_swallowing() {
     super::super::native_entity_refs::tests::with_game(|game| {
-        game.world.chunks.insert(
-            (0, 0),
-            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
-        );
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
         assert!(game.ui.rules.set(
             "tnt_explodes",
             horizon_client::gamerules::Value::Bool(false)
@@ -844,8 +832,7 @@ fn mod_dispenser_answers_preserve_fallback_and_own_consumption() {
 #[test]
 #[ignore = "daily"]
 fn a_dispenser_brush_rolls_its_table_against_the_armadillo() {
-    use horizon_client::chunk::Chunk;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     // (table, entity, player, used, tool item)
     type Heard = (
@@ -1251,7 +1238,6 @@ fn sections_sort_as_their_packed_keys() {
 #[test]
 #[ignore = "daily"]
 fn a_dispensed_equip_sound_plays_on_the_wearers_source() {
-    use horizon_core::nbt::Tag;
     super::super::native_entity_refs::tests::with_game(|game| {
         game.options.dedicated = Some(Vec::new());
         let equips = |game: &mut Game<'_>| -> Vec<usize> {
@@ -1275,5 +1261,53 @@ fn a_dispensed_equip_sound_plays_on_the_wearers_source() {
         ]));
         assert!(dress(game, 1, helmet).2, "the stand wears it");
         assert_eq!(equips(game), [SoundSource::Neutral as usize]);
+    });
+}
+
+/// #28183: `PlaceBoatDispenseBehavior` and `AbstractMinecart.createMinecart` make the type
+/// the item's entity data names. With no type, or one that is no vehicle of theirs, the
+/// next behaviour of the list drops the item.
+#[test]
+#[ignore = "daily"]
+fn a_dispensed_vehicle_is_the_type_its_entity_data_names() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        game.options.dedicated = Some(Vec::new());
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        let registry = &game.pack.assets.registry;
+        let water = registry.default_state("minecraft:water").unwrap();
+        let rail = registry.default_state("minecraft:rail").unwrap();
+        game.world.set(6, 64, 5, water).unwrap();
+        game.world.set(6, 64, 9, rail).unwrap();
+        let removed = "\"!minecraft:entity_data\":{}";
+        let cherry = "\"minecraft:entity_data\":{id:\"minecraft:cherry_boat\"}";
+        let chest = "\"minecraft:entity_data\":{id:\"minecraft:oak_chest_boat\"}";
+        let tnt = "\"minecraft:entity_data\":{id:\"minecraft:tnt_minecart\"}";
+        for (z, item, components, expected) in [
+            (5, "oak_boat", "", "minecraft:oak_boat"),
+            (5, "oak_boat", cherry, "minecraft:cherry_boat"),
+            (5, "oak_boat", chest, "minecraft:oak_chest_boat"),
+            (5, "oak_boat", tnt, "drop"),
+            (5, "oak_boat", removed, "drop"),
+            (9, "minecart", "", "minecraft:minecart"),
+            (9, "minecart", tnt, "minecraft:tnt_minecart"),
+            (9, "minecart", cherry, "drop"),
+            (9, "minecart", removed, "drop"),
+        ] {
+            let text = format!("{{id:\"minecraft:{item}\",count:1,components:{{{components}}}}}");
+            let stack = horizon_client::item_data::parse_stack(&text)
+                .unwrap()
+                .unwrap();
+            let left = game.dispense_item((5, 64, z), Direction::East, stack);
+            assert_eq!(left.unwrap(), None, "{text}");
+            let mut made: Vec<String> = game.boats.iter().map(|b| b.entity_type()).collect();
+            made.extend(game.carts.iter().map(|c| c.kind.id().to_owned()));
+            made.extend(game.dropped.iter().map(|_| "drop".to_owned()));
+            assert_eq!(made, [expected], "{text}");
+            game.boats.clear();
+            game.carts.clear();
+            game.dropped.clear();
+        }
     });
 }

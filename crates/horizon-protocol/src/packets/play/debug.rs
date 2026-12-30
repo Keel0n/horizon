@@ -281,70 +281,59 @@ impl Codec<DebugSubscriptionRequest> for DebugSubscriptionRequest {
 }
 
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
-impl crate::retained::OwnedHeap for DebugSample {
+use crate::retained::OwnedHeap;
+impl OwnedHeap for DebugSample {
     fn owned_heap_bytes(&self) -> usize {
         let Self { sample, kind } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(sample))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(kind))
+        OwnedHeap::owned_heap_bytes(sample).saturating_add(OwnedHeap::owned_heap_bytes(kind))
     }
 }
-impl crate::retained::OwnedHeap for DebugEvent {
+impl OwnedHeap for DebugEvent {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             subscription,
             value,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(subscription))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(value))
+        OwnedHeap::owned_heap_bytes(subscription).saturating_add(OwnedHeap::owned_heap_bytes(value))
     }
 }
-impl crate::retained::OwnedHeap for DebugUpdate {
+impl OwnedHeap for DebugUpdate {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             subscription,
             value,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(subscription))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(value))
+        OwnedHeap::owned_heap_bytes(subscription).saturating_add(OwnedHeap::owned_heap_bytes(value))
     }
 }
-impl crate::retained::OwnedHeap for DebugEventPacket {
+impl OwnedHeap for DebugEventPacket {
     fn owned_heap_bytes(&self) -> usize {
         let Self { event } = self;
-        0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(event))
+        OwnedHeap::owned_heap_bytes(event)
     }
 }
-impl crate::retained::OwnedHeap for DebugBlockValue {
+impl OwnedHeap for DebugBlockValue {
     fn owned_heap_bytes(&self) -> usize {
         let Self { pos, update } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pos))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(update))
+        OwnedHeap::owned_heap_bytes(pos).saturating_add(OwnedHeap::owned_heap_bytes(update))
     }
 }
-impl crate::retained::OwnedHeap for DebugChunkValue {
+impl OwnedHeap for DebugChunkValue {
     fn owned_heap_bytes(&self) -> usize {
         let Self { pos, update } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pos))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(update))
+        OwnedHeap::owned_heap_bytes(pos).saturating_add(OwnedHeap::owned_heap_bytes(update))
     }
 }
-impl crate::retained::OwnedHeap for DebugEntityValue {
+impl OwnedHeap for DebugEntityValue {
     fn owned_heap_bytes(&self) -> usize {
         let Self { entity_id, update } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(entity_id))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(update))
+        OwnedHeap::owned_heap_bytes(entity_id).saturating_add(OwnedHeap::owned_heap_bytes(update))
     }
 }
-impl crate::retained::OwnedHeap for DebugSubscriptionRequest {
+impl OwnedHeap for DebugSubscriptionRequest {
     fn owned_heap_bytes(&self) -> usize {
         let Self { subscriptions } = self;
-        0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(subscriptions))
+        OwnedHeap::owned_heap_bytes(subscriptions)
     }
 }
 // End generated retained traversals.

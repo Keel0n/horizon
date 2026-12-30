@@ -10,6 +10,7 @@ pub mod block_entity_types;
 pub mod bossbar;
 pub mod component;
 pub mod component_codec;
+pub mod entity_data;
 pub mod fastutil_order;
 pub mod gamerules;
 pub mod identifier;
@@ -22,7 +23,7 @@ pub mod particle_type;
 /// component-patch codec checks below the gameplay layer.
 pub use horizon_assets::item_model::DATA_COMPONENT_TYPES;
 pub use horizon_world::pattern;
-pub mod potions;
+pub use horizon_world::potions;
 pub mod registries;
 pub mod scoreboard;
 pub mod snbt;

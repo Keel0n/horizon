@@ -1,0 +1,7 @@
+# Control commands drop, look and chat as a player's input does; they boot a client with prepared resources.
+horizon-client game::remote::interaction_event_tests::control_input_tests::control_chat_opens_after_the_screen_it_waited_behind_closes lib daily resources
+horizon-client game::remote::interaction_event_tests::control_input_tests::control_chat_waits_for_the_server_to_hear_the_keys_released lib daily resources
+horizon-client game::remote::interaction_event_tests::control_input_tests::control_drop_is_sent_by_the_tick_before_its_movement lib daily resources
+horizon-client game::remote::interaction_event_tests::control_input_tests::control_looks_keep_the_yaw_continuous_across_turns lib daily resources
+horizon-client game::remote::interaction_event_tests::control_input_tests::control_stop_takes_back_a_waiting_drop_and_chat lib daily resources
+horizon-client game::remote::interaction_event_tests::control_input_tests::isolated_control_disconnect_abandons_queued_input lib daily resources

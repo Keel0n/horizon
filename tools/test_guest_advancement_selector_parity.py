@@ -14,8 +14,6 @@ import os
 import re
 from pathlib import Path
 import shutil
-import subprocess
-import time
 
 import anvil_dump as nbt
 import test_locator_bar_parity as net

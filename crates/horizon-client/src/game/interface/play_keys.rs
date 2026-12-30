@@ -204,11 +204,11 @@ impl Game<'_> {
                 // an active use in the same tick.
                 self.release_use_for_keybind_screen();
             }
-            // key.socialInteractions (Gui.handleKeybinds): only on a server; in single player
+            // key.otherPlayers (Gui.handleKeybinds): only on a server; in single player
             // the action bar says so, and the narrator.
             KeyCode::KeyP if self.screen == Screen::Playing && !self.is_multiplayer_server() => {
                 let message = horizon_client::text::Text::translate(
-                    "multiplayer.socialInteractions.not_available",
+                    "multiplayer.other_players.not_available",
                     &[],
                 );
                 self.titles.set_overlay(message.clone(), false);
@@ -271,7 +271,7 @@ impl Game<'_> {
                 if !self.spectator()
                     && let Some(r) = self.remote.as_mut()
                 {
-                    r.pending_keys.push(key);
+                    r.pending_keys.push((key, None));
                 }
             }
             KeyCode::KeyF if self.screen == Screen::Playing => {
@@ -282,7 +282,9 @@ impl Game<'_> {
             KeyCode::KeyQ if self.screen == Screen::Playing => {
                 // handleKeybinds: the number keys select before key.drop.
                 self.select_queued_hotbar();
-                let all = drop_whole_stack(self.modifiers) || self.input_takes_stack_drop();
+                let all = drop_whole_stack(self.modifiers)
+                    || (self.agent.drop_press == Some(true))
+                    || self.input_takes_stack_drop();
                 self.drop_held(all);
             }
             KeyCode::Digit1
@@ -346,8 +348,8 @@ impl Game<'_> {
     }
 
     /// Handle a hotbar number key (`0..9`) while playing. Physical/gamepad presses queue into
-    /// `physical_hotbar_presses` (ascending `0..9`, once per key per tick), while a mod's
-    /// `ClientHost::click_mapping` (`mod_hotbar_click`) queues into `hotbar_presses` (FIFO,
+    /// the physical queue (ascending `0..9`, once per key per tick), while a mod's
+    /// `ClientHost::click_mapping` queues mod presses (FIFO,
     /// 64/drain, 1,024 max).
     fn press_hotbar_slot(&mut self, slot: usize) {
         // Minecraft.handleKeybinds: a spectator's number keys drive
@@ -359,16 +361,8 @@ impl Game<'_> {
             self.spectator_hotbar_key(slot as i32);
         } else if self.creative && (load || self.mapped_key_down("key.saveToolbarActivator")) {
             self.hotbar_load_or_save(slot, load);
-        } else if self.mod_hotbar_click {
-            self.hotbar_presses.push((self.hotbar_seq, slot));
-            self.hotbar_seq += 1;
         } else {
-            let before = self.physical_hotbar_presses.count(slot);
-            self.physical_hotbar_presses.push(slot);
-            if self.physical_hotbar_presses.count(slot) > before {
-                self.physical_hotbar_stamps[slot].push_back(self.hotbar_seq);
-                self.hotbar_seq += 1;
-            }
+            self.hand_input.hotbar.press(slot);
         }
     }
     /// handlePlayerAction SWAP_ITEM_WITH_OFFHAND for the window's own player
@@ -568,16 +562,10 @@ mod swap_hands_tests {
 
 #[cfg(test)]
 mod global_mouse_tests {
+    use crate::game::event_loop::NoEventLoop;
     use crate::game::{Game, Screen, game_tests::tests::server_game};
     use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
-    use winit::event_loop::ControlFlow;
     use winit::keyboard::KeyCode;
-
-    struct Loop;
-    impl crate::game::event_loop::EventLoopCtl for Loop {
-        fn exit(&self) {}
-        fn set_control_flow(&self, _: ControlFlow) {}
-    }
 
     fn mouse(state: ElementState, button: MouseButton) -> WindowEvent {
         WindowEvent::MouseInput {
@@ -618,7 +606,7 @@ mod global_mouse_tests {
             game.settings.keys.set("key.forward", "key.mouse.7");
             let was = game.settings.fullscreen;
             game.handle_window_event_inner(
-                &Loop,
+                &NoEventLoop,
                 mouse(ElementState::Pressed, MouseButton::Other(6)),
             );
             assert_ne!(game.settings.fullscreen, was, "the press toggles");
@@ -633,7 +621,7 @@ mod global_mouse_tests {
             );
 
             game.handle_window_event_inner(
-                &Loop,
+                &NoEventLoop,
                 mouse(ElementState::Released, MouseButton::Other(6)),
             );
             assert_ne!(game.settings.fullscreen, was, "a release toggles nothing");
@@ -641,7 +629,7 @@ mod global_mouse_tests {
             // With a screen open the press is still the global key's.
             game.screen = Screen::Paused;
             game.handle_window_event_inner(
-                &Loop,
+                &NoEventLoop,
                 mouse(ElementState::Pressed, MouseButton::Other(6)),
             );
             assert_eq!(game.settings.fullscreen, was, "the press toggles it back");
@@ -713,7 +701,7 @@ mod global_mouse_tests {
             ));
             let was = game.settings.fullscreen;
             game.handle_window_event_inner(
-                &Loop,
+                &NoEventLoop,
                 mouse(ElementState::Pressed, MouseButton::Other(6)),
             );
             assert_ne!(
@@ -723,7 +711,7 @@ mod global_mouse_tests {
             assert_eq!(game.drag_button, Some(MouseButton::Other(6)));
 
             game.handle_window_event_inner(
-                &Loop,
+                &NoEventLoop,
                 mouse(ElementState::Pressed, MouseButton::Other(7)),
             );
             assert_eq!(
@@ -737,7 +725,7 @@ mod global_mouse_tests {
             );
 
             game.handle_window_event_inner(
-                &Loop,
+                &NoEventLoop,
                 mouse(ElementState::Released, MouseButton::Other(7)),
             );
             assert_eq!(
@@ -761,7 +749,7 @@ mod global_mouse_tests {
             game.test_pack_reload();
             let was = game.settings.fullscreen;
             game.handle_window_event_inner(
-                &Loop,
+                &NoEventLoop,
                 mouse(ElementState::Pressed, MouseButton::Other(6)),
             );
             assert_eq!(
@@ -776,7 +764,7 @@ mod global_mouse_tests {
 
             game.pack_reload = None;
             game.handle_window_event_inner(
-                &Loop,
+                &NoEventLoop,
                 mouse(ElementState::Pressed, MouseButton::Other(6)),
             );
             assert_ne!(
@@ -799,7 +787,7 @@ mod global_mouse_tests {
             game.reload_overlay_hidden = true;
             let was = game.settings.fullscreen;
             game.handle_window_event_inner(
-                &Loop,
+                &NoEventLoop,
                 mouse(ElementState::Pressed, MouseButton::Other(6)),
             );
             assert_ne!(
@@ -833,7 +821,7 @@ mod global_mouse_tests {
             ));
             let was = game.settings.fullscreen;
             game.handle_window_event_inner(
-                &Loop,
+                &NoEventLoop,
                 mouse(ElementState::Pressed, MouseButton::Other(3)),
             );
             assert!(
@@ -841,7 +829,7 @@ mod global_mouse_tests {
                 "the modifier press registers above the pending-entry gate"
             );
             game.handle_window_event_inner(
-                &Loop,
+                &NoEventLoop,
                 mouse(ElementState::Pressed, MouseButton::Other(6)),
             );
             assert_eq!(
@@ -850,7 +838,7 @@ mod global_mouse_tests {
             );
 
             game.handle_window_event_inner(
-                &Loop,
+                &NoEventLoop,
                 mouse(ElementState::Released, MouseButton::Other(3)),
             );
             assert!(
@@ -858,7 +846,7 @@ mod global_mouse_tests {
                 "the modifier release registers above the gate"
             );
             game.handle_window_event_inner(
-                &Loop,
+                &NoEventLoop,
                 mouse(ElementState::Pressed, MouseButton::Other(6)),
             );
             assert_ne!(

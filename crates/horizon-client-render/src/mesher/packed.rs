@@ -44,6 +44,7 @@
 //! layout. Word 3 holds the layer and light 0, word 4 lights 1 and 2, and word 5 light 3
 //! followed by W's extent minus one, axis, starting corner and winding.
 use super::TerrainVertex;
+use glam::Vec3A;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A solid quad's tint the mesher does not know (fluids): only untinted colours pack.
@@ -83,8 +84,8 @@ pub fn packing() -> bool {
     PACK.load(Ordering::Relaxed)
 }
 
-/// Whether every decoder of the records reads `GREEDY`: a shader pack's GLSL one
-/// (`gfx/pack_atlas.rs`) does not, so nothing is merged while a pack draws.
+/// Whether every consumer can read `GREEDY`. The GLSL decoder in `gfx/pack_atlas.rs`
+/// cannot, so a pack that draws solid terrain keeps individual block faces.
 static GREEDY_DECODABLE: AtomicBool = AtomicBool::new(true);
 
 pub fn greedy_decodable() -> bool {
@@ -98,6 +99,150 @@ pub fn set_greedy_decodable(on: bool) -> bool {
 
 /// The order corners go round a face: (du, dw) of each step.
 const ROUND: [[u32; 2]; 4] = [[0, 0], [1, 0], [1, 1], [0, 1]];
+
+/// A quad that is one whole side of a block of the section.
+pub(super) struct WholeFace {
+    pub(super) axis: usize,
+    /// Lower corner of the face. The coordinate along `axis` is the plane (0..=16).
+    pub(super) block: [u32; 3],
+    /// Corner 0's place in [`ROUND`], along the axes after `axis`.
+    start: u32,
+    /// 1 where the corners go round the other way, and the face looks down its axis.
+    pub(super) dir: u32,
+}
+
+/// A whole face has one of 24 corner orders. Bake which one into the spare byte of
+/// `QuadShape` and carry it to sorting and packing in the tint's unused high byte.
+/// Zero means no hint. The hint never replaces a check of the actual vertices.
+#[derive(Clone, Copy)]
+pub(crate) struct CubeHint(u8);
+
+impl CubeHint {
+    pub(crate) fn bake(positions: &[[f32; 3]; 4]) -> Self {
+        Self(whole_face(*positions).map_or(0, |face| {
+            1 + ((face.axis as u8) << 3 | (face.start as u8) << 1 | face.dir as u8)
+        }))
+    }
+
+    pub(crate) fn with_tint(self, tint: u32) -> u32 {
+        if tint == UNKNOWN_TINT {
+            tint
+        } else {
+            tint & WHITE | u32::from(self.0) << 24
+        }
+    }
+}
+
+/// The four corners relative to the face's lower corner, and the greatest lower
+/// corner that still fits in the section.
+#[derive(Clone, Copy)]
+struct CubeShape {
+    corners: [[f32; 3]; 4],
+    limit: [f32; 3],
+}
+
+impl CubeShape {
+    const fn new(index: usize) -> Self {
+        let axis = index >> 3;
+        let start = (index >> 1 & 3) as u32;
+        let mut corners = [[0.0; 3]; 4];
+        let mut i = 0;
+        while i < 4 {
+            let [du, dw] = round_corner(i as u32, start, index as u32 & 1);
+            corners[i][(axis + 1) % 3] = du as f32;
+            corners[i][(axis + 2) % 3] = dw as f32;
+            i += 1;
+        }
+        let mut limit = [15.0; 3];
+        limit[axis] = 16.0;
+        Self { corners, limit }
+    }
+}
+
+/// Recognize a baked whole face at its final position. A model offset, a split
+/// face, a merged rectangle or edits to the public vertex array may invalidate
+/// the hint. Only an exact integer translation of all four corners qualifies.
+#[inline]
+pub(super) fn baked_face(quad: &[TerrainVertex; 4], tint: u32) -> Option<WholeFace> {
+    const SHAPES: [CubeShape; 24] = {
+        let mut shapes = [CubeShape::new(0); 24];
+        let mut i = 1;
+        while i < shapes.len() {
+            shapes[i] = CubeShape::new(i);
+            i += 1;
+        }
+        shapes
+    };
+    let index = (tint >> 24).wrapping_sub(1);
+    let shape = SHAPES.get(index as usize)?;
+    let [a, b, c, d] = quad.each_ref().map(|v| Vec3A::from_array(v.pos));
+    let [a0, b0, c0, d0] = shape.corners.map(Vec3A::from_array);
+    let at = a - a0;
+    let fits = ((at + WHOLE) - WHOLE).cmpeq(at)
+        & (at + a0).cmpeq(a)
+        & (at + b0).cmpeq(b)
+        & (at + c0).cmpeq(c)
+        & (at + d0).cmpeq(d)
+        & at.cmple(Vec3A::from_array(shape.limit));
+    let signs = a.is_negative_bitmask()
+        | b.is_negative_bitmask()
+        | c.is_negative_bitmask()
+        | d.is_negative_bitmask();
+    if !fits.all() || signs != 0 {
+        return None;
+    }
+    Some(WholeFace {
+        axis: (index >> 3) as usize,
+        block: (at + WHOLE).to_array().map(|x| x.to_bits() & 31),
+        start: index >> 1 & 3,
+        dir: index & 1,
+    })
+}
+
+/// Added to a number below it, leaves its whole part in the low bits.
+const WHOLE: Vec3A = Vec3A::splat(8_388_608.0);
+
+/// A block's whole side, told by the two edges at corner 0: nearly every quad of a
+/// section is one, and this is a fraction of what any quad's rectangle takes to find.
+#[inline]
+fn whole_face(positions: [[f32; 3]; 4]) -> Option<WholeFace> {
+    let [a, b, c, d] = positions.map(Vec3A::from_array);
+    let (to_b, to_d) = (b - a, d - a);
+    let normal = to_b.cross(to_d);
+    // Two edges of one block along two axes: the third has the normal. From whole numbers
+    // and exact edges, so every sum here is exact and the corners are whole too.
+    let fits = (to_b.abs() + to_d.abs() + normal.abs()).cmpeq(Vec3A::ONE)
+        & (to_b * to_b).cmpeq(to_b.abs())
+        & (to_d * to_d).cmpeq(to_d.abs())
+        & (a + to_b).cmpeq(b)
+        & (a + to_d).cmpeq(d)
+        & (b + to_d).cmpeq(c)
+        & ((a + WHOLE) - WHOLE).cmpeq(a)
+        & a.max(c).cmple(Vec3A::splat(16.0));
+    // Below 0, or -0.0, which a record would give back as 0.0.
+    let signs = a.is_negative_bitmask()
+        | b.is_negative_bitmask()
+        | c.is_negative_bitmask()
+        | d.is_negative_bitmask();
+    let axis = match normal.cmpne(Vec3A::ZERO).bitmask() {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        _ => return None,
+    };
+    if !fits.all() || signs != 0 {
+        return None;
+    }
+    let block = (a.min(c) + WHOLE).to_array().map(|x| x.to_bits() & 31);
+    let high = a.cmpgt(c).bitmask();
+    let (du, dw) = (high >> ((axis + 1) % 3) & 1, high >> ((axis + 2) % 3) & 1);
+    Some(WholeFace {
+        axis,
+        block,
+        start: dw << 1 | (du ^ dw),
+        dir: normal.is_negative_bitmask() >> axis & 1,
+    })
+}
 
 /// `quad`'s UVs as a record's word 2 (the rectangle and each corner's edges of it), with
 /// each corner's UV in 1/32 of the sprite.
@@ -140,18 +285,37 @@ fn uv_word(quad: &[TerrainVertex; 4]) -> Option<(u32, [[u32; 2]; 4])> {
     Some((rect | select << 24, uvs))
 }
 
+/// Whole-sprite UVs only use the high bit of each fixed-point coordinate.
+/// Both endpoints must occur on each axis, otherwise the rectangle collapses.
+#[inline]
+fn face_uv(quad: &[TerrainVertex; 4]) -> Option<u32> {
+    let [a, b, c, d] = quad
+        .each_ref()
+        .map(|v| u32::from(v.uv[0]) | u32::from(v.uv[1]) << 16);
+    if a | b | c | d == 0x8000_8000 && a & b & c & d == 0 {
+        let select = |uv: u32| uv >> 15 & 1 | uv >> 30 & 2;
+        Some(
+            32 << 6
+                | 32 << 18
+                | select(a) << 24
+                | select(b) << 26
+                | select(c) << 28
+                | select(d) << 30,
+        )
+    } else {
+        uv_word(quad).map(|(word, _)| word)
+    }
+}
+
 /// A quad's light in 12 bits, when it is on the steps of four smooth light averages to.
 fn light12(light: u16) -> Option<u32> {
     let raw = u32::from(light);
     (raw & 0x0303 == 0).then_some(((raw & 0xFF) >> 2) | ((raw >> 10) << 6))
 }
 
-/// `quad` as a box quad's record (its distance to the second slot left 0) and second slot.
-pub fn pack_box(quad: &[TerrainVertex; 4], tint: u32) -> Option<([u32; 6], [u32; 6])> {
-    let layer = quad[0].layer;
-    if quad[1].layer != layer || quad[2].layer != layer || quad[3].layer != layer {
-        return None;
-    }
+/// The low and high ends of `quad` along each axis, a box quad's second slot, and which
+/// corners are at the high ones (3 bits a corner).
+fn box_ends(quad: &[TerrainVertex; 4]) -> Option<([u32; 6], u32)> {
     let mut ends = [0u32; 6];
     let mut sides = 0u32;
     for axis in 0..3 {
@@ -170,7 +334,17 @@ pub fn pack_box(quad: &[TerrainVertex; 4], tint: u32) -> Option<([u32; 6], [u32;
         ends[axis] = lo;
         ends[axis + 3] = hi;
     }
-    let (uv, _) = uv_word(quad)?;
+    Some((ends, sides))
+}
+
+/// `quad` as a box quad's record (its distance to the second slot left 0) and second slot.
+pub fn pack_box(quad: &[TerrainVertex; 4], tint: u32) -> Option<([u32; 6], [u32; 6])> {
+    let layer = quad[0].layer;
+    if quad[1].layer != layer || quad[2].layer != layer || quad[3].layer != layer {
+        return None;
+    }
+    let (ends, sides) = box_ends(quad)?;
+    let uv = face_uv(quad)?;
     let mut light = [0u32; 4];
     for (to, v) in light.iter_mut().zip(quad) {
         *to = light12(v.light)?;
@@ -260,6 +434,12 @@ pub fn pack_quad_with_size(
     if quad[1].layer != layer || quad[2].layer != layer || quad[3].layer != layer {
         return None;
     }
+    if !greedy
+        && let Some(face) =
+            baked_face(quad, tint).or_else(|| whole_face(quad.each_ref().map(|v| v.pos)))
+    {
+        return pack_whole_face(quad, tint, face);
+    }
     // Corners on the model's 1/16-block grid, within the section (rejects -0.0 and non-grid
     // values without libm).
     let mut p = [[0u32; 3]; 4];
@@ -307,12 +487,9 @@ pub fn pack_quad_with_size(
     } else if ext_u == 0 || ext_u > GRID || ext_w == 0 || ext_w > GRID {
         return None;
     }
-    let cube =
-        !greedy && ((plane | lo_u | lo_w) & (GRID - 1)) == 0 && ext_u == GRID && ext_w == GRID;
-    if !cube
-        && (quad[1].color != quad[0].color
-            || quad[2].color != quad[0].color
-            || quad[3].color != quad[0].color)
+    if quad[1].color != quad[0].color
+        || quad[2].color != quad[0].color
+        || quad[3].color != quad[0].color
     {
         return None;
     }
@@ -349,47 +526,16 @@ pub fn pack_quad_with_size(
         return None;
     };
     let (rect, uvs) = uv_word(quad)?;
-    let mut light = [0u32; 4];
-    let light_bits = if cube { 12 } else { 16 };
-    if cube {
-        // Smooth light averages four levels of 16. Whole faces use the 12-bit layout.
-        for (l, v) in light.iter_mut().zip(quad) {
-            let raw = u32::from(v.light);
-            if raw & 0x0303 != 0 {
-                return None;
-            }
-            *l = ((raw & 0xFF) >> 2) | ((raw >> 10) << 6);
-        }
-    } else {
-        for (l, v) in light.iter_mut().zip(quad) {
-            *l = u32::from(v.light);
-        }
-    }
+    let light = [0, 1, 2, 3].map(|i: usize| u32::from(quad[i].light));
     let mut words = [
         quad[0].color,
         0,
         rect,
         u32::from(layer) | light[0] << 16,
-        light[1] | light[2] << light_bits,
+        light[1] | light[2] << 16,
         light[3],
     ];
-    if cube {
-        let plane = plane / GRID;
-        let mut block = [0u32; 3];
-        block[axis] = plane.min(15);
-        block[u] = lo_u / GRID;
-        block[w] = lo_w / GRID;
-        let side = plane - block[axis];
-        let orient = block[0]
-            | block[1] << 4
-            | block[2] << 8
-            | (axis as u32) << 12
-            | side << 14
-            | start << 15
-            | dir << 17;
-        words[5] |= orient << 12;
-        pack_cube_color(quad, tint, &mut words)?;
-    } else if greedy {
+    if greedy {
         let uv_swap = (p[1][u] == p[0][u]) == (uvs[1][0] != uvs[0][0]);
         words[1] = (plane / GRID)
             | (lo_u / GRID) << 9
@@ -421,6 +567,39 @@ pub fn pack_quad_with_size(
         } else {
             bytemuck::bytes_of(&a) == bytemuck::bytes_of(&quad[c])
         }
+    }));
+    Some(words)
+}
+
+/// `pack_quad` for a block's whole side.
+fn pack_whole_face(quad: &[TerrainVertex; 4], tint: u32, face: WholeFace) -> Option<[u32; 6]> {
+    let rect = face_uv(quad)?;
+    let mut light = [0u32; 4];
+    for (to, v) in light.iter_mut().zip(quad) {
+        *to = light12(v.light)?;
+    }
+    // Only the section boundary at 16 uses the high side of the previous block.
+    let mut block = face.block;
+    let side = block[face.axis] >> 4;
+    block[face.axis] -= side;
+    let orient = block[0]
+        | block[1] << 4
+        | block[2] << 8
+        | (face.axis as u32) << 12
+        | side << 14
+        | face.start << 15
+        | face.dir << 17;
+    let mut words = [
+        quad[0].color,
+        0,
+        rect,
+        u32::from(quad[0].layer) | light[0] << 16,
+        light[1] | light[2] << 12,
+        light[3] | orient << 12,
+    ];
+    pack_cube_color(quad, tint, &mut words)?;
+    debug_assert!((0..4).all(|c| {
+        bytemuck::bytes_of(&packed_vertex(&words, c)) == bytemuck::bytes_of(&quad[c])
     }));
     Some(words)
 }
@@ -542,7 +721,7 @@ pub fn packed_vertex(words: &[u32; 6], corner: usize) -> TerrainVertex {
     }
 }
 
-fn round_corner(i: u32, start: u32, dir: u32) -> [u32; 2] {
+const fn round_corner(i: u32, start: u32, dir: u32) -> [u32; 2] {
     ROUND[((start + if dir == 1 { 4 - i } else { i }) & 3) as usize]
 }
 
@@ -657,7 +836,7 @@ pub fn layout_into_with_greedy(
         if out[i][5] & (FULL | BOX) == FULL | BOX {
             out[i][5] |= (out.len() - i) as u32;
             // The record has packed once: its second slot is there.
-            let ends = pack_box(q, tints[i]).map_or([0; 6], |(_, ends)| ends);
+            let ends = box_ends(q).map_or([0; 6], |(ends, _)| ends);
             out.push(ends);
         }
     }
@@ -764,6 +943,55 @@ mod tests {
 
     fn same(a: &TerrainVertex, b: &TerrainVertex) -> bool {
         bytemuck::bytes_of(a) == bytemuck::bytes_of(b)
+    }
+
+    /// Every side of the section's first and last blocks, from each corner and both ways round,
+    /// is a block's record that gives its corners back; what is almost one never is.
+    #[test]
+    fn only_whole_faces_take_a_blocks_record() {
+        let vertex = |pos: [f32; 3], i: usize| {
+            let uv = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]][i];
+            TerrainVertex::new(pos, uv, 7, 0xFF80_8080, 0xF0F0)
+        };
+        let block_record = |corners: [[f32; 3]; 4]| {
+            let quad: [TerrainVertex; 4] = std::array::from_fn(|i| vertex(corners[i], i));
+            let words = pack_quad(&quad, WHITE).filter(|w| w[5] & (FULL | RECT) == 0)?;
+            for (corner, v) in quad.iter().enumerate() {
+                assert!(same(&packed_vertex(&words, corner), v), "{corners:?}");
+            }
+            Some(words)
+        };
+        let mut records = std::collections::HashSet::new();
+        for axis in 0..3 {
+            for (plane, u, w) in [(0, 0, 0), (1, 15, 0), (15, 0, 15), (16, 15, 15)] {
+                for (start, step) in [0, 1, 2, 3].into_iter().flat_map(|s| [(s, 1), (s, 3)]) {
+                    let face: [[f32; 3]; 4] = std::array::from_fn(|i| {
+                        let [du, dw] = [[0, 0], [1, 0], [1, 1], [0, 1]][(start + step * i) % 4];
+                        let mut pos = [plane as f32; 3];
+                        pos[(axis + 1) % 3] = (u + du) as f32;
+                        pos[(axis + 2) % 3] = (w + dw) as f32;
+                        pos
+                    });
+                    records.insert(block_record(face).expect("a whole face"));
+                    // Its last corner off by a hair, its corners crossed, or folded flat.
+                    let mut bent = face;
+                    bent[3][axis] += 1e-4;
+                    let [a, b, c, d] = face;
+                    for wrong in [bent, [a, c, b, d], [a, b, a, d], [a, b, c, c]] {
+                        assert_eq!(block_record(wrong), None, "{wrong:?}");
+                    }
+                    // Off the grid, out of the section, and with a zero a record can't hold.
+                    let moved = |by: f32| face.map(|p| p.map(|x| x + by));
+                    assert_eq!(block_record(moved(0.5)), None);
+                    assert_eq!(block_record(moved(16.0)), None);
+                    let negative = face.map(|p| p.map(|x| if x == 0.0 { -0.0 } else { x }));
+                    if face.iter().flatten().any(|&x| x == 0.0) {
+                        assert_eq!(block_record(negative), None);
+                    }
+                }
+            }
+        }
+        assert_eq!(records.len(), 3 * 4 * 8, "no two faces share a record");
     }
 
     #[test]

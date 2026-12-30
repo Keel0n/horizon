@@ -58,6 +58,14 @@ pub fn verify_property(value: &str, signature: Option<&str>, keys: &[RsaPublicKe
     state
 }
 
+static OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For a local-only client, use local skins and the normal missing-profile
+/// fallback without contacting the profile or texture services.
+pub fn disable_downloads() {
+    OFFLINE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 static PROPERTY_KEYS: std::sync::OnceLock<Vec<RsaPublicKey>> = std::sync::OnceLock::new();
 static PROPERTY_KEYS_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
@@ -65,6 +73,9 @@ static PROPERTY_KEYS_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new
 /// like the connection's chat keys: empty while the fetch is still out or
 /// failed, so a signed property verifies as invalid until they land.
 pub fn profile_property_keys() -> &'static [RsaPublicKey] {
+    if OFFLINE.load(std::sync::atomic::Ordering::Relaxed) {
+        return &[];
+    }
     PROPERTY_KEYS_STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new()
             .name("Profile property keys".into())
@@ -140,7 +151,7 @@ pub const TEXTURE_URIS: [&str; 2] = [
 pub fn texture_uris() -> &'static [String] {
     static URIS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     URIS.get_or_init(|| {
-        crate::auth::discovery_overridden()
+        (!OFFLINE.load(std::sync::atomic::Ordering::Relaxed) && crate::auth::discovery_overridden())
             .then(|| crate::auth::discovery().ok())
             .flatten()
             .and_then(|doc| discovery_texture_uris(&doc))
@@ -542,6 +553,8 @@ struct Entry {
     touched: std::time::Instant,
     /// `None` while the fetch is in flight.
     resolved: Option<Option<ResolvedProfile>>,
+    /// The skin of `resolved` ([`Resolver::skin_for_game`]), once asked for.
+    skin: Option<Option<(String, String)>>,
 }
 /// `ProfileResolver.Cached`'s cache bounds.
 const MAX_PROFILES: usize = 256;
@@ -679,17 +692,50 @@ impl Resolver {
     pub fn state_for_game(&mut self, key: &NameOrId) -> Resolve {
         self.state_with(key, false)
     }
-    fn state_with(&mut self, key: &NameOrId, paced: bool) -> Resolve {
+    /// The skin's URL and atlas location of the profile `key` resolves to, `None` while it is
+    /// not resolved or has none. Worked out once a resolution: every head of the profile asks
+    /// every frame, and unpacking the property and checking its signature each time was most
+    /// of a frame with many heads.
+    pub fn skin_for_game(&mut self, key: &NameOrId) -> Option<(String, String)> {
+        self.housekeeping();
+        match self.entries.get_mut(key) {
+            Some(Entry {
+                touched,
+                resolved: Some(resolved),
+                skin,
+            }) => {
+                *touched = std::time::Instant::now();
+                skin.get_or_insert_with(|| {
+                    let (value, signature) = resolved.as_ref()?.textures(profile_property_keys())?;
+                    let url = unpack(&value, signature, texture_uris()).skin?;
+                    let location = skin_location(&texture_hash(&url)?);
+                    Some((url, location))
+                })
+                .clone()
+            }
+            // Starts the fetch, or takes in its answer for the next ask.
+            _ => {
+                self.state_for_game(key);
+                None
+            }
+        }
+    }
+    /// Takes in the fetches' answers and, every so often, drops the profiles nobody asked for.
+    fn housekeeping(&mut self) {
         while let Ok((key, resolved)) = self.done.try_recv() {
             self.entries.insert(
                 key,
                 Entry {
                     touched: std::time::Instant::now(),
                     resolved: Some(resolved),
+                    skin: None,
                 },
             );
         }
         self.sweep();
+    }
+    fn state_with(&mut self, key: &NameOrId, paced: bool) -> Resolve {
+        self.housekeeping();
         if let Some(entry) = self.entries.get_mut(key) {
             entry.touched = std::time::Instant::now();
             return match &entry.resolved {
@@ -697,9 +743,12 @@ impl Resolver {
                 None => Resolve::Pending,
             };
         }
-        // `fetchByName` refuses an invalid name without a fetch. Answer without
-        // caching: distinct invalid names must not fill the cache between sweeps.
-        if matches!(key, NameOrId::Name(name) if !valid_player_name(name)) {
+        // A local-only client can reuse a resolved profile but must never
+        // start a request. Invalid names also get a negative answer without
+        // filling the cache or reserving a fetch slot.
+        if OFFLINE.load(Ordering::Relaxed)
+            || matches!(key, NameOrId::Name(name) if !valid_player_name(name))
+        {
             return Resolve::Done(None);
         }
         // At the cap, leave the key uncached and answer `Pending`: the caller polls, and a later
@@ -715,6 +764,7 @@ impl Resolver {
             Entry {
                 touched: std::time::Instant::now(),
                 resolved: None,
+                skin: None,
             },
         );
         self.active.fetch_add(1, Ordering::Relaxed);
@@ -1229,6 +1279,9 @@ fn read_offline_skin(path: &std::path::Path, model: &str) -> Result<(Vec<u8>, bo
 /// `fetchProfile(id, true)`, so its `textures` property is signed), or empty
 /// without an answer. Blocks on the network.
 pub fn fetch_own_properties(id: u128) -> Vec<(String, String, Option<String>)> {
+    if OFFLINE.load(std::sync::atomic::Ordering::Relaxed) {
+        return Vec::new();
+    }
     crate::auth::discovery()
         .ok()
         .and_then(|doc| resolve_profile(&NameOrId::Id(id), &doc))
@@ -1376,7 +1429,6 @@ pub fn process_skin(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
 
 /// The first answer of `processors` of the skin's 64×64 length; one that panics is asked no more.
 fn processed(processors: &[Processor], width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-    use std::sync::atomic::Ordering;
     processors.iter().find_map(|p| {
         if p.failed.load(Ordering::Relaxed) {
             return None;
@@ -1474,6 +1526,8 @@ pub struct Downloader {
     image_order: std::collections::VecDeque<String>,
     /// Skins and capes drawn from the atlas since `take_drawn`.
     drawn: std::collections::HashSet<String>,
+    /// How many images `again` may still queue this frame ([`SkinSlots::room`]).
+    room: usize,
     /// The resource packs' root, where a profile's `texture` patch is read.
     resource_root: horizon_assets::resource_source::ResourceSource,
     /// How each `patch/` texture of the resource packs loaded, by location.
@@ -1568,6 +1622,7 @@ impl Downloader {
             images: Default::default(),
             image_order: Default::default(),
             drawn: Default::default(),
+            room: usize::MAX,
             resource_root: horizon_assets::resource_source::ResourceSource::indexed(
                 Default::default(),
             ),
@@ -1661,6 +1716,9 @@ impl Downloader {
     /// How the download of `url` stands, starting it the first time. A
     /// failure is permanent for `retry_after`, then tried again.
     pub fn state(&mut self, kind: Kind, url: &str) -> Download {
+        if OFFLINE.load(std::sync::atomic::Ordering::Relaxed) {
+            return Download::Failed;
+        }
         while let Ok((key, image)) = self.done.try_recv() {
             self.in_flight = self.in_flight.saturating_sub(1);
             let state = match image {
@@ -1776,11 +1834,19 @@ impl Downloader {
         self.queued.insert(location.clone());
         self.ready.push((location, rgba));
     }
+    /// A new frame, with room in the atlas for this many more skins (`SkinSlots::room`): the
+    /// ones past it wait without their images being read and copied to find no slot.
+    pub fn set_room(&mut self, room: usize) {
+        self.room = room;
+    }
     /// A ready skin whose atlas slot was evicted (`show_skin` answered no):
     /// its image for upload again, from memory or the disk cache.
     pub fn again(&mut self, location: &str) -> bool {
         if self.queued.contains(location) {
             return true;
+        }
+        if self.room == 0 {
+            return false;
         }
         if location.starts_with("patch/") {
             let Some(image) = self.images.get(location).cloned() else {
@@ -1789,6 +1855,7 @@ impl Downloader {
                 return false;
             };
             self.queue(location.to_owned(), image);
+            self.room -= 1;
             return true;
         }
         let (kind, digest, process): (_, _, fn(u32, u32, &[u8]) -> Option<Vec<u8>>) =
@@ -1815,6 +1882,7 @@ impl Downloader {
             return false;
         };
         self.queue(location.to_owned(), image);
+        self.room -= 1;
         true
     }
     /// Drops the ready texture of `kind` drawn as `location`, so `state` loads it again.
@@ -1856,7 +1924,8 @@ impl Downloader {
 }
 
 /// Which downloaded skins and capes hold the atlas's skin slots
-/// (`hud::SKIN_SLOTS`). Vanilla's `SkinManager.TextureCache.getOrLoad`
+/// (`hud::SKIN_SLOTS`, and past them the map slots no map took:
+/// [`Self::lend`]). Vanilla's `SkinManager.TextureCache.getOrLoad`
 /// registers a texture per skin and keeps it. Here the slots are shared: a
 /// new skin takes a free slot, else the least recently drawn skin's, but
 /// never one drawn in the last frame. With every slot drawn, the new skin
@@ -1864,75 +1933,114 @@ impl Downloader {
 /// use, which then came back by pushing out another, so players vanished
 /// for a frame and heads swapped textures as the slots went round.
 pub struct SkinSlots {
+    /// The slots it always has.
+    own: usize,
+    /// The slots it may use now: `own`, and those lent to it.
     capacity: usize,
-    /// Stored locations and their slot, the least recently drawn first.
-    slots: Vec<(String, usize)>,
-    /// Drawn in the last frame, or stored since: kept from eviction.
-    kept: std::collections::HashSet<String>,
+    /// Each stored location, its slot and the frame it was last drawn or stored in.
+    slots: std::collections::HashMap<String, (usize, u64)>,
+    /// Slots under `capacity` that hold nothing; the lowest goes first.
+    free: std::collections::BTreeSet<usize>,
+    /// Stored locations drawn in the last frame, or stored since: kept from eviction.
+    kept: usize,
+    frame: u64,
 }
 impl SkinSlots {
-    pub fn new(capacity: usize) -> Self {
+    pub fn new(own: usize) -> Self {
         Self {
-            capacity,
-            slots: Vec::new(),
-            kept: Default::default(),
+            own,
+            capacity: own,
+            slots: Default::default(),
+            free: (0..own).collect(),
+            kept: 0,
+            frame: 0,
         }
     }
     /// The atlas was replaced (a resource pack reload): every slot is blank,
     /// so no skin counts as stored and each uploads again.
     pub fn forget(&mut self) {
-        self.slots.clear();
-        self.kept.clear();
+        *self = Self::new(self.own);
+    }
+    /// Lets it use `extra` more slots, numbered after its own, until the next call. Fewer than
+    /// before: the skins in the slots given back lose them, and their locations are returned.
+    pub fn lend(&mut self, extra: usize) -> Vec<String> {
+        let capacity = self.own + extra;
+        self.free.extend(self.capacity..capacity);
+        if capacity >= self.capacity {
+            self.capacity = capacity;
+            return Vec::new();
+        }
+        self.capacity = capacity;
+        self.free.retain(|slot| *slot < capacity);
+        let frame = self.frame;
+        let mut lost = Vec::new();
+        self.slots.retain(|location, (slot, drawn)| {
+            let keeps = *slot < capacity;
+            if !keeps {
+                self.kept -= usize::from(*drawn == frame);
+                lost.push(location.clone());
+            }
+            keeps
+        });
+        lost
     }
     /// Whether `location` is in a slot.
     pub fn contains(&self, location: &str) -> bool {
-        self.slots.iter().any(|(l, _)| l == location)
+        self.slots.contains_key(location)
+    }
+    /// How many skins [`Self::place`] can still take in this frame.
+    pub fn room(&self) -> usize {
+        self.capacity - self.kept
     }
     /// A new frame: the skins `drawn` in the last one
     /// (`Downloader::take_drawn`) become the most recently drawn, and keep
     /// their slots through this frame's `place`s.
     pub fn next_frame(&mut self, drawn: std::collections::HashSet<String>) {
-        let (recent, old): (Vec<_>, Vec<_>) = std::mem::take(&mut self.slots)
-            .into_iter()
-            .partition(|(l, _)| drawn.contains(l));
-        self.slots = old;
-        self.slots.extend(recent);
-        self.kept = drawn;
+        self.frame += 1;
+        self.kept = 0;
+        for location in &drawn {
+            if let Some((_, last)) = self.slots.get_mut(location) {
+                *last = self.frame;
+                self.kept += 1;
+            }
+        }
     }
     /// A slot for `location`: its own, a free one, else the least recently
     /// drawn one not kept, with the location it held. `None` while every
     /// slot is kept.
     pub fn place(&mut self, location: String) -> Option<(usize, Option<String>)> {
-        if let Some((_, slot)) = self.slots.iter().find(|(l, _)| *l == location) {
+        if let Some((slot, _)) = self.slots.get(&location) {
             return Some((*slot, None));
         }
-        let (slot, evicted) = if self.slots.len() < self.capacity {
-            (self.slots.len(), None)
-        } else {
-            let i = self
-                .slots
-                .iter()
-                .position(|(l, _)| !self.kept.contains(l))?;
-            let (old, slot) = self.slots.remove(i);
-            (slot, Some(old))
+        let (slot, evicted) = match self.free.pop_first() {
+            Some(slot) => (slot, None),
+            None => {
+                let (old, slot) = self
+                    .slots
+                    .iter()
+                    .filter(|(_, (_, drawn))| *drawn != self.frame)
+                    .min_by_key(|(_, (slot, drawn))| (*drawn, *slot))
+                    .map(|(location, (slot, _))| (location.clone(), *slot))?;
+                self.slots.remove(&old);
+                (slot, Some(old))
+            }
         };
-        self.kept.insert(location.clone());
-        self.slots.push((location, slot));
+        self.slots.insert(location, (slot, self.frame));
+        self.kept += 1;
         Some((slot, evicted))
     }
 }
 
 /// A GET over HTTP or HTTPS (textures.minecraft.net serves both; vanilla
 /// uses https): the body of a 2xx answer, 16 MiB at most, after redirects.
+/// Unlike vanilla's `downloadSkin`, which disconnects after each texture, this
+/// keeps its connections: a server's hundreds of skins come from one host,
+/// `Bounds::downloads` at a time.
 fn http_get(url: &str) -> Option<Vec<u8>> {
     use std::io::Read;
-    let response = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent("Java")
-        .build()
-        .get(url)
-        .call()
-        .ok()?;
+    static AGENT: crate::auth::SharedAgent = crate::auth::SharedAgent::new();
+    let agent = AGENT.get("Java", BOUNDS.downloads);
+    let response = agent.get(url).call().ok()?;
     let mut body = Vec::new();
     response
         .into_reader()
@@ -2610,6 +2718,37 @@ mod tests {
         assert!(slots.contains("skins/b") && slots.contains("skins/c"));
     }
 
+    /// The map slots no map took hold skins too. A map that takes one back leaves its skins
+    /// without a slot, and only them; while none is left, no image is read again for nothing.
+    #[test]
+    fn lent_slots_hold_skins_until_they_are_taken_back() {
+        let mut slots = super::SkinSlots::new(2);
+        let skin = |i: usize| format!("skins/{i}");
+        assert_eq!(slots.lend(4), Vec::<String>::new());
+        slots.next_frame(Default::default());
+        assert_eq!(slots.room(), 6);
+        for i in 0..6 {
+            assert_eq!(slots.place(skin(i)), Some((i, None)));
+        }
+        assert_eq!((slots.place(skin(6)), slots.room()), (None, 0));
+        let mut lost = slots.lend(2);
+        lost.sort();
+        assert_eq!(lost, [skin(4), skin(5)]);
+        assert!((0..4).all(|i| slots.contains(&skin(i))));
+        assert_eq!((slots.place(skin(6)), slots.room()), (None, 0));
+        // Skin 1 is no longer drawn: its slot, not a lent one that is gone.
+        slots.next_frame([skin(0), skin(2), skin(3)].into());
+        assert_eq!(slots.place(skin(6)), Some((1, Some(skin(1)))));
+
+        let mut d = super::Downloader::new(std::env::temp_dir().join("horizon-test-skin-room"));
+        for i in 0..3 {
+            d.remember(skin(i), vec![i as u8]);
+        }
+        d.set_room(2);
+        assert_eq!([0, 1, 2].map(|i| d.again(&skin(i))), [true, true, false]);
+        assert_eq!(d.take_ready().len(), 2);
+    }
+
     /// A skin evicted from the atlas re-uploads (`again`), once per ask.
     #[test]
     fn evicted_skins_upload_again() {
@@ -2707,6 +2846,34 @@ mod tests {
             Some(b"PNG!".to_vec())
         );
         assert_eq!(http_get(&format!("{base}/texture/missing")), None);
+    }
+
+    /// A connection of its own cost each texture a TCP and a TLS handshake.
+    #[test]
+    #[ignore = "daily"]
+    fn textures_share_a_connection() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            // The first connection alone is answered.
+            let mut stream = listener.accept().unwrap().0;
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 2 {}
+                let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{path}",
+                    path.len()
+                )
+                .unwrap();
+            }
+        });
+        for path in ["/texture/a", "/texture/b", "/texture/c"] {
+            assert_eq!(http_get(&format!("{base}{path}")), Some(path.into()));
+        }
     }
 
     use super::*;
@@ -2874,6 +3041,7 @@ mod tests {
             super::Entry {
                 touched: std::time::Instant::now(),
                 resolved: None,
+                skin: None,
             },
         );
         assert_eq!(
@@ -2891,6 +3059,7 @@ mod tests {
                     name: "Tester".into(),
                     properties: vec![("textures".into(), textures_b64.into(), None)],
                 })),
+                skin: None,
             },
         );
         downloads.states.insert(
@@ -2941,9 +3110,7 @@ mod tests {
     }
 
     #[test]
-    fn sha1_and_base64() {
-        let hex: String = sha1(b"abc").iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hex, "a9993e364706816aba3e25717850c26c9cd0d89d");
+    fn base64_and_texture_hash() {
         assert_eq!(base64_decode("aGk=").unwrap(), b"hi");
         assert_eq!(base64_decode("aGk").unwrap(), b"hi");
         assert!(base64_decode("a").is_none());
@@ -3025,7 +3192,7 @@ mod tests {
     #[test]
     fn a_textures_signature_verifies_against_the_property_keys() {
         use base64::Engine;
-        use horizon_protocol::rsa::{RsaPrivateKey, SignatureHash};
+        use horizon_protocol::rsa::RsaPrivateKey;
         let key = RsaPrivateKey::generate(1024).unwrap();
         let value = super::pack(&super::Textures {
             skin: Some("https://textures.minecraft.net/texture/skin1".into()),
@@ -3083,7 +3250,7 @@ mod tests {
     #[test]
     fn a_remembered_signature_does_not_outlive_its_keys() {
         use base64::Engine;
-        use horizon_protocol::rsa::{RsaPrivateKey, SignatureHash};
+        use horizon_protocol::rsa::RsaPrivateKey;
         let key = RsaPrivateKey::generate(1024).unwrap();
         let other = RsaPrivateKey::generate(1024).unwrap();
         let signature = base64::engine::general_purpose::STANDARD
@@ -3121,7 +3288,7 @@ mod tests {
     #[test]
     fn a_forged_textures_signature_resolves_to_the_default_skin() {
         use base64::Engine;
-        use horizon_protocol::rsa::{RsaPrivateKey, SignatureHash};
+        use horizon_protocol::rsa::RsaPrivateKey;
         let key = RsaPrivateKey::generate(1024).unwrap();
         let other = RsaPrivateKey::generate(1024).unwrap();
         let value = super::pack(&super::Textures {
@@ -3293,7 +3460,6 @@ mod tests {
     #[ignore = "daily"]
     fn a_failed_download_is_retried_after_the_wait() {
         use std::io::{BufRead, BufReader, Write};
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let body = png([1, 2, 3, 4]);
@@ -3653,8 +3819,6 @@ mod download_bound_tests {
 #[cfg(test)]
 mod processor_tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Answer(Option<usize>);
     impl mod_api::SkinProcessor for Answer {

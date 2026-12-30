@@ -1,5 +1,4 @@
 //! Host method declarations; access defaults and game forwarders are generated.
-#![allow(unused_variables)]
 use crate::*;
 /// The client host's methods of the `client_options` area, implemented by the game and reached through [`crate::ClientHost`].
 #[horizon_mod_api_macros::host_area]
@@ -66,6 +65,13 @@ pub trait ClientOptionsClientHost {
     /// A snapshot of the current audio preferences.
     #[access(ClientSetup)]
     fn audio_options(&self) -> ClientAudioOptions;
+    /// Side: client.
+    /// The player's resource packs (`PackRepository.getAvailablePacks` and `getSelectedPacks`):
+    /// first the ones that are on, from the lowest priority to the highest, then the others by
+    /// id. Reads the pack folder and every pack's metadata each time, so call it when a screen
+    /// opens, not every frame. Inside `add_pack_finders` the packs that mods add are left out.
+    #[access(ClientSetup)]
+    fn resource_packs(&mut self) -> Vec<ResourcePackInfo>;
     /// Side: client.
     /// Applies one validated vanilla option change, as the Options screen would:
     /// range and choice checks, the same live side effects (GUI scale, render

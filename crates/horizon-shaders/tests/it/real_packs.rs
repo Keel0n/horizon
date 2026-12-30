@@ -180,6 +180,7 @@ fn real_packs_read() {
                 clouds: Some(terrain.clone()),
                 weather: Some(terrain.clone()),
                 lines: Some(terrain.clone()),
+                lines_widened_by_pack: Some(terrain.clone()),
                 // As the game's hand (`pack_hand::inputs`): it may read `currentRenderedItemId`
                 // undeclared.
                 hand: Some(horizon_shaders::GbuffersInputs {

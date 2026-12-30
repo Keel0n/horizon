@@ -7,6 +7,7 @@ use horizon_core::{
     random::{EntityRandom, RandomSource},
 };
 
+#[derive(Clone)]
 pub struct ThrownTrident {
     /// Entity-owned registration metadata; content clones are detached.
     pub attachment_lifetime: horizon_mod_runtime::attachments::AttachmentLifetime,
@@ -191,6 +192,23 @@ impl ThrownTrident {
     }
     /// A trident a server sent (`handleAddEntity`): placed and moved by it.
     pub fn remote(id: u32, position: Vec3, yaw: f32, pitch: f32) -> Self {
+        Self::with_random(
+            id,
+            position,
+            yaw,
+            pitch,
+            horizon_client::projectiles::unique_random(position),
+        )
+    }
+
+    /// Keep a thrown projectile's stream after `Projectile.shoot` has sampled its spread.
+    pub fn with_random(
+        id: u32,
+        position: Vec3,
+        yaw: f32,
+        pitch: f32,
+        random: EntityRandom,
+    ) -> Self {
         Self {
             attachment_lifetime: Default::default(),
             join: Default::default(),
@@ -229,7 +247,7 @@ impl ThrownTrident {
             age: 0,
             owner: 0,
             guest: None,
-            random: horizon_client::projectiles::unique_random(position),
+            random,
             deflected_by: None,
             first_tick: true,
             canceled_impact_inside: false,
@@ -331,7 +349,7 @@ impl ThrownTrident {
         self.yaw = horizon_client::arrows::lerp_rotation(self.yaw, y_rot);
     }
     /// `AbstractArrow.shouldFall`: stuck, and nothing solid within 0.06 of it.
-    pub fn should_fall(&self, scene: &horizon_client::arrows::ArrowScene<'_, '_>) -> bool {
+    pub fn should_fall(&self, scene: &horizon_client::arrows::ArrowScene<'_>) -> bool {
         let at = self.position;
         self.in_ground
             && scene.no_block_collision(Aabb::new(at, at).inflate(Vec3::new(0.06, 0.06, 0.06)))

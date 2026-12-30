@@ -2,7 +2,7 @@
 
 pub trait Hooks {
     /// After a living entity is drawn (NeoForge's `RenderLivingEvent.Post`): once a frame for each
-    /// mob and player in view whose `render_living_pre` wasn't canceled, after its model, its vanilla
+    /// mob, player and armour stand in view whose `render_living_pre` wasn't canceled, after its model, its vanilla
     /// layers and the mods' layers. `entity` is its render state, as `render_living_pre` has it;
     /// `draw` is posed at its feet, turned with its body, and what it draws is kept. `parts` is a
     /// humanoid model's parts as vanilla posed them this frame (`HumanoidModel.setupAnim`), taken

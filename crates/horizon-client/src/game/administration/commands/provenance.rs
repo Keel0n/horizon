@@ -682,6 +682,7 @@ mod tests {
             let files = [
                 (format!("loot_table/{loot_table}"), vec![br#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]}"#.to_vec()]),
                 ("loot_table/minecraft:gameplay/fishing".into(), vec![br#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:salmon"}]}]}"#.to_vec()]),
+                ("loot_table/minecraft:entities/player".into(), vec![br#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]}"#.to_vec()]),
             ];
             let loot = horizon_world::loot::LootData::load(
                 &game.options.resources,
@@ -706,6 +707,7 @@ mod tests {
                 .find(|stack| stack.item.as_ref() == "minecraft:emerald")
                 .unwrap();
             assert_source(sink.as_ref(), emerald, MintSource::LootChest);
+            let emerald = emerald.clone();
 
             assert!(game.run_command("summon minecraft:sheep 9 64 5"));
             assert!(game.run_command("kill @e[type=minecraft:sheep]"));
@@ -715,6 +717,18 @@ mod tests {
                 .find(|drop| drop.stack.item.as_ref() == "minecraft:mutton")
                 .unwrap();
             assert_source(sink.as_ref(), &meat.stack, MintSource::MobDrop);
+
+            // A player's loot table makes a new emerald, also when they carry one like it.
+            let carried = emerald.stack_id;
+            game.as_guest(13, |g| g.inventory[0] = Some(emerald))
+                .unwrap();
+            assert!(game.run_command("kill guest13"));
+            let mut emeralds = (game.dropped.iter())
+                .map(|drop| &drop.stack)
+                .filter(|stack| stack.item.as_ref() == "minecraft:emerald");
+            assert_source(sink.as_ref(), emeralds.next().unwrap(), MintSource::MobDrop);
+            assert!(emeralds.next().unwrap().stack_id.same_id(carried));
+            assert!(emeralds.next().is_none());
 
             game.as_guest(12, |g| {
                 g.inventory[0] = Some(ItemStack::new("minecraft:fishing_rod", 1));

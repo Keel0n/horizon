@@ -134,30 +134,8 @@ mod client_screen_tests {
     /// by the server's position packet, with everything the login sent drained.
     pub(super) fn logged_in(game: &mut Game<'_>) -> ConnReader {
         let (mut reader, _writer) = connect_menu_test(game);
-        game.handle_packet(C::Login(play::Login {
-            player_id: 7,
-            hardcore: false,
-            levels: vec!["minecraft:overworld".into()],
-            max_players: 20,
-            chunk_radius: 8,
-            simulation_distance: 8,
-            reduced_debug_info: false,
-            show_death_screen: true,
-            limited_crafting: false,
-            spawn: play::SpawnInfo {
-                dimension_type: 0,
-                dimension: "minecraft:overworld".into(),
-                game_type: 0,
-                previous_game_type: None,
-                flat: false,
-                last_death: None,
-                portal_cooldown: 0,
-                sea_level: 63,
-            },
-            online_mode: false,
-            enforces_secure_chat: false,
-        }))
-        .unwrap();
+        game.handle_packet(C::Login(crate::game::login_fixture::overworld(7)))
+            .unwrap();
         game.handle_packet(C::PlayerPosition(play::PlayerPosition {
             teleport: 1,
             position: [0.5, 65.0, 0.5],
@@ -606,6 +584,120 @@ mod client_screen_tests {
         with_client_game(|game| {
             logged_in(game);
             assert_eq!(game.sign_editor(), None);
+        });
+    }
+
+    /// A logged-in client past its loading screen, with the editor open on a
+    /// standing sign, so the editor is the one the keys reach.
+    fn editing_a_sign(game: &mut Game<'_>) -> ConnReader {
+        let reader = logged_in(game);
+        game.remote.as_mut().unwrap().level_load.finish();
+        game.title = None;
+        game.screen = Screen::Playing;
+        game.world
+            .block_entities
+            .insert((3, 64, -2), BlockEntity::Sign(SignData::default()));
+        game.remote_open_sign_editor(play::OpenSignEditor {
+            pos: [3, 64, -2],
+            front: true,
+        });
+        reader
+    }
+
+    fn editor_lines(game: &Game<'_>) -> ([String; 4], usize, [usize; 2]) {
+        let Some(mod_api::EditorOverlayView::Sign {
+            lines,
+            line,
+            selection,
+            ..
+        }) = game.editor_overlay()
+        else {
+            panic!("the sign editor is open");
+        };
+        (lines, line, selection)
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn lines_a_mod_sets_stay_editable_and_go_out_with_the_close() {
+        with_client_game(|game| {
+            let mut reader = editing_a_sign(game);
+            // The cursor on the second line, over text that must be replaced.
+            game.sign_input(None, Some("old"));
+            game.sign_input(Some(KeyCode::ArrowDown), None);
+            sent(&mut reader);
+
+            let lines = ["Shop", "Diamonds", "", "5 each"].map(str::to_owned);
+            assert!(game.set_sign_editor_lines(lines.clone()));
+            assert_eq!(editor_lines(game), (lines, 1, [8, 8]));
+            assert!(sent(&mut reader).is_empty(), "nothing goes out yet");
+
+            game.sign_input(Some(KeyCode::Backspace), None);
+            assert!(game.close_screen());
+            let Some(S::SignUpdate(update)) = sent(&mut reader)
+                .into_iter()
+                .find(|p| matches!(p, S::SignUpdate(_)))
+            else {
+                panic!("the sign update goes out with the close");
+            };
+            assert_eq!(update.lines, ["Shop", "Diamond", "", "5 each"]);
+        });
+    }
+
+    /// `W` advances 6 pixels and `i` 2 in vanilla's font, on a 90 pixel line.
+    #[test]
+    #[ignore = "daily"]
+    fn lines_a_mod_sets_are_limited_as_typing_them_is() {
+        with_client_game(|game| {
+            let _reader = editing_a_sign(game);
+            assert!(game.set_sign_editor_lines([
+                "W".repeat(40),
+                format!("{}iWi", "W".repeat(14)),
+                "a§lb\nc\u{7f}d\u{1}é".to_owned(),
+                String::new(),
+            ]));
+            assert_eq!(
+                editor_lines(game).0,
+                [
+                    "W".repeat(15),
+                    format!("{}ii", "W".repeat(14)),
+                    "albcdé".to_owned(),
+                    String::new(),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn lines_are_refused_without_a_sign_editor_the_player_can_reach() {
+        with_client_game(|game| {
+            let lines = ["a", "b", "c", "d"].map(str::to_owned);
+            let mut reader = editing_a_sign(game);
+            game.link_prompt = Some("https://example.com".into());
+            assert!(!game.set_sign_editor_lines(lines.clone()), "covered");
+            game.link_prompt = None;
+            let long = [
+                "a".to_owned(),
+                "i".repeat(385),
+                String::new(),
+                String::new(),
+            ];
+            assert!(
+                !game.set_sign_editor_lines(long),
+                "a line past the packet's limit"
+            );
+            assert!((&*game as &dyn mod_api::ClientHost).preview_loading_overlay(60_000));
+            assert!(
+                !game.set_sign_editor_lines(lines.clone()),
+                "under a preview"
+            );
+            game.loading_overlay_preview.set(None);
+            assert_eq!(editor_lines(game).0, <[String; 4]>::default());
+            assert!(game.close_screen());
+            sent(&mut reader);
+            assert!(!game.set_sign_editor_lines(lines), "closed");
+            assert!(sent(&mut reader).is_empty());
         });
     }
 }

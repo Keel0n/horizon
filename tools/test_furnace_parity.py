@@ -14,7 +14,6 @@ before it.
 """
 import json
 import sys
-from pathlib import Path
 try:
     from . import lab, oracle_harness as harness
 except ImportError:

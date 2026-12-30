@@ -13,6 +13,32 @@ pub(super) struct TickingList {
     generation: u64,
 }
 
+/// Drops the comparator outputs, hopper states and moving pistons of chunks
+/// that left. More than two removals at once share one retain per map, so a
+/// mass unload scans each map once instead of once per chunk; one or two keep
+/// the direct per-key path. Surviving entries keep their map order either way.
+fn retain_removed_chunk_machines(
+    removed: &[(i32, i32)],
+    comparators: &mut FxHashMap<BlockPos, i32>,
+    hoppers: &mut FxHashMap<(i32, i32, i32), super::machines::HopperState>,
+    moving_pistons: &mut Vec<(BlockPos, horizon_world::level::MovingPiston)>,
+) {
+    if removed.len() > 2 {
+        let removed: horizon_client::fast_hash::FxHashSet<(i32, i32)> =
+            removed.iter().copied().collect();
+        comparators.retain(|p, _| !removed.contains(&(p.x >> 4, p.z >> 4)));
+        hoppers.retain(|p, _| !removed.contains(&(p.0 >> 4, p.2 >> 4)));
+        // Its moving pistons were saved with it and load back with it.
+        moving_pistons.retain(|(p, _)| !removed.contains(&(p.x >> 4, p.z >> 4)));
+    } else {
+        for &key in removed {
+            comparators.retain(|p, _| (p.x >> 4, p.z >> 4) != key);
+            hoppers.retain(|p, _| (p.0 >> 4, p.2 >> 4) != key);
+            moving_pistons.retain(|(p, _)| (p.x >> 4, p.z >> 4) != key);
+        }
+    }
+}
+
 impl Game<'_> {
     /// ServerLevel.tick block phases: scheduled ticks, random ticks in the
     /// chunks the tickets simulate, block events and moving pistons.
@@ -137,9 +163,6 @@ impl Game<'_> {
                     .data(BlockStateId(v))
                     .is(horizon_world::level::classes::Class::BigDripleaf)
         });
-        let any_sensing = scratch.sensing_sections.any(&self.world.chunks, |v| {
-            (v as usize) < state_count && behaviours.senses_entities(BlockStateId(v))
-        });
         if any_dripleaf {
             if let Some(p) = triggering_player {
                 standing_feet(
@@ -229,6 +252,11 @@ impl Game<'_> {
             for pos in scratch.boat_cells.drain(..) {
                 b.boat_inside(level, ticks, pos);
             }
+            // A boat can break a lily pad and trigger updates, so check the
+            // sensing palettes only after those contacts.
+            let state_count = b.table.state_count();
+            let senses = |v| (v as usize) < state_count && b.senses_entities(BlockStateId(v));
+            let any_sensing = scratch.sensing_sections.any(&level.world.chunks, senses);
             // The mobs and the other entities (items, orbs, projectiles...) too.
             // With no entity-sensing block in any loaded palette nothing they
             // touch can act, so the boxes are not walked at all.
@@ -257,7 +285,8 @@ impl Game<'_> {
                     touch(crystal.bounds());
                 }
                 for &(bounds, applies) in &level.trigger_hooks {
-                    if applies {
+                    let at = bounds.center();
+                    if applies && entity_ticking(at.x.floor_i32(), at.z.floor_i32()) {
                         touch(bounds);
                     }
                 }
@@ -265,8 +294,32 @@ impl Game<'_> {
                     touch(bounds);
                 }
             }
-            for pos in scratch.inside.drain(..) {
-                b.entity_inside(level, ticks, pos);
+            let bottom_y = level.world.bottom_y();
+            let top_section = level.world.layout().sections() as i32 - 1;
+            let mut memo = None;
+            let mut may_sense = |chunks: &_, pos| {
+                block_may_hold(
+                    &mut scratch.sensing_sections,
+                    chunks,
+                    bottom_y,
+                    top_section,
+                    &mut memo,
+                    pos,
+                    senses,
+                )
+            };
+            // Keep the players, carts and projectiles in contact order. An
+            // empty section cannot change during a skipped run. For a possible
+            // hit, each contact reads the live state and the next run checks
+            // its mask again in case a neighbour update added a sensor.
+            if any_sensing {
+                for run in scratch.inside.chunk_by(|a, b| a.section() == b.section()) {
+                    if may_sense(&level.world.chunks, run[0]) {
+                        for &pos in run {
+                            b.entity_inside(level, ticks, pos);
+                        }
+                    }
+                }
             }
             // The touched blocks go once each, in (x, y, z) order. Only an
             // entity-sensing block does anything there, so the others are
@@ -277,23 +330,9 @@ impl Game<'_> {
             let key = |p: &BlockPos| (p.x, p.y, p.z);
             scratch.sensing.clear();
             scratch.rest.clear();
-            let bottom_y = level.world.bottom_y();
-            let top_section = level.world.layout().sections() as i32 - 1;
-            let state_count = b.table.state_count();
-            let mut memo = None;
             for pos in scratch.touched.drain(..) {
-                // A section whose palette holds no sensing block holds none at
-                // `pos`: it is a rest block without reading the block. The
-                // memo asks once per chunk; the reads above changed nothing.
-                if block_may_hold(
-                    &mut scratch.sensing_sections,
-                    &level.world.chunks,
-                    bottom_y,
-                    top_section,
-                    &mut memo,
-                    pos,
-                    |v| (v as usize) < state_count && b.senses_entities(BlockStateId(v)),
-                ) && b.senses_entities(level.world.block(pos.x, pos.y, pos.z))
+                if may_sense(&level.world.chunks, pos)
+                    && b.senses_entities(level.world.block(pos.x, pos.y, pos.z))
                 {
                     scratch.sensing.push(pos);
                 } else {
@@ -444,7 +483,14 @@ impl Game<'_> {
                             });
                         next = drawn.unwrap_or(scratch.ticking.len());
                     }
-                    for &(x, z) in &scratch.ticking[next..] {
+                    let prefetch = scratch.ticking.len()
+                        >= horizon_client::random_tick_sections::RandomTickSections::PREFETCH_FROM;
+                    for (at_chunk, &(x, z)) in scratch.ticking.iter().enumerate().skip(next) {
+                        if prefetch {
+                            level
+                                .random_tick_sections
+                                .prefetch_ahead(&level.world.chunks, &scratch.ticking[at_chunk..]);
+                        }
                         // A chunk read with no randomly ticking section, with no block
                         // changed and no chunk loaded or unloaded since: only the
                         // precipitation draws of `tickChunk` are left.
@@ -540,9 +586,7 @@ impl Game<'_> {
         laps.lap("tb_broadcast");
         self.save_chunks_eagerly();
         if !self.block_ticks.block_events.is_empty() {
-            self.with_level(|b, level, ticks| {
-                b.run_block_events(level, ticks);
-            });
+            self.run_queued_block_events();
         }
         laps.lap("tb_block_events");
         // `ServerLevel`: `handlingTick = false` right after `runBlockEvents`
@@ -632,23 +676,24 @@ impl Game<'_> {
         for &key in &returned {
             self.register_returned_chunk_ticks(key);
         }
-        for &key in self.tick_chunks.removed() {
+        let removed = self.tick_chunks.removed();
+        {
+            let ticks = &mut self.block_ticks;
+            retain_removed_chunk_machines(
+                removed,
+                &mut ticks.comparator_outputs,
+                &mut self.hoppers,
+                &mut ticks.moving_pistons,
+            );
+        }
+        for &key in removed {
             self.random_tick_sections.remove(&key);
-            self.portals.sections.remove(&key);
-            self.portals.travel_sections.remove(&key);
+            self.portals.level.forget_chunk(&key);
             self.tick_scratch.sensing_sections.remove(&key);
             self.tick_scratch.dripleaf_sections.remove(&key);
             self.end.gateway_sections.remove(&key);
             self.block_ticks
                 .remove_chunk(horizon_core::position::ChunkPos::new(key.0, key.1));
-            self.block_ticks
-                .comparator_outputs
-                .retain(|p, _| (p.x >> 4, p.z >> 4) != key);
-            self.hoppers.retain(|p, _| (p.0 >> 4, p.2 >> 4) != key);
-            // Its moving pistons were saved with it and load back with it.
-            self.block_ticks
-                .moving_pistons
-                .retain(|(p, _)| (p.x >> 4, p.z >> 4) != key);
             // Modified chunks already wrote inhabited time in `attach_save_data` and reload it in
             // `register_chunk_ticks`; unmodified chunks drop unsaved increments, matching vanilla's
             // `ChunkAccess.inhabitedTime` field lifetime.
@@ -818,34 +863,42 @@ impl Game<'_> {
     }
 }
 
+/// A sensor or leaf tilt can change blocks between contacts in the same chunk.
+/// Reuse the last mask only until the map is touched.
+struct LastSectionMask {
+    key: (i32, i32),
+    cursor: (u64, u64),
+    mask: horizon_client::section_mask::SectionMask,
+}
+
 /// Whether the section holding `pos` may hold a state `pred` matches, by its
-/// palette (unused entries included). `memo` keeps the last chunk's mask:
-/// the sweeps ask about neighbouring blocks of one entity after another, and
-/// nothing is written between the asks of one sweep, so a memoised chunk
-/// cannot have changed under it.
+/// palette (unused entries included).
 fn block_may_hold(
     cache: &mut horizon_client::portal_sections::PortalSections,
     chunks: &horizon_client::chunk_map::ChunkMap,
     bottom_y: i32,
     top_section: i32,
-    memo: &mut Option<((i32, i32), horizon_client::section_mask::SectionMask)>,
+    memo: &mut Option<LastSectionMask>,
     pos: BlockPos,
     mut pred: impl FnMut(u32) -> bool,
 ) -> bool {
-    let section = (pos.y - bottom_y) >> 4;
+    let section = pos.y.wrapping_sub(bottom_y) >> 4;
     if !(0..=top_section).contains(&section) {
         return false;
     }
     let key = (pos.x >> 4, pos.z >> 4);
-    let mask = match *memo {
-        Some((held, mask)) if held == key => mask,
+    let cursor = chunks.touch_cursor();
+    let mask = match memo {
+        Some(last) if last.key == key && last.cursor == cursor => last.mask,
         _ => {
-            let mask = chunks
-                .get(&key)
-                .map_or(horizon_client::section_mask::SectionMask::EMPTY, |chunk| {
-                    cache.get(key, chunk, &mut pred)
-                });
-            *memo = Some((key, mask));
+            let mask = chunks.get(&key).map_or(
+                horizon_client::section_mask::SectionMask::EMPTY,
+                |chunk| {
+                    // Cache once under the stored key that chunk removal prunes.
+                    cache.get(chunks.canonical(key), chunk, &mut pred)
+                },
+            );
+            *memo = Some(LastSectionMask { key, cursor, mask });
             mask
         }
     };
@@ -867,6 +920,11 @@ pub(in crate::game) fn standing_feet(
 ) {
     let epsilon = f64::from(1.0e-5_f32);
     let y = (at[1] + epsilon).floor_i32();
+    // Every cell in this layer has the same answer. Nothing else reads
+    // the standing list, even if earlier contacts change the blocks.
+    if !horizon_world::level::feet_can_tilt_big_dripleaf(on_ground, at[1], y) {
+        return;
+    }
     for x in (at[0] - w + epsilon).floor_i32()..=(at[0] + w - epsilon).floor_i32() {
         for z in (at[2] - w + epsilon).floor_i32()..=(at[2] + w - epsilon).floor_i32() {
             out.push((BlockPos::new(x, y, z), on_ground, at[1], entity));
@@ -876,6 +934,117 @@ pub(in crate::game) fn standing_feet(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn next_contact_sees_a_new_leaf_in_the_same_chunk() {
+        use horizon_client::chunk::{Chunk, MIN_Y, SECTIONS};
+        use horizon_client::chunk_map::ChunkMap;
+        use horizon_core::position::BlockPos;
+        use std::sync::Arc;
+
+        let mut chunks = ChunkMap::default();
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.set(0, MIN_Y, 0, 7);
+        chunks.insert((0, 0), Arc::new(chunk));
+        let mut cache = horizon_client::portal_sections::PortalSections::default();
+        let mut memo = None;
+        let mut holds = |chunks: &ChunkMap, y| {
+            super::block_may_hold(
+                &mut cache,
+                chunks,
+                MIN_Y,
+                SECTIONS as i32 - 1,
+                &mut memo,
+                BlockPos::new(0, y, 0),
+                |id| id == 7,
+            )
+        };
+        assert!(holds(&chunks, MIN_Y));
+        assert!(!holds(&chunks, MIN_Y + 16));
+        // A hook during a tilt can add a leaf in a previously empty section.
+        Arc::make_mut(chunks.get_mut(&(0, 0)).unwrap()).set(0, MIN_Y + 16, 0, 7);
+        assert!(holds(&chunks, MIN_Y + 16));
+    }
+
+    #[test]
+    fn removed_chunk_machine_pruning_matches_per_key_retains() {
+        use super::retain_removed_chunk_machines;
+        use crate::game::machines::HopperState;
+        use horizon_client::fast_hash::FxHashMap;
+        use horizon_core::geometry::Direction;
+        use horizon_core::position::BlockPos;
+        use horizon_world::level::MovingPiston;
+        use horizon_world::registry::BlockStateId;
+
+        let mut comparators: FxHashMap<BlockPos, i32> = FxHashMap::default();
+        let mut hoppers: FxHashMap<(i32, i32, i32), HopperState> = FxHashMap::default();
+        let mut pistons: Vec<(BlockPos, MovingPiston)> = Vec::new();
+        for cx in -2..=2 {
+            for cz in -2..=2 {
+                for slot in 0..5 {
+                    let p = BlockPos::new(cx * 16 + slot, 64 + slot, cz * 16 + slot);
+                    comparators.insert(p, cx * 7 + cz * 3 + slot);
+                    hoppers.insert((p.x, 65 + slot, p.z), HopperState::with_cooldown(slot));
+                    pistons.push((
+                        BlockPos::new(p.x, 80 + slot, p.z),
+                        MovingPiston {
+                            moved_state: BlockStateId(slot as u32),
+                            direction: Direction::East,
+                            extending: slot % 2 == 0,
+                            source: false,
+                            progress: slot as f32 / 8.0,
+                            progress_o: slot as f32 / 8.0,
+                            last_ticked: slot.into(),
+                            death_ticks: 0,
+                            id: (cx * 100 + cz * 10 + slot) as u64,
+                        },
+                    ));
+                }
+            }
+        }
+        let removed_sets = [
+            Vec::new(),
+            vec![(0, 0)],
+            vec![(1, -1), (-2, 0)],
+            vec![(0, 0), (1, 1), (-2, -2)],
+            vec![(0, 0), (1, 1), (-2, -2), (2, 2), (0, 2), (-1, 1), (2, -1)],
+            (0..14).map(|i| (i % 5 - 2, i / 5 - 1)).collect(),
+        ];
+        for removed in &removed_sets {
+            let mut old_comparators = comparators.clone();
+            let mut old_hoppers = hoppers.clone();
+            let mut old_pistons = pistons.clone();
+            for &key in removed {
+                old_comparators.retain(|p, _| (p.x >> 4, p.z >> 4) != key);
+                old_hoppers.retain(|p, _| (p.0 >> 4, p.2 >> 4) != key);
+                old_pistons.retain(|(p, _)| (p.x >> 4, p.z >> 4) != key);
+            }
+
+            let mut new_comparators = comparators.clone();
+            let mut new_hoppers = hoppers.clone();
+            let mut new_pistons = pistons.clone();
+            retain_removed_chunk_machines(
+                removed,
+                &mut new_comparators,
+                &mut new_hoppers,
+                &mut new_pistons,
+            );
+
+            let old_comparators: Vec<_> = old_comparators.into_iter().collect();
+            let new_comparators: Vec<_> = new_comparators.into_iter().collect();
+            assert_eq!(old_comparators, new_comparators, "{removed:?} comparators");
+            let old_hoppers: Vec<_> = old_hoppers
+                .into_iter()
+                .map(|(p, state)| (p, state.cooldown))
+                .collect();
+            let new_hoppers: Vec<_> = new_hoppers
+                .into_iter()
+                .map(|(p, state)| (p, state.cooldown))
+                .collect();
+            assert_eq!(old_hoppers, new_hoppers, "{removed:?} hoppers");
+            assert_eq!(old_pistons, new_pistons, "{removed:?} moving pistons");
+        }
+    }
+
     #[test]
     #[ignore = "daily"]
     fn air_chunks_draw_the_same_however_the_ticking_list_is_kept() {
@@ -1018,7 +1187,7 @@ mod tests {
         );
         let hub = &mut game.lan.as_mut().unwrap().hub;
         assert!(hub.set_node_hidden(2, Some(node)));
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry.clone();
         let wire = registry.default_state("minecraft:tripwire").unwrap();
         game.world.set(8, 100, 8, wire).unwrap();
         game.tick_blocks().unwrap();
@@ -1044,7 +1213,7 @@ mod tests {
         );
         let hub = &mut game.lan.as_mut().unwrap().hub;
         assert!(hub.set_node_hidden(2, Some(node)));
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry.clone();
         let plate = registry
             .default_state("minecraft:light_weighted_pressure_plate")
             .unwrap();

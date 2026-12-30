@@ -1,6 +1,7 @@
 //! The pad over hidapi and Windows.Gaming.Input, and the thread that writes to it: writes block
 //! (a Bluetooth report can take milliseconds), so the game only hands over what the pad should
 //! do.
+#[cfg(not(target_os = "ios"))]
 use crate::dualshock;
 #[cfg(not(target_os = "ios"))]
 use crate::retry::{RETRY_INTERVAL, RetryBudget};
@@ -424,7 +425,7 @@ fn send_bluetooth<E: std::fmt::Display>(
 }
 
 /// Everywhere else the interrupt-out pipe is the path hidapi and SDL take, and it delivers.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "ios")))]
 fn write_bluetooth(device: &HidDevice, report: &[u8]) -> std::result::Result<(), HidError> {
     device.write(report).map(|_| ())
 }
@@ -501,6 +502,7 @@ fn probe_write(
 /// carries output. A DualShock 4 on Bluetooth also gets a line naming the pad, whether it lists a
 /// serial, and which report it was given: that is the question a "no vibration over Bluetooth"
 /// report turns on.
+#[cfg(not(target_os = "ios"))]
 fn log_open(info: &hidapi::DeviceInfo, frame: Frame, transport: Transport, report: Report) {
     if std::env::var_os("HORIZON_CONTROLLER_LOG").is_none() {
         return;
@@ -587,6 +589,12 @@ pub struct Link {
 }
 
 impl Link {
+    /// True while an old writer may still send its final motor stop.
+    #[cfg(windows)]
+    pub fn stopping(target: Target) -> bool {
+        WORKERS.stopping(target)
+    }
+
     /// Native Windows grip feedback, without a background mixer writing
     /// zeroes every 50 ms while the four-motor writer owns the pad.
     #[cfg(windows)]

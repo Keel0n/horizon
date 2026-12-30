@@ -643,6 +643,8 @@ impl Game<'_> {
     /// `native_world_lifecycle`'s `WorldOpenFailed`. `dedicated` tells a dedicated server from the single
     /// player one.
     pub(in crate::game) fn native_server_about_to_start(&mut self, dedicated: bool) {
+        self.native_lifecycle.services =
+            mod_api::__private::ServerServices::open(crate::game::native_lifecycle::fresh_epoch);
         self.fire_server_about_to_start(dedicated);
     }
     /// Server startup has begun, before play can be accepted.
@@ -651,6 +653,7 @@ impl Game<'_> {
     }
     /// Server teardown has finished, including the final save if possible.
     pub(in crate::game) fn native_server_stopped(&mut self, dedicated: bool) {
+        let _through_stop = self.native_lifecycle.services.stopping();
         self.fire_server_stopped(dedicated);
         self.reset_permission_service();
     }
@@ -3637,7 +3640,7 @@ impl Game<'_> {
     /// particles); `damage_multiplier` starts at 1.5 for vanilla's critical and
     /// 1.0 otherwise, and scales the damage only while `critical` ends true. Not fired for a
     /// target that is no living entity (a dragon part) or when the hit does
-    /// no damage. Fires on the Game that runs the attack.
+    /// no damage. Server only, before `native_critical_hit_v2`.
     pub(in crate::game) fn native_critical_hit(
         &mut self,
         target_kind: &str,
@@ -4681,7 +4684,7 @@ impl Game<'_> {
             return false;
         }
         let state = self.world.block(pos[0], pos[1], pos[2]);
-        let Some(id) = property_change(self.pack.assets.registry, state, key, value) else {
+        let Some(id) = property_change(&self.pack.assets.registry, state, key, value) else {
             return false;
         };
         let at = BlockPos::new(pos[0], pos[1], pos[2]);
@@ -5275,7 +5278,8 @@ impl Game<'_> {
         mod_id: &str,
         name: &str,
     ) -> Option<(String, ClientModifiers)> {
-        let (_, registration) = mod_api::__private::key_mappings()
+        let mappings = mod_api::__private::key_mappings();
+        let (_, registration) = mappings
             .iter()
             .find(|(owner, mapping)| *owner == mod_id && mapping.id == name)?;
         let (key, modifiers) = self.settings.mods.binding(
@@ -5303,10 +5307,14 @@ impl Game<'_> {
         if Self::another_mods(mod_id) {
             return None;
         }
-        self.stored_setting(mod_id, key)
+        mod_settings::read_kept(&self.native_data_dir(mod_id), mod_id, key)
     }
     pub(super) fn stored_setting(&self, mod_id: &str, key: &str) -> Option<String> {
         mod_settings::read_raw(&self.native_data_dir(mod_id), mod_id, key)
+    }
+    /// A text or list setting as kept, untrimmed.
+    pub(super) fn whole_setting(&self, mod_id: &str, key: &str) -> Option<String> {
+        mod_settings::read_whole(&self.native_data_dir(mod_id), mod_id, key)
     }
     /// Keeps a mod's setting `key`. A mod's hook or part keeps only its own mod's.
     pub(in crate::game) fn set_setting(&self, mod_id: &str, key: &str, value: &str) {
@@ -5323,7 +5331,7 @@ impl Game<'_> {
         mod_api::content::crash::current_native_mod().is_some_and(|running| running != mod_id)
     }
     /// Shows the panel beside container screens with these items (at most
-    /// 8192), as the game's own slots in pages, with a search box; the
+    /// 65536), as the game's own slots in pages, with a search box; the
     /// player's clicks, searches and keys over items come back as
     /// `native_panel_event`. The panel is the last mod's to show one; empty
     /// items and no recipe page take yours away.
@@ -5608,42 +5616,15 @@ mod held_break_slot_tests {
     #[test]
     #[ignore = "daily"]
     fn held_durability_retains_the_stack_hand_and_explicit_break_slot() {
-        use crate::game::{Audio, Game, Hand, Options, Progress, Settings, load_resources};
+        use crate::game::{Hand, execution_role::ExecutionRole, game_tests::tests::loaded_game};
         use horizon_client::{items::ItemStack, motion::PlayerMotion};
         use horizon_core::equipment_slot::EquipmentSlot;
         use horizon_core::geometry::Vec3;
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
         );
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        let mut resources = None;
+        let mut game = loaded_game(&mut resources, root, ExecutionRole::IntegratedServer);
         game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.0, 70.0, 0.0)).unwrap());
         game.set_mode_id(0);
         // Stage an acting guest: break events are queued instead of rendering local crumbs.

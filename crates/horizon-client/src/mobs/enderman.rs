@@ -803,7 +803,7 @@ mod tests {
             return;
         }
         let assets = crate::assets::Assets::load(&root).unwrap();
-        let registry = assets.registry;
+        let registry = &assets.registry;
         let facts = crate::blocks::BlockFacts::load(&root, registry).unwrap();
         let defaults = horizon_world::item_defaults::read(&root).unwrap();
         let items = Items::load(&root, registry, &facts, &PackOverlay::NONE, &defaults).unwrap();
@@ -819,6 +819,7 @@ mod tests {
             world_seed: 0,
             raid_at: false,
             custom_data: None,
+            scores: Default::default(),
         };
         let mut sequences = RandomSequences::default();
         let mut random = horizon_core::random::LegacyRandom::new(0);

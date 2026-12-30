@@ -8,35 +8,26 @@ use super::{
     required,
 };
 use crate::block_properties::{BlockPropertiesRegistry, BlockProperty, BoundBlockProperty};
-use crate::registry::{BlockRegistry, BlockStateId, BlockStateJsonCodec};
+use crate::registry::{BlockRegistry, BlockStateId, BlockStateJsonCodec, StateSet};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
 /// Block states by block name and by tag name ([`FeatureBlockBindings::bind_tags`]).
-pub type BoundBlockTags = (
-    Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>,
-    Arc<BoundTags>,
-);
+pub type BoundBlockTags = (Arc<BTreeMap<String, Arc<StateSet>>>, Arc<BoundTags>);
 
 /// Block tags' states by tag name, each bound the first time it is read: of
 /// vanilla's 300 block tags (406,779 states in all), world generation reads a
 /// few dozen. A tag's blocks are checked when it is made, so binding it later
 /// cannot fail; once bound, reading it takes no lock.
 pub struct BoundTags {
-    blocks: Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>,
-    tags: BTreeMap<
-        String,
-        (
-            Vec<String>,
-            std::sync::OnceLock<Arc<BTreeSet<BlockStateId>>>,
-        ),
-    >,
+    blocks: Arc<BTreeMap<String, Arc<StateSet>>>,
+    tags: BTreeMap<String, (Vec<String>, std::sync::OnceLock<Arc<StateSet>>)>,
 }
 impl BoundTags {
     /// The states of the tag `name`, bound on first use.
-    pub fn get<Q: Ord + ?Sized>(&self, name: &Q) -> Option<&Arc<BTreeSet<BlockStateId>>>
+    pub fn get<Q: Ord + ?Sized>(&self, name: &Q) -> Option<&Arc<StateSet>>
     where
         String: std::borrow::Borrow<Q>,
     {
@@ -49,7 +40,7 @@ impl BoundTags {
                         self.blocks
                             .get::<str>(block)
                             .into_iter()
-                            .flat_map(|states| states.iter().copied())
+                            .flat_map(|states| states.iter())
                     })
                     .collect(),
             )
@@ -142,20 +133,20 @@ impl MultifaceClasses {
     }
 }
 
-pub struct FeatureBlockBindings<'r> {
-    registry: &'r BlockRegistry,
+pub struct FeatureBlockBindings {
+    registry: BlockRegistry,
     pub(crate) simple_blocks: Option<(
-        super::state_provider::StateProviderBindings<'r>,
+        super::state_provider::StateProviderBindings,
         super::state_provider::StateProviderCatalog,
-        crate::block_placement::BlockPlacementBindings<'r>,
+        crate::block_placement::BlockPlacementBindings,
     )>,
     physical_properties: Option<[BoundBlockProperty; 4]>,
     pub(crate) occlusion_faces: Option<crate::block_properties::BoundOcclusionFaces>,
     pub(crate) can_occlude: Option<BoundBlockProperty>,
     biomes: Option<Arc<super::biome_predicate::BiomePredicateBindings>>,
     pub(crate) fluids: super::fluid_predicate::FluidPredicateBindings,
-    pub(crate) codec: BlockStateJsonCodec<'r>,
-    pub(crate) blocks: Arc<BTreeMap<String, Arc<BTreeSet<BlockStateId>>>>,
+    pub(crate) codec: BlockStateJsonCodec,
+    pub(crate) blocks: Arc<BTreeMap<String, Arc<StateSet>>>,
     pub(crate) tags: Arc<BoundTags>,
     pub(crate) air: [BlockStateId; 3],
     tree_blocks: std::sync::OnceLock<Arc<super::tree_blocks::TreeBlocks>>,
@@ -163,7 +154,7 @@ pub struct FeatureBlockBindings<'r> {
     /// Block classes for the `minecraft:multiface_growth` codec ([`MultifaceClasses`]).
     pub(crate) multiface_classes: Option<MultifaceClasses>,
 }
-impl<'r> FeatureBlockBindings<'r> {
+impl FeatureBlockBindings {
     /// Shared tree/vegetation classifications, built on first use. Requires
     /// state-provider and block-property bindings.
     /// Bind structure templates and processor lists for template features.
@@ -186,8 +177,8 @@ impl<'r> FeatureBlockBindings<'r> {
         let blocks = Arc::new(super::tree_blocks::TreeBlocks::build(self)?);
         Ok(self.tree_blocks.get_or_init(|| blocks).clone())
     }
-    pub fn registry(&self) -> &'r BlockRegistry {
-        self.registry
+    pub fn registry(&self) -> &BlockRegistry {
+        &self.registry
     }
     /// BlockState.isSolid (legacy solidity), when block properties are bound.
     pub(crate) fn solid(&self) -> Result<BoundBlockProperty, DecodeError> {
@@ -200,12 +191,12 @@ impl<'r> FeatureBlockBindings<'r> {
     /// Bind provider resources and precompiled placement operations to this registry.
     pub fn with_state_providers(
         mut self,
-        providers: super::state_provider::StateProviderBindings<'r>,
+        providers: super::state_provider::StateProviderBindings,
         catalog: super::state_provider::StateProviderCatalog,
-        placement: crate::block_placement::BlockPlacementBindings<'r>,
+        placement: crate::block_placement::BlockPlacementBindings,
     ) -> Result<Self, DecodeError> {
-        if !std::ptr::eq(self.registry, providers.registry())
-            || !std::ptr::eq(self.registry, placement.registry())
+        if !self.registry.same_installation(providers.registry())
+            || !self.registry.same_installation(placement.registry())
         {
             return Err(DecodeError::Field(
                 "feature provider/placement registry identity",
@@ -217,9 +208,9 @@ impl<'r> FeatureBlockBindings<'r> {
 
     pub fn with_block_properties(
         mut self,
-        properties: &BlockPropertiesRegistry<'r>,
+        properties: &BlockPropertiesRegistry,
     ) -> Result<Self, DecodeError> {
-        if !std::ptr::eq(self.registry, properties.registry()) {
+        if !self.registry.same_installation(properties.registry()) {
             return Err(DecodeError::Field(
                 "block properties use a different registry",
             ));
@@ -250,14 +241,14 @@ impl<'r> FeatureBlockBindings<'r> {
         Ok(self)
     }
     pub fn new(
-        registry: &'r BlockRegistry,
+        registry: &BlockRegistry,
         integers: BTreeSet<(String, String)>,
     ) -> Result<Self, DecodeError> {
         Self::with_tags(registry, integers, &BTreeMap::new())
     }
     /// Bind an immutable snapshot of already-resolved block tags.
     pub fn with_tags(
-        registry: &'r BlockRegistry,
+        registry: &BlockRegistry,
         integers: BTreeSet<(String, String)>,
         tags: &BTreeMap<String, Vec<String>>,
     ) -> Result<Self, DecodeError> {
@@ -270,7 +261,7 @@ impl<'r> FeatureBlockBindings<'r> {
         registry: &BlockRegistry,
         tags: &BTreeMap<String, Vec<String>>,
     ) -> Result<BoundBlockTags, DecodeError> {
-        let mut blocks = BTreeMap::<String, BTreeSet<BlockStateId>>::new();
+        let mut blocks = BTreeMap::<String, StateSet>::new();
         for id in 0..registry.len() {
             let id = BlockStateId(id as u32);
             blocks
@@ -315,7 +306,7 @@ impl<'r> FeatureBlockBindings<'r> {
     /// [`FeatureBlockBindings::with_tags`] over tags already bound by
     /// [`FeatureBlockBindings::bind_tags`].
     pub fn with_bound_tags(
-        registry: &'r BlockRegistry,
+        registry: &BlockRegistry,
         integers: BTreeSet<(String, String)>,
         (blocks, tags): BoundBlockTags,
     ) -> Result<Self, DecodeError> {
@@ -327,7 +318,7 @@ impl<'r> FeatureBlockBindings<'r> {
                 .ok_or_else(|| DecodeError::Registry(format!("unknown air block {name}")))
         };
         Ok(Self {
-            registry,
+            registry: registry.clone(),
             simple_blocks: None,
             codec,
             biomes: None,
@@ -348,7 +339,7 @@ impl<'r> FeatureBlockBindings<'r> {
         })
     }
 }
-impl super::block_predicate::PredicateBlockResolver for FeatureBlockBindings<'_> {
+impl super::block_predicate::PredicateBlockResolver for FeatureBlockBindings {
     fn predicate_state(&self, json: &str) -> Result<BlockStateId, DecodeError> {
         self.codec
             .decode(json, false)
@@ -376,7 +367,7 @@ impl super::block_predicate::PredicateBlockResolver for FeatureBlockBindings<'_>
     ) -> Result<super::fluid_predicate::BoundFluidSet, DecodeError> {
         self.fluids.resolve(json)
     }
-    fn predicate_block_set(&self, json: &str) -> Result<Arc<BTreeSet<BlockStateId>>, DecodeError> {
+    fn predicate_block_set(&self, json: &str) -> Result<Arc<StateSet>, DecodeError> {
         let set: serde_json::Value = serde_json::from_str(json)?;
         // A plain id or tag shares the bound set; other forms resolve anew.
         if let Some(name) = set.as_str() {
@@ -406,12 +397,12 @@ impl super::block_predicate::PredicateBlockResolver for FeatureBlockBindings<'_>
 }
 
 /// Feature blocks as a holder-set registry: a block stands for all its states.
-pub(crate) struct BlockSetLookup<'a, 'r> {
-    pub(crate) bindings: &'a FeatureBlockBindings<'r>,
+pub(crate) struct BlockSetLookup<'a> {
+    pub(crate) bindings: &'a FeatureBlockBindings,
     /// Structure processors read a tag no pack defines as empty.
     pub(crate) unknown_tags_empty: bool,
 }
-impl crate::holder_set::HolderLookup for BlockSetLookup<'_, '_> {
+impl crate::holder_set::HolderLookup for BlockSetLookup<'_> {
     type Id = BlockStateId;
     fn what(&self) -> &str {
         "block"
@@ -424,13 +415,13 @@ impl crate::holder_set::HolderLookup for BlockSetLookup<'_, '_> {
         self.bindings
             .blocks
             .get(&name)
-            .map(|states| states.iter().copied().collect())
+            .map(|states| states.iter().collect())
             .ok_or_else(|| format!("unknown block {id}"))
     }
     fn tag(&self, tag: &str) -> Result<Vec<BlockStateId>, String> {
         let name = super::tags::identifier(tag).map_err(|e| e.to_string())?;
         match self.bindings.tags.get(&name) {
-            Some(states) => Ok(states.iter().copied().collect()),
+            Some(states) => Ok(states.iter().collect()),
             None if self.unknown_tags_empty => Ok(Vec::new()),
             None => Err(format!("unknown block tag {tag}")),
         }
@@ -440,7 +431,7 @@ impl crate::holder_set::HolderLookup for BlockSetLookup<'_, '_> {
             .bindings
             .blocks
             .values()
-            .flat_map(|states| states.iter().copied())
+            .flat_map(|states| states.iter())
             .collect())
     }
     fn all_keys(&self) -> Result<Vec<String>, String> {
@@ -478,7 +469,7 @@ impl<E: std::fmt::Display> std::fmt::Display for BlockFeatureError<E> {
 }
 impl<E: std::error::Error + 'static> std::error::Error for BlockFeatureError<E> {}
 impl FillLayerFeature {
-    pub fn from_json(json: &str, bindings: &FeatureBlockBindings<'_>) -> Result<Self, DecodeError> {
+    pub fn from_json(json: &str, bindings: &FeatureBlockBindings) -> Result<Self, DecodeError> {
         let object: Object = serde_json::from_str(json)?;
         let kind = identifier(&serde_json::from_str::<String>(
             required(&object, "type")?.get(),
@@ -525,12 +516,12 @@ pub struct ReplaceBlockFeature {
     targets: Vec<(super::rule_test::RuleTest, BlockStateId)>,
 }
 impl ReplaceBlockFeature {
-    pub fn from_json(json: &str, bindings: &FeatureBlockBindings<'_>) -> Result<Self, DecodeError> {
+    pub fn from_json(json: &str, bindings: &FeatureBlockBindings) -> Result<Self, DecodeError> {
         Self::decode(json, bindings, 0, &mut 65536)
     }
     pub(crate) fn decode(
         json: &str,
-        bindings: &FeatureBlockBindings<'_>,
+        bindings: &FeatureBlockBindings,
         depth: usize,
         remaining: &mut usize,
     ) -> Result<Self, DecodeError> {
@@ -566,7 +557,7 @@ impl ReplaceBlockFeature {
 pub(crate) type BlockReplacements = Vec<(super::rule_test::RuleTest, BlockStateId)>;
 pub(crate) fn decode_targets(
     object: &Object,
-    bindings: &FeatureBlockBindings<'_>,
+    bindings: &FeatureBlockBindings,
     depth: usize,
     remaining: &mut usize,
 ) -> Result<BlockReplacements, DecodeError> {
@@ -694,7 +685,7 @@ mod bound_tag_tests {
             ]),
         )
         .unwrap();
-        let ids = |set: &BTreeSet<BlockStateId>| set.iter().map(|s| s.0).collect::<Vec<_>>();
+        let ids = |set: &StateSet| set.iter().map(|s| s.0).collect::<Vec<_>>();
         assert_eq!(ids(&blocks["minecraft:oak_log"]), [2, 3]);
         assert_eq!(ids(bound.get("minecraft:base").unwrap()), [1, 2, 3, 4]);
         assert_eq!(ids(bound.get("minecraft:logs").unwrap()), [2, 3]);

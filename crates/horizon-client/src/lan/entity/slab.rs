@@ -32,6 +32,26 @@ impl ServerEntities {
         self.by_id.len()
     }
 
+    /// The entities there is room for without growing.
+    pub(super) fn room(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Moves the entities to the front of a list their size and frees the rest.
+    /// Their slots change, and the next tick looks each one up by id.
+    pub(super) fn compact(&mut self) {
+        let mut slots = std::mem::take(&mut self.slots);
+        slots.retain(Option::is_some);
+        slots.shrink_to_fit();
+        self.slots = slots;
+        self.free = Vec::new();
+        self.by_id = (self.slots.iter().flatten().enumerate())
+            .map(|(slot, (id, _))| (*id, slot as u32))
+            .collect();
+        self.order = Vec::new();
+        self.next_order = Vec::new();
+    }
+
     pub(super) fn contains_key(&self, id: &i32) -> bool {
         self.by_id.contains_key(id)
     }
@@ -242,5 +262,11 @@ mod tests {
         let slots: Vec<u32> = met.iter().map(|m| m.0).collect();
         assert_eq!(slots, [5, 0, 6, 4, 3, 2]);
         assert_eq!(all.slot_of_index(4), 3);
+        // Compacted: the ones left move to the front and are still found by id.
+        all.retain(|s| s.seen == 1);
+        all.compact();
+        assert_eq!((all.len(), all.room()), (3, 3));
+        let met = tick(&mut all, &[20, 10, 15, 40]);
+        assert_eq!(met, [(2, true), (0, true), (1, true), (3, true)]);
     }
 }

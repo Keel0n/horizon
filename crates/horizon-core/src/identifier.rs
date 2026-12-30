@@ -1,6 +1,7 @@
 //! Validated resource identifiers, with Java hashing and path-first ordering.
 use crate::java_hash_map::JavaKey;
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
@@ -117,6 +118,16 @@ impl Identifier {
 pub fn parse_or_keep(text: &str) -> String {
     Identifier::parse(text).map_or_else(|_| text.to_owned(), |id| id.to_string())
 }
+/// `Identifier.parse`: an id written without a namespace is a `minecraft:` one.
+pub fn full(id: &str) -> Cow<'_, str> {
+    if id.starts_with(':') {
+        format!("minecraft{id}").into()
+    } else if id.contains(':') {
+        id.into()
+    } else {
+        format!("minecraft:{id}").into()
+    }
+}
 impl Ord for Identifier {
     fn cmp(&self, other: &Self) -> Ordering {
         self.path()
@@ -207,6 +218,20 @@ mod tests {
             Identifier::from_parts("a", "..").map(|id| id.to_string()),
             Ok("a:..".to_owned())
         );
+    }
+
+    /// `Identifier.bySeparator`: the default namespace fills in a missing or an empty one, and an
+    /// id with its own is borrowed as written.
+    #[test]
+    fn full_adds_only_a_missing_namespace() {
+        assert_eq!(full("item"), "minecraft:item");
+        assert_eq!(full(":item"), "minecraft:item");
+        for id in ["minecraft:item", "neoforge:loot_table_id", "a:b:c"] {
+            assert!(
+                matches!(full(id), Cow::Borrowed(kept) if kept == id),
+                "{id}"
+            );
+        }
     }
 
     /// A character outside `[a-z0-9_.-]` is refused in the namespace; `/` only in the path.

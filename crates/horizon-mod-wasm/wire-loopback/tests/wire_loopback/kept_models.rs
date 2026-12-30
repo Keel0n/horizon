@@ -1,11 +1,12 @@
-//! `DrawClientHost::keep_model` and `free_model`, and `BlockEntityDrawContext::kept_model`,
-//! from a wasm mod: the host gets the whole tree once, then each draw's handle and overrides as
-//! the guest sent them, and each refusal comes back by name.
+//! `DrawClientHost::keep_model`, `keep_model_parts` and `free_model`, and
+//! `BlockEntityDrawContext::kept_model`, from a wasm mod: the host gets the whole tree once,
+//! then each draw's handle and overrides as the guest sent them, and each refusal comes back by
+//! name.
 use super::*;
 use mod_api::prelude::*;
 use mod_api::{
-    BlockEntityDrawContext, CubeListBuilder, Identifier, KeptModel, KeptModelError,
-    LayerDefinition, MeshDefinition, ModelPart, PartOverride, PartPose,
+    BlockEntityDrawContext, CubeListBuilder, Identifier, KeptModel, KeptModelError, KeptModelPart,
+    KeptModelPartsError, LayerDefinition, MeshDefinition, ModelPart, PartOverride, PartPose,
 };
 use std::cell::RefCell;
 
@@ -13,6 +14,7 @@ use std::cell::RefCell;
 #[derive(Default)]
 struct Client {
     kept: RefCell<Vec<(Identifier, ModelPart)>>,
+    lists: Vec<Vec<KeptModelPart>>,
 }
 impl mod_api::Host for Client {}
 mod_api::impl_host_areas!(Client);
@@ -30,14 +32,28 @@ impl DrawClientHost for Client {
         self.kept.borrow_mut().push((id.clone(), part.clone()));
         Ok(KeptModel::new(7, part.part_count()))
     }
+    fn keep_model_parts(
+        &mut self,
+        _: &Identifier,
+        parts: &[KeptModelPart],
+    ) -> Result<KeptModel, KeptModelPartsError> {
+        if parts.is_empty() {
+            return Err(KeptModelPartsError::BadParent { part: 0 });
+        }
+        self.lists.push(parts.to_vec());
+        Ok(KeptModel::new(9, parts.len() as u32))
+    }
     fn free_model(&mut self, _: &Identifier) -> Result<(), KeptModelError> {
         Err(KeptModelError::Unknown)
     }
 }
 
-/// A draw that keeps each kept-model call and draws only handle 7.
+/// The model submissions that reached the host. Only handle 7 is available.
 #[derive(Default)]
-struct Draw(Vec<(KeptModel, Vec<PartOverride>, String, u32)>);
+struct Draw {
+    kept: Vec<(KeptModel, Vec<PartOverride>, String, u32, bool)>,
+    parts: Vec<(ModelPart, String, u32, bool)>,
+}
 impl BlockEntityDrawContext for Draw {
     fn model_part(&mut self, part: &ModelPart, _: &str, _: u32) -> bool {
         !part.is_empty() || part.children().next().is_some()
@@ -49,7 +65,28 @@ impl BlockEntityDrawContext for Draw {
         sprite: &str,
         tint: u32,
     ) -> bool {
-        self.0.push((model, parts.to_vec(), sprite.into(), tint));
+        self.kept_model_with_hurt_overlay(model, parts, sprite, tint, false)
+    }
+    fn model_part_with_hurt_overlay(
+        &mut self,
+        part: &ModelPart,
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
+        self.parts.push((part.clone(), sprite.into(), tint, hurt));
+        self.model_part(part, sprite, tint)
+    }
+    fn kept_model_with_hurt_overlay(
+        &mut self,
+        model: KeptModel,
+        parts: &[PartOverride],
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
+        self.kept
+            .push((model, parts.to_vec(), sprite.into(), tint, hurt));
         model.handle == 7
     }
 }
@@ -100,6 +137,18 @@ fn a_wasm_mods_kept_model_crosses_once_and_draws_by_handle_with_its_overrides() 
         Err(KeptModelError::NotOwned)
     );
     assert_eq!(guest::Guest.free_model(&id), Err(KeptModelError::Unknown));
+    // Forty joints in a chain, past what a `ModelPart` crosses with (#31203).
+    let chain: Vec<_> = (0..40u32)
+        .map(|i| KeptModelPart::new(i.checked_sub(1), PartPose::offset(0.0, 1.0, 0.0), vec![]))
+        .collect();
+    assert_eq!(
+        guest::Guest.keep_model_parts(&id, &chain),
+        Ok(KeptModel::new(9, 40))
+    );
+    assert_eq!(
+        guest::Guest.keep_model_parts(&id, &[]),
+        Err(KeptModelPartsError::BadParent { part: 0 })
+    );
     let arm = PartOverride::new(
         tree.part_index("body/arm").unwrap(),
         PartPose::offset_and_rotation(1.0, 2.0, 3.0, -0.25, 0.5, 0.125),
@@ -112,6 +161,10 @@ fn a_wasm_mods_kept_model_crosses_once_and_draws_by_handle_with_its_overrides() 
         "entity/villager/villager",
         0xFF8080
     ));
+    for hurt in [true, false] {
+        assert!(guest::Guest.model_part_with_hurt_overlay(&tree, "body", 0x103050, hurt));
+        assert!(guest::Guest.kept_model_with_hurt_overlay(model, &[arm], "coat", 0x608090, hurt));
+    }
     let other = KeptModel::new(8, 3);
     assert!(!BlockEntityDrawContext::kept_model(
         &mut guest::Guest,
@@ -120,18 +173,31 @@ fn a_wasm_mods_kept_model_crosses_once_and_draws_by_handle_with_its_overrides() 
         "x",
         0
     ));
+    assert!(!guest::Guest.kept_model_with_hurt_overlay(other, &[], "x", 0, true));
     guest::set_transport(None);
-    assert_eq!(*client.kept.borrow(), [(id, tree)]);
     assert_eq!(
-        draw.0,
+        draw.parts,
+        [
+            (tree.clone(), "body".into(), 0x103050, true),
+            (tree.clone(), "body".into(), 0x103050, false),
+        ]
+    );
+    assert_eq!(*client.kept.borrow(), [(id, tree)]);
+    assert_eq!(client.lists, [chain]);
+    assert_eq!(
+        draw.kept,
         [
             (
                 model,
                 vec![arm],
                 "entity/villager/villager".into(),
-                0xFF8080
+                0xFF8080,
+                false
             ),
-            (other, vec![], "x".into(), 0),
+            (model, vec![arm], "coat".into(), 0x608090, true),
+            (model, vec![arm], "coat".into(), 0x608090, false),
+            (other, vec![], "x".into(), 0, false),
+            (other, vec![], "x".into(), 0, true),
         ]
     );
 }

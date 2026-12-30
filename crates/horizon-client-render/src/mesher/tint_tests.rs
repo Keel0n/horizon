@@ -29,6 +29,43 @@ fn filled(cx: i32, cz: i32, biome: u16) -> Chunk {
 }
 
 #[test]
+fn mixed_section_tints_include_an_edited_block_across_the_chunk_edge() {
+    let (plain, altered) = (0x20_4060, 0xD0_B090);
+    let biomes = Biomes::from_jsons(&[
+        (
+            "minecraft:plains",
+            serde_json::json!({"effects": {"water_color": plain}}),
+        ),
+        (
+            "minecraft:swamp",
+            serde_json::json!({"effects": {"water_color": altered}}),
+        ),
+    ]);
+    let plains = biomes.id("minecraft:plains");
+    let swamp = biomes.id("minecraft:swamp");
+    let mut west = filled(0, 0, plains);
+    let east = filled(1, 0, plains);
+    west.set_biome_block(15, 64, 8, swamp);
+
+    // One altered sample and eight plain samples, averaged per RGB channel.
+    let blend = 0x33_4C65;
+    let zoom = BiomeZoom::new(0);
+
+    let mut region = [[None; 3]; 3];
+    region[1][1] = Some(&west);
+    region[1][2] = Some(&east);
+    let mut west_tints = Tints::new(&region, &biomes, zoom, 0, [0, 0, 64], &[]);
+    assert_eq!(west_tints.get(Resolver::Water, 15, 0, 8), altered);
+
+    let mut region = [[None; 3]; 3];
+    region[1][0] = Some(&west);
+    region[1][1] = Some(&east);
+    let mut east_tints = Tints::new(&region, &biomes, zoom, 1, [1, 0, 64], &[]);
+    assert_eq!(east_tints.get(Resolver::Water, 0, 0, 8), blend);
+    assert_eq!(east_tints.get(Resolver::Water, 1, 0, 8), plain);
+}
+
+#[test]
 #[ignore = "daily"]
 fn one_biome_shortcut_blends_like_the_full_square() {
     let biomes = biomes();
@@ -420,7 +457,8 @@ fn block_biomes_are_read_as_they_are() {
     region[1][2] = Some(&east);
     let zoom = BiomeZoom::new(1234);
     let origin = [cx, cz, 64];
-    let biome = |x, y, z| Tints::biome_id(&zoom, true, &region, 1, origin, [x, y, z]);
+    let sampling = BiomeSampling::for_section(&region, origin[2]);
+    let biome = |x, y, z| Tints::biome_id(&zoom, sampling, &region, 1, origin, [x, y, z]);
     assert_eq!(biome(15, 6, 0), 6);
     assert_eq!(biome(14, 6, 0), 4);
     assert_eq!(biome(15, 7, 0), 4);

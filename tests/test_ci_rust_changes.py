@@ -8,14 +8,27 @@ import tempfile
 import unittest
 
 from tests.symlinks import symlink_or_skip
+from tools import release_train
 from tools.ci.rust_changes import (
-    EMBEDDED, UNKNOWN_CHANGE, changed_entries, changed_paths, declared_internals, mentions_replaceable, needs_android,
-    needs_extension_pair, needs_launcher, needs_mod_api, needs_rust, needs_rust_alone, needs_server_build, needs_tooling,
-    needs_windows_wasm_cache, selections,
+    EMBEDDED, MACOS_MODULES, PLATFORM_CODE, UNKNOWN_CHANGE, changed_entries, changed_paths, declared_internals, mentions,
+    needs_android, needs_extension_pair, needs_launcher, needs_macos_lint, needs_mod_api, needs_rust,
+    needs_rust_alone, needs_server_build, needs_tooling, needs_wgpu_hal, needs_windows_wasm_cache, selections,
 )
 
 
 class RustChangesTests(unittest.TestCase):
+    def test_vendored_hal_tests_follow_only_the_crate_and_unknown_diffs(self):
+        for path in ("third_party/wgpu-hal/src/vulkan/adapter.rs", "third_party/wgpu-hal/README.md"):
+            self.assertTrue(needs_rust([path]))
+            self.assertTrue(needs_wgpu_hal([("D", path)]))
+        self.assertTrue(needs_wgpu_hal([("?", UNKNOWN_CHANGE)]))
+        self.assertFalse(needs_wgpu_hal([("M", "Cargo.lock"), ("A", "third_party/wgpu-hal-extra/lib.rs")]))
+
+    def test_removing_the_vendored_crate_skips_its_tests(self):
+        changes = [("D", "third_party/wgpu-hal/src/lib.rs"), ("M", "Cargo.toml")]
+        self.assertTrue(needs_wgpu_hal(changes))
+        self.assertFalse(needs_wgpu_hal([*changes, ("D", "third_party/wgpu-hal/Cargo.toml")]))
+
     def test_only_content_changes_skip_rust(self):
         self.assertFalse(needs_rust([]))
         self.assertFalse(needs_rust([
@@ -35,8 +48,20 @@ class RustChangesTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(needs_rust(["README.md", path]))
 
+    def test_the_modding_examples_under_docs_still_select_rust(self):
+        # A root-workspace member (and its nested wasm mods), not prose: the docs skip must not swallow it.
+        for path in ["docs/modding/examples/src/lib.rs", "docs/modding/examples/Cargo.toml",
+                     "docs/modding/examples/build.rs", "docs/modding/examples/wasm-hello/src/lib.rs",
+                     "docs/modding/examples/wasm-hello/Cargo.toml",
+                     "docs/modding/examples/wasm-widgets/src/lib.rs"]:
+            with self.subTest(path=path):
+                self.assertTrue(needs_rust([path]))
+                self.assertTrue(needs_rust_alone([path]))
+        # Plain documentation still selects nothing, the book's own pages included.
+        self.assertFalse(needs_rust(["docs/setup.md", "docs/modding/src/introduction.md", "README.md"]))
+
     def test_launcher_checks_follow_the_crates_it_builds(self):
-        for path in ["crates/horizon-client/src/game.rs", "launcher/links.json", "launcher/docs/a.md",
+        for path in ["crates/horizon-client/src/game.rs", "launcher/docs/a.md",
                      "launcher/README.md", "website/src/index.html", "tools/pr_ready.py"]:
             with self.subTest(path=path):
                 self.assertFalse(needs_launcher([path]))
@@ -46,6 +71,18 @@ class RustChangesTests(unittest.TestCase):
                      ".github/workflows/ci.yml"]:
             with self.subTest(path=path):
                 self.assertTrue(needs_launcher(["README.md", path]))
+
+    def test_launcher_verification_includes_test_and_build_inputs(self):
+        for path in [
+            "launcher/links.json",
+            "launcher/tests/modpack_headline.rs",
+            "launcher/tests/fixtures/loaders/forge-promotions_slim.json",
+            ".cargo/config.toml",
+            "third_party/libmimalloc-sys/build.rs",
+        ]:
+            with self.subTest(path=path):
+                self.assertFalse(release_train.player_facing(path, "launcher"))
+                self.assertTrue(selections([("M", path)])["launcher_required"])
 
     def test_the_rust_parts_setup_script_runs_every_part_that_calls_it(self):
         # verify's launcher, lint, server build and Rust tests set up with it; a change to it alone runs them all.
@@ -136,6 +173,7 @@ class RustChangesTests(unittest.TestCase):
         for path in [
             "crates/horizon-client-input/src/clipboard.rs", "crates/horizon-client-render/src/android_runtime.rs",
             "crates/horizon-client/src/game.rs", "crates/horizon-client-lib/Cargo.toml",
+            "crates/horizon-client-debug/src/debug_keys.rs", "crates/horizon-client-services/src/desktop.rs",
             "crates/horizon-system/src/lib.rs", "crates/horizon-threads/src/lib.rs", "Cargo.toml", "Cargo.lock",
             ".cargo/config.toml", "rust-toolchain.toml", "tools/ci/rust-version",
             ".github/workflows/ci.yml", ".github/workflows/android-arm64.yml",
@@ -149,8 +187,8 @@ class RustChangesTests(unittest.TestCase):
     def test_tooling_keeps_watched_markdown_and_non_documentation(self):
         for path in [
             "tools/README.md", "tests/fixtures/example.md", ".github/pull_request_template.md",
-            "docs/modding/src/introduction.md", "roadmap/journal/example.md",
-            "README.md", "ROADMAP.md", "docs/README.md",
+            "docs/modding/src/introduction.md",
+            "README.md", "docs/README.md",
             "crates/horizon-client/src/game.rs", "packaging/server/start.sh", "research-lock.json",
             "unknown-file",
         ]:
@@ -232,6 +270,34 @@ class RustChangesTests(unittest.TestCase):
             self.assertEqual(answers["windows_wasm_cache"], "false")
             self.assertEqual(answers["android"], "false")
 
+    def test_a_non_utf8_git_path_means_everything_changed(self):
+        selector = Path(__file__).resolve().parents[1] / "tools/ci/rust_changes.py"
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args, input=None):
+                return subprocess.check_output(["git", *args], cwd=directory, env=env, input=input).strip()
+
+            git("init", "--bare", "--quiet")
+            commit = ("-c", "user.name=CI test", "-c", "user.email=ci@example.invalid", "commit-tree")
+            empty_tree = git("mktree", "-z", input=b"").decode("ascii")
+            base = git(*commit, empty_tree, "-m", "base").decode("ascii")
+
+            # Keep the raw filename in a Git tree so it never needs to exist on disk.
+            blob = git("hash-object", "-w", "--stdin", input=b"fixture\n")
+            tree = git("mktree", "-z", input=b"100644 blob " + blob + b"\tlegacy_\xff.md\0").decode("ascii")
+            head = git(*commit, tree, "-p", base, "-m", "head").decode("ascii")
+            result = subprocess.run(
+                [sys.executable, str(selector), "--all", base, head], cwd=directory, env=env,
+                capture_output=True, text=True, check=False,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(dict(line.split("=") for line in result.stdout.splitlines()), {
+            "rust_required": "true", "launcher_required": "true", "tooling_required": "true",
+        })
+        self.assertIn("non-UTF-8 path in diff", result.stderr)
+
     def test_a_base_missing_from_the_checkout_means_everything_changed(self):
         with tempfile.TemporaryDirectory() as directory:
             subprocess.check_call(["git", "-C", directory, "init", "--quiet"])
@@ -299,6 +365,41 @@ class EmbeddedFileTests(unittest.TestCase):
         self.assertEqual({target: set(sources) for target, sources in EMBEDDED.items()}, skipped)
 
 
+# A module in a file of its own, with the attributes above it.
+MODULE = re.compile(r"((?:^ *#\[(?:[^\[\]]|\[[^\]]*\])*\] *\n(?: *//.*\n)*)+) *"
+                    r"(?:pub(?:\([^)]*\))? +)?mod +(\w+) *;", re.M)
+# A cfg that can hold on macOS and not on the x86-64 Linux that lints.
+MACOS_GATE = re.compile(r'#\[cfg\([^\]]*("macos"|"apple"|"aarch64"|"little"'
+                        r'|not\((any\()?target_os = "linux"|not\(target_arch = "x86)')
+
+
+def macos_modules():
+    """The files under crates/ of modules only a cfg in another file marks as macOS code."""
+    tracked = set(subprocess.check_output(["git", "ls-files", "crates/*.rs"], text=True, cwd=ROOT).split())
+    found = set()
+    for source in tracked:
+        for attributes, name in MODULE.findall((ROOT / source).read_text(encoding="utf-8")):
+            if not MACOS_GATE.search(attributes):
+                continue
+            folder, file = posixpath.split(source)
+            path = re.search(r'#\[path = "([^"]+)"', attributes)
+            if file not in ("lib.rs", "main.rs", "mod.rs") and not path:
+                folder = f"{folder}/{file[:-3]}"
+            module = posixpath.normpath(posixpath.join(folder, path.group(1)[:-3] if path else name))
+            found |= {file for file in tracked if file == f"{module}.rs" or file.startswith(f"{module}/")}
+    return found
+
+
+def platform_in_file(root, path):
+    """Run the same extended expression as the workflow, also on untracked fixtures."""
+    result = subprocess.run(["git", "grep", "--no-index", "-qE", "-e", PLATFORM_CODE, "--", path], cwd=root)
+    # --no-index also returns 1 for a path that disappeared between scans.
+    if result.returncode == 1 and (root / path).is_file():
+        return False
+    result.check_returncode()
+    return True
+
+
 class ModApiSelectionTests(unittest.TestCase):
     def test_the_game_the_generator_and_the_check_select_it(self):
         for path in ["crates/horizon-client/src/game/tick.rs", "crates/horizon-client/src/game.rs",
@@ -310,6 +411,14 @@ class ModApiSelectionTests(unittest.TestCase):
                      "crates/horizon-core/src/nbt.rs"]:
             with self.subTest(path=path):
                 self.assertTrue(needs_mod_api(["README.md", path]))
+
+    def test_the_modding_examples_select_it(self):
+        for path in ["docs/modding/examples/src/lib.rs", "docs/modding/examples/Cargo.toml",
+                     "docs/modding/examples/build.rs", "docs/modding/examples/wasm-hello/src/lib.rs",
+                     "docs/modding/examples/wasm-widgets/src/lib.rs"]:
+            with self.subTest(path=path):
+                self.assertTrue(needs_mod_api([path]))
+        self.assertFalse(needs_mod_api(["docs/modding/src/introduction.md"]))
 
     def test_documentation_and_unrelated_changes_do_not(self):
         for path in ["docs/layers.md", "crates/horizon-mod-api/README.md", "tools/parity.py", "launcher/src/main.rs",
@@ -349,6 +458,37 @@ class ModApiSelectionTests(unittest.TestCase):
         self.assertFalse(needs_mod_api(["docs/a.md"], declarations=None))
         self.assertIsNone(declared_internals("HEAD", "no-such-revision-19576"))
 
+    def test_macos_lint_runs_for_platform_code_and_what_every_crate_is_built_with(self):
+        for path in ("Cargo.lock", ".cargo/config.toml", "third_party/wgpu-hal/src/lib.rs", "crates/horizon-core/Cargo.toml",
+                     "crates/horizon-game/build.rs", ".github/workflows/ci.yml", UNKNOWN_CHANGE):
+            self.assertTrue(needs_macos_lint([path], lambda files: False), path)
+        self.assertTrue(needs_macos_lint(["docs/a.md", "crates/horizon-core/src/nbt.rs"], lambda files: True))
+        self.assertFalse(needs_macos_lint(["crates/horizon-core/src/nbt.rs"], lambda files: False))
+        self.assertFalse(needs_macos_lint(["docs/a.md", "tools/parity.py"], lambda files: True))
+
+    def test_the_macos_modules_are_every_one_that_names_no_platform_itself(self):
+        found = macos_modules()
+        self.assertIn("crates/horizon-narrator/src/speech/mac.rs", found)
+        silent = {path for path in found if not platform_in_file(ROOT, path)}
+        self.assertEqual(MACOS_MODULES, silent)
+        for path in silent:
+            self.assertTrue(needs_macos_lint([path], lambda files: False), path)
+
+    def test_platform_code_is_told_from_words_that_look_like_it(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def names_platform(line):
+            (root / "sample.rs").write_text(line, encoding="utf-8", newline="\n")
+            return platform_in_file(root, "sample.rs")
+
+        for line in ('#[cfg(not(any(target_os = "linux", target_os = "android")))]', "#[cfg(unix)]", "if cfg!(windows) {",
+                     "#[cfg(not(windows))]", '#[cfg_attr(unix, path = "a.rs")]', 'target_vendor = "apple"',
+                     "mod macos;", '#[cfg(target_arch = "aarch64")]', "#[cfg(\n    unix\n)]",
+                     "#[cfg(any(\n    test,\n    not(windows),\n))]", "#[cfg(unix"):
+            self.assertTrue(names_platform(line), line)
+        for line in ("Items::GOLDEN_APPLE", "let windows = slice.windows(2);", "#[cfg(test)]", "unix_time()"):
+            self.assertFalse(names_platform(line), line)
+
     def test_replaceable_is_looked_for_before_and_after_and_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             def git(*args):
@@ -369,9 +509,9 @@ class ModApiSelectionTests(unittest.TestCase):
             try:
                 os.chdir(directory)
                 # The attribute was removed: only the base has the word.
-                self.assertTrue(mentions_replaceable(base, "HEAD", ["a.rs"]))
-                self.assertFalse(mentions_replaceable(base, "HEAD", ["b.rs"]))
-                self.assertTrue(mentions_replaceable("no-such-revision", "HEAD", ["b.rs"]))
+                self.assertTrue(mentions("replaceable", base, "HEAD", ["a.rs"]))
+                self.assertFalse(mentions("replaceable", base, "HEAD", ["b.rs"]))
+                self.assertTrue(mentions("replaceable", "no-such-revision", "HEAD", ["b.rs"]))
             finally:
                 os.chdir(previous)
 

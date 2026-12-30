@@ -74,6 +74,15 @@ class FunctionTests(unittest.TestCase):
         # `impl Dragon` and `use` headers name no function; a hunk that only adds a new function after
         # `last_existing` doesn't count; probes, tests and deleted files don't either.
 
+    def test_only_adding_an_extern_function_does_not_count(self):
+        # `extern "C" fn` is a function declaration too: adding one inside an existing function is not a change
+        # to that function, as with any other new function.
+        diff = ('diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n'
+                '@@ -1,0 +2,2 @@ fn existing() {\n'
+                '+    extern "C" fn callback() {\n'
+                '+    }\n')
+        self.assertEqual(ov.functions(diff), set())
+
     def test_empty(self):
         self.assertEqual(ov.functions(""), set())
 
@@ -182,6 +191,46 @@ class NoteTests(unittest.TestCase):
         self.assertNotIn("@", text)  # names, never mentions
         self.assertIsNone(ov.note([]))
         self.assertTrue(ov.CLEARED.startswith(ov.MARKER))
+
+
+class FillFunctionsTests(unittest.TestCase):
+    def candidate(self):
+        p = pull(1, files=["tools/ci/overlap_note.py"])
+        p.funcs = {("x.py", "before")}
+        return p
+
+    def test_a_failed_fetch_aborts_instead_of_clearing(self):
+        p = self.candidate()
+        failed = subprocess.CompletedProcess([], 128, "", "fatal: no such ref")
+        with mock.patch.object(ov, "present", return_value=set()), \
+                mock.patch.object(ov.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(RuntimeError, "^git fetch: "):
+                ov.fill_functions([p])
+        self.assertEqual(p.funcs, {("x.py", "before")})
+
+    def test_a_head_still_missing_after_the_fetch_aborts(self):
+        p = self.candidate()
+        with mock.patch.object(ov, "present", return_value=set()), \
+                mock.patch.object(ov, "git", return_value=""):
+            with self.assertRaises(RuntimeError):
+                ov.fill_functions([p])
+        self.assertEqual(p.funcs, {("x.py", "before")})
+
+    def test_a_failed_diff_aborts_instead_of_clearing(self):
+        p = self.candidate()
+        failed = subprocess.CompletedProcess([], 128, "", "fatal: bad base")
+        with mock.patch.object(ov, "present", return_value={p.head}), \
+                mock.patch.object(ov.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(RuntimeError, "^git diff: "):
+                ov.fill_functions([p], base="no-such-base")
+        self.assertEqual(p.funcs, {("x.py", "before")})
+
+    def test_a_good_diff_still_fills(self):
+        p = self.candidate()
+        with mock.patch.object(ov, "present", return_value={p.head}), \
+                mock.patch.object(ov, "git", return_value=DIFF):
+            ov.fill_functions([p])
+        self.assertIn(("tools/lan_e2e.py", "check_chest"), p.funcs)
 
 
 class PresentTests(unittest.TestCase):

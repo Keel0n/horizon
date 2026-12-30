@@ -109,6 +109,33 @@ a pixel. Rebuild points from `scene_depth` with `vec4<f32>(ndc.xy - frame.jitter
 stay unjittered. Under a pack the renderer resolves (no `[[post]]`, gamma light) the key changes nothing: the player's
 TAA jitters the world already.
 
+## `[frame] option`
+
+`option = "<id>"` names an option that switches the whole pack: while its value is 0 (a bool off) the pack doesn't
+run, and the picture is the game's own, HDR lighting included, as with no pack picked. The pick and the options stay.
+A strength slider wants it: a pass that hands its input back at 0 still draws in a pack's frame, without Horizon's HDR
+light.
+
+## `[frame] antialiasing`
+
+`antialiasing = "engine"`, only beside `[[post]]` (the check refuses it otherwise): the player's TAA resolves the
+picture the last `[[post]]` pass draws, as it resolves the world of a pack without a chain. With `taa` on, the world
+and the whole chain draw at the `upscaling` ratio's share of the scaled window, jittered by TAA's offset
+(`frame.jitter`), which `view_position` leaves in; the last pass draws at that size too, and TAA, or an upscaler a
+native mod hooked, rebuilds its picture at the scaled window's size before the `[tonemap]` reads it as `previous`. Its
+input is the chain's linear light, blended by a tone-mapped weight. Upscaled, the picture is not sharpened. With
+`taa` off the last pass draws the picture at the window's size, as without the key. So neither that pass nor a
+`[tonemap]` that reads `previous` may assume its size: work in `input.uv` or `input.color`.
+
+A pack with the key must not move the picture in a `[[post]]` pass (lens distortion, a wobble, a screen shake, a zoom):
+TAA and a mod's upscaler find each pixel's last place from the world's depth and motion, which stay where the world
+drew them. Such an effect goes in the `[tonemap]`, which runs after the resolve. Negative and NaN colours reach TAA as
+black.
+
+Without the key the engine anti-aliases nothing under a chain, for a pack that does it itself. That is the default in
+0.2; the next API version's is `"engine"`. The design's `"spatial"` and `"temporal"`
+(docs/design/shader-api-frame.md) are not read yet.
+
 A stage is a function your WGSL defines, with the signature below; Horizon puts the prelude (these structs, the
 resources and helpers) before your files and calls the function from its own pass. Your files declare no
 bindings and no entry points, and no names starting with `horizon_`.
@@ -251,6 +278,10 @@ One corner of a block's surface, for `fn vertex(input: VertexInput) -> vec3<f32>
 | `face` | `u32` | As `MaterialInput.face`. |
 | `fluid` | `u32` | As `MaterialInput.fluid`: 0 not a fluid, 1 water, 2 lava. |
 | `shaded_tint` | `vec4<f32>` | Only in a pack whose files name `shaded_tint`: the colour vanilla multiplies the texture by with the face's shade and ambient occlusion in it, `tint.rgb * shade * ao` as vanilla's vertex carries it (vanilla multiplies them at each corner in 8-bit integers, so it is within two steps of 255 of that product); alpha 1. Draw vanilla's colour with it; `tint`, `shade` and `ao` are for lighting faces yourself, and reading them from `MaterialInput` or `VertexInput` makes the world load again when the pack starts and terrain take a third again its memory. For the cost of reading those fields on a terrain hit, see `RayHit`. On `RayHit` it is linear light. Terrain hits interpolate the baked vertex colour, entity hits use `tint.rgb * shade` and keep their `tint`'s alpha, and misses return 0. |
+| `translucent` | `bool` | With `[vertex]`, whether this is the translucent terrain pass, including when drawing its shadow. True for stained glass and ice as well as water. |
+| `section_visibility` | `f32` | With `[vertex]`, the section's fade-in progress, 0..1, before the near-camera adjustment. 1 where no section is fading. The renderer still applies the usual fade. |
+| `quad_uv_center` | `vec3<f32>` | With `[vertex]`, xy is the average of the four original corner UVs, in the units of `uv`, and z is 1 when known. Available for solid terrain drawn from section pages and displacement grids, including their shadows. Direct vertex-buffer draws (including translucent terrain) have z = 0 and xy = 0. Test z before using xy. |
+| `block_emission` | `f32` | With `[vertex]`, the light level the block or fluid gives off divided by 15, as in `MaterialInput.emission`. This is independent of received block light (`light.x`). |
 
 Resources (bind group 3):
 
@@ -391,7 +422,7 @@ One pixel of the picture, for `fn post(input: PostInput) -> vec4<f32>`.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `uv` | `vec2<f32>` | Where the pixel is, 0..1 from the top left. |
-| `pixel` | `vec2<f32>` | The pixel's centre, in pixels from the top left of what the pass draws (the world's size; the window's for the last pass). |
+| `pixel` | `vec2<f32>` | The pixel's centre, in pixels from the top left of what the pass draws (the world's size; the window's for the last pass, but the world's under `[frame] antialiasing = "engine"` on a frame TAA resolves). |
 | `color` | `vec4<f32>` | The previous pass's colour here (the world's picture for the first pass). |
 | `depth` | `f32` | The world's depth here, reversed: 0 is the sky. |
 
@@ -441,7 +472,7 @@ Helpers:
 - `fn shadow_distort(xy: vec2<f32>) -> vec2<f32>`: the map's distortion of a point at shadow clip `xy`.
 
 A `[[post]]` entry with `output = "<name>"` writes a target of the pack's own, at its `scale` of the
-world's size (1, 0.5 or 0.25), instead of the next pass's `previous`; the prelude of every pass declares
+world's size (1 through 1/128 in powers of two), instead of the next pass's `previous`; the prelude of every pass declares
 `var <name>: texture_2d<f32>` (group 3 from binding 32), which holds last frame's until written again (a
 pass reads a blank one in place of the target it writes).
 
@@ -453,6 +484,11 @@ With `post_opaque = true` at the manifest root, raster and compute `[[post]]` pa
 Both are at the world's render size. Use the pass's UV and the texture's dimensions when the pass runs
 at a different size. The engine captures them only when a stage reads them. `scene_color` and
 `scene_depth` still contain the scene after translucency.
+
+With `sprite = true` in `[shadow]`, raster and compute post passes can also read `horizon_shadow_sprite` (binding 87,
+`texture_2d<f32>`). While `frame.has_shadow` is 1, it holds the nearest translucent terrain sprite sample
+before vertex tint, colour conversion and fluid alpha encoding, or transparent black where none passed.
+Use the same texel as `shadow_color`. The additional map costs 8 bytes per shadow texel.
 
 ### Ray tracing
 
@@ -739,8 +775,10 @@ compute pass, `[[before_world]]` and `[[post]]` together, counted as whole workg
 
 With `blocks = true` at the manifest root (it needs a `[[post]]` or `[[before_world]]` pass), the post, compute
 and `[[before_world]]` stages whose files name one of the names below get them all; the others, and a pack
-without the key, have none of them, and pay nothing for the grid. They read a grid of 128³ blocks around the
-player's camera, one cell a block, moved in steps of 16 blocks so the camera stays near its middle. The game
+without the key, have none of them, and pay nothing for the grid. The default is 128³ blocks.
+At the root, `block_grid_size = [192, 96, 192]` sets width, height and depth. Each must be a multiple of
+32 from 32 to 256, with at most 4,194,304 cells in all. Use `textureDimensions(block_ids)` for the size.
+Each cell holds one block. The grid moves in steps of 16 blocks with the camera near its middle. The game
 builds it off the render thread when the camera moves on to another step and, at most every 100 ms, when blocks
 change or chunks load, and uploads the 16-block slices that changed; the grid can lag a frame or two behind an
 edit.
@@ -926,6 +964,30 @@ Helpers:
   stored in the shadow map, for `textureSampleCompareLevel`.
 - `fn shadow_distort(xy: vec2<f32>) -> vec2<f32>`: the map's distortion of a point at shadow clip `xy`.
 
+## Terrain shadow fragments
+
+A `file` under `[shadow]` supplies `fn shadow(input: ShadowInput) -> vec4<f32>`.
+Use `discard` to reject the fragment. Otherwise it writes depth. For translucent terrain its return value also
+writes `shadow_color` (linear RGB and pack-defined alpha). For solid and cutout terrain the value is ignored.
+Entity shadows and which displaced grid owns a point stay with the renderer.
+
+`ShadowInput` provides `sprite` (sampled RGBA), `tint` (vertex RGB), `uv` (sprite coordinates), `material`
+(the pack's u32 material ID or zero), `translucent` and `fluid` (bool), `covered` (the engine's usual coverage,
+including forced opaque leaves and solid materials), and `transmission` (the usual shadow colour).
+`sprite.rgb` and `tint` are in vanilla's gamma. The engine decodes their product with a power of 2.2
+to obtain `transmission.rgb`. Return linear RGB. Alpha needs no colour conversion.
+The file can also declare helper functions and named WGSL overrides matching pack options.
+`input.time` is `frame.time` in seconds, wrapping every hour. Reading it disables terrain shadow caching.
+No shared files, resource bindings, module variables, numeric override IDs or extra entry points.
+Omit `file` for the engine rules. Older 0.2 builds reject the key.
+
+With `extra_outputs = 1` or `2` under `[shadow]`, return `ShadowOutput(transmission, extra_0)`
+or `ShadowOutput(transmission, extra_0, extra_1)` instead. All arguments are `vec4<f32>`.
+Raster and compute post passes after the world can read `horizon_shadow_extra_0` and, for two,
+`horizon_shadow_extra_1` (group 3, bindings 88 and 89) when `frame.has_shadow != 0u`.
+Each is an RGBA16Float texture cleared to zero, costing 32 MiB at 2048². The nearest surviving
+translucent fragment writes all colours together. Solid casters only write depth.
+
 ## The frame
 
 ### `Frame`
@@ -1037,6 +1099,9 @@ The frame, as `frame` in every stage. Positions and directions are in world axes
 | `selected_block_material` | `u32` | 1344 | The pack's material ID for the selected block's particle sprite, or 0 if unassigned or no block is selected. |
 | `biome_key` | `u32` | 1360 | The pack's key for the biome at the camera (`[[biomes]]`): the `key` of the first entry naming that biome, 0 when none matches or the camera's chunk isn't loaded. Only a pack with `[[biomes]]` has this field. |
 | `has_float_atomics` | `u32` | 1364 | 1 where the GPU adds to an `atomic<f32>` buffer in one instruction (Vulkan and Metal, where the GPU has it), 0 where `<name>_add` is a compare-and-swap loop, slow where many invocations add to one element. Only a pack with an `atomic<f32>` buffer has this field. |
+| `held_light` | `vec2<u32>` | 1368 | Light levels of the main-hand (x) and off-hand (y) items, 0..15. Empty hands and unlit items give 0. Independent of dynamic lights and material mappings. Only a pack whose files name `held_light` has this field. |
+| `camera_minus_eye` | `vec3<f32>` | 1376 | Camera position minus the view entity's eye position in world axes, in blocks. Declared when a pack names `camera_minus_eye` or `cloud_height`. |
+| `cloud_height` | `f32` | 1388 | The dimension's cloud height at the camera, in blocks, even without visible clouds. Declared when a pack names `camera_minus_eye` or `cloud_height`. |
 
 ## Anti-aliasing
 
@@ -1044,6 +1109,7 @@ While a pack's `[[post]]` chain draws the frame, the player's anti-aliasing sett
 and `upscaling` in `horizon-graphics.txt` have no effect, and the frame's projection is not jittered unless the
 pack asks (`[frame] jitter`), because the last post pass draws the picture itself and Horizon's own resolve, which
 does TAA, FXAA and TAA upscaling, is the step it replaces. The world is still rendered at `resolutionScale` before the pack reads it.
+A pack that asks for it with `[frame] antialiasing = "engine"` gets the player's TAA and upscaling back, after its chain.
 
 A pack that wants smooth edges draws them itself, in a post pass: a spatial filter (FXAA, SMAA and the like) works on
 `previous` as it is. A temporal pass cannot do what TAA does here, even though a kept resource and
@@ -1081,7 +1147,7 @@ Each `[[options]]` entry sets the WGSL `override` of the same name when the pipe
 
 - 40 post passes, 1024 options, `budget.gpu_ms` up to 16.
 - Post targets: 16 `output`s, and 6 render-size `rgba16float` textures of memory with the
-  R-relative kept textures: an `output` takes its `scale`² (1, 0.25 or 0.0625), an R-relative kept texture its two
+  R-relative kept textures: an `output` takes its `scale`², an R-relative kept texture its two
   versions at their size, `2 × scale² × bytes a texel / 8` (`rgba16float` at scale 0.5 takes 0.5, `r32uint` at
   scale 1 takes 1, `rgba32float` at scale 1 takes 4).
 - The device: each pass binds the earlier `output`s beside the frame's textures, so a device's sampled textures a
@@ -1090,6 +1156,11 @@ Each `[[options]]` entry sets the WGSL `override` of the same name when the pipe
 - 256 KiB per WGSL file, 8 MiB per pack, besides 64 MiB of `[[resource]]` files.
 - Per stage: 24000 naga expressions over all its functions, 64 texture reads (samples,
   gathers and loads, the prelude's included).
+- The stage limits count the written shader. `horizon-shader check` also estimates work per pack function after
+  expanding calls and loops. It warns when that estimate exceeds the same counts or a loop has no proven bound.
+  Warnings appear separately in `--json` output and do not prevent loading or publishing an API 0.2 pack.
+  Sequential loops add, nested loops multiply and branches count the more expensive path. The estimate counts
+  one pass through Horizon's device-dependent ray traversal and atomic retry loops.
 
 ## The check
 

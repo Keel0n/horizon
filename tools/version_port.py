@@ -348,6 +348,18 @@ def diff_blocks(old, new):
     def first_id(block):
         return min(s["id"] for s in block["states"])
 
+    def state_ids(block):
+        return {tuple(sorted(state.get("properties", {}).items())): state["id"]
+                for state in block["states"]}
+
+    def ids_shifted(a, b):
+        if first_id(a) != first_id(b):
+            return True
+        # The first ID and state count can stay the same while two states within
+        # the block exchange IDs. Compare logical states, not report array positions.
+        before, after = state_ids(a), state_ids(b)
+        return any(before[state] != after[state] for state in before.keys() & after.keys())
+
     changed = {}
     for name in common:
         a, b = old[name], new[name]
@@ -362,7 +374,7 @@ def diff_blocks(old, new):
             change["definition"] = json_diff(a.get("definition"), b.get("definition"))
         if change:
             changed[name] = change
-    shifted = [name for name in common if first_id(old[name]) != first_id(new[name])]
+    shifted = [name for name in common if ids_shifted(old[name], new[name])]
     first = min(shifted, key=lambda n: first_id(new[n]), default=None)
     return {"added": added, "removed": removed, "changed": changed, "format": format_change,
             "state_count": [sum(len(b["states"]) for b in old.values()), sum(len(b["states"]) for b in new.values())],

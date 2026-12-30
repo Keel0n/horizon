@@ -188,8 +188,9 @@ fn the_graphics_screens_wheel_scrolls_even_over_a_slider_being_changed() {
     let mut s = Settings::default();
     let mut ui = OptionsUi::default();
     ui.show(Page::Graphics);
-    ui.graphics.show(crate::graphics_ui::Page::Performance);
-    let size = (640.0, 360.0);
+    ui.graphics.show(crate::graphics_ui::Page::Advanced);
+    // Short enough that the Advanced page has rows below the fold.
+    let size = (640.0, 300.0);
     s.horizon.chunk_updates = 16;
     let chunk_updates = Item::Horizon(H::ChunkUpdates);
     // Tab onto it: the arrows change it.

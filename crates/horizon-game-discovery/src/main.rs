@@ -2,7 +2,6 @@
 //! Output: JSONL records with package, target, path, line, name, ignored and reason.
 use std::{
     collections::BTreeMap,
-    fs,
     io::{self, BufRead},
     path::{Path, PathBuf},
 };
@@ -19,18 +18,6 @@ fn literal(attribute: &Attribute) -> Option<String> {
         return None;
     };
     Some(value.value())
-}
-
-fn parse(
-    root: &Path,
-    manifest: &Path,
-    exports: Option<&BTreeMap<String, String>>,
-    path: &Path,
-    source: &str,
-) -> Result<syn::File, String> {
-    let mut parsed = syn::parse_file(source).map_err(|e| format!("{}: {e}", path.display()))?;
-    parsed.items = expand_items(root, manifest, exports, path, parsed.items)?;
-    Ok(parsed)
 }
 
 fn expand_items(
@@ -145,13 +132,18 @@ fn manifest_include(
     Ok(Some(path))
 }
 
-fn emit(
-    package: &str,
-    target: &str,
-    root: &Path,
+struct Test {
+    name: String,
+    line: usize,
+    ignored: bool,
+    reason: Option<String>,
+}
+
+fn collect_tests(
     file: &Path,
     module: &str,
     items: &[Item],
+    tests: &mut Vec<Test>,
 ) -> Result<(), String> {
     for item in items {
         match item {
@@ -162,7 +154,7 @@ fn emit(
                     } else {
                         format!("{module}::{}", child.ident)
                     };
-                    emit(package, target, root, file, &name, items)?;
+                    collect_tests(file, &name, items, tests)?;
                 }
             }
             Item::Fn(function)
@@ -184,17 +176,12 @@ fn emit(
                         format!("{}: {name}: ignore reason must be a string", file.display())
                     })?),
                 };
-                let relative = file
-                    .strip_prefix(root)
-                    .map_err(|e| format!("{}: {e}", file.display()))?;
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "package": package, "target": target, "path": relative,
-                        "line": function.sig.fn_token.span.start().line, "name": name,
-                        "ignored": attribute.is_some(), "reason": reason,
-                    })
-                );
+                tests.push(Test {
+                    name,
+                    line: function.sig.fn_token.span.start().line,
+                    ignored: attribute.is_some(),
+                    reason,
+                });
             }
             _ => {}
         }
@@ -241,23 +228,34 @@ fn run() -> Result<(), String> {
             .parent()
             .ok_or("crate root has no parent")?
             .to_path_buf();
+        // The walker visits in discovery order and returns files in path order. Keep just
+        // their local test names and attributes, before generated includes are expanded.
+        let mut tests = BTreeMap::new();
         let files = mod_source::modules::walk_module_files(
             "root".into(),
             file,
             directory,
             false,
             true,
-            |path, source| parse(&root, &manifest, exports.as_ref(), path, source),
+            |path, source| {
+                let mut parsed =
+                    syn::parse_file(source).map_err(|e| format!("{}: {e}", path.display()))?;
+                let mut local = Vec::new();
+                collect_tests(path, "", &parsed.items, &mut local)?;
+                tests.insert(path.to_owned(), local);
+                parsed.items =
+                    expand_items(&root, &manifest, exports.as_ref(), path, parsed.items)?;
+                Ok(parsed)
+            },
         )?;
         for file in files {
             let path = file
                 .path
                 .canonicalize()
                 .map_err(|e| format!("{}: {e}", file.path.display()))?;
-            let source =
-                fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let parsed =
-                syn::parse_file(&source).map_err(|e| format!("{}: {e}", path.display()))?;
+            let relative = path
+                .strip_prefix(&root)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             let module = if file.module == "root" {
                 ""
             } else {
@@ -265,7 +263,21 @@ fn run() -> Result<(), String> {
                     .strip_prefix("root::")
                     .ok_or("module walker returned an unexpected root")?
             };
-            emit(package, target, &root, &path, module, &parsed.items)?;
+            for test in &tests[&file.path] {
+                let name = if module.is_empty() {
+                    test.name.clone()
+                } else {
+                    format!("{module}::{}", test.name)
+                };
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "package": package, "target": target, "path": relative,
+                        "line": test.line, "name": name,
+                        "ignored": test.ignored, "reason": test.reason,
+                    })
+                );
+            }
         }
     }
     Ok(())

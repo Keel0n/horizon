@@ -1,0 +1,3 @@
+horizon-client game::potions::mob_absorption_max_tests::a_players_absorption_stays_within_its_maximum_without_the_effect lib daily resources
+horizon-client game::potions::mob_absorption_max_tests::saved_absorption_survives_a_new_body_while_its_effect_lasts lib daily resources
+horizon-client game::potions::mob_absorption_max_tests::a_guests_hearts_are_cut_at_the_end_of_the_tick lib daily resources

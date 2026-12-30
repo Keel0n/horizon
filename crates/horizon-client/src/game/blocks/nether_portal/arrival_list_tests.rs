@@ -92,6 +92,79 @@ fn file(game: &Game<'_>) -> std::path::PathBuf {
     game.world_root.join("data/horizon_portal_arrivals.dat")
 }
 
+/// A portal arrival joins the destination worker before its entity-pass cutoffs:
+/// the pearl flies during this tick, not one tick after it has landed.
+#[test]
+#[ignore = "daily"]
+fn an_arriving_pearl_moves_in_its_regions_first_tick() {
+    regions_tests::with_worker_region(Dim::Overworld, |region, _| {
+        light_the_exit(region);
+        // Out of the End, the shared spawn's column top is the arrival point.
+        // Leave air above the stone and keep the pearl clear of the players.
+        let stone = region
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        region.world.set(4, 79, 4, stone).unwrap();
+        let plan = Plan::end_portal(Dim::End, region.dim, BlockPos::new(4, 80, 4), 0.25, 0.25);
+        let uuid = [7, 7, 7, 28316];
+        let (tag, _) = horizon_core::nbt::parse_snbt(
+            r#"{id:"minecraft:ender_pearl",Pos:[0d,80d,0d],Motion:[0.3d,0d,0d],NoGravity:1b,UUID:[I;7,7,7,28316]}"#,
+        )
+        .unwrap();
+        region.queue_arrival(plan, tag, None, Some(PROJECTILE_DELAY), false);
+        assert!(region.arrival_pending(uuid));
+        assert!(region.creatures.projectiles.is_empty());
+
+        // The real worker tick resolves, joins and ticks the arrival. Calling
+        // land_portal_arrivals directly would bypass the ordering under test.
+        region
+            .with_residency_tick(|w| w.tick_region_phases())
+            .unwrap();
+
+        assert!(!region.arrival_pending(uuid), "the queued pearl landed");
+        let mut pearls = region.creatures.projectiles.iter().filter(|p| {
+            p.kind == horizon_client::projectiles::ProjectileKind::EnderPearl
+                && region.persist.uuids.get(&p.id) == Some(&uuid)
+        });
+        let pearl = pearls.next().expect("the arriving pearl");
+        assert!(pearls.next().is_none(), "the pearl landed only once");
+        let advance = pearl.position.x - 4.5;
+        // The destination is x=4.5. One unobstructed tick at the captured
+        // speed 0.3 advances by about 0.3 after air drag; no tick gives 0.
+        assert!(
+            (0.25..0.35).contains(&advance),
+            "the pearl must move on its arrival tick: {:?}",
+            pearl.position
+        );
+    });
+}
+
+/// An armor stand in a portal leaves as its tick opens, before it falls on: on the regional tick too.
+#[test]
+#[ignore = "daily"]
+fn a_falling_stand_leaves_its_region_before_it_moves() {
+    regions_tests::with_worker_region(Dim::Overworld, |region, _| {
+        let registry = &region.pack.assets.registry;
+        let portal = registry.default_state("minecraft:nether_portal").unwrap();
+        region.world.set(4, 80, 4, portal).unwrap();
+        let stand = horizon_client::entities::ArmorStand::new(1, Vec3::new(4.5, 80.5, 4.5), 0.0);
+        region.armor_stands.push(stand);
+        for left in [false, true] {
+            region
+                .with_residency_tick(|w| w.tick_region_phases())
+                .unwrap();
+            assert_eq!(region.armor_stands.is_empty(), left);
+        }
+        // The region has handed it to the server. It fell for one tick: gravity 0.08, then the air's drag of 0.98.
+        let sent = region.regions.tasks.arrivals.take(SERVER, None);
+        let fall = horizon_client::entity_nbt::motion(&sent[0].0[0].tag).y;
+        assert!((fall + 0.0784).abs() < 1e-6, "{fall}");
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn an_arrival_a_region_waits_to_land_survives_a_crash_after_the_autosave() {
@@ -192,6 +265,78 @@ fn a_save_whose_arrivals_file_is_not_written_fails() {
         std::fs::remove_dir_all(file(server)).unwrap();
         server.save_game().unwrap();
         assert_eq!(on_their_way(server, &[uuid]), [true]);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn failed_arrivals_quarantine_prevents_autosave_success_until_retry() {
+    with_region(|server, _region, _| {
+        let path = file(server);
+        std::fs::create_dir_all(&path).unwrap();
+        server.portals.loaded = false;
+        server.load_portal_arrivals();
+        let uuid = cow_leaves(server, 930, Dim::Nether);
+        server.message = None;
+        let error = server.save_game_with(false).unwrap_err().to_string();
+        assert!(error.contains("horizon_portal_arrivals.dat"), "{error}");
+        server.finish_player_autosaves(true).unwrap();
+        assert!(server.message.is_none());
+        assert!(path.is_dir());
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"damaged arrivals").unwrap();
+        server.save_game_with(false).unwrap();
+        server.save.flush().unwrap();
+        if server.finish_arrivals_save() {
+            server.save_portal_arrivals(false);
+        }
+        server.finish_player_autosaves(true).unwrap();
+        assert!(server.message.is_some());
+        assert_eq!(on_their_way(server, &[uuid]), [true]);
+        assert_eq!(
+            std::fs::read(path.with_extension("dat.corrupt")).unwrap(),
+            b"damaged arrivals"
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn failed_pause_save_retries_once_after_resume() {
+    use crate::game::levels::AUTOSAVE_RETRY_TICKS;
+
+    with_region(|server, _region, _| {
+        let path = file(server);
+        std::fs::create_dir_all(&path).unwrap();
+        server.portals.loaded = false;
+        server.load_portal_arrivals();
+        cow_leaves(server, 930, Dim::Nether);
+        server.message = None;
+        server.ticks_until_autosave = 6000;
+
+        server.save_on_pause();
+        server.tick_server(true).unwrap();
+        assert_eq!(server.ticks_until_autosave, i64::from(AUTOSAVE_RETRY_TICKS));
+        assert!(server.check_portal_arrivals_saved().is_err());
+        assert!(server.message.is_none());
+
+        server.tick_server(false).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"damaged arrivals").unwrap();
+        for _ in 1..AUTOSAVE_RETRY_TICKS {
+            assert!(server.message.is_none());
+            server.tick_server(false).unwrap();
+        }
+        server.save.flush().unwrap();
+        if server.finish_arrivals_save() {
+            server.save_portal_arrivals(false);
+        }
+        server.finish_player_autosaves(true).unwrap();
+        assert_eq!(server.message.take().unwrap().0, "Saved the game");
+        assert!(path.is_file());
+        server.finish_player_autosaves(false).unwrap();
+        assert!(server.message.is_none());
     });
 }
 
@@ -350,29 +495,116 @@ fn resident(server: &mut Game<'_>, region: Box<Game<'static>>, shared: Arc<SetSh
     server.regions.resident.insert(server.dim, set);
 }
 
-/// An autosave has begun, and the region comes home before it has written its part. Then the server dies.
 #[test]
 #[ignore = "daily"]
-fn an_arrival_in_a_region_that_came_home_before_its_save_is_kept() {
+fn a_late_arrivals_write_failure_prevents_autosave_success() {
     with_region(|server, mut region, shared| {
         let uuid = cow_leaves(server, 930, server.dim);
         server.route_portal_arrivals(Some(&shared));
         region.run_region_tasks();
         light_the_exit(&mut region);
         region.land_portal_arrivals();
-        assert_eq!(cows(&region, uuid), 1);
         resident(server, region, shared);
+        // The server writes the shulker before the region can finish. Its stack ID
+        // belongs to the live census now, even if the arrivals write later fails.
+        use horizon_core::provenance::{BLOCK_SELF_SLOT, Loaded, Location, StackId};
+        let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+            "[antidupe]\nenabled=true\nlog=''\ncheckpoint_mb=0",
+            &server.world_root,
+        ) else {
+            panic!("expected ledger")
+        };
+        server
+            .lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .set_provenance(Some(sink.clone()));
+        server.save.set_provenance(true);
+        let state = server
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:shulker_box")
+            .unwrap();
+        let id = StackId::from_raw(77);
+        let at = Location::Block {
+            dim: horizon_client::lan::provenance::dimension_id(server.dim.id()),
+            pos: [4802, 64, 2],
+            slot: BLOCK_SELF_SLOT,
+        };
+        server.world.set(4802, 64, 2, state).unwrap();
+        server.world.set_block_stack_id((4802, 64, 2), id);
+        server.world.mark_dirty((300, 0));
+        server.message = None;
         server.save_game_with(false).unwrap();
-        server.land_residents();
-        assert_eq!(cows(server, uuid), 1);
-        assert_eq!(on_the_disk(server, uuid), 0);
-        server.finish_arrivals_save();
-        save(server);
+        // Drain the first snapshot and every player while the region still owes its part.
+        assert!(!server.finish_player_autosaves(true).unwrap());
+        assert!(sink.live_at(id, at));
+        assert!(sink.last_checkpoint_write().is_none());
+        assert!(server.message.is_none());
         assert_eq!(on_their_way(server, &[uuid]), [true]);
+
+        let ask = server.save_ask();
+        let set = server.regions.resident.get_mut(&server.dim).unwrap();
+        let region = set.games[0].game.as_deref_mut().unwrap();
+        region.take_save_ask(ask);
+        region.save_region_if_due();
+        server.save.flush().unwrap();
+        assert!(server.finish_arrivals_save());
+        let blocker = file(server).with_extension("dat_new");
+        std::fs::create_dir(&blocker).unwrap();
+        server.save_portal_arrivals(false);
+        server.finish_player_autosaves(true).unwrap_err();
+        server.finish_player_autosaves(false).unwrap();
+        assert!(sink.live_at(id, at));
+        assert!(sink.last_checkpoint_write().is_none());
+        assert!(server.message.is_none());
+        assert_eq!(on_their_way(server, &[uuid]), [true]);
+
+        std::fs::remove_dir(blocker).unwrap();
         server.save_game().unwrap();
-        assert_eq!(on_the_disk(server, uuid), 1);
+        assert!(sink.live_at(id, at));
+        assert!(server.message.is_some());
         assert_eq!(on_their_way(server, &[uuid]), [false]);
     });
+}
+
+/// An autosave has begun, and the region comes home before it has written its part: it does so then, unless that
+/// fails. Then the server dies.
+#[test]
+#[ignore = "daily"]
+fn an_arrival_in_a_region_that_came_home_before_its_save_is_kept() {
+    for fails in [false, true] {
+        with_region(move |server, mut region, shared| {
+            let uuid = cow_leaves(server, 930, server.dim);
+            server.route_portal_arrivals(Some(&shared));
+            region.run_region_tasks();
+            light_the_exit(&mut region);
+            region.land_portal_arrivals();
+            assert_eq!(cows(&region, uuid), 1);
+            resident(server, region, shared);
+            server.message = None;
+            server.save_game_with(false).unwrap();
+            assert!(!server.finish_player_autosaves(true).unwrap());
+            // A save with an entity pass outstanding fails.
+            let pass = fails.then(horizon_client::join_seq::visibility::PassLease::enter);
+            server.land_residents();
+            drop(pass);
+            assert_eq!(cows(server, uuid), 1);
+            assert_eq!(on_the_disk(server, uuid), usize::from(!fails));
+            server.finish_arrivals_save();
+            save(server);
+            assert_eq!(on_their_way(server, &[uuid]), [fails]);
+            server.finish_player_autosaves(true).unwrap();
+            assert_eq!(server.message.is_some(), !fails);
+            server.message = None;
+            server.save_game().unwrap();
+            assert!(server.message.is_some());
+            assert_eq!(on_the_disk(server, uuid), 1);
+            assert_eq!(on_their_way(server, &[uuid]), [false]);
+        });
+    }
 }
 
 /// The region splits while a save runs, and only the part without the arrival has written the save. The server's
@@ -716,5 +948,47 @@ fn an_item_that_lands_before_its_regions_part_of_a_save_is_in_that_save_only() {
             horizon_client::save::number(item.get("count"))
         });
         assert_eq!(sticks.sum::<i64>(), 8);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_failed_region_flush_keeps_arrivals_and_does_not_announce_success() {
+    with_region(|server, mut region, shared| {
+        let home = server.dim;
+        server.enter_level(Dim::Nether).unwrap();
+        let other = server.save.clone();
+        server
+            .world
+            .chunks
+            .insert((4, 5), Arc::new(Chunk::empty(4, 5)));
+        server.world.modified.insert((4, 5));
+        server.enter_level(home).unwrap();
+
+        // Only the resident region writes this column, after the server's own pass.
+        region
+            .world
+            .chunks
+            .insert((40, 40), Arc::new(Chunk::empty(40, 40)));
+        region.world.modified.insert((40, 40));
+        std::fs::create_dir_all(region.save.root.join("region/r.1.1.mca")).unwrap();
+        resident(server, region, shared);
+        let id = cow_leaves(server, 930, home);
+        server.message = None;
+        let result = server.save_game();
+        assert!(server.save.flush().is_err());
+        let reopened = horizon_client::save::SaveDir::new(other.root.clone(), other.shape);
+        assert!(reopened.raw_chunk(4, 5).is_some());
+        assert_eq!(on_their_way(server, &[id]), [true]);
+        assert!(
+            result.is_err(),
+            "a failed region flush was reported as success"
+        );
+        assert!(
+            server
+                .message
+                .as_ref()
+                .is_none_or(|(m, _)| m != "Saved the game")
+        );
     });
 }

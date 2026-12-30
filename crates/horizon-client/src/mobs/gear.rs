@@ -97,8 +97,10 @@ pub fn trimmed(m: &Mob, slot: usize) -> bool {
         FEET => EFEET,
         _ => return false,
     };
-    super::finalize::item_stack(m, equipment)
-        .is_some_and(|s| s.data().and_then(|d| d.trim.as_ref()).is_some())
+    super::finalize::item_stack(m, equipment).is_some_and(|s| {
+        let drawn = super::render::drawn_armor(slot - HEAD, &s);
+        drawn.data().and_then(|d| d.trim.as_ref()).is_some()
+    })
 }
 /// Replace the enchantments of a slot; an empty list removes them. The slot's
 /// item is new, so its trim goes too (`set_trim` puts one back).
@@ -263,7 +265,8 @@ pub fn arrow_bonus_in(m: &Mob, slot: usize) -> ArrowBonus {
 }
 /// Enchantment protection points of the worn armour against a damage kind
 /// (`damage_protection`: 1 per level of Protection, 2 for the specialist
-/// ones, 3 for Feather Falling), capped at 20.
+/// ones, 3 for Feather Falling), capped at 20. Vanilla's own enchantments only:
+/// a hit in a level with the registry runs `Mob::enchantment_protection`.
 pub fn protection(m: &Mob, kind: DamageKind) -> f32 {
     let Some(g) = gear(m) else { return 0.0 };
     protection_points(g, kind).min(20.0)

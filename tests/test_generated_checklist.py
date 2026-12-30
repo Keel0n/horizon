@@ -99,7 +99,6 @@ class BuildChecklist(unittest.TestCase):
         forward = checklist_tool.build_checklist(fixture())
         backwards = checklist_tool.build_checklist(fixture(list(reversed(FIXTURE_CLASSES))))
         self.assertEqual(forward, backwards)
-        self.assertEqual(json.dumps(forward, sort_keys=True), json.dumps(backwards, sort_keys=True))
 
     def test_a_partial_report_with_only_classes_works(self):
         checklist = checklist_tool.build_checklist(

@@ -4,3 +4,4 @@ horizon-client game::lan_actions::crack_feedback_tests::a_dig_cracks_off_the_fac
 horizon-client game::lan_actions::crack_feedback_tests::a_dig_above_the_build_limit_is_sent_back lib daily resources
 # An ABORT above the build limit from out of reach ends the dig with no correction, using prepared vanilla resources.
 horizon-client game::lan_actions::crack_feedback_tests::an_abort_above_the_build_limit_from_out_of_reach_ends_the_dig_without_a_correction lib daily resources
+horizon-client game::lan_actions::crack_feedback_tests::substituted_snow_bricks_break_on_start_alone lib daily resources

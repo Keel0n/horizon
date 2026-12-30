@@ -46,7 +46,6 @@ def corpus(facts):
         f['movement'].pop('check');f['movement']['free']=True
         f['movement']['delta']=[bits(v) for v in [(0,0,0),(.5,.2,0),(0,.8,.5),(-.2,0,-.2)][i%4]]
         yield f
-    air=facts['defaults']['minecraft:air']
     for state in [facts['defaults']['minecraft:'+n] for n in ['air','water','lava','seagrass','kelp','bubble_column','water_cauldron','scaffolding','powder_snow','stone']]:
         for y in [-32,-16,-.1,0,15.9,31,32,64]:
             for dx in [-16,-.5,0,.5,16,32]:

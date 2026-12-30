@@ -8,6 +8,7 @@
 use mod_render as _;
 
 mod calls;
+mod client_packets;
 pub mod compile_budget;
 #[cfg(all(test, unix))]
 mod compile_budget_tests;
@@ -37,6 +38,7 @@ pub(crate) mod boundary {
     include!(concat!(env!("OUT_DIR"), "/wire_host_generated.rs"));
 }
 pub use runtime::{CallClass, WasmHandler, WasmMod};
+mod published_hooks;
 
 #[cfg(any(test, feature = "test-copy-probe"))]
 pub mod test_log;
@@ -546,7 +548,27 @@ fn propagate_refusals(
     }
 }
 
-static REFUSED: OnceLock<Vec<(String, Refusal)>> = OnceLock::new();
+struct Status {
+    refused: Vec<(String, Refusal)>,
+    live: Vec<(String, WasmMod)>,
+}
+
+impl Status {
+    fn refusal(&self, id: &str) -> Option<Refusal> {
+        self.refused
+            .iter()
+            .find(|(owner, _)| owner == id)
+            .map(|(_, why)| why.clone())
+            .or_else(|| {
+                self.live
+                    .iter()
+                    .find(|(owner, _)| owner == id)
+                    .and_then(|(_, module)| module.is_stopped().then_some(Refusal::Stopped))
+            })
+    }
+}
+
+static STATUS: OnceLock<Status> = OnceLock::new();
 
 /// Report through the initialized game logger and the server owner's stdout.
 /// A closed console pipe must not turn a mod refusal into a panic.
@@ -557,22 +579,12 @@ fn report_refusal(target: &str, (id, why): &(String, Refusal), stdout: &mut impl
 
 /// The wasm mods refused at startup, each with its reason, for the Mods page.
 pub fn refused() -> &'static [(String, Refusal)] {
-    REFUSED.get().map_or(&[], Vec::as_slice)
+    STATUS.get().map_or(&[], |status| &status.refused)
 }
 
 /// The current startup refusal or live trap/limit status, for a Mods-page entry.
 pub fn refusal(id: &str) -> Option<Refusal> {
-    refused()
-        .iter()
-        .find(|(owner, _)| owner == id)
-        .map(|(_, why)| why.clone())
-        .or_else(|| {
-            MODULES
-                .get()?
-                .iter()
-                .find(|(manifest, _)| manifest.id == id)
-                .and_then(|(_, module)| module.is_stopped().then_some(Refusal::Stopped))
-        })
+    STATUS.get()?.refusal(id)
 }
 
 /// Loads the wasm mods selected by the actual startup arguments, at startup. Until [`Loaded::publish`],
@@ -761,21 +773,74 @@ fn failed_native(running: &[&Manifest], failed: &[(String, Refusal)]) -> Vec<(St
         .collect()
 }
 
+struct LoadedMember {
+    manifest: Manifest,
+    module: WasmMod,
+}
+
 /// Loaded wasm entries are installed in the same dispatch list as native entries.
 #[derive(Default)]
 pub struct Loaded {
-    pub mods: Vec<mod_api::ModEntry>,
-    pub manifests: Vec<Manifest>,
+    members: Vec<LoadedMember>,
     pub refused: Vec<(String, Refusal)>,
     /// The ids in `refused` refused because a dependency on the other target was: native mods,
     /// and wasm mods depending on them. The joint resolution must not see them as installed.
     pub refused_across: Vec<String>,
     /// The ids in `refused` of mods without code.
     refused_content: Vec<String>,
-    modules: Vec<WasmMod>,
+}
+
+// Isolated dispatch has no published snapshot to borrow static IDs from. Retain
+// each distinct ID once, without charging the bounded Wire decoder string table.
+fn isolated_dispatch_id(mut id: String) -> &'static str {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::LazyLock;
+
+    struct Id {
+        value: String,
+        next: OnceLock<Box<Id>>,
+    }
+    static HASH: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    static IDS: [OnceLock<Box<Id>>; 256] = [const { OnceLock::new() }; 256];
+
+    let mut slot = &IDS[HASH.hash_one(&id) as usize % IDS.len()];
+    loop {
+        if let Some(known) = slot.get() {
+            if known.value == id {
+                return &known.value;
+            }
+            slot = &known.next;
+        } else {
+            // Another load may have filled the slot between the read and set.
+            let entry = Box::new(Id {
+                value: id,
+                next: OnceLock::new(),
+            });
+            match slot.set(entry) {
+                Ok(()) => return &slot.get().unwrap().value,
+                Err(entry) => id = entry.value,
+            }
+        }
+    }
 }
 
 impl Loaded {
+    /// Surviving packages in the same order as their dispatch entries.
+    pub fn manifests(&self) -> impl ExactSizeIterator<Item = &Manifest> {
+        self.members.iter().map(|member| &member.manifest)
+    }
+
+    /// Take the dispatch entries for an isolated load without publishing process status.
+    pub fn into_mods(self) -> Vec<mod_api::ModEntry> {
+        self.members
+            .into_iter()
+            .map(|member| {
+                let id = isolated_dispatch_id(member.manifest.id);
+                mod_api::ModEntry::wasm(id, Box::new(member.module))
+            })
+            .collect()
+    }
+
     /// Names every refusal in the log and on the console. Call once, when this load is final or the start
     /// stops with it.
     pub fn report(&self, native: &[&Manifest]) {
@@ -796,11 +861,28 @@ impl Loaded {
 
     /// Makes this the run's wasm mods: what the Mods page and the content filter read. Call once, when
     /// [`Self::initialize`] refused nothing.
-    pub fn publish(&self) {
-        load_times::report(self.modules.len());
-        let _ = REFUSED.set(self.refused.clone());
-        let modules = self.manifests.iter().cloned();
-        let _ = MODULES.set(modules.zip(self.modules.iter().cloned()).collect());
+    pub fn publish(self) -> Vec<mod_api::ModEntry> {
+        load_times::report(self.members.len());
+        self.publish_to(&STATUS)
+    }
+
+    fn publish_to(self, status: &'static OnceLock<Status>) -> Vec<mod_api::ModEntry> {
+        let snapshot = Status {
+            refused: self.refused,
+            live: self
+                .members
+                .into_iter()
+                .map(|member| (member.manifest.id, member.module))
+                .collect(),
+        };
+        assert!(status.set(snapshot).is_ok(), "wasm load already published");
+        status
+            .get()
+            .unwrap()
+            .live
+            .iter()
+            .map(|(id, module)| mod_api::ModEntry::wasm(id, Box::new(module.clone())))
+            .collect()
     }
 
     /// Gives the loaded mods the final inventory, before the dispatch list is installed. Returns the mods
@@ -811,12 +893,22 @@ impl Loaded {
     ) -> Result<(), Vec<(String, Refusal)>> {
         let _timer = load_times::timer(load_times::Phase::Initialize);
         let mut refused = Vec::new();
-        for (manifest, module) in self.manifests.iter().zip(&self.modules) {
+        for LoadedMember { manifest, module } in &self.members {
             // A group shares one instance: once one member stopped it, the others didn't fail themselves.
             if module.is_stopped() && !refused.is_empty() {
                 continue;
             }
-            if !initialize_modules(std::slice::from_ref(module), inventory) {
+            if module
+                .call(
+                    CallClass::Load,
+                    boundary::Frame::default(),
+                    mod_api::wire::INIT,
+                    None,
+                    |w| w.put(inventory),
+                    |_| Ok(()),
+                )
+                .is_none()
+            {
                 module.disable();
                 refused.push((
                     manifest.id.clone(),
@@ -860,7 +952,7 @@ impl Loaded {
             let next = native
                 .iter()
                 .copied()
-                .chain(&self.manifests)
+                .chain(self.manifests())
                 .filter(|manifest| !off(&manifest.id))
                 .find_map(|manifest| {
                     dependencies::from_manifest(&manifest.dependencies, side)
@@ -880,38 +972,11 @@ impl Loaded {
             };
             out.push(next);
         }
-        let mut i = 0;
-        while i < self.manifests.len() {
-            if out.iter().any(|(id, _)| *id == self.manifests[i].id) {
-                // Not `disable`: that stops the whole linked group, the library too.
-                self.manifests.remove(i);
-                self.mods.remove(i);
-                self.modules.remove(i);
-            } else {
-                i += 1;
-            }
-        }
+        // Not `disable`: that stops the whole linked group, the library too.
+        self.members
+            .retain(|member| !out.iter().any(|(id, _)| *id == member.manifest.id));
         out
     }
-}
-
-static MODULES: OnceLock<Vec<(Manifest, WasmMod)>> = OnceLock::new();
-
-fn initialize_modules(modules: &[WasmMod], inventory: &[mod_api::PackageInfo]) -> bool {
-    let mut succeeded = true;
-    for module in modules {
-        succeeded &= module
-            .call(
-                CallClass::Load,
-                boundary::Frame::default(),
-                mod_api::wire::INIT,
-                None,
-                |w| w.put(inventory),
-                |_| Ok(()),
-            )
-            .is_some();
-    }
-    succeeded
 }
 
 #[expect(
@@ -1072,29 +1137,32 @@ fn load_with_cache(
         Err(error) => {
             loaded.refused.extend(
                 packages
-                    .iter()
-                    .map(|p| (p.manifest.id.clone(), Refusal::Runtime(error.to_string()))),
+                    .into_iter()
+                    .map(|p| (p.manifest.id, Refusal::Runtime(error.to_string()))),
             );
             return loaded;
         }
     };
+    // Each package belongs to at most one group. Take it when that group links.
+    let mut packages: Vec<_> = packages.into_iter().map(Some).collect();
     for indices in groups {
         let mut members = vec![link::Member {
             name: "libstd.so",
             module: std_member,
         }];
+        let package = |i: usize| packages[i].as_ref().expect("disjoint wasm groups");
         let names: Vec<_> = indices
             .iter()
-            .map(|&i| format!("lib{}.so", packages[i].manifest.id))
+            .map(|&i| format!("lib{}.so", package(i).manifest.id))
             .collect();
         members.extend(indices.iter().zip(&names).map(|(&i, name)| link::Member {
             name,
-            module: &packages[i].module,
+            module: &package(i).module,
         }));
         let manifests: Vec<_> = indices
             .iter()
             .zip(&names)
-            .map(|(&i, name)| (name.as_str(), &packages[i].manifest))
+            .map(|(&i, name)| (name.as_str(), &package(i).manifest))
             .collect();
         let result = group_memory(&manifests, memory_cap_mib)
             .and_then(|memory_mib| {
@@ -1108,7 +1176,7 @@ fn load_with_cache(
                 }
                 let _timer = load_times::timer(load_times::Phase::Subscribe);
                 let mut checked = Vec::new();
-                for mut module in mods {
+                for (mut module, &index) in mods.into_iter().zip(&indices) {
                     let subscriptions: mod_api::wire::SubscribedAnswer = module
                         .call_at_load(boundary::Frame::default(), boundary::SUBSCRIBED, |_| {}, |r| {
                             r.take()
@@ -1128,6 +1196,12 @@ fn load_with_cache(
                     registration_capabilities::check(&subscriptions)?;
                     let hooks: Vec<String> =
                         subscriptions.iter().map(|(name, ..)| name.clone()).collect();
+                    if hooks.iter().any(|name| name == "client_packet_body") {
+                        let member = package(index);
+                        let packets = client_packets::selection(&member.module)
+                            .map_err(|why| Refusal::Runtime(format!("{}: {why}", member.manifest.id)))?;
+                        module.set_client_packets(packets);
+                    }
                     if let Some(call) = module.changed_subscription("Hooks", &hooks) {
                         return Err(Refusal::Call {
                             call,
@@ -1178,19 +1252,14 @@ fn load_with_cache(
         match result {
             Ok(mods) => {
                 for (module, i) in mods.into_iter().zip(indices) {
-                    let manifest = packages[i].manifest.clone();
-                    let id = Box::leak(manifest.id.clone().into_boxed_str());
-                    loaded.modules.push(module.clone());
-                    loaded
-                        .mods
-                        .push(mod_api::ModEntry::wasm(id, Box::new(module)));
-                    loaded.manifests.push(manifest);
+                    let manifest = packages[i].take().unwrap().manifest;
+                    loaded.members.push(LoadedMember { manifest, module });
                 }
             }
             Err(why) => loaded.refused.extend(
                 indices
                     .into_iter()
-                    .map(|i| (packages[i].manifest.id.clone(), why.clone())),
+                    .map(|i| (packages[i].take().unwrap().manifest.id, why.clone())),
             ),
         }
     }
@@ -1243,7 +1312,7 @@ mod tests {
             &[],
             &[],
         );
-        assert!(loaded.mods.is_empty());
+        assert!(loaded.members.is_empty());
         assert!(matches!(loaded.refused[0].1, Refusal::NoStd));
         report_refusal("wasm", &loaded.refused[0], &mut console);
         let expected =
@@ -1322,7 +1391,7 @@ mod tests {
         )
         .unwrap();
         let (loaded, _) = load_installed(&launch, &root, &[], &[], &[]);
-        assert!(loaded.mods.is_empty());
+        assert!(loaded.members.is_empty());
         assert_eq!(loaded.refused.len(), 2);
         assert!(loaded.refused.iter().all(|(id, refusal)| {
             id == "duplicate_dev" && matches!(refusal, Refusal::DependencyOrder { .. })
@@ -1389,7 +1458,7 @@ mod tests {
             ))
             .unwrap();
             let loaded = load(&std, vec![package]);
-            assert!(loaded.mods.is_empty());
+            assert!(loaded.members.is_empty());
             assert_eq!(loaded.refused.len(), 1);
             let reason = loaded.refused[0].1.to_string();
             assert!(
@@ -1435,7 +1504,7 @@ mod tests {
                 &format!("{stores} i64.const {}", (1024u64 << 32) | 4),
             );
             let loaded = load(&subscription_std(), vec![package]);
-            assert!(loaded.mods.is_empty());
+            assert!(loaded.members.is_empty());
             assert_eq!(loaded.refused.len(), 1);
             assert!(matches!(loaded.refused[0].1, Refusal::Runtime(_)));
             let reason = loaded.refused[0].1.to_string();
@@ -1451,7 +1520,7 @@ mod tests {
             let mut package = package("trapping_subscriptions", "1.0.0", "", 'c', "t", "");
             package.module = subscription_guest(*mod_api::wire::LAYOUT, "unreachable");
             let loaded = load(&subscription_std(), vec![package]);
-            assert!(loaded.mods.is_empty());
+            assert!(loaded.members.is_empty());
             assert_eq!(loaded.refused.len(), 1);
             assert!(matches!(loaded.refused[0].1, Refusal::Runtime(_)));
             let reason = loaded.refused[0].1.to_string();
@@ -1471,7 +1540,7 @@ mod tests {
             let mut package = package("outdated_layout", "1.0.0", "", 'd', "t", "");
             package.module = subscription_guest(*mod_api::wire::LAYOUT ^ 1, "i64.const 0");
             let loaded = load(&subscription_std(), vec![package]);
-            assert!(loaded.mods.is_empty());
+            assert!(loaded.members.is_empty());
             assert_eq!(loaded.refused.len(), 1);
             assert!(matches!(loaded.refused[0].1, Refusal::Layout { .. }));
             let reason = loaded.refused[0].1.to_string();
@@ -1535,7 +1604,7 @@ mod tests {
             &[],
             &[],
         );
-        assert!(loaded.mods.is_empty());
+        assert!(loaded.members.is_empty());
         let mut refused: Vec<_> = loaded
             .refused
             .iter()
@@ -1815,6 +1884,9 @@ mod tests {
                 subscription_guest(*mod_api::wire::LAYOUT, "i64.const 4398046511108");
             let mut good_lib = package("good_lib", "1.0.0", "", 'c', "t", "");
             good_lib.module = subscription_guest(*mod_api::wire::LAYOUT, "i64.const 4398046511108");
+            let mut independent = package("independent", "1.0.0", "", 'd', "t", "");
+            independent.module =
+                subscription_guest(*mod_api::wire::LAYOUT, "i64.const 4398046511108");
             let natives = [
                 native("native_addon", "1.0.0", "wasm_lib = '^1'"),
                 native(
@@ -1828,7 +1900,7 @@ mod tests {
             let side = horizon_mod_package::manifest::Side::Both;
             let mut loaded = load_with_cache(
                 &subscription_std(),
-                vec![wasm_lib, wasm_addon, good_lib],
+                vec![wasm_lib, wasm_addon, good_lib, independent],
                 &UsesById::new(),
                 None,
                 horizon_mod_package::manifest::MAX_WASM_MEMORY_MIB,
@@ -1836,9 +1908,15 @@ mod tests {
                 &running,
                 &[],
             );
-            assert_eq!(loaded.mods.len(), 2, "{:?}", loaded.refused);
-            assert_eq!(loaded.manifests[0].id, "good_lib");
-            assert_eq!(loaded.manifests[1].id, "wasm_addon");
+            assert_eq!(
+                loaded
+                    .manifests()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["good_lib", "wasm_addon", "independent"],
+                "{:?}",
+                loaded.refused
+            );
             let mut refused = std::mem::take(&mut loaded.refused);
             assert_eq!(refused.len(), 1);
             assert_eq!(refused[0].0, "wasm_lib");
@@ -1863,9 +1941,70 @@ mod tests {
                 ]
             );
             // The library linked with the refused addon stays loaded, and its group running.
-            assert_eq!(loaded.mods.len(), 1);
-            assert_eq!(loaded.manifests[0].id, "good_lib");
-            assert!(!loaded.modules[0].is_stopped());
+            assert!(!loaded.members[0].module.is_stopped());
+            use mod_api::__private::game::Fields;
+            let entries = loaded.into_mods();
+            let ids: Vec<_> = entries.iter().map(|entry| entry.fields().id).collect();
+            assert_eq!(ids, ["good_lib", "independent"]);
+        });
+    }
+
+    #[test]
+    fn retry_publishes_only_survivors_in_dispatch_order_with_live_status() {
+        use mod_api::__private::game::Fields;
+        crate::test_stack::on_guest_stack(|| {
+            static RUN: OnceLock<Status> = OnceLock::new();
+            let attempt = |failed: &[(String, Refusal)]| {
+                let packages = [("first", 'a'), ("middle", 'b'), ("last", 'c')]
+                    .into_iter()
+                    .map(|(id, sha)| {
+                        let mut guest = package(id, "1.0.0", "", sha, "t", "");
+                        let init = if id == "middle" {
+                            "unreachable"
+                        } else {
+                            "i64.const 0"
+                        };
+                        guest.module = subscription_guest(
+                            *mod_api::wire::LAYOUT,
+                            &format!(
+                                "local.get 0 i32.const {} i32.eq if (result i64) {init} else i64.const 4398046511108 end",
+                                mod_api::wire::INIT as i32
+                            ),
+                        );
+                        guest
+                    })
+                    .collect();
+                load_with_cache(
+                    &subscription_std(),
+                    packages,
+                    &UsesById::new(),
+                    None,
+                    horizon_mod_package::manifest::MAX_WASM_MEMORY_MIB,
+                    horizon_mod_package::manifest::Side::Both,
+                    &[],
+                    failed,
+                )
+            };
+            let failed = attempt(&[]).initialize(&[]).unwrap_err();
+            assert_eq!(
+                failed,
+                [(
+                    "middle".into(),
+                    Refusal::Runtime("initialization failed".into())
+                )]
+            );
+            let loaded = attempt(&failed);
+            loaded.initialize(&[]).unwrap();
+            let last = loaded.members[1].module.clone();
+            let entries = loaded.publish_to(&RUN);
+            let ids: Vec<_> = entries.iter().map(|entry| entry.fields().id).collect();
+            assert_eq!(ids, ["first", "last"]);
+            let status = RUN.get().unwrap();
+            assert_eq!(status.refusal("middle"), Some(failed[0].1.clone()));
+            assert_eq!(status.refusal("last"), None);
+            last.disable();
+            assert_eq!(status.refusal("last"), Some(Refusal::Stopped));
+            assert_eq!(status.refusal("first"), None);
         });
     }
 
@@ -1893,7 +2032,7 @@ mod tests {
             let mut refused = std::mem::take(&mut loaded.refused);
             let seed = failed_native(&running, &failed);
             refused.extend(loaded.refuse_across(&running, &refused, seed, side));
-            let code: Vec<_> = (loaded.manifests.iter().chain(running.iter().copied()))
+            let code: Vec<_> = (loaded.manifests().chain(running.iter().copied()))
                 .filter(|m| !refused.iter().any(|(out, _)| *out == m.id))
                 .collect();
             if let Err(error) = horizon_mod_package::dependencies::resolve_manifests(
@@ -1908,8 +2047,8 @@ mod tests {
                 failed.extend(more);
                 continue;
             }
-            assert!(loaded.modules.iter().all(|module| !module.is_stopped()));
-            let mut runs: Vec<_> = (loaded.manifests.iter().chain(running.iter().copied()))
+            assert!(loaded.members.iter().all(|m| !m.module.is_stopped()));
+            let mut runs: Vec<_> = (loaded.manifests().chain(running.iter().copied()))
                 .map(|m| m.id.clone())
                 .filter(|id| !refused.iter().any(|(out, _)| out == id))
                 .collect();
@@ -2168,7 +2307,7 @@ mod mixed_install_tests {
                 .unwrap();
         let (loaded, _) = load_installed(&launch, &root, &[&lib], &[], &[]);
         std::fs::remove_dir_all(root).unwrap();
-        assert!(loaded.mods.is_empty());
+        assert!(loaded.members.is_empty());
         loaded.refused
     }
     #[test]

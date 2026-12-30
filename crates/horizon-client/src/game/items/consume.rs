@@ -117,29 +117,40 @@ impl Game<'_> {
         // (ServerPlayer.handleExtraItemsCreatedOnUse) or a drop.
         self.consume_held();
         let remainder = horizon_client::item_sync::use_remainder(stack, info.use_remainder.clone());
-        self.apply_use_remainder(remainder.as_deref(), stack.count);
+        self.apply_use_remainder(remainder, stack.count);
     }
     /// `ItemStack.applyAfterUseComponentSideEffects` uses the stack captured
     /// before the item handler, even when that handler changes the hand.
     pub(super) fn apply_after_use_components(&mut self, stack: &ItemStack) {
+        self.give_use_remainder(stack);
+        self.apply_use_cooldown(stack);
+    }
+    /// `Mob.usePlayerItem`: the held item is used up on a mob and its container comes back.
+    pub(super) fn use_player_item(&mut self) {
+        if let Some(stack) = self.held().cloned() {
+            self.consume_held();
+            self.give_use_remainder(&stack);
+        }
+    }
+    /// The `use_remainder` of `stack`, the held one as it was before its use.
+    pub(super) fn give_use_remainder(&mut self, stack: &ItemStack) {
         let remainder = self
             .items()
             .get(&stack.item)
             .and_then(|info| info.use_remainder.clone());
         let remainder = horizon_client::item_sync::use_remainder(stack, remainder);
-        self.apply_use_remainder(remainder.as_deref(), stack.count);
-        self.apply_use_cooldown(stack);
+        self.apply_use_remainder(remainder, stack.count);
     }
-    fn apply_use_remainder(&mut self, remainder: Option<&str>, count_before: u32) {
+    fn apply_use_remainder(&mut self, remainder: Option<ItemStack>, count_before: u32) {
         if self.creative || self.held().map_or(0, |stack| stack.count) >= count_before {
             return;
         }
         if let Some(remainder) = remainder {
-            let remainder = ItemStack::new(remainder, 1);
             if self.held().is_none() {
                 *self.held_mut() = Some(remainder);
-            } else if let Some(rest) = self.add_stack_to_inventory(remainder) {
-                self.player_drop(rest);
+            } else {
+                // ServerPlayer.handleExtraItemsCreatedOnUse: not a drop of the player's own.
+                self.add_or_drop(remainder);
             }
         }
     }
@@ -180,13 +191,8 @@ impl Game<'_> {
         let remainder = self
             .items()
             .get(&decision.stack.item)
-            .and_then(|info| info.use_remainder.as_deref())
-            .map(std::sync::Arc::<str>::from);
-        let remainder = horizon_client::item_sync::use_remainder(
-            &decision.stack,
-            remainder.map(|value| value.to_string()),
-        )
-        .map(std::sync::Arc::<str>::from);
+            .and_then(|info| info.use_remainder.clone());
+        let remainder = horizon_client::item_sync::use_remainder(&decision.stack, remainder);
         let dim = self.dim;
         let consumed = std::cell::OnceCell::new();
         let result: Result<bool, ()> = mod_api::run_transaction(self, |game, _| {

@@ -6,6 +6,7 @@
 //! inline object is the condition itself (`LootItemCondition.DIRECT_CODEC`,
 //! dispatched on its `type`).
 use super::LootContext;
+use horizon_core::identifier::full;
 use horizon_core::random::RandomSource;
 use serde_json::Value;
 
@@ -15,6 +16,7 @@ impl<R: RandomSource> LootContext<'_, R> {
     /// root) keeps the two ids vanilla's own block tables name readable as
     /// their own kinds, as this engine read every string before the registry.
     pub(super) fn named_condition(&self, id: &str, random: &mut R) -> bool {
+        let id = &*full(id);
         match self.items.predicates.get(id) {
             Some(condition) => horizon_world::loot::nesting::follow("predicate", id)
                 .is_some_and(|_active| self.condition(condition, random)),

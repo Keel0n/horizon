@@ -13,12 +13,111 @@ fn scheduled_tick_in_range(
     }
 }
 
+impl GameLevel<'_> {
+    /// An integrated window keeps prepared items, and a remote gameplay
+    /// table need not include fluid tags. Read the tags the server sent in
+    /// configuration or on reload, including an authoritative empty tag.
+    fn synced_tag_contains(&self, registry: &str, tag: &str, member: &str) -> Option<bool> {
+        let names = self.synced_tags.as_ref()?;
+        let tags = names.dynamic.tags.get(registry)?;
+        let builtin = names.builtin.get(registry);
+        Some(tags.get(tag).is_some_and(|ids| {
+            ids.iter().any(|&id| {
+                builtin
+                    .and_then(|table| table.name(id))
+                    .or_else(|| names.dynamic.name(registry, id))
+                    == Some(member)
+            })
+        }))
+    }
+
+    fn install_block_entity(
+        &mut self,
+        pos: BlockPos,
+        mut nbt: horizon_core::nbt::Compound,
+        feature_state: Option<BlockStateId>,
+    ) {
+        use horizon_core::nbt::Tag;
+        for (k, v) in [("x", pos.x), ("y", pos.y), ("z", pos.z)] {
+            nbt.insert(k.into(), Tag::Int(v));
+        }
+        let block = feature_state.unwrap_or_else(|| self.world.block(pos.x, pos.y, pos.z));
+        let Some(state) = self.registry.state(block) else {
+            return;
+        };
+        let name = &state.name;
+        let tag = Tag::Compound(nbt);
+        if let Some((key, mut entity)) =
+            horizon_client::save::decode_block_entity_for_block(&tag, name)
+        {
+            entity.clean_stacks(&self.items.component_defaults);
+            let resolves = matches!(&entity, BlockEntity::Sign(sign) if sign.allow_op_features);
+            if resolves && !self.client_side {
+                self.emit(LevelEvent::OperatorSignText { pos });
+            }
+            if feature_state.is_some() {
+                // As when promoting a proto chunk, keep metadata beside the model. Install
+                // pending loot now: another write in this journal can replace the chest.
+                use horizon_client::{save, world::BlockEntityExtras};
+                let custom_name = super::block_items::loaded_block_name(&entity, &tag);
+                self.world.set_block_name(key, custom_name);
+                let mut source = tag;
+                let pending_loot = if save::randomizable_container(&entity, name) {
+                    let pending = save::PendingContainerLoot::from_tag(&source);
+                    if let Tag::Compound(map) = &mut source {
+                        save::PendingContainerLoot::clear_tags(map);
+                    }
+                    pending
+                } else {
+                    None
+                };
+                self.world.set_block_entity_extras(
+                    key,
+                    BlockEntityExtras {
+                        source: Some(source),
+                        pending_loot,
+                    },
+                );
+                self.world.block_entities.insert(key, entity);
+                let stored = self.world.block_entities.stored(key);
+                self.world.mark_dirty((stored.0 >> 4, stored.2 >> 4));
+                self.emit(LevelEvent::BlockEvent {
+                    pos,
+                    state: block,
+                    kind: "feature_block_entity",
+                });
+                return;
+            }
+            self.world.block_entities.insert(key, entity);
+            if tag.get("LootTable").is_some()
+                || tag
+                    .get(horizon_client::block_entity_nbt::WAITING_LOOT)
+                    .is_some()
+            {
+                self.emit(LevelEvent::ContainerLootTable { pos, tag });
+            }
+        }
+    }
+}
+
 impl LevelAccess for GameLevel<'_> {
     fn infiniburn(&self) -> Option<&horizon_world::level::data::BlockSet> {
         self.world.infiniburn.as_deref()
     }
     fn golem_heads(&self) -> Option<&horizon_world::level::data::BlockSet> {
         self.world.golem_heads.as_deref()
+    }
+    fn block_tag_contains(&self, tag: &str, block: &str) -> Option<bool> {
+        Some(
+            self.synced_tag_contains("minecraft:block", tag, block)
+                .unwrap_or_else(|| self.items.block_in_tag(tag, block)),
+        )
+    }
+    fn fluid_tag_contains(&self, tag: &str, fluid: &str) -> Option<bool> {
+        Some(
+            self.synced_tag_contains("minecraft:fluid", tag, fluid)
+                .unwrap_or_else(|| self.items.fluid_in_tag(tag, fluid)),
+        )
     }
     fn cake_can_eat(&self, vanilla: bool) -> bool {
         if self.cake_probe {
@@ -66,6 +165,23 @@ impl LevelAccess for GameLevel<'_> {
     fn ensure_block_entity(&mut self, pos: BlockPos, state: BlockStateId) {
         let key = (pos.x, pos.y, pos.z);
         if !self.world.block_entities.stateful_entity(state.0)
+            || self.world.block_entities.get(&key).is_some()
+        {
+            return;
+        }
+        if let Some(entity) = self.new_block_entity_for_state(state) {
+            self.world.block_entities.insert(key, entity);
+        }
+    }
+    fn ensure_companion_block_entity(&mut self, pos: BlockPos, state: BlockStateId) {
+        let key = (pos.x, pos.y, pos.z);
+        let declared = self
+            .registry
+            .state(state)
+            .is_some_and(|s| horizon_client::block_entity_types::type_for(&s.name).is_some());
+        // A state-aware one was made in the write itself.
+        if !declared
+            || self.world.block_entities.stateful_entity(state.0)
             || self.world.block_entities.get(&key).is_some()
         {
             return;
@@ -183,6 +299,13 @@ impl LevelAccess for GameLevel<'_> {
             self.native_fluid_tick(self.dimension, pos, fluid, &mut cancel);
         }
         !cancel
+    }
+    fn fluid_gravity(&self, pos: BlockPos, fluid: &'static str) -> Direction {
+        let mut down = Direction::Down;
+        if self.native_authoritative {
+            self.native_fluid_gravity(self.dimension, pos, fluid, &mut down);
+        }
+        down
     }
     fn allow_fluid_level_change(
         &self,
@@ -437,6 +560,10 @@ impl LevelAccess for GameLevel<'_> {
         destroy: &[BlockPos],
     ) {
         self.piston_moved(piston, direction, extending, push, destroy);
+    }
+    fn has_signal_source_hook(&self) -> bool {
+        self.native_authoritative
+            && mod_api::__private::has_scoped_hook(mod_api::HookId::IsSignalSource)
     }
     fn adjust_signal_source(&self, state: BlockStateId, vanilla: bool) -> bool {
         let mut source = vanilla;
@@ -718,6 +845,43 @@ impl LevelAccess for GameLevel<'_> {
                 Some(PlacementSource::Directional { direction })
             }
             _ => None,
+        }
+    }
+    fn before_can_be_replaced(
+        &self,
+        ticks: &Ticks,
+        pos: BlockPos,
+        state: BlockStateId,
+        context: &PlacementContext,
+        replaceable: &mut Option<bool>,
+    ) {
+        // Asked on both sides, as vanilla asks `BlockBehaviour.canBeReplaced`.
+        if crate::game::api_values::block_state::block_listens(
+            mod_api::HookId::CanBeReplaced,
+            state,
+        ) {
+            let key = (pos.x, pos.y, pos.z);
+            let block_entity = self
+                .api_level
+                .zip(self.world.block_entities.generation(&key))
+                .map(|(level, generation)| {
+                    mod_api::__private::game::block_entity_ref(
+                        level,
+                        [pos.x, pos.y, pos.z],
+                        generation,
+                    )
+                });
+            super::mod_api_host::LevelView::new(self, ticks).native_can_be_replaced(
+                native_hooks::CanBeReplacedCall {
+                    dimension: self.dimension,
+                    pos,
+                    state,
+                    block_entity,
+                    context,
+                    stack: self.placed_stack.as_ref(),
+                    replaceable,
+                },
+            );
         }
     }
     #[allow(clippy::option_option)]
@@ -1067,6 +1231,11 @@ impl LevelAccess for GameLevel<'_> {
         {
             return None;
         }
+        if self.client_side {
+            // What the server has a block do here (a piston's push) ends a client mod's ghosts, as
+            // its block updates do.
+            self.world.end_ghost([pos.x, pos.y, pos.z]);
+        }
         let previous = self.world.block(pos.x, pos.y, pos.z);
         self.world
             .set_with_notification(pos.x, pos.y, pos.z, state, false)
@@ -1393,26 +1562,19 @@ impl LevelAccess for GameLevel<'_> {
         }
         self.remove_entity(pos, old, side_effects)
     }
-    fn load_block_entity(&mut self, pos: BlockPos, mut nbt: horizon_core::nbt::Compound) {
-        use horizon_core::nbt::Tag;
-        for (k, v) in [("x", pos.x), ("y", pos.y), ("z", pos.z)] {
-            nbt.insert(k.into(), Tag::Int(v));
-        }
-        let block = self.world.block(pos.x, pos.y, pos.z);
-        let Some(block) = self.registry.state(block) else {
-            return;
-        };
-        let name = &block.name;
-        let tag = Tag::Compound(nbt);
-        if let Some((key, mut entity)) =
-            horizon_client::save::decode_block_entity_for_block(&tag, name)
-        {
-            entity.clean_stacks(&self.items.component_defaults);
-            self.world.block_entities.insert(key, entity);
-            if tag.get("LootTable").is_some() || tag.get(horizon_client::block_entity_nbt::WAITING_LOOT).is_some() {
-                self.emit(LevelEvent::ContainerLootTable { pos, tag });
-            }
-        }
+    fn load_block_entity(&mut self, pos: BlockPos, nbt: horizon_core::nbt::Compound) {
+        self.install_block_entity(pos, nbt, None);
+    }
+    fn can_write_mod_feature(&self, pos: BlockPos) -> bool {
+        !self.client_side && !self.debug && self.is_loaded(pos)
+    }
+    fn load_feature_block_entity(
+        &mut self,
+        pos: BlockPos,
+        state: BlockStateId,
+        nbt: horizon_core::nbt::Compound,
+    ) {
+        self.install_block_entity(pos, nbt, Some(state));
     }
     fn create_feature_spawner(&mut self, pos: BlockPos, nbt: horizon_core::nbt::Compound) {
         // Guard at the owner/insert boundary as well as the live feature sink.

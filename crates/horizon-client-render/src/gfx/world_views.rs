@@ -230,6 +230,7 @@ impl Renderer {
                     .or_insert_with(|| Target::new(&self.device, view.size, format))
             };
             let camera = ViewCamera::new(view, frame.camera, frame.depth_far);
+            let tan_half_fov = (view.fov_degrees.to_radians() / 2.0).tan();
             let globals = Globals {
                 view_proj: camera.view_proj.to_cols_array_2d(),
                 inverse_view: camera.view.inverse().to_cols_array_2d(),
@@ -237,10 +238,15 @@ impl Renderer {
                     lists.globals.misc[0],
                     lists.globals.misc[1],
                     camera.aspect,
-                    (view.fov_degrees.to_radians() / 2.0).tan(),
+                    tan_half_fov,
                 ],
                 outline_params: super::outline_params(view.size[0], view.size[1]),
-                view_origin: [camera.offset.x, camera.offset.y, camera.offset.z, 0.0],
+                view_origin: [
+                    camera.offset.x,
+                    camera.offset.y,
+                    camera.offset.z,
+                    super::merged_spread(tan_half_fov, view.size[1]),
+                ],
                 world_view: camera.world_view,
                 // The warp is the screen camera's: a mod's own camera sees the world flat.
                 world_warp: [[0.0; 4]; 2],
@@ -372,8 +378,18 @@ impl Renderer {
                 }
             }
         }
+        if let Some(skulls) = self.skull_draws.as_ref() {
+            skulls.draw(
+                &mut pass,
+                &self.entity_group,
+                &self.static_entity_group,
+                &self.indices,
+                view.clip_plane.is_some(),
+            );
+        }
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        if lists.entity_quads > 0 || !self.prepared_draws.is_empty() {
+        let faded = self.entity_batch.classic_models();
+        if lists.entity_quads > 0 || !self.prepared_draws.is_empty() || faded.is_some() {
             let pipeline = match view.clip_plane {
                 Some(_) => &self.world_views.clipped_entities,
                 None => &self.entity_pipeline,
@@ -394,12 +410,23 @@ impl Renderer {
                         core_models: None,
                         vertices: &self.entity_buffer,
                         indices: &self.indices,
+                        blocks: self.block_draws.get(),
+                        clipped: view.clip_plane.is_some(),
                     },
                     self.prepared_models.as_ref(),
                     &self.prepared_instance_buffer,
                     &self.prepared_draws,
                     &self.prepared_ranges,
                 );
+            }
+            if let Some((first, count)) = faded {
+                // The CPU stream follows the GPU-posed models in this buffer.
+                let posed = lists.entity_quads - self.entity_batch.ray_ranges[0].1;
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &self.entity_group, &[]);
+                pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
+                pass.draw_indexed(0..count * 6, ((posed + first) * 4) as i32, 0..1);
             }
         }
         pass.set_bind_group(0, &self.group, &[]);

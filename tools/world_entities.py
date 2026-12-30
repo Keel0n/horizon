@@ -46,7 +46,7 @@ TRANSIENT = {
     'eye_of_ender', 'potion', 'splash_potion', 'lingering_potion', 'experience_bottle', 'fireball',
     'small_fireball', 'dragon_fireball', 'wither_skull', 'shulker_bullet', 'llama_spit', 'firework_rocket',
     'falling_block', 'tnt', 'area_effect_cloud', 'lightning_bolt', 'fishing_bobber', 'wind_charge',
-    'breeze_wind_charge', 'evoker_fangs', 'marker', 'ominous_item_spawner',
+    'breeze_wind_charge', 'evoker_fangs', 'ominous_item_spawner',
 }
 # Mobs that despawn far from players (`removeWhenFarAway` true) unless named or PersistenceRequired.
 DESPAWNS = {
@@ -69,7 +69,7 @@ def chunks(path):
     try:
         if path.stat().st_size < 8192:
             raise ValueError('truncated region header')
-        for pos, raw in anvil_dump.region_payloads(path):
+        for pos, raw in anvil_dump.region_payloads(path, require_complete_locations=True):
             f = io.BytesIO(raw)
             if f.read(1) != b'\x0a':
                 raise ValueError(f'chunk {pos} has no NBT compound root')

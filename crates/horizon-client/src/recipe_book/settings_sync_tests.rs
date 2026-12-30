@@ -7,7 +7,7 @@ fn registered() -> BTreeSet<String> {
     ["demo:pot", "demo:oven"].map(str::to_owned).into()
 }
 #[test]
-fn authoritative_screen_pair_reconnect_and_pending_intent() {
+fn authoritative_screen_pair_reconnect_and_stale_requests() {
     let mut saved = CustomBooks::default();
     let mut server = Authority::negotiate(7, registered().into_iter().collect(), &registered());
     let mut client = ClientView::default();
@@ -22,13 +22,6 @@ fn authoritative_screen_pair_reconnect_and_pending_intent() {
     assert!(client.receive(reply, &registered()));
     assert_eq!(saved.get("demo:pot"), flags(true, true));
     assert_eq!(saved.get("demo:oven"), flags(false, false));
-    // A pending request is not passed to the authority and never reaches saved state.
-    let _pending = Message::Request {
-        epoch: 7,
-        number: 3,
-        key: "demo:pot".into(),
-        flags: flags(false, true),
-    };
     let reconnected = Authority::negotiate(8, registered().into_iter().collect(), &registered());
     let mut next = ClientView::default();
     assert!(next.receive(reconnected.snapshot(&saved), &registered()));

@@ -25,11 +25,8 @@ fn bridge(kind: i32, r: &mut Reader, w: &mut Writer, up: bool) -> Option<Result<
     Some(match kind {
         component::CONSUMABLE if !quirks.components_before_1_21_2 => consumable(r, w, up),
         component::EQUIPPABLE if !quirks.components_before_1_21_6 => equippable(r, w, up),
-        component::INSTRUMENT
-            if !quirks.either_holders_and_tag_resistance && !quirks.components_before_1_21_5 =>
-        {
-            instrument(r, w, up)
-        }
+        // Earlier instruments measure duration in ticks and have their own codec in v1_21_1.
+        component::INSTRUMENT if !quirks.components_before_1_21_2 => instrument(r, w, up),
         component::JUKEBOX_PLAYABLE
             if !quirks.either_holders_and_tag_resistance && !quirks.components_before_1_21_5 =>
         {
@@ -136,10 +133,17 @@ fn instrument(r: &mut Reader, w: &mut Writer, up: bool) -> Result<()> {
             sound(r, w)?;
             w.f32(r.f32()?);
             w.f32(r.f32()?);
-            w.varint(r.varint()?);
+            // Instrument.DIRECT_STREAM_CODEC gained durability_damage in 26.3.
+            if !super::older_than_26_3() {
+                w.varint(r.varint()?);
+            } else if up {
+                w.varint(0);
+            } else {
+                r.varint()?;
+            }
             w.nbt(&r.nbt()?);
         }
-        id => {
+        id @ 1.. => {
             let mapped = if up {
                 ids::synced_up("minecraft:instrument", id - 1)
             } else {
@@ -152,6 +156,7 @@ fn instrument(r: &mut Reader, w: &mut Writer, up: bool) -> Result<()> {
             }
             w.varint(mapped + 1);
         }
+        _ => return Err(Error::new("negative instrument holder")),
     }
     Ok(())
 }
@@ -192,15 +197,15 @@ fn holder_set(r: &mut Reader, w: &mut Writer, map: impl Fn(i32) -> i32) -> Resul
             w.string(&r.string(32767)?);
         }
         n => {
-            let count =
-                usize::try_from(n - 1).map_err(|_| Error::new("negative holder set size"))?;
+            let count = usize::try_from(n).map_err(|_| Error::new("negative holder set size"))? - 1;
             if count > r.remaining() {
                 return Err(Error::new("holder set past the end"));
             }
-            let mut kept = Vec::with_capacity(count);
+            let mut kept = r.vec_for(count)?;
             for _ in 0..count {
                 let id = map(r.varint()?);
                 if id >= 0 {
+                    Reader::grow_charged(&mut kept, count);
                     kept.push(id);
                 }
             }
@@ -238,15 +243,29 @@ fn typed_data(kind: i32, r: &mut Reader, w: &mut Writer) -> Result<()> {
     Ok(())
 }
 
+/// The outer vector is already charged. Keeping a translated entry also
+/// keeps its spare capacity until the collection is written out.
+fn keep_entry(
+    r: &mut Reader,
+    entries: &mut Vec<Vec<u8>>,
+    count: usize,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    r.charge(bytes.capacity())?;
+    Reader::grow_charged(entries, count);
+    entries.push(bytes);
+    Ok(())
+}
+
 fn bees(r: &mut Reader, w: &mut Writer) -> Result<()> {
     let n = r.count(r.remaining())?;
-    let mut occupants = Vec::with_capacity(n);
+    let mut occupants = r.vec_for(n)?;
     for _ in 0..n {
         let mut occupant = Writer::new();
         typed_data(component::ENTITY_DATA, r, &mut occupant)?;
         occupant.varint(r.varint()?);
         occupant.varint(r.varint()?);
-        occupants.push(occupant.data);
+        keep_entry(r, &mut occupants, n, occupant.data)?;
     }
     w.varint(occupants.len() as i32);
     for occupant in occupants {
@@ -368,7 +387,7 @@ fn block_set(r: &mut Reader, w: &mut Writer) -> Result<()> {
 
 fn block_predicates(r: &mut Reader, w: &mut Writer) -> Result<()> {
     let n = r.count(r.remaining())?;
-    let mut predicates = Vec::with_capacity(n);
+    let mut predicates = r.vec_for(n)?;
     for _ in 0..n {
         let mut predicate = Writer::new();
         if r.bool()? {
@@ -379,7 +398,7 @@ fn block_predicates(r: &mut Reader, w: &mut Writer) -> Result<()> {
         }
         block_properties_and_nbt(r, &mut predicate)?;
         let exact_count = r.count(r.remaining())?;
-        let mut exact = Vec::with_capacity(exact_count);
+        let mut exact = r.vec_for(exact_count)?;
         let up = ids::reading_older();
         for _ in 0..exact_count {
             if up {
@@ -389,7 +408,7 @@ fn block_predicates(r: &mut Reader, w: &mut Writer) -> Result<()> {
                     // Typed values may still have the older wire layout in the input slice.
                     let _pinned = ids::pinned();
                     value.write(kind, &mut component);
-                    exact.push(component.data);
+                    keep_entry(r, &mut exact, exact_count, component.data)?;
                 }
             } else {
                 let raw = r.varint()?;
@@ -410,7 +429,7 @@ fn block_predicates(r: &mut Reader, w: &mut Writer) -> Result<()> {
                         converted.as_deref(),
                         &mut component,
                     );
-                    exact.push(component.data);
+                    keep_entry(r, &mut exact, exact_count, component.data)?;
                 }
             }
         }
@@ -444,7 +463,7 @@ fn block_predicates(r: &mut Reader, w: &mut Writer) -> Result<()> {
         }
         predicate.varint(kept);
         predicate.bytes(&partials.data);
-        predicates.push(predicate.data);
+        keep_entry(r, &mut predicates, n, predicate.data)?;
     }
     w.varint(predicates.len() as i32);
     for predicate in predicates {
@@ -543,13 +562,14 @@ fn sound(r: &mut Reader, w: &mut Writer) -> Result<()> {
                 w.bool(false);
             }
         }
-        id => {
+        id @ 1.. => {
             let mapped = ids::sound_event(id - 1);
             if mapped < 0 {
                 return Err(Error::new("sound absent from the other side's registry"));
             }
             w.varint(mapped + 1);
         }
+        _ => return Err(Error::new("negative sound holder")),
     }
     Ok(())
 }
@@ -563,12 +583,12 @@ fn consume_effect(r: &mut Reader, w: &mut Writer) -> Result<()> {
         0 => {
             w.varint(0);
             let n = r.count(r.remaining())?;
-            let mut effects = Vec::with_capacity(n);
+            let mut effects = r.vec_for(n)?;
             for _ in 0..n {
                 let mut effect = Writer::new();
                 mob_effect(r, &mut effect)?;
                 if !effect.data.is_empty() {
-                    effects.push(effect.data);
+                    keep_entry(r, &mut effects, n, effect.data)?;
                 }
             }
             w.varint(effects.len() as i32);
@@ -597,7 +617,7 @@ fn consume_effect(r: &mut Reader, w: &mut Writer) -> Result<()> {
 }
 
 fn mob_effect(r: &mut Reader, w: &mut Writer) -> Result<()> {
-    let id = map_effect(r.varint()?)?;
+    let id = map_effect(r.varint()?);
     if id >= 0 {
         w.varint(id);
         effect_details(r, w)?;
@@ -624,41 +644,17 @@ fn effect_details(r: &mut Reader, w: &mut Writer) -> Result<()> {
 }
 
 fn effect_set(r: &mut Reader, w: &mut Writer) -> Result<()> {
-    match r.varint()? {
-        0 => {
-            w.varint(0);
-            w.string(&r.string(32767)?);
-        }
-        n => {
-            let count =
-                usize::try_from(n - 1).map_err(|_| Error::new("negative holder set size"))?;
-            if count > r.remaining() {
-                return Err(Error::new("holder set past the end"));
-            }
-            let mut kept = Vec::with_capacity(count);
-            for _ in 0..count {
-                let id = map_effect(r.varint()?)?;
-                if id >= 0 {
-                    kept.push(id);
-                }
-            }
-            w.varint(kept.len() as i32 + 1);
-            for id in kept {
-                w.varint(id);
-            }
-        }
-    }
-    Ok(())
+    holder_set(r, w, map_effect)
 }
 
-fn map_effect(id: i32) -> Result<i32> {
+fn map_effect(id: i32) -> i32 {
     let Some((ids, way)) = ids::active() else {
-        return Ok(id);
+        return id;
     };
-    Ok(match way {
+    match way {
         ids::Way::Up => ids.mob_effect.up(id).unwrap_or(-1),
         ids::Way::Down => ids.mob_effect.down(id).unwrap_or(-1),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -672,6 +668,72 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    fn write_horn(version: ServerVersion, instrument: &str) -> Vec<u8> {
+        use crate::{
+            buf::Codec,
+            item::{Slot, Stack},
+        };
+        let mut horn = Stack::new(1530, 1);
+        horn.added
+            .push((component::INSTRUMENT, Component::Raw(bytes(instrument))));
+        let mut w = Writer::new();
+        let _down = ids::renumbering(version.ids().unwrap(), ids::Way::Down);
+        Slot::write(&Some(horn), &mut w);
+        w.data
+    }
+
+    #[test]
+    fn direct_instruments_use_the_peers_sound_registry_before_26_3() {
+        use crate::{buf::Codec, item::Slot};
+        // entity.cow.ambient is 315 pinned, 450 in 26.2, 369 in 1.21.5 and 367 in 1.21.4.
+        // Only 1.21.5 of these three wraps the instrument in an EitherHolder.
+        let pinned = "00bc023f40000042400000030800034d6f6f"; // 0.75 s, 48 blocks, 3 damage, "Moo"
+        for (version, wire) in [
+            (
+                ServerVersion::V26_2,
+                "01e70a01003d00c3033f400000424000000800034d6f6f",
+            ),
+            (
+                ServerVersion::V1_21_5,
+                "01f3090100340100f2023f400000424000000800034d6f6f",
+            ),
+            (
+                ServerVersion::V1_21_4,
+                "01e80901003200f0023f400000424000000800034d6f6f",
+            ),
+        ] {
+            let wire = bytes(wire);
+            assert_eq!(write_horn(version, pinned), wire, "{version:?}");
+            // An older stack comes back with the pinned sound and zero durability damage.
+            let _up = ids::renumbering(version.ids().unwrap(), ids::Way::Up);
+            let mut r = Reader::new(&wire);
+            let horn = Slot::read(&mut r).unwrap().unwrap();
+            assert_eq!(r.remaining(), 0, "{version:?}");
+            assert_eq!(
+                horn.component(component::INSTRUMENT),
+                Some(&Component::Raw(bytes(
+                    "00bc023f40000042400000000800034d6f6f"
+                ))),
+                "{version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_direct_instrument_whose_sound_the_client_lacks_is_left_out_of_the_patch() {
+        // Neither the regular patch writer nor the pre-1.21.5 writer can send
+        // entity.chicken_picky.step (261). The horn itself still goes through.
+        let pinned = "0086023f40000042400000030800034d6f6f";
+        assert_eq!(
+            write_horn(ServerVersion::V26_2, pinned),
+            bytes("01e70a0000")
+        );
+        assert_eq!(
+            write_horn(ServerVersion::V1_21_4, pinned),
+            bytes("01e8090000")
+        );
     }
 
     fn normalise(kind: i32, old: &[u8]) -> (i32, Vec<u8>) {
@@ -797,6 +859,60 @@ mod tests {
         expected.varint(0);
         expected.varint(0);
         assert_eq!(w.data, expected.data);
+    }
+
+    #[test]
+    fn translated_collections_share_the_packet_heap_budget() {
+        let _up = ids::renumbering(ServerVersion::V26_3.ids().unwrap(), ids::Way::Up);
+        for (kind, old, left) in [
+            (component::REPAIRABLE, "02fa07", 0),      // one holder
+            (component::BEES, "01650a000305", 0),      // one occupant
+            (component::CAN_BREAK, "010000000000", 0), // one predicate
+            // Room for the outer predicate and its bytes, but not a second list.
+            (
+                component::CAN_BREAK,
+                "010000000112000000",
+                size_of::<Vec<u8>>() + 10,
+            ),
+            // Apply one mob effect, then a separate case removing one effect by id.
+            (
+                component::DEATH_PROTECTION,
+                "010001010000000000003f800000",
+                0,
+            ),
+            (component::DEATH_PROTECTION, "01010201", 0),
+        ] {
+            let data = bytes(old);
+            let mut fresh = Reader::new(&data);
+            assert!(read(kind, &mut fresh).unwrap().is_some(), "{old}");
+            assert_eq!(fresh.remaining(), 0, "{old}");
+            let mut spent = Reader::new(&data);
+            spent.charge(crate::buf::MAX_PACKET_HEAP - left).unwrap();
+            assert!(read(kind, &mut spent).is_err(), "{old}");
+        }
+    }
+
+    #[test]
+    fn a_retained_entry_must_fit_including_its_spare_capacity() {
+        let mut reader = Reader::new(&[]);
+        let mut entries = reader.vec_for(1).unwrap();
+        reader
+            .charge(crate::buf::MAX_PACKET_HEAP - size_of::<Vec<u8>>() - 16)
+            .unwrap();
+        let mut entry = Vec::with_capacity(64);
+        entry.push(1);
+        assert!(keep_entry(&mut reader, &mut entries, 1, entry).is_err());
+        assert!(entries.is_empty());
+        keep_entry(&mut reader, &mut entries, 1, vec![1]).unwrap();
+        assert_eq!(entries, [vec![1]]);
+    }
+
+    #[test]
+    fn translated_holder_counts_reject_the_most_negative_varint() {
+        let _up = ids::renumbering(ServerVersion::V26_3.ids().unwrap(), ids::Way::Up);
+        let mut count = Writer::new();
+        count.varint(i32::MIN);
+        assert!(read(component::REPAIRABLE, &mut Reader::new(&count.data)).is_err());
     }
 
     #[test]

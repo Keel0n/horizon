@@ -52,7 +52,7 @@ fn mesh(game: &super::Game<'_>, sy: i32) -> SectionMesh {
         nether_shading: false,
         shader_pack_lighting: false,
         separate_ao: false,
-        shader_pack: false,
+        shader_pack: game.renderer.as_ref().unwrap().shader_pack_kind() == Some("iris"),
         looks: s.looks,
         assets: &context.assets,
         render: &context.render,
@@ -153,6 +153,68 @@ fn upload(game: &mut super::Game<'_>, key: (i32, i32, i32)) {
     frame(game);
 }
 
+/// A material can read each block's own UVs. Switching either way must also retire
+/// the section already uploaded, even when the pack needs no separate quad looks.
+#[test]
+#[ignore = "daily"]
+fn native_material_preserves_block_faces_across_pack_switches() {
+    use horizon_client::mesher::packed;
+
+    let name =
+        "game::shader_pack_looks_tests::native_material_preserves_block_faces_across_pack_switches";
+    if run_fresh_cases(name, "HORIZON_TEST_GREEDY_MATERIAL", &["1"]) {
+        return;
+    }
+    with_client_game(|game| {
+        let (_event_loop, key) = scene(game);
+        game.settings.horizon.greedy_meshing = true;
+        game.settings.smooth_lighting = false;
+        game.settings.biome_blend = 0;
+        game.apply_settings();
+        let brick = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:bricks")
+            .unwrap();
+        let y = game.world.bottom_y() + key.1 * 16 + 6;
+        for x in 4..12 {
+            for z in 4..12 {
+                game.world.set(x, y, z, brick).unwrap();
+            }
+        }
+        let top_faces = |game: &super::Game<'_>| {
+            // Exercise the compact mesher even on software adapters without flat draws.
+            // Upload only the renderer's actual layout in `upload`.
+            let previous = packed::packing();
+            packed::pack_quads(true);
+            let section = mesh(game, key.1);
+            packed::pack_quads(previous);
+            section
+                .solid
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|quad| quad.iter().all(|v| v.pos[1] == 7.0))
+                .count()
+        };
+        frame(game);
+        assert_eq!(top_faces(game), 1);
+        upload(game, key);
+        assert!(game.renderer.as_ref().unwrap().has_section(key));
+        install(game, false);
+        frame(game);
+        assert!(!game.renderer.as_ref().unwrap().has_section(key));
+        assert_eq!(top_faces(game), 64);
+        upload(game, key);
+        assert!(game.renderer.as_ref().unwrap().has_section(key));
+        game.renderer.as_mut().unwrap().drop_shader_packs();
+        frame(game);
+        assert!(!game.renderer.as_ref().unwrap().has_section(key));
+        assert_eq!(top_faces(game), 1);
+    });
+}
+
 /// The game takes up the looks a frame or two after the pack asks for them, and meshes again:
 /// the section is uploaded once it has.
 fn install_and_upload(game: &mut super::Game<'_>, key: (i32, i32, i32), shadow: bool) {
@@ -240,6 +302,119 @@ fn terrain_looks_go_with_the_world_to_a_new_renderer() {
     });
 }
 
+/// Sections the renderer dropped before the new one took its world, as turning off a pack with
+/// a frame of its own does, are still meshed again.
+#[test]
+#[ignore = "daily"]
+fn sections_dropped_before_a_new_renderer_are_meshed_again() {
+    let name =
+        "game::shader_pack_looks_tests::sections_dropped_before_a_new_renderer_are_meshed_again";
+    if run_fresh_cases(name, "HORIZON_TERRAIN_LOOKS", &["1"]) {
+        return;
+    }
+    with_client_game(|game| {
+        let (event_loop, key) = scene(game);
+        frame(game);
+        upload(game, key);
+        let _ = game.renderer.as_mut().unwrap().take_dropped_sections();
+        install(game, false);
+        frame(game);
+        let dropped = game.renderer.as_mut().unwrap().section_looks(key);
+        assert!(dropped.is_none(), "dropped for the looks");
+        make_again(game, &event_loop);
+        assert!(game.renderer.as_mut().unwrap().take_dropped_sections());
+    });
+}
+
+thread_local! {
+    static LAST_UPLOAD: std::cell::Cell<Option<fn(&wgpu::Device)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Change the mesh layout and fail an upload after the replacement has built its last shaders.
+pub(super) fn last_upload(device: &wgpu::Device) {
+    use horizon_client::mesher::packed;
+    if let Some(upload) = LAST_UPLOAD.take() {
+        packed::pack_quads(!packed::packing());
+        upload(device);
+    }
+}
+
+fn invalid_buffer(device: &wgpu::Device) {
+    let _ = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: wgpu::BufferUsages::empty(),
+        mapped_at_creation: false,
+    });
+}
+
+fn oversized_texture(device: &wgpu::Device) {
+    // The largest texture a device names, terabytes that none has.
+    let limits = device.limits();
+    let largest = wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: limits.max_texture_dimension_2d,
+            height: limits.max_texture_dimension_2d,
+            depth_or_array_layers: limits.max_texture_array_layers,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| device.create_texture(&largest));
+    });
+}
+
+/// Video memory has no room for the renderer made in the place of the one that draws, found on
+/// a thread that builds part of it (#29247): the game goes on with the one it has, its world
+/// and its mesh layout.
+#[test]
+#[ignore = "daily"]
+fn a_renderer_without_room_leaves_the_one_that_draws() {
+    use horizon_client::{crash::contain, mesher::packed};
+    let name = "game::shader_pack_looks_tests::a_renderer_without_room_leaves_the_one_that_draws";
+    if run_fresh_cases(name, "HORIZON_TERRAIN_LOOKS", &["1"]) {
+        return;
+    }
+    with_client_game(|game| {
+        let (event_loop, key) = scene(game);
+        install_and_upload(game, key, true);
+        let layout = packed::packing();
+        LAST_UPLOAD.set(Some(oversized_texture));
+        let refused = game.new_renderer(hidden_window(&event_loop));
+        assert!(
+            LAST_UPLOAD.get().is_none(),
+            "the new renderer reached its last upload"
+        );
+        let refused = refused.err().unwrap().to_string();
+        assert_eq!(refused, "video memory is full");
+        assert_eq!(packed::packing(), layout);
+        // Validation still panics, but a caller that catches it can draw and retry.
+        LAST_UPLOAD.set(Some(invalid_buffer));
+        let broken = contain(|| {
+            let _ = game.new_renderer(hidden_window(&event_loop));
+        });
+        assert_eq!(packed::packing(), layout, "after a validation error");
+        let drawing = game.renderer.as_ref().unwrap();
+        for ended in [broken, contain(|| invalid_buffer(&drawing.device))] {
+            let why = ended.unwrap_err();
+            assert!(why.starts_with("wgpu error"), "{why}");
+        }
+        frame(game);
+        held_as_handed(game, key, "the renderer that stayed");
+        make_again(game, &event_loop);
+        install(game, true);
+        frame(game);
+        held_as_handed(game, key, "the retry");
+    });
+}
+
 /// The same with Improved Transparency on: the frames drawn before the pack is back run no pack,
 /// so they would take the transparency path, whose group 2 the pages' looks take (a wgpu
 /// validation panic, "Terrain quad looks" against "Improved transparency"). They draw the
@@ -269,8 +444,9 @@ fn a_world_held_with_looks_draws_without_improved_transparency() {
     });
 }
 
-/// The game's renderer made again on the same device, taking the world (`rebuild_renderer`).
-fn make_again(game: &mut super::Game<'_>, event_loop: &winit::event_loop::EventLoop<()>) {
+fn hidden_window(
+    event_loop: &winit::event_loop::EventLoop<()>,
+) -> std::sync::Arc<winit::window::Window> {
     #[allow(deprecated)]
     let window = event_loop
         .create_window(
@@ -279,7 +455,12 @@ fn make_again(game: &mut super::Game<'_>, event_loop: &winit::event_loop::EventL
                 .with_inner_size(winit::dpi::PhysicalSize::new(320, 240)),
         )
         .unwrap();
-    let mut renderer = game.new_renderer(std::sync::Arc::new(window)).unwrap();
+    std::sync::Arc::new(window)
+}
+
+/// The game's renderer made again on the same device, taking the world (`rebuild_renderer`).
+fn make_again(game: &mut super::Game<'_>, event_loop: &winit::event_loop::EventLoop<()>) {
+    let mut renderer = game.new_renderer(hidden_window(event_loop)).unwrap();
     assert!(renderer.take_world(game.renderer.as_mut().unwrap()));
     game.renderer = Some(renderer);
 }
@@ -423,5 +604,113 @@ fn sections_without_looks_are_dropped_when_looks_turn_on() {
         assert!(game.streaming.looks, "the game meshes with looks");
         upload(game, key);
         held_as_handed(game, key, "meshed again with looks");
+    });
+}
+
+/// Only packs that draw solid terrain in the main view or the shadow map need
+/// individual solid faces. Translucent faces keep their sources through every switch.
+#[test]
+#[ignore = "daily"]
+fn iris_terrain_passes_restore_individual_faces_and_sources() {
+    use horizon_client::mesher::packed;
+    use horizon_shaders::{Macros, Pack, read_properties};
+
+    let name =
+        "game::shader_pack_looks_tests::iris_terrain_passes_restore_individual_faces_and_sources";
+    if run_fresh_cases(name, "HORIZON_TEST_GREEDY_IRIS", &["1"]) {
+        return;
+    }
+    with_client_game(|game| {
+        let (_event_loop, key) = scene(game);
+        game.settings.horizon.greedy_meshing = true;
+        game.settings.smooth_lighting = false;
+        game.settings.biome_blend = 0;
+        game.apply_settings();
+        let brick = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:bricks")
+            .unwrap();
+        let y = game.world.bottom_y() + key.1 * 16 + 6;
+        for x in 4..12 {
+            for z in 4..12 {
+                game.world.set(x, y, z, brick).unwrap();
+            }
+        }
+        let mut translucent = None;
+        for (pass, draws_solid) in [
+            (None, false),
+            (Some("gbuffers_terrain"), true),
+            (None, false),
+            (Some("shadow"), true),
+            (Some("gbuffers_water"), false),
+            (Some("gbuffers_terrain"), true),
+            (Some("shadow_water"), false),
+        ] {
+            let files = tempfile::tempdir().unwrap();
+            let dir = files.path().join("shaders");
+            std::fs::create_dir(&dir).unwrap();
+            if matches!(pass, Some("shadow" | "shadow_water")) {
+                std::fs::write(dir.join("shaders.properties"), "shadow.enabled=true\n").unwrap();
+            }
+            for program in ["composite"].into_iter().chain(pass) {
+                std::fs::write(
+                    dir.join(format!("{program}.vsh")),
+                    "#version 120\nvoid main() { gl_Position = ftransform(); }\n",
+                )
+                .unwrap();
+                let fragment = "#version 120\n/* DRAWBUFFERS:0 */\n\
+                    void main() { gl_FragData[0] = vec4(1.0); }\n";
+                std::fs::write(dir.join(format!("{program}.fsh")), fragment).unwrap();
+            }
+            let pack = Pack::open(files.path()).unwrap();
+            let mut macros = Macros::standard();
+            let (props, _) = read_properties(&pack, &mut macros);
+            let renderer = game.renderer.as_mut().unwrap();
+            let post = renderer.translate_pack(&pack, "", &props, &macros).unwrap();
+            match pass {
+                Some("gbuffers_water") => assert!(post.water.is_some()),
+                Some("shadow_water") => assert!(post.shadow_water.is_some()),
+                _ => {}
+            }
+            renderer
+                .set_shader_pack(0, Some(post), &[])
+                .unwrap()
+                .unwrap();
+            frame(game);
+            assert!(
+                !game.renderer.as_ref().unwrap().has_section(key),
+                "{pass:?}"
+            );
+            // Exercise the compact mesher on software adapters too. The upload
+            // below uses the actual device layout.
+            let previous = packed::packing();
+            packed::pack_quads(true);
+            let section = mesh(game, key.1);
+            packed::pack_quads(previous);
+            let tops = section
+                .solid
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|quad| quad.iter().all(|v| v.pos[1] == 7.0))
+                .count();
+            if draws_solid {
+                assert_eq!(tops, 64, "{pass:?}");
+                assert_eq!(section.solid_sources.len(), section.solid.len() / 4);
+            } else {
+                assert_eq!(tops, 1, "{pass:?}");
+                assert!(section.solid_sources.is_empty());
+            }
+            assert!(!section.translucent_sources.is_empty());
+            if let Some(first) = &translucent {
+                assert_eq!(&section.translucent_sources, first);
+            } else {
+                translucent = Some(section.translucent_sources);
+            }
+            upload(game, key);
+            assert!(game.renderer.as_ref().unwrap().has_section(key));
+        }
     });
 }

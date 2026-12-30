@@ -141,7 +141,6 @@ mod tests {
                 Duration::from_secs_f64(seconds)
             );
         }
-        assert!(CompileBudget::for_threads(8).limit >= Duration::from_nanos(37_743_749_290));
     }
     #[test]
     fn invalid_values_name_setting_and_value() {

@@ -2,7 +2,7 @@
 //! `ClientboundPlayerInfoUpdatePacket`.
 use crate::{
     Result,
-    buf::{Codec, List, Reader, Uuid, Writer},
+    buf::{Codec, List, Opt, Reader, TrustedNbt, Uuid, Writer},
     packet,
     packets::login::Property,
 };
@@ -60,11 +60,7 @@ impl Codec<PlayerInfoUpdate> for PlayerInfoUpdate {
                 e.latency = Some(r.varint()?);
             }
             if actions & 32 != 0 {
-                e.display_name = Some(if r.bool()? {
-                    Some(r.nbt_trusted()?)
-                } else {
-                    None
-                });
+                e.display_name = Some(Opt::<TrustedNbt>::read(r)?);
             }
             if actions & 64 != 0 {
                 e.list_order = Some(r.varint()?);
@@ -106,11 +102,7 @@ impl Codec<PlayerInfoUpdate> for PlayerInfoUpdate {
                 w.varint(e.latency.unwrap_or(0));
             }
             if v.actions & 32 != 0 {
-                let name = e.display_name.clone().flatten();
-                w.bool(name.is_some());
-                if let Some(t) = &name {
-                    w.nbt(t);
-                }
+                Opt::<TrustedNbt>::write(e.display_name.as_ref().unwrap_or(&None), w);
             }
             if v.actions & 64 != 0 {
                 w.varint(e.list_order.unwrap_or(0));
@@ -123,7 +115,8 @@ impl Codec<PlayerInfoUpdate> for PlayerInfoUpdate {
 }
 
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
-impl crate::retained::OwnedHeap for PlayerInfo {
+use crate::retained::OwnedHeap;
+impl OwnedHeap for PlayerInfo {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             uuid,
@@ -137,25 +130,22 @@ impl crate::retained::OwnedHeap for PlayerInfo {
             list_order,
             show_hat,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(uuid))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(name))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(properties))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(chat_session))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(game_mode))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(listed))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(latency))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(display_name))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(list_order))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(show_hat))
+        OwnedHeap::owned_heap_bytes(uuid)
+            .saturating_add(OwnedHeap::owned_heap_bytes(name))
+            .saturating_add(OwnedHeap::owned_heap_bytes(properties))
+            .saturating_add(OwnedHeap::owned_heap_bytes(chat_session))
+            .saturating_add(OwnedHeap::owned_heap_bytes(game_mode))
+            .saturating_add(OwnedHeap::owned_heap_bytes(listed))
+            .saturating_add(OwnedHeap::owned_heap_bytes(latency))
+            .saturating_add(OwnedHeap::owned_heap_bytes(display_name))
+            .saturating_add(OwnedHeap::owned_heap_bytes(list_order))
+            .saturating_add(OwnedHeap::owned_heap_bytes(show_hat))
     }
 }
-impl crate::retained::OwnedHeap for PlayerInfoUpdate {
+impl OwnedHeap for PlayerInfoUpdate {
     fn owned_heap_bytes(&self) -> usize {
         let Self { actions, entries } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(actions))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(entries))
+        OwnedHeap::owned_heap_bytes(actions).saturating_add(OwnedHeap::owned_heap_bytes(entries))
     }
 }
 // End generated retained traversals.

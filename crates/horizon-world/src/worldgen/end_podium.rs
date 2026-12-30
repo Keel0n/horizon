@@ -6,8 +6,8 @@ use super::{
     optional,
     placement::{PlacementContext, PlacementQueryError},
 };
-use crate::registry::BlockStateId;
-use std::{collections::BTreeSet, sync::Arc};
+use crate::registry::{BlockStateId, StateSet};
+use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct EndPodiumFeature {
     active: bool,
@@ -16,7 +16,7 @@ pub struct EndPodiumFeature {
     end_stone: BlockStateId,
     portal: BlockStateId,
     torches: [BlockStateId; 4],
-    same_blocks: [Arc<BTreeSet<BlockStateId>>; 3],
+    same_blocks: [Arc<StateSet>; 3],
 }
 #[derive(Debug)]
 pub enum EndPodiumError<E> {
@@ -35,7 +35,7 @@ impl<E: std::fmt::Display> std::fmt::Display for EndPodiumError<E> {
 }
 impl<E: std::error::Error + 'static> std::error::Error for EndPodiumError<E> {}
 impl EndPodiumFeature {
-    pub fn from_json(json: &str, bindings: &FeatureBlockBindings<'_>) -> Result<Self, DecodeError> {
+    pub fn from_json(json: &str, bindings: &FeatureBlockBindings) -> Result<Self, DecodeError> {
         let object: Object = serde_json::from_str(json)?;
         let active = optional(&object, "active")
             .map(|v| serde_json::from_str(v.get()))

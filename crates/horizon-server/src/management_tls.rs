@@ -5,7 +5,7 @@
 //! one instead (a self-signed certificate in `.horizon/`), so turning the protocol on is enough, and logs the
 //! certificate's fingerprint for clients to pin.
 
-use horizon_platform::server_files::properties::{OsEntropy, generate_secret_key};
+use horizon_platform::server_files::properties::generate_secret_key;
 use p12_keystore::{Certificate, KeyStore, KeyStoreEntry, PrivateKeyChain};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
@@ -120,7 +120,7 @@ pub fn generate_at(dir: &Path, path: &str, host: &str) -> Result<String, String>
             [certificate],
         )),
     );
-    let password = generate_secret_key(&mut OsEntropy);
+    let password = generate_secret_key()?;
     let data = store.writer(&password).write().map_err(|e| e.to_string())?;
     let file = dir.join(path);
     if let Some(parent) = file.parent() {

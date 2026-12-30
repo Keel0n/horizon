@@ -60,7 +60,7 @@ struct Discovery {
     pos: [i32; 3],
     side: Option<crate::Direction>,
     // Each registration belongs to exactly one capability.
-    registration: *const CapabilityPart<BlockProviderOf>,
+    registration: *const std::sync::atomic::AtomicBool,
 }
 
 thread_local! {
@@ -229,6 +229,34 @@ pub(crate) fn ask_providers<O, P: ?Sized + 'static, T: ?Sized>(
     }
 }
 
+// Provider handles can be asked after a reentrant fixture replacement. In a
+// test retain just the selected providers, with their shared disable flags.
+#[repr(transparent)]
+pub(crate) struct ProviderList<P: 'static>(
+    #[cfg(any(test, feature = "testing"))] Vec<CapabilityPart<P>>,
+    #[cfg(not(any(test, feature = "testing")))] &'static [CapabilityPart<P>],
+);
+
+impl<P> std::ops::Deref for ProviderList<P> {
+    type Target = [CapabilityPart<P>];
+
+    fn deref(&self) -> &Self::Target {
+        #[cfg(any(test, feature = "testing"))]
+        return &self.0;
+        #[cfg(not(any(test, feature = "testing")))]
+        self.0
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn provider_list<P: Clone>(parts: &[CapabilityPart<P>]) -> ProviderList<P> {
+    ProviderList(parts.to_vec())
+}
+#[cfg(not(any(test, feature = "testing")))]
+pub(crate) fn provider_list<P>(parts: &'static [CapabilityPart<P>]) -> ProviderList<P> {
+    ProviderList(parts)
+}
+
 /// Borrow the installed block-entity and block provider slices when `table` is the process's
 /// `InstalledProviders`. Returns `None` for custom or WASM-guest provider tables.
 pub(crate) fn installed_block_providers(
@@ -236,10 +264,7 @@ pub(crate) fn installed_block_providers(
     name: &str,
     kind: Option<crate::BlockEntityTypeKey>,
     block: Option<crate::BlockKey>,
-) -> Option<(
-    &'static [CapabilityPart<BlockProviderOf>],
-    &'static [CapabilityPart<BlockProviderOf>],
-)> {
+) -> Option<(ProviderList<BlockProviderOf>, ProviderList<BlockProviderOf>)> {
     if !std::ptr::eq(
         table as *const dyn crate::CapabilityProviders as *const (),
         (&InstalledProviders as &dyn crate::CapabilityProviders)
@@ -251,8 +276,8 @@ pub(crate) fn installed_block_providers(
     let kind = kind.and_then(crate::content::registry_keys::block_entity_type_name);
     let block = block.and_then(crate::content::registry_keys::block_id);
     Some((
-        providers_at(&keys.capabilities, name, kind),
-        providers_at(&keys.block_capabilities, name, block),
+        provider_list(providers_at(&keys.capabilities, name, kind)),
+        provider_list(providers_at(&keys.block_capabilities, name, block)),
     ))
 }
 
@@ -286,7 +311,7 @@ pub(crate) fn ask_block_providers_ref<T: ?Sized + 'static>(
             level: Some(at.level),
             pos: at.pos,
             side: at.side,
-            registration: part,
+            registration: Arc::as_ptr(&part.disabled),
         }) else {
             continue;
         };
@@ -354,7 +379,7 @@ pub fn has_block_capability<T: ?Sized + 'static>(
             level: level_ref,
             pos,
             side,
-            registration: part,
+            registration: Arc::as_ptr(&part.disabled),
         }) else {
             continue;
         };
@@ -373,6 +398,15 @@ pub fn has_block_capability<T: ?Sized + 'static>(
 // hidden: per-kind lookup implementation, exposed for generated provider bindings
 #[doc(hidden)]
 pub trait CapabilitiesCapabilityProviders {
+    /// Resolve a mod event through the same game-owned registration table on either target.
+    fn mod_hook(
+        &self,
+        _name: &str,
+        _signature: crate::ModHookSignature,
+    ) -> Result<Option<Arc<dyn crate::ModHookCall>>, crate::ModHookError> {
+        Err(crate::ModHookError::Undeclared)
+    }
+
     /// Whether any mod registered capability `name` for the things `by` names. This presence
     /// check includes disabled mods; enumeration skips their providers.
     fn provided(&self, by: ProvidedBy, name: &str) -> bool;
@@ -385,9 +419,38 @@ pub trait CapabilitiesCapabilityProviders {
     /// How many times a mod was switched on or off, as the game counts it: a kept capability
     /// compares it to tell that a provider may have come or gone (`BlockCapabilityCache`).
     fn mods_switched(&self) -> u64;
+    /// The next enabled implementation of a library-defined Part kind, in
+    /// registration order. A custom capability table has no such Parts by default.
+    fn next_mod_part(
+        &self,
+        _name: &str,
+        _identity: u64,
+        _holder: PartHolder,
+        _index: &mut u32,
+    ) -> Option<Box<dyn ExtensionHandler>> {
+        None
+    }
 }
 
 impl CapabilitiesCapabilityProviders for InstalledProviders {
+    fn mod_hook(
+        &self,
+        name: &str,
+        signature: crate::ModHookSignature,
+    ) -> Result<Option<Arc<dyn crate::ModHookCall>>, crate::ModHookError> {
+        super::mod_hooks::lookup(name, signature)
+    }
+
+    fn next_mod_part(
+        &self,
+        name: &str,
+        identity: u64,
+        holder: PartHolder,
+        index: &mut u32,
+    ) -> Option<Box<dyn ExtensionHandler>> {
+        super::mod_parts::next_mod_part(name, identity, holder, index)
+    }
+
     fn provided(&self, by: ProvidedBy, name: &str) -> bool {
         installed().is_some_and(|installed| match by {
             ProvidedBy::BlockEntity => installed.keys.capabilities.contains_key(name),
@@ -415,21 +478,32 @@ impl CapabilitiesCapabilityProviders for InstalledProviders {
         }
     }
     fn block_capability_proxyable(&self, name: &str) -> bool {
-        installed()
-            .and_then(|installed| installed.keys.block_capability_metadata.get(name))
-            .is_some_and(|(_, proxyable)| *proxyable == Some(true))
+        match installed() {
+            Some(installed) => installed
+                .keys
+                .block_capability_metadata
+                .get(name)
+                .is_some_and(|(_, proxyable)| *proxyable == Some(true)),
+            None => {
+                crate::parts::installation::builtin_block_capability_proxyable(name) == Some(true)
+            }
+        }
     }
     fn block_capability_proxyable_names(&self) -> Vec<String> {
-        let Some(installed) = installed() else {
-            return Vec::new();
-        };
-        installed
-            .keys
-            .block_capability_order
-            .iter()
-            .filter(|name| self.block_capability_proxyable(name))
-            .map(|name| (*name).to_owned())
-            .collect()
+        match installed() {
+            Some(installed) => installed
+                .keys
+                .block_capability_order
+                .iter()
+                .filter(|name| self.block_capability_proxyable(name))
+                .map(|name| (*name).to_owned())
+                .collect(),
+            None => providers_of::builtin_block_capabilities()
+                .into_iter()
+                .filter(|(name, _)| self.block_capability_proxyable(name))
+                .map(|(name, _)| name.to_owned())
+                .collect(),
+        }
     }
     fn mods_switched(&self) -> u64 {
         crate::runtime::mods_switched()

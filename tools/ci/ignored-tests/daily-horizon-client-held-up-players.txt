@@ -1,0 +1,2 @@
+horizon-client game::lan_actions::tick::fall_sound_tests::a_guest_a_mod_holds_up_does_not_fall lib daily resources
+horizon-client game::remote::player_tick_tests::what_a_mod_does_in_local_player_moved_is_in_the_ticks_position_report lib daily resources

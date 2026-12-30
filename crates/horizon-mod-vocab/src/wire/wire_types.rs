@@ -234,6 +234,20 @@ impl Wire for crate::ItemResource {
         Ok(Self::of(&input.take()?))
     }
 }
+impl Wire for crate::CarrierSelection {
+    layout_fields!("positions" => Vec<[i32; 3]>, "masses" => Vec<(BlockKey, f32)>);
+    const LAYOUT_SEED: u64 = crate::wire::layout_seed(stringify!(crate::CarrierSelection));
+    const MIN: usize = 8;
+    fn put(&self, out: &mut Writer) {
+        out.put(&self.positions);
+        out.put(&self.masses);
+    }
+    fn take(input: &mut Reader<'_>) -> Result<Self, WireError> {
+        let positions = input.list_with(Self::MAX_CELLS, Wire::take)?;
+        let masses = input.list_with(Self::MAX_CELLS, Wire::take)?;
+        Self::new(positions, masses).map_err(|_| WireError::Invalid("invalid carrier selection"))
+    }
+}
 impl Wire for crate::StoragePage {
     layout_fields!("entries" => Vec<(crate::ItemResource, u64)>, "limit" => u64);
     const LAYOUT_SEED: u64 = crate::wire::layout_seed(stringify!(crate::StoragePage));
@@ -409,7 +423,41 @@ mod resource_wire_tests {
                     .is_err()
             );
         }
-        assert!(Reader::new(&[3, 0, 0, 0]).take::<crate::Side>().is_err());
+        assert_eq!(
+            Reader::new(&[3, 0, 0, 0]).take::<crate::Side>().unwrap(),
+            crate::Side::BothOptional
+        );
+        assert!(Reader::new(&[4, 0, 0, 0]).take::<crate::Side>().is_err());
+        let info = |id: &str, side| {
+            crate::PackageInfo::new(
+                id.into(),
+                "1.0.0".into(),
+                crate::PackageKind::Code,
+                side,
+                vec![id.into()],
+                Vec::new(),
+            )
+        };
+        let packages = vec![
+            info("plain", crate::Side::Both),
+            info("optional", crate::Side::BothOptional),
+        ];
+        let mut old = Writer::for_revision(8);
+        old.put(&packages);
+        assert_eq!(old.take_left_out(), Some("Side::BothOptional"));
+        let decoded: Vec<crate::PackageInfo> = Reader::for_revision(old.bytes(), 8).take().unwrap();
+        assert_eq!(
+            decoded
+                .iter()
+                .map(crate::PackageInfo::id)
+                .collect::<Vec<_>>(),
+            ["plain"]
+        );
+        let mut now = Writer::new();
+        now.put(&packages);
+        assert_eq!(now.take_left_out(), None);
+        let decoded: Vec<crate::PackageInfo> = Reader::new(now.bytes()).take().unwrap();
+        assert_eq!(decoded.len(), 2);
         assert!(
             Reader::new(&[2, 0, 0, 0])
                 .take::<crate::PackageKind>()
@@ -511,34 +559,34 @@ slot_keys!(u32; crate::GameEventKey, BlockEntityTypeKey, BlockKey, BoolGameRuleK
 // table. Tags and unresolved fluids are not registry-entry key families.
 slot_keys!(registries;
     BlockEntityTypeKey => as_block_entity_type_key, "block_entity_type", |id: &crate::Identifier| {
-        crate::parts::resolved_block_entity_types().get()?.identifiers.get(id).copied()
+        crate::parts::resolved_block_entity_types().get()?.identifier_slot(id)
     };
     BlockKey => as_block_key, "block", |id: &crate::Identifier| {
-        crate::content::registry_keys::block_definitions()?.names.identifiers.get(id).copied()
+        crate::content::registry_keys::resolved_block_keys().get()?.names.identifier_slot(id)
     };
     BoolGameRuleKey => as_bool_game_rule_key, "game_rule", |id: &crate::Identifier| {
-        let slot = *crate::parts::requested_keys().game_rules.identifiers.get(id)?;
+        let slot = crate::parts::requested_keys().game_rules.identifier_slot(id)?;
         crate::parts::game_rule_bool_slot(BoolGameRuleKey(slot))?;
         Some(slot)
     };
     DimensionKey => as_dimension_key, "dimension", crate::content::registry_keys::existing_dimension_slot;
     EffectKey => as_effect_key, "mob_effect", |id: &crate::Identifier| {
-        crate::parts::resolved_effects().get()?.names.identifiers.get(id).copied()
+        crate::parts::resolved_effects().get()?.names.identifier_slot(id)
     };
     EnchantmentKey => as_enchantment_key, "enchantment", |id: &crate::Identifier| {
-        crate::content::registry_keys::ENCHANTMENTS.read().ok()?.as_ref()?.identifiers.get(id).copied()
+        crate::content::registry_keys::ENCHANTMENTS.read().ok()?.as_ref()?.identifier_slot(id)
     };
     EntityTypeKey => as_entity_type_key, "entity_type", |id: &crate::Identifier| {
-        crate::content::registry_keys::resolved_entity_types().get()?.identifiers.get(id).copied()
+        crate::content::registry_keys::resolved_entity_types().get()?.identifier_slot(id)
     };
     FluidKey => as_fluid_key, "fluid", |id: &crate::Identifier| {
-        crate::parts::resolved_fluids().get()?.identifiers.get(id).copied()
+        crate::parts::resolved_fluids().get()?.names().identifier_slot(id)
     };
     ItemKey => as_item_key, "item", |id: &crate::Identifier| {
-        crate::content::registry_keys::resolved_items().get()?.identifiers.get(id).copied()
+        crate::content::registry_keys::resolved_items().get()?.identifier_slot(id)
     };
     MenuKey => as_menu_key, "menu", |id: &crate::Identifier| {
-        crate::content::registry_keys::resolved_menus().read().ok()?.as_ref()?.identifiers.get(id).copied()
+        crate::content::registry_keys::resolved_menus().read().ok()?.as_ref()?.identifier_slot(id)
     };
     crate::client::particle_keys::ParticleKey => as_particle_key, "particle_type", |id: &crate::Identifier| {
         crate::client::particle_keys::particle_key(id).map(|key| key.0)

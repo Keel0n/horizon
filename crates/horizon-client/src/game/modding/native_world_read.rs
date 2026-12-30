@@ -168,14 +168,11 @@ impl Game<'_> {
         mod_api::__private::unresolved_fluid_name(fluid)
     }
 
-    /// The tag tables mods read: on a client the tags its server sent, once they are installed
-    /// (`install_remote_tags`), elsewhere the merged tables, once the world has built them (the
-    /// world lock is installed after they are built). None before that.
+    /// The tag tables mods read after publication. Clients install the server's tags
+    /// and generated class tags together. The main server holds the world lock and
+    /// region workers inherit its merged tables without taking the lock.
     pub(super) fn native_tag_items(&self) -> Option<&Items> {
-        if self.options.execution_role.is_client() {
-            return self.remote.as_ref()?.tags.as_ref();
-        }
-        self.session_lock.is_some().then(|| self.items())
+        world_tag_items!(self)
     }
 
     /// `items`' block tags, over this game's resolved block keys.
@@ -207,7 +204,7 @@ impl Game<'_> {
     /// The fluid state `state` holds (`BlockState.getFluidState`): water for a waterlogged state,
     /// the empty fluid for most. None for an id no state has.
     pub(super) fn state_fluid_state(&self, state: BlockStateId) -> Option<FluidState> {
-        state_fluid(self.res.behaviours(), self.pack.assets.registry, state)
+        state_fluid(self.res.behaviours(), &self.pack.assets.registry, state)
     }
 
     /// Whether `fluid` is in the fluid tag `tag` (`FluidState.is(TagKey)`, `minecraft:water` or
@@ -426,7 +423,7 @@ impl Game<'_> {
             self.levels.parked_world(dim)
         }
         .ok_or(NativeBlockReadError::UnavailableDimension)?;
-        read_block(world, self.pack.assets.registry, pos)
+        read_block(world, &self.pack.assets.registry, pos)
     }
 }
 
@@ -667,7 +664,7 @@ mod tests {
             let dir =
                 std::env::temp_dir().join(format!("horizon-tag-reads-{}", std::process::id()));
             game.session_lock = Some(horizon_client::save::SessionLock::acquire(&dir).unwrap());
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let stone = registry.default_state("minecraft:stone").unwrap();
             let water = registry.default_state("minecraft:water").unwrap();
             let slab = game
@@ -937,7 +934,7 @@ mod tests {
                 let hit = super::super::native_hooks::HitLevel::new(
                     horizon_client::health::DamageLevel::of(
                         &mut game.world,
-                        game.pack.assets.registry,
+                        &game.pack.assets.registry,
                         Some(world_items!(game)),
                         Some(&game.pack.block_registries),
                         &game.damage_hooks,
@@ -976,7 +973,7 @@ mod tests {
                 let hit = super::super::native_hooks::HitLevel::new(
                     horizon_client::health::DamageLevel::of(
                         &mut game.world,
-                        game.pack.assets.registry,
+                        &game.pack.assets.registry,
                         None,
                         None,
                         &game.damage_hooks,

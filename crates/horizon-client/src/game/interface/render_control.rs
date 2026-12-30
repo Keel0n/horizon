@@ -22,7 +22,7 @@ pub const HELP: &[&str] = &[
 impl Game<'_> {
     /// Parse `name[k=v,...]` into a registry state (defaults for missing properties).
     fn parse_state(&self, text: &str) -> Result<BlockStateId> {
-        parse_state(self.pack.assets.registry, text)
+        parse_state(&self.pack.assets.registry, text)
     }
     pub(super) fn render_command(
         &mut self,
@@ -143,7 +143,7 @@ impl Game<'_> {
                 } else {
                     // The window's own world: reserve the editor here, as
                     // `SignBlock.openTextEdit` does, so the close saves.
-                    self.open_text_edit(key, front);
+                    self.open_text_edit(key, front, false);
                 }
                 Ok(Some(json!({ "ok": true })))
             }

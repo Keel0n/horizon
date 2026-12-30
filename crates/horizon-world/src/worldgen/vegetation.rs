@@ -14,9 +14,9 @@ use super::{
     tree_blocks::{self as tb, PosSet, TreeBlocks},
     value_provider::IntProvider,
 };
-use crate::registry::BlockStateId;
+use crate::registry::{BlockStateId, StateSet};
 use horizon_core::{geometry::Direction, random::RandomSource};
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 /// Places a nested placed feature with the caller's run budget.
 pub(crate) type PlacedPlacer<'a, W, R> = dyn FnMut(
@@ -35,7 +35,7 @@ fn query<E>(error: super::placement::PlacementQueryError) -> FeatureExecutionErr
 
 #[derive(Clone, Debug)]
 pub struct VegetationPatchFeature {
-    replaceable: Arc<BTreeSet<BlockStateId>>,
+    replaceable: Arc<StateSet>,
     ground: BlockStateProvider,
     vegetation: Box<PlacedFeatureDefinition>,
     /// CaveSurface direction: DOWN for floor, UP for ceiling.
@@ -52,7 +52,7 @@ pub struct VegetationPatchFeature {
 impl VegetationPatchFeature {
     pub(crate) fn decode(
         json: &str,
-        bindings: &FeatureBlockBindings<'_>,
+        bindings: &FeatureBlockBindings,
         depth: usize,
         remaining: &mut usize,
         nested: &PlacedDecoder<'_>,
@@ -407,7 +407,7 @@ pub struct HugeMushroomFeature {
 impl HugeMushroomFeature {
     pub(crate) fn decode(
         json: &str,
-        bindings: &FeatureBlockBindings<'_>,
+        bindings: &FeatureBlockBindings,
         depth: usize,
         remaining: &mut usize,
     ) -> Result<Self, DecodeError> {
@@ -605,7 +605,7 @@ pub struct MultifaceGrowthFeature {
     search_range: i32,
     directions: Vec<Direction>,
     chance_of_spreading: f32,
-    can_be_placed_on: Arc<BTreeSet<BlockStateId>>,
+    can_be_placed_on: Arc<StateSet>,
     blocks: Arc<TreeBlocks>,
 }
 #[derive(Clone, Copy)]
@@ -615,10 +615,7 @@ enum Spread {
     WrapAround,
 }
 impl MultifaceGrowthFeature {
-    pub(crate) fn decode(
-        json: &str,
-        bindings: &FeatureBlockBindings<'_>,
-    ) -> Result<Self, DecodeError> {
+    pub(crate) fn decode(json: &str, bindings: &FeatureBlockBindings) -> Result<Self, DecodeError> {
         let object: Object = serde_json::from_str(json)?;
         if kind(&object)? != "minecraft:multiface_growth" {
             return Err(DecodeError::Field("multiface growth type"));
@@ -935,7 +932,7 @@ mod tests {
 
     /// Bindings over a registry that also registers a mod's multiface block.
     #[cfg(test)]
-    fn modded_multiface_bindings() -> FeatureBlockBindings<'static> {
+    fn modded_multiface_bindings() -> FeatureBlockBindings {
         let names = [
             "minecraft:air",
             "minecraft:cave_air",

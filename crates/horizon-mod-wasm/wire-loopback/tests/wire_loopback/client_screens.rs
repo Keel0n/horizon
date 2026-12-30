@@ -39,6 +39,20 @@ impl ScreensClientHost for Client {
     fn editor_overlay(&self) -> Option<EditorOverlayView> {
         self.editor.borrow().clone()
     }
+    fn set_sign_editor_lines(&mut self, lines: [String; 4]) -> bool {
+        let open = self.sign.borrow().is_some();
+        if open {
+            self.editor.replace(Some(EditorOverlayView::Sign {
+                pos: BlockPos::new(3, 64, -2),
+                front: true,
+                hanging: false,
+                lines,
+                line: 0,
+                selection: [0, 0],
+            }));
+        }
+        open
+    }
     fn current_screen(&self) -> Option<ScreenIdentity> {
         self.screen.clone()
     }
@@ -83,6 +97,8 @@ fn a_wasm_mod_closes_opens_and_reads_the_sign_through_the_wire() {
     assert_eq!(guest::Guest.open_inventory(), true);
     assert_eq!(guest::Guest.open_inventory(), false);
     assert_eq!(guest::Guest.sign_editor(), None);
+    let typed = ["a", "Ω§", "", "d"].map(str::to_owned);
+    assert!(!guest::Guest.set_sign_editor_lines(typed.clone()));
     *client.sign.borrow_mut() = Some(SignEditView {
         pos: BlockPos::new(3, 64, -2),
         front: true,
@@ -95,6 +111,11 @@ fn a_wasm_mod_closes_opens_and_reads_the_sign_through_the_wire() {
         })
     );
     assert_eq!(guest::Guest.editor_overlay(), None);
+    assert!(guest::Guest.set_sign_editor_lines(typed.clone()));
+    assert!(matches!(
+        guest::Guest.editor_overlay(),
+        Some(EditorOverlayView::Sign { lines, .. }) if lines == typed
+    ));
     for view in [
         EditorOverlayView::BookView {
             page: 1,

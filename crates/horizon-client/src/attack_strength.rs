@@ -2,6 +2,9 @@
 //! `itemSwapTicker`, `getAttackStrengthScale`, `getCurrentItemAttackStrengthDelay`):
 //! the charge the attack indicator shows and attacks scale their damage by.
 
+use crate::items::ItemStack;
+use horizon_assets::item_model::ItemModels;
+
 /// `Attributes.ATTACK_SPEED` base value.
 pub const BASE_ATTACK_SPEED: f64 = 4.0;
 
@@ -24,6 +27,21 @@ pub struct HeldStack {
 /// `Player.getCurrentItemAttackStrengthDelay` for an ATTACK_SPEED value.
 pub fn delay(attack_speed: f64) -> f32 {
     (1.0 / attack_speed * 20.0) as f32
+}
+/// The charge an attack with `stack` needs: its own `minimum_attack_charge`,
+/// else its item's (1 for a spear, none for most items).
+pub fn needed_charge(models: &ItemModels, stack: &ItemStack) -> f32 {
+    let view = crate::item_render::stack_view_shared(stack);
+    models
+        .components_view(&view)
+        .get("minecraft:minimum_attack_charge")
+        .and_then(serde_json::Value::as_f64)
+        .map_or(0.0, |charge| charge as f32)
+}
+/// `Player.cannotAttackWithItem`: whether an attack after `ticks` of charging
+/// has less than the `needed` charge.
+pub fn too_early(needed: f32, ticks: i32, attack_speed: f64) -> bool {
+    needed > 0.0 && ticks as f32 / delay(attack_speed) < needed
 }
 impl AttackStrength {
     /// Whether `tick(main_hand)` would see a changed stack (`!ItemStack.matches`:

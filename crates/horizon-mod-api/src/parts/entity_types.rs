@@ -210,7 +210,10 @@ mod tests {
     pub(crate) fn general_entity_type_declarations_validate() {
         crate::__private::initialize().unwrap();
         let (_phase, mut registrar) = registrar();
+        // An unlisted mod may declare its own type.
         declare(&mut registrar, "robot", 0.8, 1.9, 8, 3, &[]).unwrap();
+        assert_eq!(registrar.general_entity_types.len(), 1);
+        assert!(registrar.refused.is_empty());
         // The path stays in the declaring mod's namespace.
         assert_eq!(
             declare(&mut registrar, "minecraft:creeper", 0.6, 1.7, 8, 3, &[]),
@@ -308,18 +311,6 @@ mod tests {
         );
         assert!(registrar.general_entity_types.is_empty());
         assert_eq!(registrar.refused.len(), 1);
-    }
-
-    /// A declaration from a mod the test inventory does not list stands: the
-    /// side check refuses only a listed non-both-side package, exactly as the
-    /// attribute registration's does.
-    #[test]
-    pub(crate) fn general_entity_types_unlisted_mod_declares() {
-        crate::__private::initialize().unwrap();
-        let (_phase, mut registrar) = registrar();
-        declare(&mut registrar, "robot", 0.8, 1.9, 8, 3, &[]).unwrap();
-        assert_eq!(registrar.general_entity_types.len(), 1);
-        assert!(registrar.refused.is_empty());
     }
 
     /// A mod's `Hooks::register` receives `&mut dyn Registrar`, and the

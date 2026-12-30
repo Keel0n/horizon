@@ -712,11 +712,6 @@ fn an_impl_gained_is_additive_and_one_lost_breaks_by_name() {
             vec![]
         )
     );
-    // A derive that becomes a hand-written impl is the same entry: nothing changed.
-    assert_eq!(
-        diff(&with_impls(&["Default"]), &with_impls(&["Default"])).verdict,
-        Verdict::Identical
-    );
 }
 
 fn wired(wire: bool, form: Option<&str>) -> Surface {

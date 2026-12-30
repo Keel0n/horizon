@@ -1,8 +1,8 @@
 use super::*;
 use crate::test_lock::poison_lock;
-use std::sync::atomic::AtomicUsize;
+use std::{collections::HashSet, sync::atomic::AtomicUsize};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
 };
 const TEST_PEM: &str = r#"-----BEGIN CERTIFICATE-----
@@ -29,6 +29,8 @@ struct State {
     accepted: AtomicUsize,
     requests: Mutex<Vec<Request>>,
     faults: AtomicUsize,
+    fail_sibling: tokio::sync::Notify,
+    allow_tail: tokio::sync::Notify,
 }
 struct Server {
     url: String,
@@ -91,6 +93,11 @@ impl Server {
                             requests.push((path.clone(), range));
                             first_full
                         };
+                        if (path == "/reset" && state.faults.fetch_add(1, Relaxed) == 0)
+                            || path == "/reset-always"
+                        {
+                            return;
+                        }
                         let active = state.active.fetch_add(1, Relaxed) + 1;
                         state.peak.fetch_max(active, Relaxed);
                         tokio::time::sleep(delay).await;
@@ -100,7 +107,15 @@ impl Server {
                         let throttle =
                             path == "/throttle" && state.faults.fetch_add(1, Relaxed) == 0;
                         let reject = path == "/reject" && range.is_some();
-                        let (status, extra, body) = if path == "/missing" {
+                        if path == "/gated-missing" {
+                            state.fail_sibling.notified().await;
+                        }
+                        if path == "/gated" && range.is_some_and(|(start, _)| start != 0) {
+                            state.allow_tail.notified().await;
+                        }
+                        let (status, extra, body) = if path == "/missing"
+                            || path == "/gated-missing"
+                        {
                             ("404 Not Found", String::new(), Vec::new())
                         } else if path == "/redirect" {
                             ("302 Found", "Location: /file\r\n".into(), Vec::new())
@@ -110,6 +125,10 @@ impl Server {
                                 "Retry-After: 1\r\n".into(),
                                 Vec::new(),
                             )
+                        } else if path == "/unavailable-always"
+                            || (path == "/unavailable" && state.faults.fetch_add(1, Relaxed) == 0)
+                        {
+                            ("503 Service Unavailable", String::new(), Vec::new())
                         } else if fault {
                             ("503 Unavailable", String::new(), Vec::new())
                         } else if reject {
@@ -448,6 +467,142 @@ async fn rate_limits_wait_and_permanent_failures_do_not_retry() {
         .contains("404"));
     assert_eq!(engine.progress().retried, 1);
 }
+#[tokio::test]
+async fn metadata_waiting_for_retry_after_still_retries() {
+    let body = data(64);
+    let server = Server::new(body.clone(), Duration::ZERO).await;
+    let engine = Downloader::new(Config {
+        retries: 1,
+        ..config()
+    })
+    .unwrap();
+    let start = Instant::now();
+    let got = engine
+        .metadata(&format!("{}/throttle", server.url), &AtomicBool::new(false))
+        .await
+        .unwrap();
+    assert_eq!(got, body);
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert_eq!(engine.progress().retried, 1);
+}
+
+#[tokio::test]
+async fn early_resets_and_503s_retry_promptly() {
+    let body = data(64);
+    let dir = tempfile::tempdir().unwrap();
+    for (route, name) in [("/reset", "reset"), ("/unavailable", "503")] {
+        let server = Server::new(body.clone(), Duration::ZERO).await;
+        let engine = Downloader::new(config()).unwrap();
+        let artifact = server.artifact(&dir.path().join(name), route, &body);
+        let start = Instant::now();
+        engine
+            .download(&artifact, &AtomicBool::new(false))
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(200), "{route}: {elapsed:?}");
+        assert_eq!(fs::read(&artifact.path).await.unwrap(), body, "{route}");
+        assert_eq!(server.state.requests.lock().unwrap().len(), 2, "{route}");
+        assert_eq!(engine.progress().retried, 1, "{route}");
+    }
+}
+
+#[tokio::test]
+async fn retrying_files_wait_for_retry_after_without_holding_a_file_slot() {
+    let body = data(64);
+    let server = Server::new(body.clone(), Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Downloader::new(Config {
+        files: 1,
+        ..config()
+    })
+    .unwrap();
+    let limited = server.artifact(&dir.path().join("limited"), "/throttle", &body);
+    let fast = server.artifact(&dir.path().join("fast"), "/file", &body);
+    let artifacts = [limited.clone(), fast.clone()];
+    let cancel = AtomicBool::new(false);
+    let start = Instant::now();
+    let batch = engine.batch(&artifacts, &cancel, &|_| {});
+    let observe = async {
+        let wait = Instant::now();
+        loop {
+            if fast.path.exists() {
+                return Some(wait.elapsed());
+            }
+            if wait.elapsed() >= Duration::from_millis(500) {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let (result, fast_elapsed) = tokio::join!(batch, observe);
+    result.unwrap();
+    let fast_elapsed = fast_elapsed.expect("queued file was blocked by the retrying file slot");
+    assert!(
+        fast_elapsed < Duration::from_millis(500),
+        "{fast_elapsed:?}"
+    );
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert_eq!(fs::read(&limited.path).await.unwrap(), body);
+    assert_eq!(fs::read(&fast.path).await.unwrap(), body);
+    assert_eq!(engine.progress().retried, 1);
+}
+
+#[tokio::test]
+async fn a_retry_gets_its_slot_back_while_the_same_file_is_asked_for_twice() {
+    let body = data(64);
+    let server = Server::new(body.clone(), Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Downloader::new(Config {
+        files: 1,
+        ..config()
+    })
+    .unwrap();
+    let artifact = server.artifact(&dir.path().join("same"), "/unavailable", &body);
+    let cancel = AtomicBool::new(false);
+    let both = async {
+        tokio::join!(
+            engine.download(&artifact, &cancel),
+            engine.download(&artifact, &cancel)
+        )
+    };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), both)
+        .await
+        .expect("the two downloads wait for each other");
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(fs::read(&artifact.path).await.unwrap(), body);
+}
+
+#[tokio::test]
+async fn repeated_transient_failures_stop_at_the_retry_limit_with_backoff() {
+    let body = data(64);
+    let dir = tempfile::tempdir().unwrap();
+    for (route, name) in [("/reset-always", "reset"), ("/unavailable-always", "503")] {
+        let server = Server::new(body.clone(), Duration::ZERO).await;
+        let engine = Downloader::new(config()).unwrap();
+        let artifact = server.artifact(&dir.path().join(name), route, &body);
+        let start = Instant::now();
+        let error = engine
+            .download(&artifact, &AtomicBool::new(false))
+            .await
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        if name == "503" {
+            assert!(error.contains("503"), "{route}: {error}");
+        }
+        assert!(!error.is_empty(), "{route}");
+        assert_eq!(server.state.requests.lock().unwrap().len(), 3, "{route}");
+        assert_eq!(engine.progress().retried, 2, "{route}");
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "{route}: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "{route}: {elapsed:?}");
+        assert!(!artifact.path.exists(), "{route}");
+    }
+}
+
 #[test]
 fn retry_after_seconds_and_dates_are_bounded() {
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -1110,6 +1265,78 @@ async fn cancelled_single_stream_keeps_partial_and_resumes_without_refetching() 
         resume_requests[0].1,
         Some((saved_len, body.len() as u64 - 1)),
         "resume should request only remaining bytes"
+    );
+}
+
+pub(super) struct CheckpointGate {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+impl CheckpointGate {
+    pub(super) fn pause(self) {
+        self.entered.send(()).unwrap();
+        self.release.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn failed_batch_holds_destination_until_checkpoint_finishes() {
+    let body = data(32 << 10);
+    let server = Server::new(body.clone(), Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Downloader::new(Config {
+        segments: 2,
+        minimum_segment: 8 << 10,
+        read_timeout: Duration::from_secs(10),
+        ..config()
+    })
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let items = [
+        server.artifact(&dir.path().join("target"), "/gated", &body),
+        server.artifact(&dir.path().join("missing"), "/gated-missing", &body),
+    ];
+    let (entered, paused) = tokio::sync::oneshot::channel();
+    let (resume, release) = std::sync::mpsc::channel();
+    *engine.metrics.counters.checkpoint_gate.lock().unwrap() =
+        Some(CheckpointGate { entered, release });
+
+    // Only the first 8 KiB can finish. Fail the sibling while its snapshot is blocked.
+    let fail = async {
+        paused.await.unwrap();
+        server.state.fail_sibling.notify_one();
+    };
+    let (result, ()) = tokio::join!(engine.batch(&items, &cancel, &|_| {}), fail);
+    assert!(result.unwrap_err().contains("gated-missing"));
+    server.state.allow_tail.notify_waiters();
+
+    let next = server.artifact(&items[0].path, "/resume", &body);
+    let successor = engine.download(&next, &cancel);
+    tokio::pin!(successor);
+    let other = server.artifact(&dir.path().join("other"), "/ignore", &body);
+    tokio::select! {
+        biased;
+        result = &mut successor => panic!("successor overlapped checkpoint: {result:?}"),
+        result = engine.download(&other, &cancel) => result.unwrap(),
+    }
+    assert_eq!(fs::read(&other.path).await.unwrap(), body);
+    assert_eq!(engine.progress().active, 0);
+    resume.send(()).unwrap();
+    successor.await.unwrap();
+    assert_eq!(fs::read(&next.path).await.unwrap(), body);
+    let mut ranges: Vec<_> = server
+        .state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| path == "/resume")
+        .map(|(_, range)| range.unwrap())
+        .collect();
+    ranges.sort_unstable();
+    assert_eq!(
+        ranges,
+        [(0, 0), (8192, 16383), (16384, 24575), (24576, 32767)]
     );
 }
 

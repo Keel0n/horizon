@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import unittest
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "ci"))
 import runner_watch as rw  # noqa: E402
@@ -78,8 +79,133 @@ class AllJobs(unittest.TestCase):
             return json.dumps([{"jobs": page} for page in jobs[run]])
 
         with mock.patch.object(rw, "gh", fake_gh):
-            self.assertEqual([job["id"] for job in rw.all_jobs("o/r", "2026-11-15")], [11, 12, 21, 31])
+            self.assertEqual([job["id"] for job in rw.all_jobs("o/r")], [11, 12, 21, 31])
         self.assertTrue(all("--paginate" in call for call in calls))
+        self.assertTrue(all("created=" not in call[3] for call in calls))
+
+
+    def test_active_reruns_of_older_workflows_are_not_filtered_by_creation_date(self):
+        # The run keeps its original creation date on a rerun; the current
+        # attempt's jobs have their own new timestamps.
+        old = {"id": 1, "created_at": "2026-11-05T00:00:00Z", "run_attempt": 2,
+               "run_started_at": "2026-11-10T08:00:00Z"}
+        recent = {"id": 2, "created_at": "2026-11-10T08:00:00Z", "run_attempt": 1}
+        queued = {"id": 11, **job(LIGHT, 3, name="queued")}
+        running = {"id": 21, **job(LIGHT, 1, status="in_progress", name="running")}
+        cases = [
+            ("older queued rerun", {"queued": [old]}, {1: [queued]}, ["queued"], "update"),
+            ("recent queued run", {"queued": [recent]}, {2: [queued]}, ["queued"], "update"),
+            ("older active rerun covers recent wait", {"queued": [recent], "in_progress": [old]},
+             {1: [running], 2: [queued]}, [], "close"),
+            ("no waiting jobs", {}, {}, [], "close"),
+        ]
+        for name, runs, jobs, expected_waiting, expected_action in cases:
+            with self.subTest(case=name):
+                def fake_gh(*arguments):
+                    url = arguments[3]
+                    for status in ("queued", "in_progress"):
+                        if f"status={status}" in url:
+                            selected = runs.get(status, [])
+                            # Model the REST created filter: it uses the original
+                            # workflow's date, not the current attempt's job date.
+                            if "created=" in url:
+                                selected = [r for r in selected if r["created_at"][:10] >= "2026-11-08"]
+                            return json.dumps([{"workflow_runs": selected}])
+                    ident = int(url.split("/runs/")[1].split("/")[0])
+                    return json.dumps([{"jobs": jobs[ident]}])
+
+                with mock.patch.object(rw, "gh", fake_gh):
+                    found = rw.all_jobs("o/r")
+                waiting = rw.waiting_jobs(found, NOW, 2)
+                self.assertEqual([j["name"] for j in waiting], expected_waiting)
+                self.assertEqual(rw.plan(waiting, 42, NOW)[0], expected_action)
+
+    def test_a_run_transitioning_between_status_lists_is_read_only_once(self):
+        calls = []
+        def fake_gh(*arguments):
+            url = arguments[3]
+            calls.append(url)
+            if "status=queued" in url or "status=in_progress" in url:
+                # The same run was queued on the first read, in progress on the second.
+                return json.dumps([{"workflow_runs": [{"id": 1}]}])
+            return json.dumps([{"jobs": [{"id": 11, **job(LIGHT, 3)}]}])
+
+        with mock.patch.object(rw, "gh", fake_gh):
+            jobs = rw.all_jobs("o/r")
+        self.assertEqual([j["id"] for j in jobs], [11])
+        self.assertEqual(sum("/runs/1/jobs" in url for url in calls), 1)
+
+
+class IssueOwnership(unittest.TestCase):
+    def issue(self, number, login, **fields):
+        return {"number": number, "title": rw.TITLE, "state": "open",
+                "user": {"login": login} if login is not None else None, **fields}
+
+    def test_lookup_reads_bot_pages_and_checks_each_returned_issue(self):
+        human = self.issue(171, "ordinary-contributor")
+        pull = self.issue(172, "github-actions[bot]", pull_request={})
+        closed = self.issue(173, "github-actions[bot]", state="closed")
+        deleted = self.issue(174, None)
+        other = self.issue(175, "github-actions[bot]", title="Other issue")
+        bot = self.issue(176, "github-actions[bot]")
+        pages = [[human, pull, closed, deleted, other], [bot]]
+        queries = []
+
+        def fake_gh(*args):
+            if args[:2] == ("issue", "list"):
+                return json.dumps([{"number": issue["number"], "title": issue["title"]}
+                                   for page in pages for issue in page])
+            endpoint = next(arg for arg in args if arg.startswith("repos/o/r/issues?"))
+            queries.append(parse_qs(urlsplit(endpoint).query))
+            # The bot incident lies beyond the first page. Return even a wrongly
+            # authored issue despite the creator filter, so local verification matters.
+            returned = pages if "--paginate" in args else pages[:1]
+            return json.dumps(returned) if "--slurp" in args else "\n".join(map(json.dumps, returned))
+
+        with mock.patch.object(rw, "gh", side_effect=fake_gh):
+            self.assertEqual(rw.open_issue("o/r"), 176)
+        self.assertTrue(queries)
+        for query in queries:
+            self.assertEqual(query.get("creator"), ["github-actions[bot]"])
+            self.assertEqual(query.get("state"), ["open"])
+
+    def test_main_never_updates_or_closes_someone_elses_issue(self):
+        human = self.issue(171, "ordinary-contributor")
+        bot = self.issue(172, "github-actions[bot]")
+        other = self.issue(173, "github-actions[bot]", title="Other issue")
+        cases = (
+            ([human], False, []),
+            ([human], True, [("create", None)]),
+            ([human, bot], True, [("edit", 172)]),
+            ([bot], True, [("edit", 172)]),
+            ([bot], False, [("close", 172)]),
+            ([other], True, [("create", None)]),
+        )
+        waiting = job(LIGHT, 3)
+        waiting["created_at"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=3)).isoformat()
+        for issues, has_wait, expected in cases:
+            with self.subTest(issues=issues, has_wait=has_wait):
+                writes = []
+
+                def fake_gh(*args):
+                    if args[:2] == ("issue", "list"):
+                        return json.dumps([{"number": issue["number"], "title": issue["title"]}
+                                           for issue in issues])
+                    if args[0] == "api":
+                        return json.dumps([issues])
+                    if args[:2] == ("issue", "create"):
+                        writes.append(("create", None))
+                    elif args[:2] in (("issue", "edit"), ("issue", "close")):
+                        writes.append((args[1], int(args[2])))
+                    else:
+                        raise AssertionError(args)
+                    return ""
+
+                with mock.patch.object(rw, "gh", side_effect=fake_gh), \
+                        mock.patch.object(rw, "all_jobs", return_value=[waiting] if has_wait else []), \
+                        mock.patch.object(sys, "argv", ["runner_watch.py"]), mock.patch("builtins.print"):
+                    self.assertEqual(rw.main(), 0)
+                self.assertEqual(writes, expected)
 
 
 if __name__ == "__main__":

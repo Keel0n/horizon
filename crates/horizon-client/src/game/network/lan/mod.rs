@@ -53,6 +53,7 @@ use horizon_protocol::{
 };
 use horizon_world::block_collision::BlockCollisionRegistry;
 use std::{collections::HashMap, sync::Arc, time::Instant};
+pub(super) use viewed_areas::PresentFake;
 
 /// The settings of the open world (WorldOptionsScreen's multiplayer section).
 #[derive(Clone, Copy, Debug)]
@@ -76,6 +77,8 @@ pub(super) struct PlayerKit {
 
 pub(super) struct LanHost {
     pub hub: Hub,
+    /// Read-only simulation positions for root-owned bots on a region's ground.
+    pub(in crate::game) region_fakes: Vec<PresentFake>,
     /// Connection whose spawn-location listeners can set visibility before placement.
     pub(super) placing: Option<u32>,
     /// The mods heard that everyone still here leaves with the server.
@@ -102,6 +105,8 @@ pub(super) struct LanHost {
     /// whose respawn replaces their waypoint.
     pub waypoints: std::collections::HashMap<String, lan::waypoints::Waypoints>,
     pub waypoint_dead: std::collections::HashSet<u128>,
+    /// Per level, live attribute revisions of mobs with no waypoint range.
+    pub silent_mob_revisions: HashMap<super::Dim, Vec<u64>>,
     /// The world border as the guests were last told of it (lan/border.rs).
     pub border_sent: Option<lan::border::Sent>,
     /// Guests' commands waiting for the hub to be back in `self.lan`, where
@@ -153,6 +158,7 @@ impl LanHost {
     pub(super) fn region_shell(&self) -> LanHost {
         LanHost {
             hub: self.hub.region_shell(),
+            region_fakes: Vec::new(),
             placing: None,
             players_told_left: false,
             settings: self.settings,
@@ -165,6 +171,7 @@ impl LanHost {
             owner: None,
             waypoints: Default::default(),
             waypoint_dead: Default::default(),
+            silent_mob_revisions: Default::default(),
             border_sent: None,
             commands: Vec::new(),
             deferred_commands: Vec::new(),
@@ -201,8 +208,7 @@ impl LanHost {
         dim: super::Dim,
         guests: Vec<horizon_client::lan::guest::Guest>,
     ) {
-        // A shell kept from another level (a spare game is reused) holds that level's players.
-        r.hub.set_dimension(&self.hub.config.dimension.clone());
+        r.hub.bind_region_dimension(&self.hub);
         r.hub.copy_region_settings(&self.hub);
         r.native_commands_sent = self.native_commands_sent;
         r.sleep_ignored = self.sleep_ignored.clone();
@@ -407,6 +413,18 @@ pub(super) enum StopSave {
     /// Their file could not be written: tried once more in the stop (`retried` once it was), and
     /// the stop fails if it still cannot be.
     Failed { retried: bool },
+}
+
+impl StopSave {
+    /// Only a failed first attempt is eligible for the retry pass, even
+    /// when the server has to re-enter shutdown after a panic.
+    fn needs_write(self, retry: bool) -> bool {
+        match self {
+            Self::Unsaved => !retry,
+            Self::Saved => false,
+            Self::Failed { retried } => retry && !retried,
+        }
+    }
 }
 
 /// A stable UUID for an entity that has none.
@@ -792,13 +810,17 @@ pub(super) fn mob_meta_sync(
             defaults.push((18, serializer::INT, Value::Int(0)));
         }
         // AbstractPiglin.DATA_IMMUNE_TO_ZOMBIFICATION (16: with the dimension it
-        // makes it shake) and Piglin.DATA_IS_DANCING (after the baby flag and
-        // the crossbow charge).
+        // makes it shake), then after the baby flag Piglin's
+        // DATA_IS_CHARGING_CROSSBOW (18: the charge pose) and DATA_IS_DANCING.
         "minecraft:piglin" => {
             if e.flag2 {
                 meta.push((16, serializer::BOOLEAN, Value::Bool(true)));
             }
             defaults.push((16, serializer::BOOLEAN, Value::Bool(false)));
+            if e.flag {
+                meta.push((18, serializer::BOOLEAN, Value::Bool(true)));
+            }
+            defaults.push((18, serializer::BOOLEAN, Value::Bool(false)));
             if e.scratch[0] > 0 {
                 meta.push((19, serializer::BOOLEAN, Value::Bool(true)));
             }
@@ -1135,7 +1157,7 @@ pub(super) fn mob_meta_sync(
                 meta.push((
                     17,
                     serializer::RESOLVABLE_PROFILE,
-                    Value::Profile(profile.clone()),
+                    Value::Profile(Box::new(profile.clone())),
                 ));
             }
             if e.immovable {
@@ -1225,12 +1247,17 @@ pub(super) fn mob_meta_sync(
         }
         "minecraft:enderman" => mob_metadata::enderman(e, meta, defaults),
         // Zombie.DATA_DROWNED_CONVERSION_ID (after DATA_BABY_ID and
-        // DATA_SPECIAL_TYPE_ID): the shaking of the conversion under water.
-        "minecraft:zombie" | "minecraft:husk" => {
+        // DATA_SPECIAL_TYPE_ID) and DATA_FROSTBITE_CONVERSION_ID: the shaking
+        // of the conversion under water and of the one in powder snow.
+        "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:frostbite" => {
             if e.counter2 > 0 {
                 meta.push((18, serializer::BOOLEAN, Value::Bool(true)));
             }
             defaults.push((18, serializer::BOOLEAN, Value::Bool(false)));
+            if e.frostbite_conversion > 0 {
+                meta.push((19, serializer::BOOLEAN, Value::Bool(true)));
+            }
+            defaults.push((19, serializer::BOOLEAN, Value::Bool(false)));
         }
         // Skeleton.DATA_STRAY_CONVERSION_ID (the first entry after Mob's):
         // the shaking of the freezing conversion.
@@ -1422,11 +1449,7 @@ pub const HELP: &[&str] = &[
 /// (setting a mode does nothing when it is already theirs). A world open to
 /// LAN is an integrated server, which leaves out the players who have game
 /// master permission; a dedicated server does not.
-fn enforce_guest_game_mode(
-    host: &mut LanHost,
-    world: &World,
-    collision: &BlockCollisionRegistry<'_>,
-) {
+fn enforce_guest_game_mode(host: &mut LanHost, world: &World, collision: &BlockCollisionRegistry) {
     if !host.hub.config.force_game_mode {
         return;
     }
@@ -1629,6 +1652,7 @@ impl Game<'_> {
             &biome_names,
             &registry,
         );
+        encoder.blocks = Some(self.pack.assets.registry.clone());
         encoder.tables = Some(
             self.save
                 .tables
@@ -1652,6 +1676,7 @@ impl Game<'_> {
         self.world.block_log = Some(Vec::new());
         self.world.light_log = Some(Default::default());
         self.lan = Some(LanHost {
+            region_fakes: Vec::new(),
             placing: None,
             players_told_left: false,
             braked: std::time::Instant::now(),
@@ -1666,6 +1691,7 @@ impl Game<'_> {
             owner: None,
             waypoints: Default::default(),
             waypoint_dead: Default::default(),
+            silent_mob_revisions: Default::default(),
             border_sent: None,
             commands: Vec::new(),
             deferred_commands: Vec::new(),
@@ -1842,12 +1868,7 @@ impl Game<'_> {
                 break;
             };
             let (uuid, simulated) = (guest.uuid, guest.participates_in_player_simulation());
-            let wanted = match self.stop_save(uuid) {
-                StopSave::Saved => false,
-                StopSave::Unsaved => !retry,
-                StopSave::Failed { retried } => retry && !retried,
-            };
-            if !simulated || !wanted {
+            if !simulated || !self.stop_save(uuid).needs_write(retry) {
                 continue;
             }
             let Some(host) = self.lan.as_mut() else {
@@ -1859,11 +1880,9 @@ impl Game<'_> {
                 // PlayerList.remove: their ender pearls go into their file and leave the world,
                 // once a stop: a retry or the fallback writes the ones taken, which are no longer
                 // in the world for another take to find.
-                if !self.stop_pearls_taken.contains(&uuid) {
+                if self.stop_ledger().needs_pearls(uuid) {
                     self.take_ender_pearls(&mut g);
-                    if self.stop_players.is_some() {
-                        self.stop_pearls_taken.insert(uuid);
-                    }
+                    self.stop_ledger().record_pearls(uuid);
                 }
                 crate::game::dedicated::crash_fixture("pearls_taken", || true);
                 self.take_parent_vehicle(&mut g);
@@ -1956,15 +1975,7 @@ impl Game<'_> {
                 }
                 host.hub.record_player_logout_save(guest.uuid, saved);
             }
-            if let Some(players) = self.stop_players.as_mut() {
-                let retried = matches!(players.get(&guest.uuid), Some(StopSave::Failed { .. }));
-                let state = if saved {
-                    StopSave::Saved
-                } else {
-                    StopSave::Failed { retried }
-                };
-                players.insert(guest.uuid, state);
-            }
+            self.stop_ledger().record_write(guest.uuid, saved);
             if saved {
                 let directory = playerdata::directory(&self.world_root);
                 self.native_player_save_to_file(guest.uuid, &guest.name, &directory);
@@ -2475,7 +2486,7 @@ impl Game<'_> {
             states.fill(self, &self.mobs, host.hub.sync_data(), out);
         }
         for d in self.dropped.iter().filter(|d| d.id > after) {
-            let Some(host) = self.lan.as_ref() else {
+            let Some(host) = self.lan.as_mut() else {
                 return;
             };
             let idle = idle_at(d.position);
@@ -2493,7 +2504,12 @@ impl Game<'_> {
                     .is_some_and(|k| k.bare(&host.hub, d.id as i32, shown_kind, &place))
                 && !d.needs_sync
                 && !host.hub.disguise_repair_pending(uuid);
-            let e = out.add(d.id as i32, entity_uuid(d.id), "minecraft:item");
+            let (e, stack) = out.add_drop(
+                d.id as i32,
+                uuid,
+                (!bare).then_some(&d.stack),
+                &mut host.hub,
+            );
             e.position = place.position;
             (e.yaw, e.pitch, e.head_yaw) = place.rotation;
             e.on_ground = place.on_ground;
@@ -2502,10 +2518,6 @@ impl Game<'_> {
             if bare {
                 continue;
             }
-            let Some(host) = self.lan.as_mut() else {
-                return;
-            };
-            let stack = host.hub.stack(&Some(d.stack.clone()));
             // `ServerEntity.getRequiresPrecisePosition` is false for an item:
             // `needs_sync` asks for its data again, not for an exact position.
             // The collision case is `full_precision_required` in the tracker.
@@ -2513,9 +2525,11 @@ impl Game<'_> {
             e.needs_sync = d.needs_sync;
             e.vertical_collision = d.vertical_collision;
             e.horizontal_collision = d.horizontal_collision;
-            // Entity.DATA_SHARED_FLAGS_ID: glowing 0x40 (the Glowing tag).
-            if self.tracked_entity_glowing(d.id) {
-                e.meta.push((0, serializer::BYTE, Value::Byte(0x40)));
+            // Entity.DATA_SHARED_FLAGS_ID: on fire 1, glowing 0x40 (the Glowing tag).
+            let flags =
+                i8::from(d.fire_ticks > 0) | i8::from(self.tracked_entity_glowing(d.id)) << 6;
+            if flags != 0 {
+                e.meta.push((0, serializer::BYTE, Value::Byte(flags)));
             }
             // Entity.DATA_NO_GRAVITY: Entity.isNoGravity.
             if d.no_gravity {
@@ -3088,7 +3102,11 @@ impl Game<'_> {
         // before this tick moves anyone.
         let entities = std::mem::take(&mut host.states);
         // What the guests' moves collide with, as last tick left it.
-        self.guest_entity_collisions(&mut host.hub.entity_colliders, &mut host.hub.solids.ids);
+        self.guest_entity_collisions(
+            &mut host.hub.entity_colliders,
+            &mut host.hub.solids.ids,
+            &mut host.hub.solids.mod_roots,
+        );
         let spawn = self.world_spawn_position();
         // The hub is out of the game while it reads the connections: a panic puts it back.
         let events = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3418,6 +3436,9 @@ impl Game<'_> {
             };
             let has_guests = !host.hub.guests.is_empty();
             let mut states = std::mem::take(&mut host.states);
+            // Only this pass keeps its states for next tick. One-off views and
+            // early pairing do not need a cache.
+            states.reuse_drop_stacks(if has_guests { self.dropped.len() } else { 0 });
             if has_guests {
                 self.lan_assign_ids();
                 let Some(host) = self.lan.as_mut() else {
@@ -3526,7 +3547,8 @@ impl Game<'_> {
             // What the guests' moves collide with (a paused tick drains here).
             let mut colliders = std::mem::take(&mut host.hub.entity_colliders);
             let mut collider_ids = std::mem::take(&mut host.hub.solids.ids);
-            self.guest_entity_collisions(&mut colliders, &mut collider_ids);
+            let mut mod_roots = std::mem::take(&mut host.hub.solids.mod_roots);
+            self.guest_entity_collisions(&mut colliders, &mut collider_ids, &mut mod_roots);
             let spawn = self.world_spawn_position();
             // Pull shared cross-region hides before `tick_level`'s `sync_tab_lists`, so local
             // viewers' `sees_hidden` sets are refreshed before player-list packets go out.
@@ -3538,6 +3560,7 @@ impl Game<'_> {
                 };
                 host.hub.entity_colliders = colliders;
                 host.hub.solids.ids = collider_ids;
+                host.hub.solids.mod_roots = mod_roots;
                 let mut ctx = TickCtx {
                     sea_level: self.end.locator().map_or(63, |terrain| terrain.sea_level()),
                     world: &mut self.world,
@@ -3713,6 +3736,7 @@ impl Game<'_> {
         let published = self.published_port().is_some();
         // The player's stacks are built against this world's item prototypes.
         let prototypes = self.items().component_defaults.clone();
+        let registry = self.items().component_registry.clone();
         let recipe_index = world_stations!(self).recipe_index.clone();
         let max_stack = |stack: &ItemStack| stack.max_stack_size(world_items!(self));
         let Some(host) = self.lan.as_mut() else {
@@ -3727,7 +3751,7 @@ impl Game<'_> {
             game_mode::forced_game_type(&host.hub.config, published, self.level.hardcore).is_some();
         let spares_operators = host.hub.config.integrated;
         let root = self.world_root.clone();
-        let levels = host.hub.config.levels;
+        let levels = host.hub.config.levels.clone();
         let owner = host.owner.as_mut();
         let tick = host.hub.ticks;
         let (guests, provenance) = host.hub.provenance_parts();
@@ -3736,12 +3760,23 @@ impl Game<'_> {
             // everyone else their own.
             let known = match owner.filter(|o| o.uuid == g.uuid) {
                 Some(o) => {
-                    let known =
-                        playerdata::try_load_owner(g, &root, o.saved.as_deref(), &prototypes)?;
+                    let known = playerdata::try_load_owner(
+                        g,
+                        &root,
+                        o.saved.as_deref(),
+                        &prototypes,
+                        Some(&registry),
+                    )?;
                     o.saved = None;
                     known
                 }
-                None => playerdata::try_load_disk(g, &root, &prototypes, provenance.is_some())?,
+                None => playerdata::try_load_disk(
+                    g,
+                    &root,
+                    &prototypes,
+                    Some(&registry),
+                    provenance.is_some(),
+                )?,
             };
             // ServerRecipeBook.loadUntrusted: recipes the manager does not have are dropped.
             g.recipe_book.recipes.retain(|r| recipe_index.contains(r));
@@ -3796,89 +3831,28 @@ impl Game<'_> {
         {
             return;
         }
-        if !known {
-            // ServerPlayer.adjustSpawnLocation: a player new to the world
-            // stands where PlayerSpawnFinder puts them, not all on one spot
-            // (it reads the loaded level, which holds the spawn when it is
-            // the overworld). Vanilla waits for each candidate's chunk
-            // (`managedBlock`); the join waits with it, resuming from
-            // `resume_pending_spawns` once the chunk is in.
-            let feet = if self.dim == super::Dim::Overworld {
-                let mut state = None;
-                match self.server_player_spawn(spawn, &mut state) {
-                    Ok(feet) => {
-                        // `PrepareSpawnTask` after the candidate: the 7x7
-                        // around the spawn chunk loads and its entities are
-                        // waited for before the placement.
-                        let missing = self.spawn_area_missing(feet);
-                        if !missing.is_empty() {
-                            self.spawn_wait.extend(
-                                missing
-                                    .into_iter()
-                                    .map(|chunk| (super::Dim::Overworld, chunk)),
-                            );
-                            self.pending_spawns.push((
-                                conn,
-                                state,
-                                entities.to_vec(),
-                                spawn,
-                                None,
-                                Some(feet),
-                                false,
-                            ));
-                            return;
-                        }
-                        feet
-                    }
-                    Err(chunk) => {
-                        self.spawn_wait.push((super::Dim::Overworld, chunk));
-                        self.pending_spawns.push((
-                            conn,
-                            state,
-                            entities.to_vec(),
-                            spawn,
-                            None,
-                            None,
-                            false,
-                        ));
-                        return;
-                    }
-                }
+        if self.dim == super::Dim::Overworld {
+            // ServerPlayer.adjustSpawnLocation searches only for new players.
+            // A returning player waits around their saved Overworld position.
+            let placement = if known {
+                host.hub
+                    .guest(conn)
+                    .filter(|g| super::Dim::from_name(g.dimension) == super::Dim::Overworld)
+                    .map(|g| super::initial_spawn::JoinSpawn::Returning(g.position))
             } else {
-                spawn
+                Some(super::initial_spawn::JoinSpawn::Searching(None))
             };
-            if !self.place_new_guest_at(conn, feet) {
-                return;
+            if let Some(mut placement) = placement {
+                let Some(feet) = placement.ready(self, spawn) else {
+                    placement.defer(self, conn, entities.to_vec(), spawn, None);
+                    return;
+                };
+                if !known && !self.place_new_guest_at(conn, feet) {
+                    return;
+                }
             }
-        } else if self.dim == super::Dim::Overworld {
-            // A returning login takes the same post-selection wait in
-            // `PrepareSpawnTask.Ready.spawn`, around its saved place.
-            let saved = self
-                .lan
-                .as_ref()
-                .and_then(|host| host.hub.guest(conn))
-                .filter(|g| super::Dim::from_name(g.dimension) == super::Dim::Overworld)
-                .map(|g| g.position);
-            if let Some(feet) = saved
-                && let missing = self.spawn_area_missing(feet)
-                && !missing.is_empty()
-            {
-                self.spawn_wait.extend(
-                    missing
-                        .into_iter()
-                        .map(|chunk| (super::Dim::Overworld, chunk)),
-                );
-                self.pending_spawns.push((
-                    conn,
-                    None,
-                    entities.to_vec(),
-                    spawn,
-                    None,
-                    Some(feet),
-                    true,
-                ));
-                return;
-            }
+        } else if !known && !self.place_new_guest_at(conn, spawn) {
+            return;
         }
         self.finish_guest_joined(conn, entities);
     }
@@ -3983,7 +3957,7 @@ impl Game<'_> {
             return;
         }
         let pending = std::mem::take(&mut self.pending_spawns);
-        for (conn, mut state, entities, spawn, renamed, chosen, returning) in pending {
+        for (conn, state, entities, spawn, renamed, chosen, returning) in pending {
             let waiting = self
                 .lan
                 .as_ref()
@@ -3992,44 +3966,11 @@ impl Game<'_> {
             if !waiting {
                 continue;
             }
-            if self.dim != super::Dim::Overworld {
-                self.pending_spawns
-                    .push((conn, state, entities, spawn, renamed, chosen, returning));
+            let mut placement = super::initial_spawn::JoinSpawn::resume(state, chosen, returning);
+            let Some(feet) = placement.ready(self, spawn) else {
+                placement.defer(self, conn, entities, spawn, renamed);
                 continue;
-            }
-            // A chosen place (a finished search, or a returning player's
-            // saved one) is held until its 7x7 is lit; only an unchosen
-            // search runs here.
-            let feet = match chosen {
-                Some(feet) => feet,
-                None => match self.server_player_spawn(spawn, &mut state) {
-                    Ok(feet) => feet,
-                    Err(chunk) => {
-                        self.spawn_wait.push((super::Dim::Overworld, chunk));
-                        self.pending_spawns
-                            .push((conn, state, entities, spawn, renamed, None, false));
-                        continue;
-                    }
-                },
             };
-            let missing = self.spawn_area_missing(feet);
-            if !missing.is_empty() {
-                self.spawn_wait.extend(
-                    missing
-                        .into_iter()
-                        .map(|chunk| (super::Dim::Overworld, chunk)),
-                );
-                self.pending_spawns.push((
-                    conn,
-                    state,
-                    entities,
-                    spawn,
-                    renamed,
-                    Some(feet),
-                    returning,
-                ));
-                continue;
-            }
             if returning || self.place_new_guest_at(conn, feet) {
                 self.finish_guest_joined(conn, &entities);
                 // The join announcements the Joined arm held back
@@ -4198,7 +4139,9 @@ impl Game<'_> {
                 // the block's `triggerEvent` — a piston's `moveBlocks` is
                 // what animates the move there. `state` is the block the
                 // event named, read before it ran (the packet's `block`).
-                horizon_world::level::LevelEvent::BlockEntityEvent { pos, state, a, b } => {
+                horizon_world::level::LevelEvent::BlockEntityEvent {
+                    pos, state, a, b, ..
+                } => {
                     self.lan_block_events
                         .push(([pos.x, pos.y, pos.z], *a, *b, state.0));
                 }
@@ -4503,7 +4446,6 @@ impl Game<'_> {
                 && !dead
                 && let Some((source, _)) = m.last_damage
             {
-                use horizon_client::mobs::Who;
                 let kind = super::creatures::source_damage_type(source);
                 // The player a mob sees is the guest acting.
                 let cause = source.attacker.and_then(|who| match who {
@@ -4540,7 +4482,11 @@ impl Game<'_> {
                     None,
                 );
             }
-            seen.insert(m.id, (m.hurt_time, dead, swing));
+            // An alive mob with no hurt time and no swing is exactly the default an
+            // absent entry stands for; only active transitions need state.
+            if m.hurt_time != 0 || dead || swing.is_some() {
+                seen.insert(m.id, (m.hurt_time, dead, swing));
+            }
         }
         for d in self.dragon.iter().filter(|d| d.id != 0) {
             let id = d.id;
@@ -4556,7 +4502,9 @@ impl Game<'_> {
                     d.last_source.unwrap_or(("minecraft:generic", None, None));
                 host.hub.damage_event(id as i32, kind, cause, direct, at);
             }
-            seen.insert(id, (d.hurt_time, dead, None));
+            if d.hurt_time != 0 || dead {
+                seen.insert(id, (d.hurt_time, dead, None));
+            }
         }
         host.mob_state.insert(self.dim, seen);
         // Level.broadcastEntityEvent(player, 2) of a spear's stab.
@@ -4621,8 +4569,6 @@ impl Game<'_> {
             .collect();
     }
 
-    /// The bed at `head` as a sleeping model lies in it (`ints[1]`,
-    /// `villager::sleep_pose`): its `facing`.
     /// `Entity.setPose` for the server's players: the mods hear each placed
     /// guest's change of pose. Nothing is kept while no mod listens.
     fn lan_guest_poses(&mut self) {
@@ -4648,6 +4594,9 @@ impl Game<'_> {
         }
     }
 
+    /// `AbstractBedBlock.getBedOrientation` of the block at `head`, as a
+    /// sleeping model lies by it (`ints[1]`, `villager::sleep_pose`): a bed's
+    /// `facing`, and nothing for any other block, whatever way it faces.
     pub(super) fn bed_facing(&self, head: [i32; 3]) -> i32 {
         let state = self.world.block(head[0], head[1], head[2]);
         let facing = self
@@ -4655,6 +4604,7 @@ impl Game<'_> {
             .assets
             .registry
             .state(state)
+            .filter(|_| self.is_bed(state))
             .and_then(|s| s.properties.get("facing"))
             .map(String::as_str);
         horizon_client::mobs::villager::bed_facing_code(facing)
@@ -4822,7 +4772,15 @@ mod chat_blame_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::sync::{SyncCache, cached_sync_data, initialize_world_sync_data};
     use super::{EventTimings, OFFHAND_SLOT, equipment_slot_name, living_flags, mob_freeze_meta};
+    use horizon_client::lan::{Joined, PlayerSender, guest::Guest, hub::HostEvent};
+    use horizon_protocol::packets::play;
+    use horizon_world::{damage_source::Catalog, loot::PackOverlay};
+    use std::{
+        path::Path,
+        sync::{Arc, Mutex, atomic::AtomicI32, mpsc},
+    };
 
     #[test]
     fn a_burst_of_short_events_still_has_a_slow_tick_note() {
@@ -4853,18 +4811,17 @@ mod tests {
         root: &std::path::Path,
     ) -> std::sync::Arc<horizon_world::item_defaults::ItemData> {
         use horizon_world::native_load_context::{DataLoadOrigin, LoadContext, LoadInputs};
-        let inputs = std::sync::Arc::new(LoadInputs::new(Default::default(), Default::default()));
+        let inputs = Arc::new(LoadInputs::new(Default::default(), Default::default()));
         let context = LoadContext::new(DataLoadOrigin::ServerDataLoad, inputs, std::iter::empty());
-        std::sync::Arc::new(horizon_world::item_defaults::ItemData::load(root, context).unwrap())
+        Arc::new(horizon_world::item_defaults::ItemData::load(root, context).unwrap())
     }
 
     #[test]
     #[ignore = "daily"]
     fn guest_climbable_glide() {
         use crate::game::{Audio, Options, Progress, Settings, load_resources};
-        use horizon_client::lan::{Joined, NetConfig, PlayerSender, guest::Guest};
+        use horizon_client::lan::NetConfig;
         use horizon_client::motion::MotionWorld;
-        use std::sync::{Arc, atomic::AtomicI32, mpsc};
 
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
         let settings = Settings::default();
@@ -4963,6 +4920,7 @@ mod tests {
         guest.dimension = "minecraft:overworld".into();
         hub.guests.push(guest);
         game.lan = Some(super::LanHost {
+            region_fakes: Vec::new(),
             placing: None,
             hub,
             players_told_left: false,
@@ -4981,6 +4939,7 @@ mod tests {
             owner: None,
             waypoints: Default::default(),
             waypoint_dead: Default::default(),
+            silent_mob_revisions: Default::default(),
             border_sent: None,
             commands: Default::default(),
             deferred_commands: Default::default(),
@@ -5039,12 +4998,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn datapack_damage_world_open_reuses_the_no_pack_preload() {
-        use super::{
-            SyncData,
-            sync::{SyncCache, cached_sync_data, initialize_world_sync_data},
-        };
-        use horizon_world::loot::PackOverlay;
-        use std::{path::Path, sync::Arc};
+        use super::SyncData;
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
@@ -5067,8 +5021,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let damage =
-            horizon_world::damage_source::Catalog::load(&root, &PackOverlay::NONE).unwrap();
+        let damage = Catalog::load(&root, &PackOverlay::NONE).unwrap();
         // A missing root makes an accidental second disk read fail, rather
         // than merely comparing equal snapshots loaded twice.
         let absent = root.join("no-such-resources");
@@ -5092,15 +5045,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn datapack_damage_world_open_replaces_preload_atomically() {
-        use super::{
-            SyncData,
-            sync::{SyncCache, cached_sync_data, initialize_world_sync_data},
-        };
-        use horizon_world::loot::PackOverlay;
-        use std::{
-            path::Path,
-            sync::{Arc, Barrier, Mutex},
-        };
+        use super::SyncData;
+        use std::sync::Barrier;
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
@@ -5148,7 +5094,7 @@ mod tests {
         )];
         barrier.wait();
         let overlay = PackOverlay::new(&files);
-        let damage = horizon_world::damage_source::Catalog::load(&root, &overlay).unwrap();
+        let damage = Catalog::load(&root, &overlay).unwrap();
         initialize_world_sync_data(
             &mut cache.lock().unwrap(),
             &root,
@@ -5191,10 +5137,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn pack_biome_tags_bind_against_the_worlds_biomes() {
-        use super::sync::{SyncCache, cached_sync_data, initialize_world_sync_data};
         use horizon_client::lan::data::BIOME_REGISTRY;
-        use horizon_world::{damage_source::Catalog, loot::PackOverlay};
-        use std::{path::Path, sync::Arc};
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
@@ -5244,12 +5187,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn datapack_damage_unrelated_packs_do_not_load_sync_data_at_open() {
-        use super::{
-            SyncData,
-            sync::{SyncCache, initialize_world_sync_data},
-        };
-        use horizon_world::{damage_source::Catalog, loot::PackOverlay};
-        use std::{path::Path, sync::Arc};
+        use super::SyncData;
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
@@ -5308,11 +5246,7 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn datapack_damage_lazy_wire_snapshot_survives_reload_before_first_hub() {
-        use super::sync::{
-            SyncCache, cached_sync_data, initialize_world_sync_data, prepare_sync_reload,
-        };
-        use horizon_world::{damage_source::Catalog, loot::PackOverlay};
-        use std::path::Path;
+        use super::sync::prepare_sync_reload;
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
@@ -5425,11 +5359,7 @@ mod tests {
         // Component registration is process-global. Exercise the identity path
         // deterministically, without depending on another test's registration.
         horizon_protocol::item::custom::install(1000, vec!["lazy_damage:test".into()]).unwrap();
-        use super::sync::{
-            SyncCache, cached_sync_data, initialize_world_sync_data, prepare_sync_reload,
-        };
-        use horizon_world::{damage_source::Catalog, loot::PackOverlay};
-        use std::{path::Path, sync::Arc};
+        use super::sync::prepare_sync_reload;
 
         fn copy_tree(source: &Path, destination: &Path) {
             std::fs::create_dir_all(destination).unwrap();
@@ -5500,7 +5430,7 @@ mod tests {
             .join("../../.local/horizon-client")
             .join(horizon_core::VANILLA_VERSION);
         let types = horizon_client::mobs::MobTypes::load(&root).ok()?;
-        let t = std::sync::Arc::new(types.types.get(kind)?.clone());
+        let t = Arc::new(types.types.get(kind)?.clone());
         Some(Mob::new(
             1,
             t,
@@ -5837,12 +5767,11 @@ mod tests {
     #[ignore = "daily"]
     fn server_chat_replies_reach_the_sender_alone() {
         use super::super::native_entity_refs::tests::with_game;
-        use horizon_client::lan::hub::{HostEvent, HubConfig, chat::ChatMessage};
-        use horizon_client::lan::{Joined, NetConfig, Out, PlayerSender, guest::Guest};
+        use horizon_client::lan::hub::{HubConfig, chat::ChatMessage};
+        use horizon_client::lan::{NetConfig, Out};
         use horizon_client::text::Text;
-        use horizon_protocol::packets::{configuration::ClientInformation, play};
+        use horizon_protocol::packets::configuration::ClientInformation;
         use mod_api::{Flow, Hooks, ServerChatEvent, ServerHost};
-        use std::sync::{Arc, atomic::AtomicI32, mpsc};
 
         struct Replier;
         #[mod_api::__subscriptions]
@@ -5888,7 +5817,7 @@ mod tests {
                     seed: 0,
                     max_players: 3,
                     integrated: true,
-                    levels: game.level_shapes,
+                    levels: game.level_shapes.clone(),
                     level_seeds: game.levels.runtime.seeds(),
                 };
                 game.lan_host(settings, net, config).unwrap();
@@ -6009,8 +5938,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_deferred_join_announces_its_login_once_when_placed() {
-        use horizon_client::lan::hub::HostEvent;
-        use std::sync::{Arc, Mutex};
         let heard = Arc::new(Mutex::new(Vec::new()));
         let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
             "login_count",
@@ -6066,10 +5993,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn chat_read_before_a_kick_goes_nowhere() {
-        use horizon_client::lan::hub::{HostEvent, chat::ChatMessage};
-        use horizon_protocol::packets::play;
+        use horizon_client::lan::hub::chat::ChatMessage;
         use mod_api::{Flow, Hooks, ServerChatEvent, ServerHost};
-        use std::sync::{Arc, Mutex};
 
         /// Keeps what it hears and kicks whoever says "slur".
         struct Kicker(Arc<Mutex<Vec<String>>>);
@@ -6149,14 +6074,9 @@ mod tests {
         ) {
             return;
         }
-        use horizon_client::lan::hub::HostEvent;
-        use horizon_client::lan::{Joined, Out, PlayerSender, guest::Guest};
-        use horizon_protocol::packets::{configuration::ClientInformation, play};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicI32, AtomicUsize},
-            mpsc,
-        };
+        use horizon_client::lan::Out;
+        use horizon_protocol::packets::configuration::ClientInformation;
+        use std::sync::atomic::AtomicUsize;
 
         super::super::native_guest_turn_tests::with_guests(|game| {
             crate::game::native_entity_refs::tests::load_join_area(game);
@@ -6260,10 +6180,8 @@ mod tests {
     /// What guest 13 is relayed of guest 12's chat lines `said` in one batch, with `mods` loaded:
     /// the content of each player chat packet that reaches it.
     fn relayed_to_another(mods: mod_api::Mods, said: &[&str]) -> Vec<String> {
-        use horizon_client::lan::hub::{HostEvent, chat::ChatMessage};
-        use horizon_client::lan::{Out, PlayerSender};
-        use horizon_protocol::packets::play;
-        use std::sync::{Arc, mpsc};
+        use horizon_client::lan::Out;
+        use horizon_client::lan::hub::chat::ChatMessage;
         let mut relayed = Vec::new();
         mod_platform::testing::with_mods(mods, || {
             super::super::native_guest_turn_tests::with_guests(|game| {
@@ -6407,10 +6325,7 @@ mod tests {
             Hooks, PlayerInventoryError, PlayerInventoryKind, PlayerInventoryMove,
             PlayerSaveToFileEvent, ServerHost,
         };
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         fn assert_unavailable(host: &mut dyn ServerHost, request: &PlayerInventoryMove) {
             assert!(matches!(
@@ -6582,16 +6497,13 @@ mod tests {
         use super::super::api_values::{TryIntoApi, TryIntoEngine};
         use super::super::lan::LanSettings;
         use horizon_client::effects::EffectInstance;
-        use horizon_client::lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubConfig};
+        use horizon_client::lan::{NetConfig, hub::HubConfig};
         use horizon_client::particles::{ParticleOptions, ParticleType};
         use horizon_core::geometry::Vec3;
         use horizon_protocol::entity_data::{Particle, ParticleData};
         use horizon_protocol::packets::configuration::ClientInformation;
         use mod_api::{EffectParticleModificationEvent, Hooks, Host, ModEntry, Mods};
-        use std::sync::{
-            Arc, Mutex,
-            atomic::{AtomicI32, AtomicUsize},
-        };
+        use std::sync::atomic::AtomicUsize;
         const ZOMBIE: i32 = 40;
         const PLAYER: i32 = 12;
         // What the first mod was asked: the entity, the effect's name and
@@ -6707,7 +6619,7 @@ mod tests {
                 seed: 0,
                 max_players: 2,
                 integrated: true,
-                levels: game.level_shapes,
+                levels: game.level_shapes.clone(),
                 level_seeds: game.levels.runtime.seeds(),
             };
             game.lan_host(settings, net, config).unwrap();
@@ -6939,65 +6851,87 @@ mod sources_tests {
 }
 
 #[cfg(test)]
+pub(super) fn host_test_lan(
+    game: &mut Game<'_>,
+    net: NetConfig,
+    max_players: usize,
+    integrated: bool,
+) {
+    game.lan_host(
+        LanSettings {
+            port: 0,
+            guest_commands: true,
+            force_game_mode: false,
+        },
+        net,
+        HubConfig {
+            default_game_mode: 0,
+            guest_commands: true,
+            force_game_mode: false,
+            hardcore: false,
+            view_distance: 2,
+            simulation_distance: 2,
+            dimension: "minecraft:overworld".into(),
+            allow_flight: false,
+            seed: 0,
+            max_players,
+            integrated,
+            levels: Default::default(),
+            level_seeds: Default::default(),
+        },
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+fn placed_test_guest(
+    name: &str,
+    at: [f64; 3],
+) -> (lan::guest::Guest, std::sync::mpsc::Receiver<lan::Out>) {
+    use horizon_client::lan::{Joined, PlayerSender, guest::Guest};
+    use std::sync::{atomic::AtomicI32, mpsc};
+
+    let (tx, rx) = mpsc::channel();
+    let mut guest = Guest::new(
+        Joined {
+            conn: 1,
+            uuid: 1,
+            name: name.into(),
+            properties: Vec::new(),
+            info: horizon_protocol::packets::configuration::ClientInformation::new(2),
+            brand: String::new(),
+            sender: PlayerSender::new(tx, Arc::default()),
+            latency: Arc::new(AtomicI32::new(0)),
+            address: "127.0.0.1:1".parse().unwrap(),
+            expected: false,
+        },
+        1,
+        at,
+        2,
+    );
+    guest.placed = true;
+    (guest, rx)
+}
+
+#[cfg(test)]
 pub(crate) mod world_spawn_sync_tests {
     use super::*;
-    use horizon_client::lan::{Joined, Out, PlayerSender, guest::Guest};
-    use horizon_protocol::packets::play::{self, Clientbound as C};
-    use std::sync::{Arc, atomic::AtomicI32, mpsc};
-
-    fn host(game: &mut Game<'_>) -> mpsc::Receiver<Out> {
-        host_for(game)
-    }
+    use horizon_client::lan::Out;
+    use std::sync::mpsc;
 
     /// An integrated LAN host with one placed guest (uuid 1) in the Nether.
     pub(crate) fn host_for(game: &mut Game<'_>) -> mpsc::Receiver<Out> {
-        game.lan_host(
-            LanSettings {
-                port: 0,
-                guest_commands: true,
-                force_game_mode: false,
-            },
+        host_test_lan(
+            game,
             NetConfig {
                 listen: false,
                 announce: false,
                 ..NetConfig::loopback(0, String::new(), 2)
             },
-            HubConfig {
-                default_game_mode: 0,
-                guest_commands: true,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 2,
-                simulation_distance: 2,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 20,
-                integrated: true,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            },
-        )
-        .unwrap();
-        let (tx, rx) = mpsc::channel();
-        let mut guest = Guest::new(
-            Joined {
-                conn: 1,
-                uuid: 1,
-                name: "SpawnTest".into(),
-                properties: Vec::new(),
-                info: horizon_protocol::packets::configuration::ClientInformation::new(2),
-                brand: String::new(),
-                sender: PlayerSender::new(tx, Arc::default()),
-                latency: Arc::new(AtomicI32::new(0)),
-                address: "127.0.0.1:1".parse().unwrap(),
-                expected: false,
-            },
-            1,
-            [0.5, 80.0, 0.5],
-            2,
+            20,
+            true,
         );
-        guest.placed = true;
+        let (mut guest, rx) = placed_test_guest("SpawnTest", [0.5, 80.0, 0.5]);
         guest.dimension = "minecraft:the_nether".into();
         // The guest's entity id is taken.
         game.next_entity = game.next_entity.max(1);
@@ -7054,7 +6988,7 @@ pub(crate) mod world_spawn_sync_tests {
                     .chunks
                     .insert((x, z), Arc::new(horizon_client::chunk::Chunk::empty(x, z)));
             }
-            let rx = host(game);
+            let rx = host_for(game);
             // Materializing the effective fallback does not change the packet data.
             game.as_console(|game| assert!(game.run_command("setworldspawn 0 80 0")));
             assert!(spawns(&rx).is_empty());
@@ -7181,7 +7115,7 @@ pub(crate) mod world_spawn_sync_tests {
             let host_personal = horizon_core::geometry::Vec3::new(96.5, 145.0, -31.5);
             let guest_personal = [5.5, 81.0, 5.5];
             game.spawn = Some(host_personal);
-            let rx = host(game);
+            let rx = host_for(game);
             let mut host = game.lan.take().unwrap();
             host.hub.guests.update(0, |guest| {
                 guest.dimension = "minecraft:overworld".into();
@@ -7225,59 +7159,15 @@ pub(crate) mod world_spawn_sync_tests {
 
 #[cfg(test)]
 mod mob_pickup_sync_tests {
-    use super::super::pickups::{Collector, Taken};
     use super::*;
-    use horizon_client::{
-        items::ItemStack,
-        lan::{Joined, Out, PlayerSender, guest::Guest},
-    };
-    use std::sync::{Arc, atomic::AtomicI32, mpsc};
+    use crate::game::native_entity_refs::tests::with_client_game;
+    use horizon_client::lan::Out;
+    use std::sync::mpsc;
 
     /// A server with one placed guest beside the mob.
     fn guest_at(game: &mut Game<'_>, at: [f64; 3]) -> mpsc::Receiver<Out> {
-        game.lan_host(
-            LanSettings {
-                port: 0,
-                guest_commands: true,
-                force_game_mode: false,
-            },
-            NetConfig::loopback(0, String::new(), 2),
-            HubConfig {
-                default_game_mode: 0,
-                guest_commands: true,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 2,
-                simulation_distance: 2,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 20,
-                integrated: false,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            },
-        )
-        .unwrap();
-        let (tx, rx) = mpsc::channel();
-        let mut guest = Guest::new(
-            Joined {
-                conn: 1,
-                uuid: 1,
-                name: "PickupGuest".into(),
-                properties: Vec::new(),
-                info: horizon_protocol::packets::configuration::ClientInformation::new(2),
-                brand: String::new(),
-                sender: PlayerSender::new(tx, Arc::default()),
-                latency: Arc::new(AtomicI32::new(0)),
-                address: "127.0.0.1:1".parse().unwrap(),
-                expected: false,
-            },
-            1,
-            at,
-            2,
-        );
-        guest.placed = true;
+        host_test_lan(game, NetConfig::loopback(0, String::new(), 2), 20, false);
+        let (guest, rx) = placed_test_guest("PickupGuest", at);
         game.lan.as_mut().unwrap().hub.guests.push(guest);
         rx
     }
@@ -7300,9 +7190,8 @@ mod mob_pickup_sync_tests {
             .collect()
     }
 
-    /// `ItemEntity.playerTouch` broadcasts the take whoever collects it; the
-    /// window is a client too, so a mob's pickup has to reach it or the item
-    /// just vanishes (#12493).
+    /// The window is a guest too. A piglin taking one ingot must leave the
+    /// rest of the same drop visible there (#12493, #31799).
     #[test]
     #[ignore = "daily"]
     fn a_mob_pickup_reaches_guests_as_a_take() {
@@ -7310,7 +7199,7 @@ mod mob_pickup_sync_tests {
         let mut game = super::super::game_tests::tests::server_game(&mut resources);
         game.build_registries();
         game.set_allow_commands(true);
-        assert!(game.run_command("summon piglin 8.5 80 8.5 {NoAI:1b,PersistenceRequired:1b}"));
+        assert!(game.run_command("summon piglin 8.5 80 8.5 {CanPickUpLoot:1b}"));
         let mob = game.mobs[0].id;
         game.spawn_item(
             ItemStack::new("minecraft:gold_ingot", 3),
@@ -7320,73 +7209,46 @@ mod mob_pickup_sync_tests {
         );
         let item = game.dropped[0].clone();
         let rx = guest_at(&mut game, [8.5, 80.0, 8.5]);
-        game.add_pickup(Taken::Item(Box::new(item.clone())), Collector::Mob(mob));
-        let sent = takes(&rx);
-        assert!(
-            sent.iter()
-                .any(|p| p.item == item.id as i32 && p.player == mob as i32 && p.amount == 3),
-            "the take: {sent:?}"
+        game.creatures.ticked.insert(mob);
+        game.piglin_pickups();
+        let mut sent = takes(&rx);
+        assert_eq!(sent.len(), 1, "the take: {sent:?}");
+        let take = sent.pop().unwrap();
+        assert_eq!(
+            (take.item, take.player, take.amount),
+            (item.id as i32, mob as i32, 1)
         );
+        assert_eq!(game.dropped[0].stack.count, 2);
+        drop(game);
+
+        with_client_game(|client| {
+            let id = item.id;
+            client.dropped.push(item);
+            client.handle_packet(C::TakeItemEntity(take)).unwrap();
+            let rest = client.dropped.iter().find(|d| d.id == id).unwrap();
+            assert_eq!(rest.stack.count, 2);
+        });
     }
 }
 
 #[cfg(test)]
 pub(super) mod mob_swing_sync_tests {
     use super::*;
-    use horizon_client::{
-        first_person::SwingAnimation,
-        lan::{Joined, Out, PlayerSender, guest::Guest},
-    };
-    use std::sync::{Arc, atomic::AtomicI32, mpsc};
+    use horizon_client::{first_person::SwingAnimation, lan::Out};
+    use std::sync::mpsc;
 
     /// A server with one placed guest beside the mobs.
     pub(in crate::game) fn guest_at(game: &mut Game<'_>, at: [f64; 3]) -> mpsc::Receiver<Out> {
-        game.lan_host(
-            LanSettings {
-                port: 0,
-                guest_commands: true,
-                force_game_mode: false,
-            },
+        host_test_lan(
+            game,
             NetConfig {
                 listen: false,
                 ..NetConfig::loopback(0, String::new(), 2)
             },
-            HubConfig {
-                default_game_mode: 0,
-                guest_commands: true,
-                force_game_mode: false,
-                hardcore: false,
-                view_distance: 2,
-                simulation_distance: 2,
-                dimension: "minecraft:overworld".into(),
-                allow_flight: false,
-                seed: 0,
-                max_players: 20,
-                integrated: false,
-                levels: Default::default(),
-                level_seeds: Default::default(),
-            },
-        )
-        .unwrap();
-        let (tx, rx) = mpsc::channel();
-        let mut guest = Guest::new(
-            Joined {
-                conn: 1,
-                uuid: 1,
-                name: "SwingGuest".into(),
-                properties: Vec::new(),
-                info: horizon_protocol::packets::configuration::ClientInformation::new(2),
-                brand: String::new(),
-                sender: PlayerSender::new(tx, Arc::default()),
-                latency: Arc::new(AtomicI32::new(0)),
-                address: "127.0.0.1:1".parse().unwrap(),
-                expected: false,
-            },
-            1,
-            at,
-            2,
+            20,
+            false,
         );
-        guest.placed = true;
+        let (guest, rx) = placed_test_guest("SwingGuest", at);
         game.lan.as_mut().unwrap().hub.guests.push(guest);
         rx
     }
@@ -7644,7 +7506,6 @@ mod owner_attachment_save_tests {
     #[test]
     #[ignore = "daily"]
     fn a_stands_sync_no_effect_particles_but_their_attribute_modifiers() {
-        use horizon_protocol::entity_data::Value;
         let mut resources = None;
         let mut game = crate::game::game_tests::tests::server_game(&mut resources);
         game.build_registries();
@@ -7806,6 +7667,67 @@ mod owner_attachment_save_tests {
             .unwrap();
         game.store_owner();
         assert_eq!(saved_value(&game), Some(9));
+    }
+}
+
+#[cfg(test)]
+mod waiting_owner_save_tests {
+    use super::Owner;
+    use horizon_client::{lan::playerdata, save::Level};
+    use std::sync::Arc;
+
+    /// A world closed while its owner waits for the land around them (this fixture streams no
+    /// terrain, so they wait for good) leaves the file they joined with as it was.
+    #[test]
+    #[ignore = "daily"]
+    fn a_world_closed_while_its_owner_waits_for_land_keeps_their_file() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        let dir = tempfile::tempdir().unwrap();
+        game.world_root = dir.path().to_path_buf();
+        game.save = Arc::new(horizon_client::save::SaveDir::new(
+            dir.path().to_path_buf(),
+            horizon_client::save::LevelShape::OVERWORLD,
+        ));
+        // The world as the owner left it, and opened again.
+        let mut left = Level {
+            position: Some([9000.5, 250.0, -7999.5]),
+            dimension: "minecraft:overworld".into(),
+            xp_level: 31,
+            player_uuid: Some([0, 0, 0, 1]),
+            ..game.level.clone()
+        };
+        left.write(dir.path()).unwrap();
+        let file = playerdata::path(dir.path(), 1);
+        let before = std::fs::read(&file).unwrap();
+        game.level = Level::read(dir.path()).unwrap();
+        let saved = Some(Box::new(game.level.clone()));
+        // What finding the spawn does with the position (`settle_spawn`).
+        game.level.position = None;
+        let _rx = super::world_spawn_sync_tests::host_for(&mut game);
+        let host = game.lan.as_mut().unwrap();
+        host.owner = Some(Owner { uuid: 1, saved });
+        host.hub.guests.update(0, |g| g.placed = false);
+
+        game.lan_guest_joined(1, &[], [0.5, 80.0, 0.5]);
+        let owner = &game.lan.as_ref().unwrap().hub.guests[0];
+        assert!(!owner.placed, "the owner waits");
+        assert_eq!(owner.position, left.position.unwrap(), "at their old place");
+        game.save_game_metadata(true).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        game.save_game_metadata(false).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+
+        // Placed, they are saved again.
+        let host = game.lan.as_mut().unwrap();
+        host.hub.guests.update(0, |g| {
+            g.placed = true;
+            g.position = [12.5, 70.0, 3.5];
+        });
+        game.save_game_metadata(true).unwrap();
+        let now = Level::read(dir.path()).unwrap();
+        assert_eq!(now.position, Some([12.5, 70.0, 3.5]));
+        assert_eq!(now.xp_level, 31);
     }
 }
 
@@ -8189,6 +8111,7 @@ mod merchant_packet_tests {
             ));
             hub.guests.push(guest);
             game.lan = Some(super::LanHost {
+                region_fakes: Vec::new(),
                 placing: None,
                 hub,
                 players_told_left: false,
@@ -8207,6 +8130,7 @@ mod merchant_packet_tests {
                 owner: None,
                 waypoints: Default::default(),
                 waypoint_dead: Default::default(),
+                silent_mob_revisions: Default::default(),
                 border_sent: None,
                 commands: Default::default(),
                 deferred_commands: Default::default(),
@@ -8572,3 +8496,5 @@ mod spawn_location_hook_tests {
 
 #[cfg(test)]
 mod no_gravity_sync_tests;
+#[cfg(test)]
+mod on_fire_sync_tests;

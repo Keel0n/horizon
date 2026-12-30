@@ -216,7 +216,7 @@ fn packing_matches_the_structural_tag_encoder_after_loading_duplicate_slots_and_
 }
 
 /// The pre-optimization `get`, kept to compare against in the benchmark.
-fn baseline_get(section: &BlockSection<'_>, index: usize) -> io::Result<BlockStateId> {
+fn baseline_get(section: &BlockSection, index: usize) -> io::Result<BlockStateId> {
     if index >= 4096 {
         return Err(invalid("section index out of bounds"));
     }
@@ -228,7 +228,7 @@ fn baseline_get(section: &BlockSection<'_>, index: usize) -> io::Result<BlockSta
 }
 /// The pre-optimization `set`, kept to compare against in the benchmark.
 fn baseline_set(
-    section: &mut BlockSection<'_>,
+    section: &mut BlockSection,
     index: usize,
     state: BlockStateId,
 ) -> io::Result<BlockStateId> {
@@ -308,7 +308,7 @@ fn baseline_set(
 /// `main`'s `fill_run`, unchanged except that it writes through `set`
 /// (checked against `baseline_set` above) instead of that file's own copy.
 fn reference_fill_run(
-    section: &mut BlockSection<'_>,
+    section: &mut BlockSection,
     x: i32,
     y_start: i32,
     z: i32,
@@ -373,7 +373,7 @@ fn reference_fill_run(
 }
 
 /// Palette order, counts, free slots, width and every packed word.
-fn assert_fields(section: &BlockSection<'_>, reference: &BlockSection<'_>, what: &str) {
+fn assert_fields(section: &BlockSection, reference: &BlockSection, what: &str) {
     assert_eq!(section.palette, reference.palette, "{what}: palette");
     assert_eq!(section.counts, reference.counts, "{what}: counts");
     assert_eq!(section.free, reference.free, "{what}: free slots");
@@ -386,7 +386,7 @@ fn assert_fields(section: &BlockSection<'_>, reference: &BlockSection<'_>, what:
 }
 
 /// Every block, as `get` reads it.
-fn assert_blocks(section: &BlockSection<'_>, reference: &BlockSection<'_>, what: &str) {
+fn assert_blocks(section: &BlockSection, reference: &BlockSection, what: &str) {
     for index in 0..4096 {
         assert_eq!(
             section.state(index),
@@ -401,7 +401,7 @@ fn section_growth_matches_scalar_blocks_and_saved_bytes() {
     let registry = benchmark_registry(2049);
     let mut section = BlockSection::uniform(BlockStateId(0), &registry).unwrap();
     let mut reference = BlockSection::uniform(BlockStateId(0), &registry).unwrap();
-    let encode = |section: &BlockSection<'_>| {
+    let encode = |section: &BlockSection| {
         horizon_core::nbt::write_named(
             &NamedTag {
                 name: key(""),
@@ -770,10 +770,10 @@ fn a_block_entity_saved_in_another_chunk_moves_into_this_one() {
     );
 }
 
-fn baseline_block_section_from_nbt<'r>(
+fn baseline_block_section_from_nbt(
     tag: &Tag,
-    registry: &'r BlockRegistry,
-) -> io::Result<BlockSection<'r>> {
+    registry: &BlockRegistry,
+) -> io::Result<BlockSection> {
     let Tag::Compound(map) = tag else {
         return Err(invalid("palette container is not a compound"));
     };
@@ -990,7 +990,7 @@ fn baseline_paletted_compact(container: &mut PalettedContainer) -> io::Result<()
     Ok(())
 }
 
-fn baseline_section_compact(section: &mut BlockSection<'_>) -> io::Result<()> {
+fn baseline_section_compact(section: &mut BlockSection) -> io::Result<()> {
     let values: Vec<_> = (0..4096).map(|i| section.get(i).unwrap()).collect();
     section.palette.clear();
     section.last = u32::MAX;
@@ -1144,7 +1144,7 @@ fn block_section_fill_states_widen_and_compact_match_baseline_for_4bit_and_8bit(
         counts: vec![4096, 0],
         free: Some(Box::new(vec![1])),
         storage: Some(Box::new(PackedStorage::new(4, 4096).unwrap())),
-        registry: &registry,
+        registry: registry.clone(),
         extra: None,
     };
     let mut base = make_uniform_4bit();
@@ -1216,4 +1216,41 @@ fn paletted_container_to_nbt_4bit_fast_paths_match_baseline() {
     }
     assert_eq!(biome.bits(), 4);
     assert_eq!(biome.to_nbt(), reference_to_nbt(&biome));
+}
+
+/// `from_states` against the writes it stands for, at every palette width, with and without `base`
+/// blocks left, and with a state first seen at the last block.
+#[test]
+fn from_states_matches_one_write_per_block() {
+    let registry = benchmark_registry(4100);
+    let base = BlockStateId(0);
+    for distinct in [1u32, 2, 3, 15, 16, 17, 33, 200, 257, 4096] {
+        for run in [1u32, 5, 700] {
+            for lowest in [0u32, 1] {
+                for last in [None, Some(0), Some(1), Some(4099)] {
+                    let mut states: [u32; 4096] = std::array::from_fn(|i| {
+                        lowest + (i as u32 / run).wrapping_mul(2654435761) % distinct
+                    });
+                    states[4095] = last.unwrap_or(states[4095]);
+                    let what = format!("{distinct} states, runs of {run}, from {lowest}, {last:?}");
+                    let mut reference = BlockSection::uniform(base, &registry).unwrap();
+                    for (index, &state) in states.iter().enumerate() {
+                        reference.set(index, BlockStateId(state)).unwrap();
+                    }
+                    // A cleared list and none are both empty.
+                    reference.free = reference.free.filter(|free| !free.is_empty());
+                    let mut section = BlockSection::from_states(&states, base, &registry).unwrap();
+                    assert_fields(&section, &reference, &what);
+                    for (index, state) in [(7, 4098), (4095, 0), (0, 2), (9, 4097)] {
+                        section.set(index, BlockStateId(state)).unwrap();
+                        reference.set(index, BlockStateId(state)).unwrap();
+                    }
+                    assert_fields(&section, &reference, &format!("{what}, written to"));
+                }
+            }
+        }
+    }
+    let mut states = [0u32; 4096];
+    states[12] = 4100;
+    assert!(BlockSection::from_states(&states, base, &registry).is_none());
 }

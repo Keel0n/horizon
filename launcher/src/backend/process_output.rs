@@ -1,7 +1,9 @@
-use super::{Job, Msg, RuntimeGuard};
+use super::{Job, Msg, RuntimeGuard, Told};
+use crate::refusals::ExitError;
 use std::io::{self, BufRead, BufReader, Read};
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -352,31 +354,31 @@ fn reap_or_handoff(
 pub(crate) struct MonitorConfig {
     pub(crate) job: Job,
     pub(crate) direct: bool,
-    pub(crate) refused: Arc<AtomicBool>,
     pub(crate) runtime: Option<RuntimeGuard>,
     pub(crate) tx: mpsc::Sender<Msg>,
     pub(crate) reaper: Arc<Reaper>,
     pub(crate) reader_drain_grace: Duration,
     pub(crate) kill_reap_grace: Duration,
+    /// Shared with the window's `Running`.
+    pub(crate) told: Arc<Mutex<Told>>,
 }
 
 impl MonitorConfig {
     pub(crate) fn new(
         job: Job,
         direct: bool,
-        refused: Arc<AtomicBool>,
         runtime: Option<RuntimeGuard>,
         tx: mpsc::Sender<Msg>,
     ) -> Self {
         Self {
             job,
             direct,
-            refused,
             runtime,
             tx,
             reaper: global_reaper(),
             reader_drain_grace: READER_DRAIN_GRACE,
             kill_reap_grace: KILL_REAP_GRACE,
+            told: Arc::default(),
         }
     }
 }
@@ -392,12 +394,12 @@ pub(crate) fn monitor_process(
     let MonitorConfig {
         job,
         direct,
-        refused,
         runtime,
         tx,
         reaper,
         reader_drain_grace,
         kill_reap_grace,
+        told,
     } = config;
     let (reader_tx, reader_rx) = mpsc::channel();
     let mut pending_readers = streams.len();
@@ -405,7 +407,7 @@ pub(crate) fn monitor_process(
     // under the lock and sends `Msg::Exit`, no reader may send further lines, so a late
     // line from a drained/blocked reader can never land after `Exit` and be mistaken
     // for the next run's output.
-    let published = Arc::new(Mutex::new(false));
+    let published = told;
     for stream in streams {
         let tx = tx.clone();
         let reader_tx = reader_tx.clone();
@@ -417,7 +419,7 @@ pub(crate) fn monitor_process(
                 match read_capped_line(&mut reader, MAX_LINE_BYTES, &mut buf) {
                     Ok(Some(line)) => {
                         let published = published.lock().unwrap_or_else(|e| e.into_inner());
-                        if !*published {
+                        if *published == Told::All {
                             let _ = tx.send(Msg::Line(job, line));
                         }
                     }
@@ -517,27 +519,29 @@ pub(crate) fn monitor_process(
         }
 
         let result = if let Some(err) = reader_error {
-            Err(crate::i18n::trf(
+            Err(ExitError::Launcher(crate::i18n::trf(
                 "Could not read process output: {error}",
                 &[("error", &err)],
-            ))
+            )))
         } else {
             match status {
                 Some(Ok(s)) if s.success() => Ok(()),
-                Some(Ok(s)) => {
-                    let exit = crate::refusals::exit_error(direct, s);
-                    // Ordered before the send: the window reads it when the exit arrives.
-                    refused.store(exit.leases_refused, Ordering::SeqCst);
-                    Err(exit.text)
-                }
-                Some(Err(e)) => Err(e.to_string()),
-                None => Err(crate::i18n::tr("Process ended unexpectedly").to_string()),
+                Some(Ok(s)) => Err(crate::refusals::exit_error(direct, s)),
+                Some(Err(e)) => Err(ExitError::Launcher(e.to_string())),
+                None => Err(ExitError::Launcher(
+                    crate::i18n::tr("Process ended unexpectedly").into(),
+                )),
             }
         };
         drop(runtime);
         let mut published = published.lock().unwrap_or_else(|e| e.into_inner());
-        *published = true;
-        let _ = tx.send(Msg::Exit(job, result));
+        let end = match std::mem::replace(&mut *published, Told::Ended) {
+            Told::Behind => {
+                Msg::BehindExit(child.lock().unwrap_or_else(|e| e.into_inner()).id(), result)
+            }
+            _ => Msg::Exit(job, result),
+        };
+        let _ = tx.send(end);
     });
 }
 
@@ -677,7 +681,6 @@ mod tests {
     fn failing_stream_fails_the_run_and_kills_the_child() {
         let child = Arc::new(Mutex::new(spawn_helper_child("sleep")));
         let reaper = Arc::new(Reaper::new());
-        let refused = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
 
         let streams: Vec<Box<dyn Read + Send>> = vec![
@@ -693,12 +696,12 @@ mod tests {
             MonitorConfig {
                 job: Job::Prepare,
                 direct: false,
-                refused,
                 runtime: None,
                 tx,
                 reaper,
                 reader_drain_grace: Duration::from_millis(100),
                 kill_reap_grace: Duration::from_secs(2),
+                told: Arc::default(),
             },
         );
 
@@ -710,7 +713,7 @@ mod tests {
             }
         };
 
-        let err = exit.expect_err("reader error must fail the run");
+        let err = String::from(exit.expect_err("reader error must fail the run"));
         assert!(
             err.contains("simulated stderr failure"),
             "unexpected error: {err}"
@@ -759,13 +762,7 @@ mod tests {
             vec![Box::new(FailingStream {
                 message: "late failure",
             })],
-            MonitorConfig::new(
-                Job::Prepare,
-                false,
-                Arc::new(AtomicBool::new(false)),
-                None,
-                tx,
-            ),
+            MonitorConfig::new(Job::Prepare, false, None, tx),
         );
         assert!(matches!(
             rx.recv_timeout(Duration::from_secs(5)),
@@ -792,7 +789,6 @@ mod tests {
     fn blocked_reader_does_not_block_child_reaping() {
         let child = Arc::new(Mutex::new(spawn_helper_child("exit")));
         let reaper = Arc::new(Reaper::new());
-        let refused = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
 
@@ -806,12 +802,12 @@ mod tests {
             MonitorConfig {
                 job: Job::Prepare,
                 direct: false,
-                refused,
                 runtime: None,
                 tx,
                 reaper,
                 reader_drain_grace: Duration::from_millis(80),
                 kill_reap_grace: Duration::from_secs(1),
+                told: Arc::default(),
             },
         );
 
@@ -875,7 +871,6 @@ mod tests {
             MonitorConfig {
                 job: Job::Prepare,
                 direct: false,
-                refused: Arc::new(AtomicBool::new(false)),
                 runtime: None,
                 tx,
                 reaper: Arc::new(Reaper::new()),
@@ -883,6 +878,7 @@ mod tests {
                 // drain deadline publishes the exit.
                 reader_drain_grace: Duration::from_secs(2),
                 kill_reap_grace: Duration::from_secs(1),
+                told: Arc::default(),
             },
         );
 

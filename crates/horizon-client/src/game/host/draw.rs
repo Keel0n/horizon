@@ -6,6 +6,9 @@ use crate::game::{
 };
 use mod_api::{prelude::*, *};
 
+#[path = "draw/controls.rs"]
+mod controls;
+
 /// [`DrawContext`] on the game's `crate::hud::HudBatch`: one per hook call.
 pub(crate) struct GameDrawContext<'a, 'g> {
     pub(crate) game: &'a Game<'g>,
@@ -83,6 +86,11 @@ impl DrawContext for GameDrawContext<'_, '_> {
         let translation = self.translation();
         self.game
             .native_triangles(&mut *self.surface, triangles, translation)
+    }
+    fn sprite_triangles(&mut self, name: &str, triangles: &[[GuiTexturedVertex; 3]]) -> bool {
+        let translation = self.translation();
+        self.game
+            .native_sprite_triangles(&mut *self.surface, name, triangles, translation)
     }
     fn sprite(&mut self, name: &str, src: [f32; 4], dst: [f32; 4], tint: Option<u32>) -> bool {
         let dst = self.translated_rect(dst);
@@ -283,6 +291,32 @@ impl DrawContext for GameDrawContext<'_, '_> {
         self.game
             .native_draw_player_profile(&mut *self.surface, profile, view)
     }
+    fn player_skin_equipped(
+        &mut self,
+        texture: &Identifier,
+        model: PlayerModel,
+        equipment: &PlayerPreviewEquipment,
+        view: GuiEntityView,
+    ) -> Result<(), PlayerEquippedPreviewError> {
+        let view = self.translated_entity_view(view);
+        self.game.native_draw_player_skin_equipped(
+            &mut *self.surface,
+            texture,
+            model,
+            equipment,
+            view,
+        )
+    }
+    fn player_profile_equipped(
+        &mut self,
+        profile: &GuiPlayerProfile,
+        equipment: &PlayerPreviewEquipment,
+        view: GuiEntityView,
+    ) -> Result<(), PlayerEquippedPreviewError> {
+        let view = self.translated_entity_view(view);
+        self.game
+            .native_draw_player_profile_equipped(&mut *self.surface, profile, equipment, view)
+    }
     fn draw_menu_background(&mut self, rect: [f32; 4], in_world: bool) {
         let rect = self.translated_rect(rect);
         self.game
@@ -343,31 +377,67 @@ impl DrawContext for GameDrawContext<'_, '_> {
         highlighted: bool,
         sprites: Option<&ButtonSprites>,
     ) -> Result<(), mod_api::text::TextFormError> {
-        let label = label.try_into_engine(&())?;
-        let rect = self.translated_rect(rect);
-        let [x, y, w, h] = rect;
-        let clipped = !self.clips.contains([x + w / 2.0, y + h / 2.0]);
-        let mark = clipped.then(horizon_client::widgets::frame_mark);
-        self.game.native_widget_button(
-            &mut *self.surface,
-            rect,
-            &label,
-            active,
-            highlighted,
-            sprites,
-        );
-        // The scissor already clips the paint. Also remove the labelled
-        // button so a hidden row cannot reappear as a controller button.
-        if let Some(mark) = mark {
-            horizon_client::widgets::clip_frame(mark, 0.0, 0.0);
-        }
-        Ok(())
+        self.button(rect, label, active, highlighted, sprites, None)
     }
     fn widget_text_field(&mut self, field: &TextFieldView) -> TextFieldLayout {
-        let rect = self.translated_rect(field.rect);
-        let inside_clip = self.clips.contains(self.game.cursor.pixel().into());
-        self.game
-            .native_widget_text_field(&mut *self.surface, field, rect, inside_clip)
+        self.field(field, None)
+    }
+    fn widget_button_with_state(
+        &mut self,
+        rect: [f32; 4],
+        label: &Text,
+        sprites: Option<&ButtonSprites>,
+        state: WidgetState,
+    ) -> Result<(), mod_api::text::TextFormError> {
+        self.button(
+            rect,
+            label,
+            state.active,
+            state.active && (state.hovered || state.focused),
+            sprites,
+            Some(state),
+        )
+    }
+    fn widget_text_field_with_state(
+        &mut self,
+        field: &TextFieldView,
+        state: WidgetState,
+    ) -> TextFieldLayout {
+        self.field(field, Some(state))
+    }
+    fn widget_label(
+        &mut self,
+        rect: [f32; 4],
+        label: &Text,
+        layout: LabelLayout,
+        argb: u32,
+    ) -> Result<(), mod_api::text::TextFormError> {
+        self.label(
+            self.translated_rect(rect),
+            &label.try_into_engine(&())?,
+            layout,
+            argb,
+        );
+        Ok(())
+    }
+    fn widget_control(
+        &mut self,
+        rect: [f32; 4],
+        label: &Text,
+        next: Option<&Text>,
+        face: WidgetFace,
+        state: WidgetState,
+    ) -> Result<(), mod_api::text::TextFormError> {
+        let label = label.try_into_engine(&())?;
+        let next = next.map(|text| text.try_into_engine(&())).transpose()?;
+        self.control(
+            self.translated_rect(rect),
+            &label,
+            next.as_ref(),
+            face,
+            state,
+        );
+        Ok(())
     }
 
     fn push_translation(&mut self) -> bool {
@@ -496,6 +566,14 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     fn partial(&self) -> f32 {
         self.game.native_draw_partial(&*self.surface)
     }
+    fn draw_living(
+        &mut self,
+        entity: &mod_api::GuiEntity,
+        pose: Option<mod_api::LivingPose>,
+    ) -> Result<(), mod_api::LivingDrawError> {
+        self.game
+            .native_draw_living(&mut *self.surface, entity, pose)
+    }
     fn entity_transform(&self) -> Option<mod_api::EntityTransform> {
         self.game.native_draw_entity_transform(&*self.surface)
     }
@@ -522,6 +600,13 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     }
     fn model_frame(&mut self) -> bool {
         self.game.native_draw_model_frame(&mut *self.surface)
+    }
+    fn shade_hand(
+        &mut self,
+        pipeline: RenderPipelineRef,
+    ) -> Result<(), mod_api::RenderPipelineError> {
+        self.game
+            .native_draw_shade_hand(&mut *self.surface, pipeline)
     }
     fn quad(&mut self, sprite: &str, corners: [[f32; 3]; 4], uv: [f32; 4], tint: u32) -> bool {
         self.game
@@ -641,8 +726,17 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         Ok(self.game.native_draw_text_width(&*self.surface, &text))
     }
     fn model_part(&mut self, part: &ModelPart, sprite: &str, tint: u32) -> bool {
+        self.model_part_with_hurt_overlay(part, sprite, tint, false)
+    }
+    fn model_part_with_hurt_overlay(
+        &mut self,
+        part: &ModelPart,
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
         self.game
-            .native_draw_model_part(&mut *self.surface, part, sprite, tint)
+            .native_draw_model_part(&mut *self.surface, part, sprite, tint, hurt)
     }
     fn kept_model(
         &mut self,
@@ -651,8 +745,18 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         sprite: &str,
         tint: u32,
     ) -> bool {
+        self.kept_model_with_hurt_overlay(model, parts, sprite, tint, false)
+    }
+    fn kept_model_with_hurt_overlay(
+        &mut self,
+        model: KeptModel,
+        parts: &[PartOverride],
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
         self.game
-            .native_draw_kept_model(&mut *self.surface, model, parts, sprite, tint)
+            .native_draw_kept_model(&mut *self.surface, model, parts, sprite, tint, hurt)
     }
     fn fluid_box(
         &mut self,
@@ -761,6 +865,14 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
     ) -> Result<(), InstanceError> {
         self.game
             .native_world_draw_model_instances(&mut *self.surface, model, instances)
+    }
+    fn draw_living(
+        &mut self,
+        entity: &mod_api::GuiEntity,
+        placement: &mod_api::WorldLiving,
+    ) -> Result<(), mod_api::LivingDrawError> {
+        self.game
+            .native_world_draw_living(&mut *self.surface, entity, placement)
     }
     fn set_pack_uniform(&mut self, name: &str, value: PackUniformValue) -> bool {
         self.game

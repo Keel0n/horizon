@@ -24,11 +24,13 @@ impl Items {
             block_tags: Default::default(),
             item_tags: Default::default(),
             fluid_tags: Default::default(),
+            tag_registries: [false; 3],
             item_tag_order: Default::default(),
             block_tag_order: Default::default(),
             fluid_tag_order: Default::default(),
             biome_tag_order: load_tag_lists(root, "worldgen/biome", overlay)?,
             structure_tag_order: load_tag_lists(root, "worldgen/structure", overlay)?,
+            shared_loot: Default::default(),
             potion_tag_order: load_tag_lists(root, "potion", overlay)?,
             entity_type_tags: Arc::new(entity_type_tags),
             entity_type_tag_order,
@@ -126,30 +128,80 @@ pub(super) fn load_component_damage_registry(
 pub(super) fn component_defaults(
     defaults: &ItemDefaults,
 ) -> Result<Arc<HashMap<String, horizon_core::nbt::Compound>>> {
-    static SHARED: std::sync::Mutex<std::sync::Weak<HashMap<String, horizon_core::nbt::Compound>>> =
-        std::sync::Mutex::new(std::sync::Weak::new());
+    type Prototypes = HashMap<String, horizon_core::nbt::Compound>;
+    static SHARED: std::sync::Mutex<(u64, std::sync::Weak<Prototypes>)> =
+        std::sync::Mutex::new((0, std::sync::Weak::new()));
+    let generation = defaults.generation();
+    let convert = |id: &str, value: &Value| -> Result<horizon_core::nbt::Compound> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| format!("{id}: component prototype is not an object"))?;
+        Ok(horizon_core::json_nbt::json_to_compound(object)?)
+    };
+    // An immutable snapshot can answer immediately. A different load can
+    // still agree after mod hooks. Check one compound at a time outside the
+    // lock instead of holding two whole tables to compare them.
+    let matches = |kept: &Prototypes| -> Result<bool> {
+        if kept.len() != defaults.entries().len() {
+            return Ok(false);
+        }
+        for (id, value) in defaults.entries() {
+            if kept.get(id) != Some(&convert(id, value)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let (previous, weak) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(kept) = weak.upgrade() {
+        if previous == generation {
+            return Ok(kept);
+        }
+        if matches(&kept)? {
+            let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            if shared.1.ptr_eq(&weak) {
+                shared.0 = generation;
+            }
+            return Ok(kept);
+        }
+    }
     let built: HashMap<_, _> = defaults
         .entries()
         .iter()
-        .map(|(id, value)| {
-            let object = value
-                .as_object()
-                .ok_or_else(|| format!("{id}: component prototype is not an object"))?;
-            Ok((
-                id.clone(),
-                horizon_core::json_nbt::json_to_compound(object)?,
-            ))
-        })
+        .map(|(id, value)| Ok((id.clone(), convert(id, value)?)))
         .collect::<Result<_>>()?;
+    // Another loader may have published the same table in the meantime.
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(kept) = shared.upgrade()
+    if let Some(kept) = shared.1.upgrade()
         && *kept == built
     {
+        shared.0 = generation;
         return Ok(kept);
     }
     let built = Arc::new(built);
-    *shared = Arc::downgrade(&built);
+    *shared = (generation, Arc::downgrade(&built));
     Ok(built)
+}
+
+#[test]
+fn a_new_item_snapshot_cannot_reuse_an_outdated_component() {
+    let root = std::env::temp_dir().join(format!("horizon-prototypes-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("items.json");
+    let load = |data: &str| {
+        std::fs::write(&path, data).unwrap();
+        horizon_world::item_defaults::read(&root).unwrap()
+    };
+    let first = load(r#"{"test:item":{"test:value":1}}"#);
+    let original = component_defaults(&first).unwrap();
+    let second = load(r#"{"test:item":{"test:value":2}}"#);
+    let changed = component_defaults(&second).unwrap();
+    assert_ne!(original["test:item"], changed["test:item"]);
+    assert_eq!(component_defaults(&first).unwrap(), original);
+    assert_eq!(component_defaults(&second).unwrap(), changed);
+    assert!(component_defaults(&load(r#"{"test:item":false}"#)).is_err());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
 
 /// Catalogs also need Block.getItem for block-tag ingredients, without full block facts.

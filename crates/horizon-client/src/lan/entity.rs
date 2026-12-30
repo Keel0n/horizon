@@ -178,6 +178,33 @@ impl EntityState {
     }
 }
 
+/// Lists and tables with room for this many entities or fewer keep it.
+pub(super) const KEPT_ROOM: usize = 4096;
+/// The ticks a crowd must have been gone before its room is given back.
+pub(super) const ROOM_WAIT: u32 = 200;
+
+/// How long the room kept for entities has been far more than they need: a
+/// crowd that has gone leaves its peak behind, which ordinary comings and
+/// goings never do.
+#[derive(Default)]
+struct Slack(u32);
+
+impl Slack {
+    /// One tick with `used` entities in room for `room`: whether to give it back now.
+    fn due(&mut self, used: usize, room: usize) -> bool {
+        if room <= KEPT_ROOM || used > room / 4 {
+            self.0 = 0;
+            return false;
+        }
+        self.0 += 1;
+        if self.0 < ROOM_WAIT {
+            return false;
+        }
+        self.0 = 0;
+        true
+    }
+}
+
 /// The states a level describes its entities with, kept from tick to tick:
 /// each tick's are written over the last tick's in place, so the strings and
 /// vectors in them are reused instead of being made and freed again for every
@@ -192,11 +219,17 @@ pub struct States {
     /// None until the slot resolves; every `i32` (including `i32::MIN`) is a
     /// valid entity id.
     resolved: Vec<Option<(i32, u128)>>,
+    drops: drop_stacks::Sources,
+    slack: Slack,
 }
 
 impl States {
     /// Start a new tick's states.
     pub fn clear(&mut self) {
+        self.drops.next_tick();
+        if self.slack.due(self.len, self.list.len()) {
+            self.shrink_to_fit();
+        }
         self.len = 0;
     }
     /// The next entity's state, reset (`EntityState::reset`).
@@ -247,6 +280,7 @@ impl States {
     /// Drops the states past this tick's, which are kept for the next ones to be written over:
     /// after a larger view they are the entities that left with it (#19332).
     pub fn shrink_to_fit(&mut self) {
+        self.drops = Default::default();
         self.list.truncate(self.len);
         self.list.shrink_to_fit();
         self.resolved.truncate(self.len);
@@ -256,6 +290,8 @@ impl States {
         &self.list[..self.len]
     }
     pub fn as_mut_slice(&mut self) -> &mut [EntityState] {
+        // A caller may replace the stack in any exported drop's metadata.
+        self.drops.forget_exported();
         &mut self.list[..self.len]
     }
 }
@@ -521,15 +557,35 @@ impl ServerEntity {
     }
     /// `new ServerEntity`: the entity as it is when it joins the level.
     fn new(e: &EntityState, kind: Option<i32>, riding: &Riding) -> Self {
-        let (range, interval, track_deltas) = if e.general {
-            tracking::general(&e.kind).unwrap_or((5, 3, true))
-        } else {
-            tracking::settings(&e.kind)
+        Self::new_after(e, kind, riding, None)
+    }
+
+    fn new_after(
+        e: &EntityState,
+        kind: Option<i32>,
+        riding: &Riding,
+        previous: Option<&Self>,
+    ) -> Self {
+        // Consecutive arrivals often share a type (a sheet of falling sand).
+        // Reuse only its interned name and type defaults, never an entity's range override.
+        let (name, (range, interval, track_deltas)) = match previous {
+            Some(s) if s.general == e.general && s.tracked.kind.as_ref() == e.kind => (
+                Arc::clone(&s.tracked.kind),
+                (s.range, s.interval, s.track_deltas),
+            ),
+            _ => {
+                let settings = if e.general {
+                    tracking::general(&e.kind).unwrap_or((5, 3, true))
+                } else {
+                    tracking::settings(&e.kind)
+                };
+                (intern_kind(&e.kind), settings)
+            }
         };
         Self {
             tracked: Arc::new(Tracked {
                 uuid: e.uuid,
-                kind: intern_kind(&e.kind),
+                kind: name,
             }),
             kind: if e.general { None } else { kind },
             range,
@@ -1013,6 +1069,8 @@ impl ServerEntity {
             for (index, kind, _) in &self.meta {
                 let default = match (*index, *kind) {
                     (0, serializer::BYTE) => Value::Byte(0),
+                    // Entity.DATA_NO_GRAVITY, shared with falling blocks.
+                    (5, serializer::BOOLEAN) => Value::Bool(false),
                     (6, serializer::POSE) => Value::Id(0),
                     (14, serializer::OPTIONAL_BLOCK_POS) => Value::OptPos(None),
                     (9, serializer::ITEM_STACK) if frame => Value::Item(None),
@@ -1391,6 +1449,7 @@ pub struct Entities {
     /// them reads these states instead of this tick's own.
     pub deferred_first: std::collections::HashMap<i32, EntityState>,
     states: slab::ServerEntities,
+    slack: Slack,
     /// The states a region's tracker gave back, until the server's pass takes them in ([`Entities::unpark`]).
     parked: Vec<(i32, ServerEntity)>,
     /// The level tick, stamped on every entity still in the level.
@@ -1897,6 +1956,7 @@ impl Entities {
         // The states stamped this tick: when that is all of them, none left.
         let mut stamped = 0;
         self.states.begin();
+        let mut previous_new = None;
         for (index, e) in entities.iter().enumerate() {
             let mut added = false;
             let s = match self.states.meet(e.id) {
@@ -1913,9 +1973,10 @@ impl Entities {
                 None => {
                     added = true;
                     let joined = self.pairing_state(e);
-                    let slot = self
-                        .states
-                        .insert(e.id, ServerEntity::new(joined, kind(&e.kind), riding));
+                    let previous = previous_new.map(|slot| self.states.at(slot));
+                    let state = ServerEntity::new_after(joined, kind(&e.kind), riding, previous);
+                    let slot = self.states.insert(e.id, state);
+                    previous_new = Some(slot);
                     self.states.met_new(e.id, slot);
                     self.states.at_mut(slot)
                 }
@@ -2028,9 +2089,11 @@ impl Entities {
             // A cell met whole judges distance by its corner at one alias: off with an alias.
             let (cells_on, stats) = (self.cells.on() && !self.alias.is_some(), self.cells.stats());
             let alias = &self.alias;
+            let chunk_index = &self.chunk_index;
             crate::parallel::par_chunks_mut(&mut players, 16, |players| {
                 let mut held: Vec<u8> = Vec::new();
                 let mut touched: Vec<usize> = Vec::new();
+                let mut nearby = Vec::new();
                 held.resize(chunks.len(), 0);
                 for (v, flags, starts) in players {
                     flags.clear();
@@ -2060,49 +2123,84 @@ impl Entities {
                             (v.position[0].floor() as i32) >> 4,
                             (v.position[2].floor() as i32) >> 4,
                         );
-                        for ((&(cx, cz), members), stat) in chunks.iter().zip(members).zip(stats) {
-                            // The chunk's alias nearest the client.
-                            let (ax, az) = alias.nearest_block(
-                                cx * 16 + 8,
-                                cz * 16 + 8,
-                                &[[v.position[0], v.position[2]]],
-                            );
-                            let (cx, cz) = (ax >> 4, az >> 4);
-                            if v.sources.is_none()
-                                && ((cx - vx).abs() > reach || (cz - vz).abs() > reach)
-                            {
-                                cells::drop_cell(v, (cx, cz));
-                                continue;
+                        let width = 2 * i64::from(reach) + 1;
+                        // A hash lookup and sorting cost more than walking one
+                        // slot in the contiguous chunk list.
+                        let indexed = !alias.is_some()
+                            && v.sources.is_none()
+                            && reach >= 0
+                            && width
+                                .checked_mul(width)
+                                .is_some_and(|area| (area as u64) < chunks.len() as u64 / 12);
+                        nearby.clear();
+                        if indexed {
+                            for cx in vx - reach..=vx + reach {
+                                for cz in vz - reach..=vz + reach {
+                                    if let Some(&index) = chunk_index.get(&(cx, cz)) {
+                                        nearby.push(index as usize);
+                                    }
+                                }
                             }
-                            if cells_on
-                                && let Some(tracked) =
-                                    cells::skip(v, (cx, cz), stat, members, probes, flags)
-                            {
-                                kept += tracked;
-                                continue;
-                            }
-                            let (kept_before, starts_before) = (kept, starts.len());
-                            for &index in members {
-                                let index = index as usize;
-                                let p = &probes[index];
-                                if p.id == v.entity_id
-                                    || !sees(v, p, chunks, held, alias, Some(&mut touched))
+                            // Keep the same chunk order as the full sweep.
+                            nearby.sort_unstable();
+                            v.tracker.verified.retain(|&(cx, cz), _| {
+                                ((cx - vx).abs() <= reach && (cz - vz).abs() <= reach)
+                                    || !chunk_index.contains_key(&(cx, cz))
+                            });
+                        }
+                        let mut visit =
+                            |&(cx, cz): &(i32, i32), members: &[u32], stat: &cells::Stat| {
+                                // The chunk's alias nearest the client.
+                                let (ax, az) = alias.nearest_block(
+                                    cx * 16 + 8,
+                                    cz * 16 + 8,
+                                    &[[v.position[0], v.position[2]]],
+                                );
+                                let (cx, cz) = (ax >> 4, az >> 4);
+                                if v.sources.is_none()
+                                    && ((cx - vx).abs() > reach || (cz - vz).abs() > reach)
                                 {
-                                    continue;
+                                    cells::drop_cell(v, (cx, cz));
+                                    return;
                                 }
-                                if v.tracker.seen.contains_key(&p.id) {
-                                    flags[index] = SEES | TRACKS;
-                                    kept += 1;
-                                } else if v.sources.is_none() || starts.len() + kept < room {
-                                    // A viewing client collects no more starts than its world
-                                    // could take with what it keeps so far; the cut below is exact.
-                                    flags[index] = SEES;
-                                    starts.push(index);
+                                if cells_on
+                                    && let Some(tracked) =
+                                        cells::skip(v, (cx, cz), stat, members, probes, flags)
+                                {
+                                    kept += tracked;
+                                    return;
                                 }
+                                let (kept_before, starts_before) = (kept, starts.len());
+                                for &index in members {
+                                    let index = index as usize;
+                                    let p = &probes[index];
+                                    if p.id == v.entity_id
+                                        || !sees(v, p, chunks, held, alias, Some(&mut touched))
+                                    {
+                                        continue;
+                                    }
+                                    if v.tracker.seen.contains_key(&p.id) {
+                                        flags[index] = SEES | TRACKS;
+                                        kept += 1;
+                                    } else if v.sources.is_none() || starts.len() + kept < room {
+                                        // A viewing client collects no more starts than its world
+                                        // could take with what it keeps so far; the cut below is exact.
+                                        flags[index] = SEES;
+                                        starts.push(index);
+                                    }
+                                }
+                                if cells_on {
+                                    let met = (kept - kept_before, starts.len() != starts_before);
+                                    cells::record(v, (cx, cz), stat, members, probes, met);
+                                }
+                            };
+                        if indexed {
+                            for &index in &nearby {
+                                visit(&chunks[index], &members[index], &stats[index]);
                             }
-                            if cells_on {
-                                let met = (kept - kept_before, starts.len() != starts_before);
-                                cells::record(v, (cx, cz), stat, members, probes, met);
+                        } else {
+                            for ((chunk, members), stat) in chunks.iter().zip(members).zip(stats) {
+                                visit(chunk, members, stat);
                             }
                         }
                     } else if v.tracker.seen.len() * 4 > probes.len() {
@@ -2241,6 +2339,41 @@ impl Entities {
         if self.states.len() > stamped {
             self.states.retain(|s| s.seen == now);
         }
+        self.trim();
+    }
+
+    /// One pass toward giving back a crowd's room. [`Self::tick`] makes its own;
+    /// the hub makes one for a level nobody is sent, which runs no tick.
+    pub fn trim(&mut self) {
+        if self.slack.due(self.states.len(), self.states.room()) {
+            self.give_back_room();
+        }
+    }
+
+    /// How many entities the tracker has slots for.
+    #[cfg(test)]
+    pub(super) fn room(&self) -> usize {
+        self.states.room()
+    }
+
+    /// Frees what the lists and tables sized by the number of entities hold past
+    /// the ones here now. The next tick grows them to what it needs.
+    fn give_back_room(&mut self) {
+        self.states.compact();
+        self.probes = Vec::new();
+        self.chunks = Vec::new();
+        self.chunk_index = Default::default();
+        self.chunk_members = Vec::new();
+        self.moved = Vec::new();
+        self.is_moved = Vec::new();
+        self.quiet = Vec::new();
+        self.pairs = Vec::new();
+        self.flags = Vec::new();
+        self.starts_scratch = Vec::new();
+        self.active_scratch = Vec::new();
+        self.wanted_scratch = Vec::new();
+        self.needs_scratch = Vec::new();
+        self.made_scratch = Vec::new();
     }
 
     /// Whether this tick's send pass runs on several threads: with many clients and many
@@ -2372,6 +2505,7 @@ impl Entities {
 }
 
 mod cells;
+mod drop_stacks;
 #[cfg(test)]
 mod general_pair_tests;
 #[cfg(test)]
@@ -2590,6 +2724,80 @@ mod tests {
         assert_eq!(states.as_slice(), [fresh, state(5.0), state(6.0)]);
     }
 
+    /// The room a crowd took is given back once it has been gone a while, and the entities
+    /// that stayed are sent what they would have been sent had there been no crowd worth
+    /// giving back.
+    #[test]
+    fn a_crowds_room_goes_without_changing_what_the_rest_are_sent() {
+        let chunks: crate::fast_hash::FxHashSet<(i32, i32)> = [(0, 0)].into_iter().collect();
+        // One crowd past the room kept, one within it, so only the first is given back.
+        let run = |crowd: i32| {
+            let mut level = Entities::default();
+            let mut states = States::default();
+            let mut tracker = Tracker::default();
+            let mut sent = Vec::new();
+            for tick in 0..ROOM_WAIT as i32 + 20 {
+                states.clear();
+                let ids = (1..=3).chain(10..10 + if tick == 0 { crowd } else { 0 });
+                states.extend(ids.map(|id| {
+                    let x = if id < 10 {
+                        f64::from(tick % 7) + 0.5
+                    } else {
+                        8.0
+                    };
+                    let mut e = state(x);
+                    (e.id, e.uuid) = (id, id as u128);
+                    e
+                }));
+                let refs: Vec<&EntityState> = states.as_slice().iter().collect();
+                let mut out = Vec::new();
+                let mut viewers = [Viewer {
+                    entity_id: 1_000_000,
+                    horizon: true,
+                    head_sync: false,
+                    general_entity: false,
+                    sources: None,
+                    spectator: false,
+                    permission: 0,
+                    moved: tick == 0,
+                    position: [0.0, 64.0, 0.0],
+                    view_distance: 4,
+                    chunks: &chunks,
+                    tracker: &mut tracker,
+                    out: &mut out,
+                    gone: None,
+                }];
+                level.tick(&refs, &Riding::default(), &mut viewers, |_| Some(5));
+                // The first two ticks hold the crowd's own spawns and removals.
+                if tick > 1 {
+                    sent.push(out);
+                }
+            }
+            (sent, level.states.room(), states.list.len())
+        };
+        let (after_crowd, room, listed) = run(KEPT_ROOM as i32 + 100);
+        let (after_few, few_room, _) = run(100);
+        assert_eq!(after_crowd, after_few);
+        assert!(after_crowd.iter().any(|out| !out.is_empty()));
+        assert_eq!((room, listed), (3, 3));
+        assert_eq!(few_room, 103);
+    }
+
+    #[test]
+    fn room_goes_only_after_an_unbroken_quiet_wait() {
+        let mut slack = Slack::default();
+        let room = KEPT_ROOM * 4;
+        for _ in 1..ROOM_WAIT {
+            assert!(!slack.due(3, room));
+        }
+        // One busy pass in place of the last quiet one starts the wait again.
+        assert!(!slack.due(room / 2, room));
+        for _ in 1..ROOM_WAIT {
+            assert!(!slack.due(3, room));
+        }
+        assert!(slack.due(3, room));
+    }
+
     #[test]
     fn states_past_this_ticks_go_when_room_is_given_back() {
         let mut states = States::default();
@@ -2800,6 +3008,23 @@ mod tests {
                     .any(|p| matches!(p, play::Clientbound::SetEntityData(_)))
             );
         }
+    }
+
+    #[test]
+    fn a_falling_block_sends_gravity_restored_between_position_updates() {
+        let mut sand = state(0.0);
+        sand.kind = "minecraft:falling_block".into();
+        sand.on_ground = false;
+        sand.meta.push((5, serializer::BOOLEAN, Value::Bool(true)));
+        let mut tracker = added(&sand);
+        // Tick zero is a position update. The flag changes on the next tick.
+        changes(&mut tracker, &sand);
+        sand.meta.clear();
+        let packets = changes(&mut tracker, &sand);
+        assert!(packets.iter().any(|packet| matches!(packet,
+            play::Clientbound::SetEntityData(data)
+                if data.values == [(5, serializer::BOOLEAN, Value::Bool(false))]
+        )));
     }
 
     #[test]
@@ -3886,6 +4111,51 @@ mod tests {
         assert!(!c.trackers[0].is_tracking(7) && !c.trackers[1].is_tracking(7));
         assert_eq!(c.out[0].first(), Some(&removed));
         assert_eq!(level.len(), 1);
+    }
+
+    #[test]
+    fn moving_viewers_track_in_the_same_order_with_distant_occupied_chunks() {
+        let first = state(36.0);
+        let mut second = state(-20.0);
+        (second.id, second.uuid) = (8, 8);
+        let near = [&first, &second];
+        // A spread-out level with many more occupied chunks than either view.
+        let far: Vec<_> = (100..7100)
+            .map(|chunk| {
+                let mut entity = state(f64::from(chunk * 16));
+                (entity.id, entity.uuid) = (chunk, chunk as u128);
+                entity
+            })
+            .collect();
+        let spread: Vec<_> = near.into_iter().chain(&far).collect();
+        let mut small = Entities::default();
+        let mut large = Entities::default();
+        let mut a = Clients::new();
+        let mut b = Clients::new();
+
+        let both_cells = [(-2, 0), (2, 0)];
+        for (x, tracking, verified) in [
+            (0.0, true, &[][..]),
+            (0.0, true, &both_cells[..]),
+            (240.0, false, &[][..]),
+            (0.0, true, &[][..]),
+        ] {
+            a.positions[0][0] = x;
+            b.positions[0][0] = x;
+            a.moved[0] = true;
+            b.moved[0] = true;
+            a.tick(&mut small, &near);
+            b.tick(&mut large, &spread);
+            assert_eq!(b.out, a.out);
+            for clients in [&a, &b] {
+                let mut cells: Vec<_> = clients.trackers[0].verified.keys().copied().collect();
+                cells.sort_unstable();
+                assert_eq!(cells, verified, "verified cells at x={x}");
+            }
+            for entity in near {
+                assert_eq!(b.trackers[0].is_tracking(entity.id), tracking);
+            }
+        }
     }
 
     /// With a chunk alias a zombie 1024 blocks on (the same place at the next alias, X repeating

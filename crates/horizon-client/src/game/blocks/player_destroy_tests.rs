@@ -61,7 +61,7 @@ fn a_block_part_decides_whether_a_player_breaking_a_block_destroyed_it() {
     mod_platform::__private::part_tests::destroyed_by_player_game_thread();
     with_game(|game| {
         let scratch = breaking_player(game);
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry.clone();
         let snow = |layers: u32| {
             registry
                 .resolve(&horizon_world::chunk::BlockState {
@@ -169,7 +169,7 @@ fn the_parts_answer_decides_the_tool_wear_and_the_statistics() {
     mod_platform::__private::part_tests::destroyed_by_player_game_thread();
     with_game(|game| {
         let scratch = breaking_player(game);
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry;
         let two_layers = registry
             .resolve(&horizon_world::chunk::BlockState {
                 name: "minecraft:snow".into(),
@@ -291,6 +291,31 @@ fn denied_ice_does_not_melt_above_solid_ground() {
         game.break_block(POS).unwrap();
         assert_eq!(at(game), ice);
         assert_eq!(dropped(game, "minecraft:ice"), 0);
+        std::fs::remove_dir_all(scratch).unwrap();
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_break_of_a_block_already_gone_still_uses_the_tool() {
+    // `ServerPlayerGameMode.destroyBlock` calls `mineBlock` when `removeBlock` returns false
+    // too. Shears wear on anything but fire; a pickaxe not on air, which is instant to break.
+    with_game(|game| {
+        let scratch = breaking_player(game);
+        for (tool, wear) in [("minecraft:shears", 1), ("minecraft:iron_pickaxe", 0)] {
+            place(game, "minecraft:air");
+            *game.held_mut() = Some(ItemStack::new(tool, 1));
+            let used = game.stats.get("used", tool);
+            let mined = game.stats.get("mined", "minecraft:air");
+            game.break_block(POS).unwrap();
+            assert_eq!(game.held().unwrap().damage, wear, "{tool}: wear");
+            assert_eq!(game.stats.get("used", tool) - used, 1, "{tool}: used");
+            assert_eq!(
+                game.stats.get("mined", "minecraft:air"),
+                mined,
+                "{tool}: mined"
+            );
+        }
         std::fs::remove_dir_all(scratch).unwrap();
     });
 }

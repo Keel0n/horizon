@@ -46,8 +46,9 @@ impl Cache {
         ids.sort();
         ids.dedup();
         for chunk in ids.chunks(100) {
-            let list = serde_json::to_string(chunk).unwrap_or_default();
-            let found = get(&format!("{API}/projects?ids={}", encode(&list)))?;
+            let url = horizon_modrinth::projects_url(API, chunk)
+                .ok_or_else(|| "Modrinth projects URL failed".to_owned())?;
+            let found = get(&url)?;
             for project in found.as_array().into_iter().flatten() {
                 if let Some(id) = project["id"].as_str() {
                     self.projects.insert(id.to_owned(), project.clone());
@@ -82,13 +83,13 @@ pub fn jar_urls(
     jars: &[&horizon_mod_package::manifest::JarRef],
 ) -> Result<BTreeMap<String, String>, String> {
     let hashes: Vec<_> = jars.iter().map(|jar| jar.sha512()).collect();
-    jar_file_urls(version_files(hashes, "sha512")?)
+    jar_file_urls(version_files(&hashes, "sha512")?)
 }
 
-fn version_files(hashes: impl Serialize, algorithm: &str) -> Result<Value, String> {
+fn version_files<S: AsRef<str>>(hashes: &[S], algorithm: &str) -> Result<Value, String> {
     post(
-        &format!("{API}/version_files"),
-        &serde_json::json!({"hashes": hashes, "algorithm": algorithm}),
+        &horizon_modrinth::version_files_url(API),
+        &horizon_modrinth::version_files_body(hashes, algorithm),
     )
 }
 
@@ -142,18 +143,6 @@ fn get(url: &str) -> Result<Value, String> {
 fn read(url: &str, response: ureq::Response) -> Result<Value, String> {
     let text = response.into_string().map_err(|e| format!("{url}: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("{url}: {e}"))
-}
-
-/// Percent-encoding for a query value.
-fn encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
 }
 
 #[cfg(test)]

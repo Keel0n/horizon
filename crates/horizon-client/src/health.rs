@@ -777,6 +777,9 @@ pub struct Attack {
     /// An explicitly supplied direct entity, including 0 for no direct entity.
     /// None uses the normal melee/projectile factory rules.
     pub direct: Option<i32>,
+    /// The explicit damage type's `#no_hurt_sound` membership. Several command
+    /// types share a combat kind, so that kind alone cannot answer the question.
+    pub explicit_no_hurt_sound: Option<bool>,
     /// `DamageSource.getSourcePosition`, as supplied by the hit's factory.
     pub position: Option<[f64; 3]>,
     /// An arrow's fired-from weapon or a thrown trident's complete stack.
@@ -800,6 +803,7 @@ pub static NO_ATTACK: Attack = Attack {
     projectile_is_large_fireball: false,
     direct_is_living: false,
     direct: None,
+    explicit_no_hurt_sound: None,
     position: None,
     projectile_weapon: None,
     player_uuid: None,
@@ -2454,6 +2458,10 @@ impl HurtWorld for Environment<'_> {
     /// `Player.playSound` leaves the player itself out: others hear this one.
     /// `hurtServer` plays it whether or not the item blocking stopped the hit.
     fn hurt_sound(&mut self, _: &mut State) -> io::Result<()> {
+        // LivingEntity.getHurtSoundForDamage can leave makeSound with no sound.
+        if self.source.in_tag("minecraft:no_hurt_sound") {
+            return Ok(());
+        }
         let sound = hurt_sound(&self.source.definition().effects);
         self.events.push(MotionEvent::HurtSound(sound));
         self.phase("hurt-sound")
@@ -2560,9 +2568,10 @@ mod datapack_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mobs::{Damage, Mob};
     #[test]
     fn a_hook_can_refuse_one_damage_type_and_allow_another() {
-        use crate::mobs::{Damage, DamageKind, Mob};
+        use crate::mobs::DamageKind;
         fn immune_to_generic(_: DamageLevel<'_>, hurting: Hurting<'_>, vanilla: bool) -> bool {
             match hurting {
                 Hurting::Mob(_, hit) if matches!(hit.kind, DamageKind::Generic) => true,
@@ -2884,7 +2893,6 @@ mod tests {
     /// Normal it stays 4, and a non-mob source is never scaled.
     #[test]
     fn hard_scales_a_mob_hit_by_one_and_a_half() {
-        use horizon_world::food::Difficulty;
         let Some((_assets, resources)) = motion_resources() else {
             return;
         };
@@ -3000,7 +3008,7 @@ mod tests {
         let (hooks, seen) = set_hook();
         let mut test_level = crate::health::TestLevel::with_hooks(0, hooks);
         let level = &mut test_level.level();
-        use crate::mobs::{Damage, DamageKind, Mob};
+        use crate::mobs::DamageKind;
         let mob = |id| {
             Mob::new(
                 id,
@@ -3133,7 +3141,6 @@ mod tests {
     /// gear's modifiers, which the game hands the mob as `gear_knockback_resistance`.
     #[test]
     fn a_mobs_gear_resists_knockback() {
-        use crate::mobs::{Damage, Mob};
         let mut test_level = crate::health::TestLevel::new(0);
         let level = &mut test_level.level();
         let hit = Damage::player([3.0, 0.0, 0.0]);
@@ -3168,7 +3175,6 @@ mod tests {
         let mut test_level = crate::health::TestLevel::with_hooks(0, hooks);
         let level = &mut test_level.level();
         use super::Knock;
-        use crate::mobs::{Damage, Mob};
         let mob = |id, resistance| {
             let mut m = Mob::new(
                 id,

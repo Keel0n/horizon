@@ -1,0 +1,1 @@
+horizon-client game::commands::items::modifier_function_tests::item_modify_runs_the_functions_of_a_loot_table lib daily resources

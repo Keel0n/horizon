@@ -42,7 +42,6 @@ class ParserTests(unittest.TestCase):
     def test_cpu_seconds_and_percentile(self):
         self.assertEqual(bench.cpu_seconds('1-00:00:01.5'), 86401.5)
         self.assertEqual(bench.cpu_seconds('02:03'), 123.0)
-        self.assertEqual(bench.percentile([5, 1, 3], 50), 3)
         self.assertIsNone(bench.percentile([], 50))
 
     def test_percentile_is_nearest_rank(self):

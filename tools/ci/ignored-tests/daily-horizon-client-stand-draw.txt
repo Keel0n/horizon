@@ -1,0 +1,1 @@
+horizon-client game::native_stand_draw_tests::a_stand_is_asked_the_living_pair_and_draws_its_layers lib daily resources

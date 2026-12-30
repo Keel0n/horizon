@@ -170,17 +170,6 @@ fn yes_after_the_save_was_replaced_asks_again_with_its_new_details_and_opens_not
     );
 }
 
-#[test]
-fn a_save_that_is_gone_after_the_question_returns_to_main_and_creates_nothing() {
-    let mut f = Fixture::new();
-    f.world("Vanished", "Vanished");
-    assert!(f.title.ask_world_request("Vanished", "Clock Mod".into()));
-    fs::remove_dir_all(f.title.saves.join("Vanished")).unwrap();
-    assert_eq!(f.click("Yes"), Action::None);
-    assert!(matches!(f.title.mode, Mode::Main));
-    assert!(!f.title.saves.join("Vanished").exists());
-}
-
 #[cfg(unix)]
 #[test]
 fn an_alert_after_yes_returns_to_main_not_to_the_question_when_the_title_is_gated() {

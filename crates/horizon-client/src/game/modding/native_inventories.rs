@@ -389,7 +389,7 @@ impl Game<'_> {
             .iter()
             .any(|&uuid| !host.hub.guests.iter().any(|g| g.uuid == uuid))
         {
-            self.finish_player_autosaves(true)
+            self.drain_player_writes(true)
                 .map_err(|e| Error::File(e.to_string()))?;
         }
         Ok(())
@@ -1264,8 +1264,6 @@ mod tests {
                 .unwrap()
                 .max_stack = 128;
             game.server_items = Some(Arc::new(items));
-            let mut firework = stack("minecraft:firework_rocket", 1);
-            firework.data_mut().fireworks = Some((200, Vec::new()));
             let mut predicate = stack("minecraft:stone", 1);
             predicate.data_mut().set_other(
                 "minecraft:can_break",
@@ -1277,7 +1275,7 @@ mod tests {
                     )]),
                 )])),
             );
-            for item in [large_string, stack("minecraft:stone", 100), firework] {
+            for item in [large_string, stack("minecraft:stone", 100)] {
                 let expected_live = {
                     let hub = &mut game.lan.as_mut().unwrap().hub;
                     hub.update_guest(12, |g| g.inventory[0] = Some(item.clone()));

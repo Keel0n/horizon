@@ -5,7 +5,7 @@
 //! [`ModsScreen::draw`] gives the screen's GUI calls; the options screens host it as
 //! `Page::Mods`.
 use crate::{
-    font::Patch,
+    font::{Font, Patch},
     hud::HudAtlas,
     mod_list::ModList,
     pack_screen,
@@ -29,6 +29,8 @@ const FRAME_PAD: i32 = 2;
 /// A list row is its icon and 2 px above and below.
 const ICON: i32 = 24;
 const ROW_H: i32 = ICON + 4;
+/// The icon in the row of a mod without one, as a pack's on the pack screen.
+const UNKNOWN_ICON: &str = "textures/misc/unknown_pack.png";
 /// The tallest the panel's image gets.
 const BANNER_H: i32 = 50;
 /// The panel's button row.
@@ -244,7 +246,7 @@ pub struct ModsScreen {
     entries: Vec<Entry>,
     /// The mods' icons by [`Entry::icon`], 128x128 RGBA, for [`Self::bind_icons`].
     pub icons: HashMap<String, Arc<[u8]>>,
-    search: TextField,
+    pub(crate) search: TextField,
     descending: bool,
     /// Indices into `entries` that the search keeps, in the order shown.
     shown: Vec<usize>,
@@ -255,6 +257,39 @@ pub struct ModsScreen {
     /// The panel's contents' height as last drawn, for scrolling.
     panel_content: Cell<i32>,
     panel_pinned: Cell<i32>,
+}
+
+/// Conservative vertical ink extent of a styled line relative to its draw y:
+/// glyph boxes, their shadow offset, underline and strikethrough. Returns
+/// None where a draw could not be bounded (inline objects, obfuscated text, or
+/// empty text), so the caller keeps the draw and lets the scissor clip it.
+fn text_vertical_bounds(font: &Font, text: &Text) -> Option<(f32, f32)> {
+    let resolved = text.resolve_legacy();
+    let (mut top, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY);
+    for (c, style) in resolved.chars() {
+        if c == '\u{fffc}' || style.inline_object.is_some() || style.obfuscated == Some(true) {
+            return None;
+        }
+        let glyph = font.glyph_styled(c, style);
+        top = top.min(glyph.top).min(glyph.top + glyph.offset);
+        bottom = bottom.max(glyph.bottom).max(glyph.bottom + glyph.offset);
+        if style.underlined == Some(true) {
+            bottom = bottom.max(9.0 + glyph.offset);
+        }
+        if style.strikethrough == Some(true) {
+            bottom = bottom.max(4.5 + glyph.offset);
+        }
+    }
+    top.is_finite().then_some((top, bottom))
+}
+
+fn line_outside(font: &Font, text: &Text, line_y: i32, body_top: i32, body_bottom: i32) -> bool {
+    let Some((top, bottom)) = text_vertical_bounds(font, text) else {
+        return false;
+    };
+    let top = line_y + top.floor() as i32;
+    let bottom = line_y + bottom.ceil() as i32;
+    top >= body_bottom || bottom <= body_top
 }
 
 impl ModsScreen {
@@ -364,6 +399,19 @@ impl ModsScreen {
         screen.place();
         screen.refresh();
         screen
+    }
+
+    /// Gives Minecraft or Horizon, which no package describes, its icon.
+    pub fn set_icon(&mut self, id: &str, icon: Option<Arc<[u8]>>) {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.index.is_none() && e.id == id);
+        if let (Some(entry), Some(icon)) = (entry, icon) {
+            let key = format!("mod/{id}/icon");
+            self.icons.insert(key.clone(), icon);
+            entry.icon = Some(key);
+        }
     }
 
     fn geo(&self) -> Geo {
@@ -543,11 +591,24 @@ impl ModsScreen {
             self.refresh();
         }
     }
-    /// Backspace in the search box.
-    pub fn erase(&mut self, m: &Measure, count: isize) {
-        if self.search.focused && self.search.delete_chars(m, -count) {
+    /// A key press on the search box with the `text` it types (`EditBox.keyPressed`, then
+    /// `charTyped`). Whether the box used it.
+    pub fn key(
+        &mut self,
+        m: &Measure,
+        key: winit::keyboard::KeyCode,
+        text: Option<&str>,
+        shift: bool,
+        ctrl: bool,
+    ) -> bool {
+        if !self.search.focused {
+            return false;
+        }
+        let used = self.search.key_or_text(m, key, text, shift, ctrl);
+        if used == Some(true) {
             self.refresh();
         }
+        used.is_some()
     }
     /// Ctrl+A/C/V/X in the search box; false when it does not have the focus.
     pub fn shortcut(
@@ -725,11 +786,46 @@ impl ModsScreen {
         }
         (out, y + FRAME_PAD, pinned)
     }
+    /// The panel's content height at `width`, measured without building the
+    /// items (the panel must know whether the scrollbar takes six pixels
+    /// before laying its items out at their final width).
+    fn items_height(&self, m: &Measure, e: &Entry, width: i32) -> i32 {
+        let mut y = FRAME_PAD;
+        if e.icon.is_some() {
+            y += BANNER_H;
+        }
+        y += MAIN_PAD;
+        y += 9 * m.line_count(&Text::literal(e.name.clone()), width, ROWS) as i32;
+        y += 9 + 10;
+        if let Some(status) = &e.status {
+            y += 9 * m.line_count(status, width, ROWS) as i32 + 9;
+        }
+        if let Some(note) = &e.note {
+            y += 9 * m.line_count(note, width - 12, usize::MAX) as i32 + 9;
+        }
+        y += 9;
+        for (key, value) in [
+            ("horizon.mods.screen.authors", &e.authors),
+            ("horizon.mods.screen.credits", &e.credits),
+        ] {
+            if value.is_empty() {
+                continue;
+            }
+            y += 9 * m.line_count(&field(key, value, false), width, ROWS) as i32;
+        }
+        if !e.description.is_empty() {
+            y += MAIN_PAD;
+            y += 1 + MAIN_PAD;
+            y += 9 * m.line_count(&Text::literal(e.description.clone()), width, ROWS) as i32;
+        }
+        y + FRAME_PAD
+    }
     /// The panel's items for the selected mod, narrower by the scrollbar when they need one.
     fn panel_items(&self, m: &Measure, e: &Entry) -> (Vec<Placed>, i32, i32, i32) {
         let [_, _, panel_w, view] = self.geo().panel;
-        let (items, content, pinned) = self.items(m, e, panel_w);
-        if content <= view {
+        if self.items_height(m, e, panel_w) <= view {
+            let (items, content, pinned) = self.items(m, e, panel_w);
+            debug_assert_eq!(content, self.items_height(m, e, panel_w));
             return (items, content, panel_w, pinned);
         }
         let width = (panel_w - SCROLLBAR_W).max(0);
@@ -967,11 +1063,13 @@ impl ModsScreen {
             self.panel_content.set(content);
             self.panel_pinned.set(pinned);
             let scroll = self.panel.amount.min(f64::from(Scroll::max(content, view))) as i32;
+            let body_top = py + pinned.min(view);
+            let body_bottom = py + view;
             out.push(Draw::Scissor {
                 x0: px - FRAME_PAD,
                 y0: py,
                 x1: px + panel_w + FRAME_PAD,
-                y1: py + pinned.min(view),
+                y1: body_top,
             });
             let mut body = false;
             for placed in &items {
@@ -979,9 +1077,9 @@ impl ModsScreen {
                     out.push(Draw::NoScissor);
                     out.push(Draw::Scissor {
                         x0: px - FRAME_PAD,
-                        y0: py + pinned.min(view),
+                        y0: body_top,
                         x1: px + panel_w + FRAME_PAD,
-                        y1: py + view,
+                        y1: body_bottom,
                     });
                     body = true;
                 }
@@ -1002,20 +1100,21 @@ impl ModsScreen {
                     }
                     Kind::Lines { lines, centered } => {
                         for (i, (line, w)) in lines.iter().enumerate() {
+                            let line_y = y + 9 * i as i32;
+                            if body && line_outside(m.0, line, line_y, body_top, body_bottom) {
+                                continue;
+                            }
                             let x = if *centered { px + (width - w) / 2 } else { px };
-                            d::text(&mut out, line.clone(), x, y + 9 * i as i32, d::WHITE, true);
+                            d::text(&mut out, line.clone(), x, line_y, d::WHITE, true);
                         }
                     }
                     Kind::Notice { lines } => {
                         for (i, (line, _)) in lines.iter().enumerate() {
-                            d::text(
-                                &mut out,
-                                line.clone(),
-                                px + 6,
-                                y + 9 * i as i32,
-                                d::WHITE,
-                                true,
-                            );
+                            let line_y = y + 9 * i as i32;
+                            if body && line_outside(m.0, line, line_y, body_top, body_bottom) {
+                                continue;
+                            }
+                            d::text(&mut out, line.clone(), px + 6, line_y, d::WHITE, true);
                         }
                     }
                     Kind::Subtitle(pieces) => {
@@ -1168,11 +1267,9 @@ impl ModsScreen {
                 );
             }
             let (cx, cy) = (left + 2, top + 2);
-            let mut text_left = cx + 2;
-            if let Some(icon) = &e.icon {
-                d::blit(out, icon, cx, cy, (0.0, 0.0), ICON, ICON, [ICON, ICON]);
-                text_left += ICON + 4;
-            }
+            let icon = e.icon.as_deref().unwrap_or(UNKNOWN_ICON);
+            d::blit(out, icon, cx, cy, (0.0, 0.0), ICON, ICON, [ICON, ICON]);
+            let text_left = cx + 2 + ICON + 4;
             let room = row_w - (text_left - cx) - 4;
             if room <= 0 {
                 continue;

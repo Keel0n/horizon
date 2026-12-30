@@ -33,7 +33,7 @@ AbstractHorse.positionRider	port	crates/horizon-client/src/game/mobs/mounts.rs::
 AbstractHorse.generateMaxHealth	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse_health
 AbstractHorse.generateJumpStrength	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse_jump
 AbstractHorse.generateSpeed	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse_speed
-AbstractHorse.getSlot	missing		minor: /item cannot reach the mount slots horse.0 to horse.14
+AbstractHorse.getSlot	port	crates/horizon-client/src/game/administration/commands/items.rs::mount_slots
 AbstractHorse.getControllingPassenger	port	crates/horizon-client/src/mobs/equine.rs::controlled	a horse is controlled only while saddled, a tamed skeleton horse included (SkeletonHorse does not override isSaddled)
 AbstractHorse.getDismountLocationInDirection	inline	crates/horizon-client/src/game/mobs/mounts.rs::Game::dismount_mount	gap: minor: no climb up to 0.75 above the mount and no pose boxes, only block checks beside the mount
 AbstractHorse.getDismountLocationForPassenger	port	crates/horizon-client/src/game/mobs/mounts.rs::Game::dismount_mount	gap: minor: tries both sides by the mount's yaw then on top, not by the rider's main arm
@@ -46,7 +46,7 @@ Horse.setVariant	port	crates/horizon-client/src/entity_nbt.rs::apply_item_compon
 Horse.get	port	crates/horizon-client/src/mobs/finalize.rs::species_variant_component	horse/variant component
 Horse.applyImplicitComponent	port	crates/horizon-client/src/entity_nbt.rs::apply_item_components	the `minecraft:horse/variant` name of an egg or item sets the coat colour and leaves the markings
 Horse.playGallopSound	port	crates/horizon-client/src/mobs/equine.rs::play_step
-Horse.mobInteract	inline	crates/horizon-client/src/game/mobs/mounts.rs::Game::interact_mount	gap: player: an untamed horse with a non-food item in hand is mounted instead of rearing angrily, a full health tame horse with food in hand is mounted instead of ignoring the click, and a golden dandelion on a foal does nothing
+Horse.mobInteract	inline	crates/horizon-client/src/game/mobs/mounts.rs::Game::interact_mount	gap: player: an untamed horse with a non-food item in hand is mounted instead of rearing angrily, and a golden dandelion on a foal does nothing
 Horse.canMate	inline	crates/horizon-client/src/mobs/goals.rs::Breed::can_use	horse or donkey partner, both tame, adult, not ridden and at full health
 Horse.hurtArmor	port	crates/horizon-client/src/mobs.rs::Mob::damage_with	a hit that lands on a body-armour mob reports the wear (MobEvent::ArmorHurt); game/mobs/creatures/mod.rs::Game::hurt_mob_armor takes max(1, damage / 4) off it, Unbreaking and the fire-resistant spare applied
 Horse.finalizeSpawn	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::finalize	random coat and markings, the herd shares the coat
@@ -84,7 +84,7 @@ ZombieHorse.randomizeAttributes	port	crates/horizon-client/src/mobs/finalize.rs:
 ZombieHorse.generateZombieHorseJumpStrength	inline	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse	0.5 plus three draws of 0.0667
 ZombieHorse.generateZombieHorseSpeed	inline	crates/horizon-client/src/mobs/finalize.rs::Ctx::horse	(9 plus three draws) over 42.16
 ZombieHorse.addBehaviourGoals	inline	crates/horizon-client/src/mobs/equine.rs::register	float and tempt with the zombie horse food, no mount panic
-ZombieHorse.mobInteract	inline	crates/horizon-client/src/game/mobs/mounts.rs::Game::interact_mount	gap: player: an untamed zombie horse with a non-food item in hand is mounted instead of rearing angrily, and food that is not eaten still mounts it
+ZombieHorse.mobInteract	inline	crates/horizon-client/src/game/mobs/mounts.rs::Game::interact_mount	gap: player: an untamed zombie horse with a non-food item in hand is mounted instead of rearing angrily
 Cat.getSoundSet	port	crates/horizon-client/src/mobs/finalize.rs::variant_sound
 Cat.defineSynchedData	port	crates/horizon-client/src/game/network/lan/mod.rs::mob_meta	gap: minor: variant, lying, relax and collar are sent, the sound variant entry is not
 Cat.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	variant, sound_variant and CollarColor
@@ -97,7 +97,7 @@ Cat.updateRelaxStateOneAmount	port	crates/horizon-client/src/mobs/tame.rs::cat_a
 Cat.canMate	inline	crates/horizon-client/src/mobs/goals.rs::Breed::can_use	both tamed; the seeker's sitting pose does not matter, and only a wolf's partner is refused while it sits
 Cat.removeWhenFarAway	port	crates/horizon-client/src/mobs/ai.rs::feline_removed_when_far	`!isTame() && tickCount > 2400`, read by check_despawn's removable flag
 Cat.reassessTameGoals	inline	crates/horizon-client/src/mobs/tame.rs::register_cat	the player avoidance goal is conditioned on being untamed instead of added and removed
-Cat.tryToTame	inline	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::interact_mob	one chance in three, then tame, sitting, event 7 or 6 and the advancement trigger
+Cat.tryToTame	inline	crates/horizon-client/src/game/mobs/creatures/interaction.rs::Game::interact_species	one chance in three, then tame, sitting, event 7 or 6 and the advancement trigger
 Cat.CatAvoidEntityGoal.canContinueToUse	port	crates/horizon-client/src/mobs/tame.rs::CatAvoid::can_continue	the untamed check is repeated on continue
 Cat.CatRelaxOnOwnerGoal.spaceIsOccupied	port	crates/horizon-client/src/mobs/tame.rs::CatRelaxOnOwner::occupied	another lying or relaxing cat within 2 blocks of the spot
 Cat.CatRelaxOnOwnerGoal.canContinueToUse	port	crates/horizon-client/src/mobs/tame.rs::CatRelaxOnOwner::can_continue	tame, not sitting, owner still asleep and the spot free
@@ -107,7 +107,7 @@ Ocelot.registerGoals	port	crates/horizon-client/src/mobs/tame.rs::register_ocelo
 Ocelot.customServerAiStep	port	crates/horizon-client/src/mobs/tame.rs::cat_anim	crouch and sprint pose from the move speed, shared with cats; nothing sets those speeds for an ocelot yet
 Ocelot.removeWhenFarAway	port	crates/horizon-client/src/mobs/ai.rs::feline_removed_when_far	`!isTrusting() && tickCount > 2400`, the same rule as the cat's
 Ocelot.createAttributes	skip:data		attributes come from entity-types.json
-Ocelot.mobInteract	inline	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::interact_mob
+Ocelot.mobInteract	inline	crates/horizon-client/src/game/mobs/creatures/interaction.rs::Game::interact_species
 Ocelot.handleEntityEvent	port	crates/horizon-client-render/src/particles.rs::entity_event_burst	events 41 and 40: hearts and smoke; nothing sends them without the trust roll
 Ocelot.reassessTrustingGoals	port	crates/horizon-client/src/mobs/tame.rs::register_cat	gap: player: the player-avoidance and tempt goals are always registered; trust is not modelled, so a trusting ocelot keeps them
 Ocelot.checkSpawnObstruction	port	crates/horizon-client/src/mobs/spawn_selection.rs::spawn_obstruction	unobstructed, no liquid, at or above sea level on grass or leaves
@@ -117,7 +117,7 @@ Ocelot.OcelotAvoidEntityGoal.canUse	port	crates/horizon-client/src/mobs/tame.rs:
 Ocelot.OcelotAvoidEntityGoal.canContinueToUse	port	crates/horizon-client/src/mobs/tame.rs::OcelotAvoid::can_continue	`!isTrusting() && super`, the same guard as its canUse
 Ocelot.OcelotTemptGoal.canScare	port	crates/horizon-client/src/mobs/tame.rs::OcelotTempt::scared_unless_trusting	the tempt goal's canScare with a trusting ocelot's scare turned off
 AbstractFish.registerGoals	port	crates/horizon-client/src/mobs/aquatic.rs::register	panic, player avoidance and random swimming; gap: player: creative players do not scare fish (the avoid goal skips them, vanilla only skips spectators)
-AbstractFish.mobInteract	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::interact_mob	a water bucket scoops the fish with its bucket data
+AbstractFish.mobInteract	port	crates/horizon-client/src/game/mobs/creatures/interaction.rs::Game::interact_with_target_mob	a water bucket scoops the fish with its bucket data
 AbstractFish.FishSwimGoal.canUse	inline	crates/horizon-client/src/mobs/aquatic.rs::register	Stroll::swimming(1.0, 40) is the random swim goal; fish never follow a leader so it always applies
 AbstractSchoolingFish.registerGoals	port	crates/horizon-client/src/mobs/aquatic.rs::register	FollowFlockLeader is registered for cod, salmon and tropical fish
 AbstractSchoolingFish.isFollower	port	crates/horizon-client/src/mobs/aquatic.rs::follows	its leader is alive, read by FishSwimGoal and FollowFlockLeader
@@ -143,7 +143,7 @@ TropicalFish.readAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs
 TropicalFish.setPattern	inline	crates/horizon-client/src/entity_nbt.rs::apply_item_components	only reached from the bucket's pattern component
 TropicalFish.setBaseColor	inline	crates/horizon-client/src/entity_nbt.rs::apply_item_components	only reached from the bucket's base colour component
 TropicalFish.setPatternColor	inline	crates/horizon-client/src/entity_nbt.rs::apply_item_components	only reached from the bucket's pattern colour component
-TropicalFish.get	inline	crates/horizon-client/src/entity_nbt.rs::bucket_components	pattern and both colours go onto the bucket
+TropicalFish.get	port	crates/horizon-client/src/mobs/entity_components.rs::reported	the pattern and both colours, for entity predicates; a bucket takes them in entity_nbt.rs::bucket_components
 TropicalFish.applyImplicitComponents	port	crates/horizon-client/src/entity_nbt.rs::apply_item_components	pattern and both colours from the bucket
 TropicalFish.finalizeSpawn	port	crates/horizon-client/src/mobs/finalize.rs::Ctx::finalize	one in ten is a lone random fish, else a shared common variant
 TropicalFish.checkTropicalFishSpawnRules	port	crates/horizon-client/src/mobs/spawn_rules.rs::check_spawn_rules	water below and above, and any height biomes or the surface rule

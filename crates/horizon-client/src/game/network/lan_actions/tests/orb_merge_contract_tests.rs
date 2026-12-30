@@ -172,6 +172,48 @@ fn a_resident_merge_of_three_times_two_and_five_saves_and_pays_eleven() {
 
 #[test]
 #[ignore = "daily"]
+fn a_merge_hook_can_make_a_later_pair_match_in_the_same_scan() {
+    struct Combine;
+    #[mod_api::__subscriptions]
+    impl Hooks for Combine {
+        fn experience_orb_merge(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut ExperienceOrbMergeEvent<'_>,
+        ) -> Flow {
+            if event.from == 1 {
+                assert!(host.set_experience_orb(
+                    event.dimension,
+                    event.into,
+                    Some(6),
+                    Some(1),
+                    None
+                ));
+            }
+            Flow::Continue
+        }
+    }
+
+    mod_platform::testing::with_mods(mods(Combine), || {
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            // Taking the earlier orb shifts 41's slot and changes its value to match 81.
+            game.orbs.push(orb(1, 0.5, 3, 1));
+            game.orbs.push(orb(41, 0.5, 3, 1));
+            game.orbs.push(orb(81, 0.5, 6, 1));
+            for id in 100..113 {
+                game.orbs.push(orb(id, 0.5, 7, 1));
+            }
+            game.merge_orb(1);
+            assert_eq!(game.orbs.len(), 14);
+            let merged = &game.orbs[0];
+            assert_eq!((merged.id, merged.value, merged.count), (41, 6, 2));
+        });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn a_spawning_merge_of_three_times_two_and_five_saves_and_pays_eleven() {
     let mut paid = 0;
     mod_platform::testing::with_mods(mods(Normalize), || {
@@ -268,5 +310,58 @@ fn a_count_past_what_a_save_holds_refuses_the_merge() {
         game.merge_orb(0);
         assert_eq!(game.orbs.len(), 2);
         assert_eq!(game.orbs[0].count, i32::MAX as u32);
+    });
+}
+
+/// Two stacks of one item side by side merge into one, unless `item_entity_merge` cancels it:
+/// then both stay as they were.
+#[test]
+#[ignore = "daily"]
+fn a_canceled_item_merge_keeps_both_stacks() {
+    use horizon_client::entities::{ItemCells, ItemEntity};
+    use horizon_client::items::ItemStack;
+    use mod_api::ItemEntityMergeEvent;
+
+    struct Apart;
+    #[mod_api::__subscriptions]
+    impl Hooks for Apart {
+        fn item_entity_merge(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut ItemEntityMergeEvent<'_>,
+        ) -> Flow {
+            assert_eq!((event.into, event.from), (1, 2));
+            assert_eq!((event.into_stack.count(), event.from_stack.count()), (5, 3));
+            Flow::Cancel
+        }
+    }
+    struct Listens;
+    #[mod_api::__subscriptions]
+    impl Hooks for Listens {}
+
+    fn merged(game: &mut crate::game::Game<'_>) -> Vec<(u32, u32)> {
+        let mut items: Vec<_> = [(1, 5), (2, 3)]
+            .into_iter()
+            .map(|(id, count)| {
+                let stack = ItemStack::new("minecraft:stone", count);
+                ItemEntity::new(id, stack, Vec3::new(0.5, 70.0, 0.5), Vec3::ZERO, 0.0)
+            })
+            .collect();
+        let mut removed = vec![false; items.len()];
+        let mut cells = ItemCells::new(&items);
+        game.merge_dropped(&mut items[..], &mut removed, &mut cells, 0, false);
+        items
+            .iter()
+            .zip(removed)
+            .filter(|(_, removed)| !removed)
+            .map(|(item, _)| (item.id, item.stack.count))
+            .collect()
+    }
+
+    mod_platform::testing::with_mods(mods(Listens), || {
+        with_game(|game| assert_eq!(merged(game), [(1, 8)]));
+    });
+    mod_platform::testing::with_mods(mods(Apart), || {
+        with_game(|game| assert_eq!(merged(game), [(1, 5), (2, 3)]));
     });
 }

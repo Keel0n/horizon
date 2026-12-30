@@ -187,7 +187,7 @@ impl Binding {
             return Ok(changed);
         }
         let mut changed = false;
-        let kind = value["type"].as_str().unwrap_or("").to_owned();
+        let kind = full(value["type"].as_str().unwrap_or("")).into_owned();
         match kind.as_str() {
             "minecraft:tag" => {
                 if let Some(set) = value.get_mut("items") {
@@ -432,16 +432,19 @@ mod tests {
     fn unavailable_universes_refuse_and_opaque_mod_payloads_remain_untouched() {
         let binding = Binding::default();
         let tags = HashMap::new();
-        let mut location = json!({"type": "minecraft:location_check", "predicate": {"biomes": {"type": "neoforge:any"}}});
-        let error = binding
-            .walk("predicate test:where", &mut location, &tags)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("test:where.predicate.biomes")
-                && error.contains("worldgen/biome universe is unavailable"),
-            "{error}"
-        );
+        for kind in ["minecraft:location_check", "location_check"] {
+            let mut location =
+                json!({"type": kind, "predicate": {"biomes": {"type": "neoforge:any"}}});
+            let error = binding
+                .walk("predicate test:where", &mut location, &tags)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("test:where.predicate.biomes")
+                    && error.contains("worldgen/biome universe is unavailable"),
+                "{error}"
+            );
+        }
         let mut custom = json!({"type": "test:opaque", "items": {"type": "neoforge:unknown"}, "effects": {"type": "minecraft:tag", "items": {"type": "neoforge:unknown"}}});
         let expected = custom.clone();
         assert!(

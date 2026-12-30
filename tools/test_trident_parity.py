@@ -24,7 +24,6 @@ and 0.30 outside: miss), two diagonal passes near the block's corner and one
 three-tick flight that has to keep falling after a miss.
 """
 import json
-import os
 import platform
 import struct
 import subprocess

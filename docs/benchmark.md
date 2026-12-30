@@ -1,6 +1,8 @@
-# Benchmark: Horizon vs vanilla 26.3
+# Client benchmarks
 
-`tools/perf_bench.py` measures Horizon, the vanilla 26.3 client, and vanilla with performance mods on the same machine, world, and camera path, computing every number with the same code. This page says what it measures, how it keeps the comparison fair, what it can't control, and how to reproduce it. The results are in [Results](#results).
+The [Windows results quoted in the README](../benchmarks/perf/windows-9800x3d-5080-2026-10-29.md) compare Horizon v0.2.97 with Java Edition 26.3, with and without performance mods. The current checkout targets 26.4.1.
+
+`tools/perf_bench.py` measures each client on the same machine, world and camera path. You can [inspect the saved runs](#results) without installing the game or [run a new comparison](#reproduce-it) on your own machine.
 
 ## What is measured
 
@@ -20,7 +22,7 @@ One game is started per window size (1280x720 and 1920x1080 by default) and rend
 - **Same world and path.** Same seed and world type; same paths, yaw and pitch, same flight speed; the same steps in the same order. Vanilla is driven by a small dev-only Fabric mod (`mods/horizon/src/bench`), which only calls the game's own code: it creates the world with `WorldOpenFlows.createFreshLevel` as the Create World screen does, teleports with `/tp`, sets the time with `/time set`, and places the player on the path each frame as Horizon's `horizon-ctl fly` does.
 - **Warm-up excluded.** Each scene's flight starts only after its chunks are loaded and drawn and 2 seconds have passed; the load itself is reported separately. JIT warm-up of the JVM during the first scene is part of vanilla's real behaviour and is not removed.
 - **The same statistics code.** Horizon returns its raw frame times (`horizon-ctl fly ... raw`) and the vanilla mod writes its own; `stats()` in the driver computes every figure for both.
-- **Vanilla as players run it.** Your own 26.3 client jar and libraries (as the official launcher installs them for your OS), the official launcher's default JVM arguments (`-Xmx2G` and its G1 options) and the version manifest's JVM flags (`-XX:StackShadowPages=32`, without which vanilla crashes on about half its starts on Windows), Java 25. The game's assets index is not used, so neither game plays sound (Horizon runs with `HORIZON_NO_AUDIO=1`, vanilla with OpenAL's null device); textures, models and shaders come from the client jar as usual.
+- **Vanilla as players run it.** The driver uses your client jar and libraries from the official launcher, Java 25, the launcher's default JVM arguments (`-Xmx2G` and its G1 options) and the version manifest's JVM flags. On Windows, 26.3 needed `-XX:StackShadowPages=32` to avoid frequent crashes at startup. Both games run without sound (Horizon with `HORIZON_NO_AUDIO=1`, vanilla with OpenAL's null device). Textures, models and shaders come from the client jar as usual.
 - **Performance mods.** `--game vanilla-mods` adds the Fabric builds for 26.3 of Sodium, Lithium, FerriteCore and ImmediatelyFast, the versions pinned with their hashes in `tools/benchmark-deps/mods.lock.json` (downloaded from Modrinth, never committed), plus Fabric API if one of them needs it.
 
 ## Known caveats
@@ -82,14 +84,15 @@ The report is the [benchmark report format](benchmark-report.md): startup to the
 
 ## Reproduce it
 
-You need Horizon built (`cargo build --release -p horizon-game -p horizon-ctl --bins`) and its resources prepared from your own copy of 26.3 (which also provides `.local/minecraft/26.3`, the vanilla client the driver starts), Java 25 with `javac`, and Python 3.11 or newer.
+For a new run, use the Minecraft version pinned in [research-lock.json](../research-lock.json). Install Java 25 with `javac` and Python 3.11 or newer. Prepare the [vanilla client](parity-workflow.md#reading-vanilla) in `.local/minecraft/26.4.1` and [Horizon resources](native-client.md#run-from-a-checkout) in `.local/horizon-client/26.4.1` from your own copy. Build Horizon with `cargo build --release -p horizon-game -p horizon-ctl --bins`.
 
 ```sh
 python3 tools/perf_bench.py --game horizon --label horizon-mine
 python3 tools/perf_bench.py --game vanilla --label vanilla-mine
-python3 tools/perf_bench.py --game vanilla-mods --label mods-mine
-python3 tools/perf_bench.py --table horizon-mine vanilla-mine mods-mine
+python3 tools/perf_bench.py --table horizon-mine vanilla-mine
 ```
+
+For a third run with `--game vanilla-mods`, first check that [the locked Fabric mods](../tools/benchmark-deps/mods.lock.json) target the same Minecraft version as the vanilla client. They currently target 26.3, so leave this run out of a 26.4.1 comparison.
 
 Options: `--distances 8,16`, `--sizes 1920x1080`, `--scenes village,ocean`, `--seconds 20`, `--repeats 5`, `--heap 4G` (vanilla), `--offscreen` (Horizon, for locked or headless sessions). Results go to `benchmarks/perf/<label>-rd<N>.json` at 1280x720 and `<label>-1080p-rd<N>.json` at 1920x1080 (other sizes `<label>-<W>x<H>-rd<N>.json`; `--table` takes those labels), one [benchmark report](benchmark-report.md) per window size and render distance (the same format the game's `--benchmark` and the launcher write), with the load average before each game; each game's log, and the vanilla driver's event log, stay in `.local/perf-bench/`. Keep the machine otherwise idle, plugged in, and the window on a screen. `PERF_BENCH_TRACE=<file>` appends each load's timeline to that file, one JSON line per sample: Horizon's status every 50 ms after a line for each teleport (resident and generated chunks, chunks still pending, stage counts), and the vanilla driver's loaded chunk count and the chunks it holds within the render distance minus one; compare when the columns arrive with when the load ends.
 
@@ -105,7 +108,7 @@ python3 tools/perf_bench.py --table stress-horizon stress-vanilla
 
 Besides the FPS table, `--table` then gives each scene's median frame CPU time (Horizon), client tick time and resident memory. Chests stay closed: opening them needs a player, which neither driver has. The stress scenes use 26.3's command syntax, so they are not for `--game neoforge`.
 
-On Windows, run `python tools\perf_bench.py ...` the same way. Horizon's control endpoint there is a localhost TCP port, which the game writes to a `.json` file in the temporary folder. `--build` can point at an installed release (`%APPDATA%\horizon-launcher\versions\vX.Y.Z`, with `--resources` its `.local\horizon-client\26.3`), and the report then gives that release's version.
+On Windows, run `python tools\perf_bench.py ...` the same way. Horizon's control endpoint there is a localhost TCP port, which the game writes to a `.json` file in the temporary folder. For an installed release, point `--build` at `%APPDATA%\horizon-launcher\versions\vX.Y.Z` and `--resources` at that release's matching `.local\horizon-client\<Minecraft version>` folder. The report then gives that release's version.
 
 ### Single-point TNT chain
 
@@ -270,6 +273,10 @@ only the spans' CPU times mean anything.
 
 ## Results
 
-Saved runs go to `benchmarks/perf/`; `--table` prints them as Markdown.
+To print the October 2026 Windows comparison from the nine saved reports in [benchmarks/perf](../benchmarks/perf/), run this from the repository root. It reads the JSON files without starting either game.
+
+```sh
+python3 tools/perf_bench.py --table horizon-win-9800x3d-5080 vanilla-win-9800x3d-5080 vanilla-mods-win-9800x3d-5080
+```
 
 - [Horizon v0.2.97 vs vanilla 26.3 on Windows 11, Ryzen 7 9800X3D + RTX 5080](../benchmarks/perf/windows-9800x3d-5080-2026-10-29.md) (2026-10-29)

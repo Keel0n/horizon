@@ -428,14 +428,17 @@ fn reference(columns: &Columns, camera: DVec3, radius: i32, rays: bool) -> Vec<b
     reached
 }
 
-fn random_world(o: &mut Occlusion, seed: u64, count: usize, spread: i32) {
-    let mut seed = seed;
-    let mut next = || {
+fn xorshift(mut seed: u64) -> impl FnMut() -> u64 {
+    move || {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
         seed
-    };
+    }
+}
+
+fn random_world(o: &mut Occlusion, seed: u64, count: usize, spread: i32) {
+    let mut next = xorshift(seed);
     let span = (2 * spread + 1) as u64;
     for _ in 0..count {
         let r = next();
@@ -560,13 +563,7 @@ fn vertical_clamping_only_adds_overdraw() {
 /// sections were reached, ends where checking it from its corner does.
 #[test]
 fn a_line_checked_again_resumes_where_it_failed() {
-    let mut seed = 0x2545_f491_u64;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
+    let mut next = xorshift(0x2545_f491_u64);
     let columns = Columns::new(-64, 24);
     let mut graph = Graph::default();
     let mut scratch = SearchScratch::default();
@@ -648,13 +645,7 @@ fn distant_sections_behind_a_wall_are_culled() {
 #[ignore]
 fn search_cost() {
     let mut o = Occlusion::new(-64, 24);
-    let mut seed = 0x9e37_79b9_u64;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
+    let mut next = xorshift(0x9e37_79b9_u64);
     for x in -40..=40 {
         for z in -40..=40 {
             for y in 0..24 {
@@ -902,13 +893,7 @@ fn the_exported_graph_answers_as_contains() {
 /// `contains` after every step.
 #[test]
 fn every_change_of_the_answers_changes_the_generation() {
-    let mut seed = 0x0bad_5eed_u64;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
+    let mut next = xorshift(0x0bad_5eed_u64);
     let (spread, radius, around) = (5, 3, (0, 0, 0));
     let offset = DVec3::new(3.3, -5.7, 1.9);
     let mut o = Occlusion::new(0, 24);
@@ -1031,13 +1016,7 @@ fn column_slab_toroidal_invariants_and_collisions() {
     for sections in [0, 4, 24, 256, 270] {
         let mut cols = Columns::new(-64, sections);
         let mut oracle: HashMap<(i32, i32), Vec<u64>> = HashMap::new();
-        let mut seed = 0x517c_c1b7_2722_0a95_u64 ^ (sections as u64);
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
+        let mut next = xorshift(0x517c_c1b7_2722_0a95_u64 ^ (sections as u64));
         // Deliberately mix negative coords, i32 extremes, toroidal
         // multiples (16, 32, 64, 128, 256), and a dense 20x20 patch to
         // exercise shift 4 -> 5 -> 6 growth and overflow chains.
@@ -1169,13 +1148,7 @@ fn column_slab_toroidal_invariants_and_collisions() {
 /// and clamped vs unclamped vertical boxes.
 #[test]
 fn differential_search_negative_coords_sparse_and_dense() {
-    let mut seed = 0xa5a5_5a5a_dead_beef_u64;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
+    let mut next = xorshift(0xa5a5_5a5a_dead_beef_u64);
     let mut scratch = SearchScratch::default();
     let mut graph = Graph::default();
 
@@ -1678,47 +1651,28 @@ fn rd32_toroidal_wraparound_and_zero_alloc_scratch_reuse() {
     let rays_buf = (graph.rays.as_ptr(), graph.rays.capacity());
 
     for &(cx, cz) in &[(1, -1), (-2, 2), (2, 1), (-1, -2)] {
-        graph.search(&o.columns, inside_cam(cx, cz), 32, &mut scratch);
-        assert_eq!(
-            (scratch.col_slots.as_ptr(), scratch.col_slots.capacity()),
-            col_slots_buf
-        );
-        assert_eq!(
-            (scratch.seeds.as_ptr(), scratch.seeds.capacity()),
-            seeds_buf
-        );
-        assert_eq!(scratch.queue.capacity(), queue_cap);
-        assert_eq!(
-            (graph.directions.as_ptr(), graph.directions.capacity()),
-            dir_buf
-        );
-        assert_eq!((graph.bits.as_ptr(), graph.bits.capacity()), bits_buf);
-        assert_eq!(
-            (graph.entered.as_ptr(), graph.entered.capacity()),
-            entered_buf
-        );
-        assert_eq!((graph.rays.as_ptr(), graph.rays.capacity()), rays_buf);
-
-        graph.search(&o.columns, above_cam(cx, cz), 32, &mut scratch);
-        assert_eq!(
-            (scratch.col_slots.as_ptr(), scratch.col_slots.capacity()),
-            col_slots_buf
-        );
-        assert_eq!(
-            (scratch.seeds.as_ptr(), scratch.seeds.capacity()),
-            seeds_buf
-        );
-        assert_eq!(scratch.queue.capacity(), queue_cap);
-        assert_eq!(
-            (graph.directions.as_ptr(), graph.directions.capacity()),
-            dir_buf
-        );
-        assert_eq!((graph.bits.as_ptr(), graph.bits.capacity()), bits_buf);
-        assert_eq!(
-            (graph.entered.as_ptr(), graph.entered.capacity()),
-            entered_buf
-        );
-        assert_eq!((graph.rays.as_ptr(), graph.rays.capacity()), rays_buf);
+        for camera in [inside_cam(cx, cz), above_cam(cx, cz)] {
+            graph.search(&o.columns, camera, 32, &mut scratch);
+            assert_eq!(
+                (scratch.col_slots.as_ptr(), scratch.col_slots.capacity()),
+                col_slots_buf
+            );
+            assert_eq!(
+                (scratch.seeds.as_ptr(), scratch.seeds.capacity()),
+                seeds_buf
+            );
+            assert_eq!(scratch.queue.capacity(), queue_cap);
+            assert_eq!(
+                (graph.directions.as_ptr(), graph.directions.capacity()),
+                dir_buf
+            );
+            assert_eq!((graph.bits.as_ptr(), graph.bits.capacity()), bits_buf);
+            assert_eq!(
+                (graph.entered.as_ptr(), graph.entered.capacity()),
+                entered_buf
+            );
+            assert_eq!((graph.rays.as_ptr(), graph.rays.capacity()), rays_buf);
+        }
     }
 
     // Simulate flying +140 chunks east and +140 chunks south across the

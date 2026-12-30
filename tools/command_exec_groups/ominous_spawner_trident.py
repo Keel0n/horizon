@@ -6,9 +6,10 @@ GROUP = 'ominous spawner trident'
 def cases(cmd, setup):
     """`OminousItemSpawner.spawnItem`: a `ProjectileItem` (the trident is one) is fired along `Direction.DOWN`
     through `Projectile.spawnProjectileUsingShoot` with its `DispenseConfig` (power 1.1, uncertainty 6), then
-    `setOwner(spawner)`. `TridentItem.asProjectile` builds a `ThrownTrident` of one item with `pickup` allowed. The
-    spawner (three tridents, `spawn_item_after_ticks` 5) is summoned with the randoms synced, so the trident's own
-    random draws the same spread in both engines; the trident is read on the tick it appears and one tick later."""
+    `setOwner(spawner)`. `TridentItem.asProjectile` builds a `ThrownTrident` of one item with `pickup` allowed,
+    but `AbstractArrow.setOwner` makes it disallowed for an ominous item spawner. The spawner (three tridents,
+    `spawn_item_after_ticks` 5) is summoned with the randoms synced, so the trident's own random draws the same
+    spread in both engines; the trident is read on the tick it appears and one tick later."""
     x0, y0, z0 = 9248, 250, 2976
     at = f'{x0 + 8}.5 {y0 + 12} {z0 + 8}.5'
     trident = f'@e[type=trident,x={x0 + 8}.5,y={y0 + 12},z={z0 + 8}.5,distance=..4,limit=1]'

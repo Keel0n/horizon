@@ -124,6 +124,20 @@ impl HudBatch {
         self.triangle_shaded(white(atlas), corners, colors);
     }
 
+    /// A textured triangle (GUI px corners, normalised sprite/texture UVs, packed RGBA tint per
+    /// corner, any winding). Emits a 6-vertex unit with a degenerate second triangle (`a,b,c,a,c,c`)
+    /// matching [`Self::triangle_shaded`], so `HudBatch::clip_since` retains it cleanly.
+    pub fn textured_triangle(
+        &mut self,
+        corners: [[f32; 2]; 3],
+        uvs: [[f32; 2]; 3],
+        colors: [u32; 3],
+    ) {
+        for i in [0, 1, 2, 0, 2, 2] {
+            self.flat(corners[i], uvs[i], colors[i]);
+        }
+    }
+
     /// A triangle in one colour (GUI px corners, any winding).
     pub fn fill_triangle(&mut self, atlas: &HudAtlas, corners: [[f32; 2]; 3], color: u32) {
         self.fill_triangle_shaded(atlas, corners, [color; 3]);
@@ -260,12 +274,7 @@ mod tests {
     use crate::hud::{Blend, rgba};
     use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
-    fn atlas() -> HudAtlas {
-        HudAtlas::build(&crate::resource_source::ResourceSource::directory(
-            "/nonexistent/horizon-test-assets".into(),
-        ))
-        .unwrap()
-    }
+    use crate::hud::test_atlas as atlas;
 
     fn batch() -> HudBatch {
         HudBatch::scratch([854, 480])
@@ -513,5 +522,29 @@ mod tests {
         assert_eq!(b.vertices[start].pos, [13.0, 8.0]);
         // The colour itself stays.
         assert_eq!(b.vertices[start].color & 0x00FF_FFFF, 0x00FF_FFFF);
+    }
+
+    #[test]
+    fn textured_triangle_emits_six_vertex_unit_and_survives_clip() {
+        let mut b = batch();
+        let corners = [[1.0, 2.0], [10.0, 2.0], [1.0, 12.0]];
+        let uvs = [[0.0, 0.25], [0.5, 0.25], [0.0, 0.75]];
+        let colors = [
+            rgba(255, 0, 0, 255),
+            rgba(0, 255, 0, 128),
+            rgba(0, 0, 255, 64),
+        ];
+        let start = b.vertices.len();
+        b.textured_triangle(corners, uvs, colors);
+        let expected = [0, 1, 2, 0, 2, 2];
+        assert_eq!(b.vertices.len(), expected.len());
+        for (v, &i) in b.vertices.iter().zip(&expected) {
+            assert_eq!(v.pos, corners[i]);
+            assert_eq!(v.uv, uvs[i]);
+            assert_eq!(v.color, colors[i]);
+        }
+        // A single fully in-bounds textured triangle must survive HudBatch::clip_since.
+        b.clip_since(start, 0.0, 0.0, 20.0, 20.0);
+        assert_eq!(b.vertices.len(), expected.len());
     }
 }

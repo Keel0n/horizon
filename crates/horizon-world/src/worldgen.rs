@@ -49,6 +49,7 @@ mod generator_blocks;
 pub(crate) mod generator_decoration;
 mod generator_structures;
 mod mapped_noise;
+#[cfg(test)]
 pub(crate) use generator_structures::tag_json;
 pub mod height_provider;
 pub mod iceberg;

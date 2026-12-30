@@ -4,3 +4,4 @@ horizon-client game::native_item_shulker_tests::shulker_box_item_items_answers_f
 horizon-client game::native_item_shulker_tests::shulker_box_item_items_inserts_extracts_and_rolls_back lib daily resources
 horizon-client game::native_item_shulker_tests::shulker_box_item_items_refuses_nesting_and_extracts_a_nested_box lib daily resources
 horizon-client game::native_item_shulker_tests::shulker_box_item_items_splits_one_changed_box_from_a_stack lib daily resources
+horizon-client game::native_item_shulker_tests::shulker_box_item_storage_aggregates_amount_and_pages_contents lib daily resources

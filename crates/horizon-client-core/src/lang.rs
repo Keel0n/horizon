@@ -169,7 +169,7 @@ impl ResourceSource for Bundled {
             "ms_my", "mt_mt", "nl_nl", "no_no", "oc_fr", "pl_pl", "pt_br", "pt_pt", "ro_ro",
             "ru_ru", "sah_sah", "se_no", "sk_sk", "sl_si", "so_so", "sq_al", "sr_cs", "sr_sp",
             "sv_se", "szl", "ta_in", "th_th", "tr_tr", "tt_ru", "uk_ua", "ur_pk", "uz_uz",
-            "vec_it", "vi_vn", "yi_de", "yo_ng", "zh_cn",
+            "vec_it", "vi_vn", "yi_de", "yo_ng", "zh_cn", "zh_tw",
         );
         if swiss {
             return Some(body.replace('ß', "ss").into_bytes());

@@ -575,6 +575,9 @@ pub struct Title {
     pub last_server: String,
     /// `skipMultiplayerWarning`, synchronized with `options.txt` the same way.
     pub skip_multiplayer_warning: bool,
+    /// The saved servers' latest pings, from the title screen or the last server list.
+    /// None until either has asked.
+    pub(crate) known_pings: Option<crate::multiplayer::Pings>,
     pub saves: PathBuf,
     /// The prepared resource root: the flat preset list and block registry.
     resources: PathBuf,
@@ -1165,6 +1168,14 @@ impl Title {
             }
             self.clear_removed_children();
         }
+        if let Mode::Multiplayer(screen) = &mode {
+            // A list replacing a list is Refresh: it shows its pings from the start.
+            let refresh = matches!(
+                self.mode,
+                Mode::Multiplayer(crate::multiplayer::Screen::List { .. })
+            );
+            screen.keep_pings(&mut self.known_pings, !refresh);
+        }
         self.mode = mode;
     }
     /// The child id of the main title screen's bottom notice (`PlainTextButton`).
@@ -1315,6 +1326,7 @@ impl Title {
             pending_realms_create: None,
             last_server: String::new(),
             skip_multiplayer_warning: false,
+            known_pings: None,
             saves,
             resources: resources.to_owned(),
             additional_data_packs: std::sync::Arc::from([]),
@@ -1666,9 +1678,10 @@ impl Title {
             return;
         }
         let selected = folder.and_then(|folder| {
+            let filter = self.search.to_lowercase();
             worlds
                 .iter()
-                .position(|w| w.folder == folder && self.matches_search(w))
+                .position(|w| w.folder == folder && Self::matches_search(w, &filter))
         });
         self.set_mode(Mode::Select { worlds, selected });
     }
@@ -1722,6 +1735,12 @@ impl Title {
         } else {
             self.return_to_list(None);
         }
+    }
+    /// `CreateWorldScreen.createWorldAndCleanup` when the data packs could not be copied into
+    /// `folder`: the toast, and back to the screen Create World was opened from.
+    pub fn pack_copy_failed(&mut self, folder: &str) {
+        self.pending_toast = Some(WorldToast::PackCopyFailure(folder.to_owned()));
+        self.cancel_create();
     }
     /// A press on the superflat screens: their list, share box or buttons.
     fn flat_click(&mut self, x: f32, y: f32, size: (f32, f32), hit: Option<u8>) {
@@ -1911,23 +1930,28 @@ impl Title {
             options.refresh_presets(&self.resources, self.preset_data.as_deref());
         }
     }
-    fn matches_search(&self, world: &WorldEntry) -> bool {
-        let filter = self.search.to_lowercase();
-        world.name.to_lowercase().contains(&filter) || world.folder.to_lowercase().contains(&filter)
+    fn matches_search(world: &WorldEntry, filter: &str) -> bool {
+        filter.is_empty()
+            || world.name.to_lowercase().contains(filter)
+            || world.folder.to_lowercase().contains(filter)
     }
     fn visible_worlds<'a>(
         &self,
         worlds: &'a [WorldEntry],
     ) -> impl Iterator<Item = (usize, &'a WorldEntry)> {
+        let filter = self.search.to_lowercase();
         worlds
             .iter()
             .enumerate()
-            .filter(|(_, w)| self.matches_search(w))
+            .filter(move |(_, w)| Self::matches_search(w, &filter))
+    }
+    fn world_list(&self, worlds: &[WorldEntry], size: (f32, f32)) -> (f32, f32, f32, f32) {
+        Self::world_list_layout(self.visible_worlds(worlds).count(), size)
     }
     /// The world list's top, bottom, rows' left edge and content height.
-    fn world_list(&self, worlds: &[WorldEntry], (w, h): (f32, f32)) -> (f32, f32, f32, f32) {
+    fn world_list_layout(count: usize, (w, h): (f32, f32)) -> (f32, f32, f32, f32) {
         let (w, h) = (w.ceil(), h.ceil());
-        let content = self.visible_worlds(worlds).count() as f32 * ROW_HEIGHT + 4.0;
+        let content = count as f32 * ROW_HEIGHT + 4.0;
         let left = (w / 2.0).floor() - ROW_WIDTH / 2.0;
         (LIST_TOP, h - LIST_BOTTOM, left, content)
     }
@@ -1936,16 +1960,24 @@ impl Title {
     fn world_row_at(
         &self,
         worlds: &[WorldEntry],
-        (x, y): (f32, f32),
+        cursor: (f32, f32),
         size: (f32, f32),
     ) -> Option<(usize, (f32, f32))> {
-        let (top, bottom, left, _) = self.world_list(worlds, size);
+        let count = self.visible_worlds(worlds).count();
+        self.world_row_in(count, cursor, Self::world_list_layout(count, size))
+    }
+    fn world_row_in(
+        &self,
+        count: usize,
+        (x, y): (f32, f32),
+        (top, bottom, left, _): (f32, f32, f32, f32),
+    ) -> Option<(usize, (f32, f32))> {
         if y < top || y >= bottom || x < left || x >= left + ROW_WIDTH {
             return None;
         }
         let offset = self.scroll.get().amount.trunc();
         let row = ((y - top - 2.0 + offset) / ROW_HEIGHT).floor();
-        if row < 0.0 || row as usize >= self.visible_worlds(worlds).count() {
+        if row < 0.0 || row as usize >= count {
             return None;
         }
         let content_y = top + 4.0 + row * ROW_HEIGHT - offset;
@@ -2082,6 +2114,16 @@ impl Title {
         self.scroll.set(scroll);
         false
     }
+    /// A world that began to open and could not: the reason on the error screen, whose button
+    /// leads to the title.
+    pub fn world_failed_to_open(&mut self, reason: String) {
+        self.set_mode(Mode::Error {
+            message: reason,
+            return_to: Box::new(Mode::Main),
+            alert: None,
+        });
+    }
+
     pub fn failed(&mut self, error: impl std::fmt::Display) {
         let return_to = Box::new(self.mode.clone());
         self.set_mode(Mode::Error {
@@ -2122,6 +2164,22 @@ impl Title {
         match &self.mode {
             Mode::Multiplayer(screen) => screen.lan_found_narrations(size),
             _ => Vec::new(),
+        }
+    }
+    /// Asks the saved servers for their status once the main screen shows, ahead of
+    /// Multiplayer. An `online` session waits for an account `status` that allows it:
+    /// `allows_multiplayer` is true until the fetch lands.
+    pub(crate) fn prefetch_server_pings(
+        &mut self,
+        online: bool,
+        status: Option<crate::ban_notice::AccountStatus>,
+    ) {
+        if online && !status.is_some_and(|status| status.allows_multiplayer()) {
+            return;
+        }
+        if self.known_pings.is_none() && self.allows_multiplayer && matches!(self.mode, Mode::Main)
+        {
+            self.known_pings = Some(crate::multiplayer::prefetch_pings(&self.saves));
         }
     }
     /// Whether the system toast holds the `ToastManager`'s first slot.
@@ -2268,9 +2326,10 @@ impl Title {
             Ok(links) if links.is_empty() => {}
             Ok(_) => {
                 self.set_mode(Mode::Error {
-                    message: lang::get_or(
+                    message: translate(
                         "symlink_warning.message.world",
-                        "You are trying to open a world whose folder holds links to other files. That can be a risk to the rest of your files, so the world stays closed.",
+                        "You are trying to open a world whose folder holds links to other files. That can be a risk to the rest of your files, so the world stays closed. Learn more at %s.",
+                        &[&crate::options_ui::SYMLINK_HELP],
                     ),
                     return_to: Box::new(return_to.clone()),
                     alert: Some(Alert::Symlink),
@@ -3106,15 +3165,11 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         batch: &mut HudBatch,
         cursor: (f32, f32),
         size: (f32, f32),
-        worlds: &[WorldEntry],
-        selected: Option<usize>,
+        hovered_icon: Option<&WorldEntry>,
+        selected: Option<&WorldEntry>,
     ) {
         let red = |key: &str| Text::translate(key, &[]).with_color(crate::text::RED);
-        if let Some((row, (rx, ry))) = self.world_row_at(worlds, cursor, size)
-            && (0.0..32.0).contains(&rx)
-            && (0.0..32.0).contains(&ry)
-            && let Some((_, world)) = self.visible_worlds(worlds).nth(row)
-        {
+        if let Some(world) = hovered_icon {
             let lines = if world.corrupted {
                 Vec::new()
             } else if world.locked {
@@ -3138,10 +3193,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             crate::ui::tooltip(batch, atlas, &lines, cursor);
             return;
         }
-        if !selected
-            .and_then(|i| worlds.get(i))
-            .is_some_and(|w| w.file_fixing)
-        {
+        if !selected.is_some_and(|w| w.file_fixing) {
             return;
         }
         let (x, y) = cursor;
@@ -4939,6 +4991,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         if let Mode::Multiplayer(screen @ crate::multiplayer::Screen::List { .. }) = &mut self.mode
         {
             *screen = crate::multiplayer::Screen::list(&self.saves);
+            screen.keep_pings(&mut self.known_pings, false);
         }
     }
 }
@@ -5068,16 +5121,32 @@ fn caret_field<'a>(
 mod classic_tests {
     use super::*;
 
+    fn empty_title() -> Title {
+        Title::new(
+            PathBuf::new(),
+            Path::new("/nonexistent/horizon-test-resources"),
+            "",
+        )
+    }
+
+    fn empty_realms() -> crate::realms::Screen {
+        let mut screen = crate::realms::Screen::with_saves(None);
+        screen.state = crate::realms::FetchState::Loaded(Vec::new());
+        screen
+    }
+
+    fn add_realm_screen() -> crate::realms::Screen {
+        let mut screen = empty_realms();
+        screen.click(Some(13), 0.0, 0.0, (854.0, 480.0));
+        screen
+    }
+
     /// Tab is how a keyboard player reaches the world list: from the search
     /// box it hands focus to the list (where the arrow keys pick a row and
     /// Enter joins it), and from the list it moves on to the buttons.
     #[test]
     fn tab_walks_from_the_search_box_to_the_world_list() {
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
+        let mut title = empty_title();
         title.mode = Mode::Select {
             worlds: Vec::new(),
             selected: None,
@@ -5101,13 +5170,8 @@ mod classic_tests {
     /// `focused_button` every other screen uses.
     #[test]
     fn tab_reaches_the_realms_screens_buttons() {
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
-        let mut screen = crate::realms::Screen::with_saves(None);
-        screen.state = crate::realms::FetchState::Loaded(Vec::new());
+        let mut title = empty_title();
+        let screen = empty_realms();
         title.mode = Mode::Realms(screen);
         title.focused_button = None;
         title.tab_dir(false, (854.0, 480.0));
@@ -5126,13 +5190,8 @@ mod classic_tests {
     /// its own list rather than `Title::buttons`.
     #[test]
     fn tab_skips_removed_realms_buttons() {
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
-        let mut screen = crate::realms::Screen::with_saves(None);
-        screen.state = crate::realms::FetchState::Loaded(Vec::new());
+        let mut title = empty_title();
+        let screen = empty_realms();
         let removed_id = screen
             .buttons(854.0, 480.0)
             .into_iter()
@@ -5180,20 +5239,12 @@ mod classic_tests {
             _ => unreachable!(),
         };
         // Positive control: present, the wheel cycles it.
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
+        let mut title = empty_title();
         create(&mut title);
         assert!(title.scroll_worlds(1.0, cursor, size));
         assert!(creative(&title), "the wheel cycled the game mode");
         // Removed: the same wheel stroke does nothing.
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
+        let mut title = empty_title();
         create(&mut title);
         title.set_removed_children(["game-mode".to_owned()].into_iter().collect());
         assert!(!title.scroll_worlds(1.0, cursor, size));
@@ -5204,13 +5255,8 @@ mod classic_tests {
     /// does on every other screen.
     #[test]
     fn enter_presses_the_focused_realms_button() {
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
-        let mut screen = crate::realms::Screen::with_saves(None);
-        screen.state = crate::realms::FetchState::Loaded(Vec::new());
+        let mut title = empty_title();
+        let screen = empty_realms();
         title.mode = Mode::Realms(screen);
         title.focused_button = Some(13);
         title.confirm_key_size((854.0, 480.0));
@@ -5228,14 +5274,8 @@ mod classic_tests {
     #[test]
     fn the_pdp_rows_take_the_arrow_keys() {
         use winit::keyboard::KeyCode;
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
-        let mut screen = crate::realms::Screen::with_saves(None);
-        screen.state = crate::realms::FetchState::Loaded(Vec::new());
-        screen.click(Some(13), 0.0, 0.0, (854.0, 480.0));
+        let mut title = empty_title();
+        let screen = add_realm_screen();
         title.mode = Mode::Realms(screen);
         title.focused_button = None;
         title.arrow_key(KeyCode::ArrowDown, (854.0, 480.0), false);
@@ -5254,14 +5294,8 @@ mod classic_tests {
     /// and Tab from the list goes on to the first button.
     #[test]
     fn tab_reaches_the_pdp_list_and_back() {
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
-        let mut screen = crate::realms::Screen::with_saves(None);
-        screen.state = crate::realms::FetchState::Loaded(Vec::new());
-        screen.click(Some(13), 0.0, 0.0, (854.0, 480.0));
+        let mut title = empty_title();
+        let screen = add_realm_screen();
         title.mode = Mode::Realms(screen);
         title.focused_button = None;
         for _ in 0..8 {
@@ -5285,14 +5319,8 @@ mod classic_tests {
     /// takes the keyboard focus from the buttons.
     #[test]
     fn clicking_a_pdp_row_takes_the_keyboard_focus() {
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
-        let mut screen = crate::realms::Screen::with_saves(None);
-        screen.state = crate::realms::FetchState::Loaded(Vec::new());
-        screen.click(Some(13), 0.0, 0.0, (854.0, 480.0));
+        let mut title = empty_title();
+        let screen = add_realm_screen();
         if let crate::realms::SubScreen::AddRealm { rows, .. } = &screen.subscreen {
             // The draw fills these in; one row of the PDP's width at the list's top.
             rows.borrow_mut().push([282.0, 44.0, 290.0, 61.0]);
@@ -5312,11 +5340,7 @@ mod classic_tests {
     /// reacting to Space (which the box types).
     #[test]
     fn clicking_a_text_field_drops_the_focused_button() {
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
+        let mut title = empty_title();
         title.mode = Mode::Create {
             name: String::new(),
             seed: String::new(),
@@ -5341,11 +5365,7 @@ mod classic_tests {
     #[test]
     fn ban_notices_chain_into_the_title_and_gate_multiplayer() {
         use crate::ban_notice::{BanDetails, Notice};
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
+        let mut title = empty_title();
         let multiplayer = |title: &Title| {
             title
                 .buttons(427.0, 240.0)
@@ -5387,11 +5407,7 @@ mod classic_tests {
     #[test]
     fn the_bottom_text_button_opens_the_credits() {
         // TitleScreen.init's PlainTextButton: a press inside its drawn rect.
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
+        let mut title = empty_title();
         title.credits_button.set([300.0, 230.0, 120.0, 10.0]);
         assert_eq!(
             title.click(310.0, 235.0, (427.0, 240.0)),
@@ -5406,11 +5422,7 @@ mod classic_tests {
     #[test]
     fn classic_main_menu_icons_route_friends_language_and_accessibility() {
         crate::net::JOINS_FRIENDS_IN_TEST.set(true);
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
+        let mut title = empty_title();
         for (w, h) in [(960.0, 523.0), (480.0, 320.0), (427.0, 240.0)] {
             let buttons = title.buttons(w, h);
             let cx = (w / 2.0).floor();
@@ -5473,11 +5485,7 @@ mod classic_tests {
         static BUTTON: WhenMods = WhenMods;
         static REGISTERED: [&dyn horizon_hooks::title::Button; 1] = [&BUTTON];
 
-        let mut title = Title::new(
-            PathBuf::new(),
-            Path::new("/nonexistent/horizon-test-resources"),
-            "",
-        );
+        let mut title = empty_title();
         title.added_buttons_override = Some(&REGISTERED);
 
         // With 0 mods, the button is hidden and vanilla's exact layout is preserved.

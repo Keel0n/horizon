@@ -41,6 +41,8 @@ pub struct Look {
     pub time_of_day: Option<i64>,
     /// The rain and thunder levels this player sees (0 to 1); `None` for the world's.
     pub weather: Option<(f32, f32)>,
+    /// How F3+B's hitboxes are drawn.
+    pub hitboxes: Hitboxes,
 }
 impl Default for Look {
     fn default() -> Self {
@@ -59,6 +61,7 @@ impl Default for Look {
             hide_effect_icons: false,
             time_of_day: None,
             weather: None,
+            hitboxes: Hitboxes::default(),
         }
     }
 }
@@ -72,7 +75,17 @@ impl Look {
     /// world's), at [`Look::time_of_day`].
     pub fn day_time(&self, world: i64) -> i64 {
         match self.time_of_day {
-            Some(t) => world.div_euclid(24000) * 24000 + t,
+            Some(t) => {
+                let day = world.div_euclid(24000);
+                // The first and the last day a clock can have don't fit whole: a day of the same
+                // moon stands in for them.
+                let day = match day {
+                    _ if day < i64::MIN / 24000 => day + 8,
+                    _ if day >= i64::MAX / 24000 => day - 8,
+                    _ => day,
+                };
+                (day * 24000).saturating_add(t)
+            }
             None => world,
         }
     }
@@ -89,6 +102,45 @@ pub struct Frame {
     /// The enchantment glint's texel (RGB bytes then 0xFF, `unpack4x8unorm`'s order), 0 for
     /// vanilla's.
     pub glint: u32,
+}
+
+/// The style of the hitboxes F3+B shows (`EntityHitboxDebugRenderer`). It holds only what can be
+/// left out or recoloured: which entities get a box, its size and what hides it stay vanilla's.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hitboxes {
+    /// The red box at a living entity's eye height is left out.
+    pub hide_eye_line: bool,
+    /// The blue arrow along an entity's view is left out.
+    pub hide_look_line: bool,
+    /// The box's colour, `0xAARRGGBB`.
+    pub colour: u32,
+    /// Every line's width in pixels; read it through [`Hitboxes::line_width`].
+    pub width: f32,
+}
+impl Hitboxes {
+    /// `GizmoStyle.stroke`'s width, vanilla's.
+    pub const VANILLA_WIDTH: f32 = 2.5;
+    /// The width to draw with: never over vanilla's. A line is centred on the box's edge, so a
+    /// wider one would show past the hitbox, and past a wall's corner, further than vanilla's.
+    /// A negative width, which the shader draws as wide as a positive one, gives vanilla's too.
+    pub fn line_width(&self) -> f32 {
+        if (0.0..=Self::VANILLA_WIDTH).contains(&self.width) {
+            self.width
+        } else {
+            Self::VANILLA_WIDTH
+        }
+    }
+}
+impl Default for Hitboxes {
+    fn default() -> Self {
+        Self {
+            hide_eye_line: false,
+            hide_look_line: false,
+            colour: 0xFFFF_FFFF,
+            width: Self::VANILLA_WIDTH,
+        }
+    }
 }
 
 /// The chat's extras. Each is off in vanilla.
@@ -186,6 +238,18 @@ pub fn update(change: impl FnOnce(&mut Look)) {
     }
     if next.weather != before.weather {
         cur.weather = next.weather;
+    }
+    if next.hitboxes.hide_eye_line != before.hitboxes.hide_eye_line {
+        cur.hitboxes.hide_eye_line = next.hitboxes.hide_eye_line;
+    }
+    if next.hitboxes.hide_look_line != before.hitboxes.hide_look_line {
+        cur.hitboxes.hide_look_line = next.hitboxes.hide_look_line;
+    }
+    if next.hitboxes.colour != before.hitboxes.colour {
+        cur.hitboxes.colour = next.hitboxes.colour;
+    }
+    if next.hitboxes.width != before.hitboxes.width {
+        cur.hitboxes.width = next.hitboxes.width;
     }
 }
 
@@ -296,5 +360,18 @@ mod tests {
         assert_eq!(look.day_time(world), 9 * 24000 + 18000);
         look.time_of_day = Some(6000);
         assert_eq!(look.day_time(-100), -24000 + 6000);
+        // The first day that fits whole stays the same day.
+        let first = i64::MIN / 24000 * 24000;
+        assert_eq!(look.day_time(first), first + 6000);
+        // A server can send any clock: it stays at the chosen time, with the same moon.
+        for world in [i64::MIN, i64::MIN + 24000, i64::MAX - 24000, i64::MAX] {
+            for t in [0, 6000, 23999] {
+                look.time_of_day = Some(t);
+                let shown = look.day_time(world);
+                assert_eq!(shown.rem_euclid(24000), t, "{world}");
+                let moon = |time: i64| time.div_euclid(24000).rem_euclid(8);
+                assert_eq!(moon(shown), moon(world), "{world}");
+            }
+        }
     }
 }

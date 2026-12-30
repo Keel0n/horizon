@@ -404,7 +404,7 @@ mod tests {
             return;
         }
         let assets = crate::assets::Assets::load(&root).unwrap();
-        let registry = assets.registry;
+        let registry = &assets.registry;
         let facts = crate::blocks::BlockFacts::load(&root, registry).unwrap();
         let motion = crate::motion::MotionResources::load(&root, &assets).unwrap();
         let data = super::super::MobData::load(
@@ -457,6 +457,7 @@ mod tests {
             player_selection: None,
             controlling_player_movement: None,
             nearest_player: None,
+            fake_despawn_distance_sqr: None,
             others: &[],
             dragons: Vec::new(),
             armor_stands: &[],
@@ -471,6 +472,7 @@ mod tests {
             species_slots: None,
             others_solid: None,
             solid_entities: &[],
+            vehicles: None,
             daylight: true,
             monsters_burn: false,
             entity_tags: None,

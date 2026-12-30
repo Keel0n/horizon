@@ -14,9 +14,10 @@ pub(crate) const MAGIC: [(u32, u32); 33] = {
     }
     table
 };
-/// Entries `locate` handles exactly for every width: the smallest width (1 bit,
-/// 64 per word) gives the bound `2^20 / 64`.
-pub(crate) const MAGIC_LEN: usize = 1 << 14;
+/// Entries `locate` handles exactly for every width. The reciprocal is exact
+/// below `2^20 / 64`, but the largest multiplier is `2^19` (two entries
+/// per word), so the u32 product also requires the index to be below `2^13`.
+pub(crate) const MAGIC_LEN: usize = 1 << 13;
 /// The multiply-shift replaces a ~20-26 cycle x86 divide, but arm64's divider
 /// is as cheap as the table lookup: measured on an Apple M-series CPU, 65k
 /// reads took 1.5 ms with the division and 2.5 ms with the table (bits 4-16),
@@ -209,6 +210,11 @@ impl PackedStorage {
     }
     pub fn words(&self) -> &[u64] {
         &self.words
+    }
+
+    /// The words, when each holds sixteen 4-bit values.
+    pub fn words_u4_mut(&mut self) -> Option<&mut [u64]> {
+        (self.bits == 4).then_some(&mut self.words[..])
     }
 
     /// The word and bit shift of an in-range index.
@@ -632,6 +638,61 @@ mod tests {
         wide.write(MAGIC_LEN, 1);
         assert_eq!(wide.read(MAGIC_LEN), 1);
         assert_eq!(wide.get(MAGIC_LEN).unwrap(), 1);
+    }
+
+    #[test]
+    fn locate_matches_division_through_declared_bound() {
+        for bits in 1..=32u8 {
+            let per = 64 / usize::from(bits);
+            for i in 0..MAGIC_LEN {
+                assert_eq!(
+                    locate(bits, i),
+                    (i / per, ((i % per) * usize::from(bits)) as u32),
+                    "bits {bits}, index {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_valid_arrays_keep_reads_and_writes_at_their_own_slots() {
+        // Both sides of the u32 product boundaries, and the original
+        // reciprocal's advertised limit, for every supported width.
+        for bits in 1..=32u8 {
+            let mask = ((1u64 << bits) - 1).min(i32::MAX as u64) as u32;
+            for len in [8192usize, 8193, 12288, 12289, 16384, 16385] {
+                let mut values: Vec<u32> = (0..len).map(|i| (i as u32 * 17 + 7) & mask).collect();
+                let mut storage = PackedStorage::pack_from(bits, &values).unwrap();
+                // The raw packed data gives an independent read reference.
+                assert_eq!(storage.unpack(), values);
+                for i in [0, len / 2, len - 1] {
+                    assert_eq!(
+                        storage.get(i).unwrap(),
+                        values[i],
+                        "bits {bits}, len {len}, get {i}"
+                    );
+                    assert_eq!(
+                        storage.read(i),
+                        values[i],
+                        "bits {bits}, len {len}, read {i}"
+                    );
+                    let slot = storage.slot_of(i);
+                    assert_eq!(storage.read_at(slot), values[i]);
+                    let value = values[i] ^ mask;
+                    assert_eq!(storage.set(i, value).unwrap(), values[i]);
+                    values[i] = value;
+                    assert_eq!(storage.write_at(slot, value ^ mask), values[i]);
+                    values[i] = value ^ mask;
+                    assert_eq!(storage.write(i, value), values[i]);
+                    values[i] = value;
+                    assert_eq!(
+                        storage.unpack(),
+                        values,
+                        "bits {bits}, len {len}, wrote {i}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

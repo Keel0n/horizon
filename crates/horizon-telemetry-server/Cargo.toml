@@ -21,7 +21,7 @@ serde_json = "1"
 ruzstd = "0.9"
 # The export answers gzip (pure Rust; ureq already pulls it in).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-# Opens the hub's bug reports as GitHub issues (blocking, run off the async workers; rustls).
+# Opens game reports as GitHub issues (blocking, run off the async workers; rustls).
 ureq = { version = "2.12", features = ["json"] }
 
 [dev-dependencies]
@@ -29,6 +29,8 @@ ureq = { version = "2.12", features = ["json"] }
 horizon-telemetry = { path = "../horizon-telemetry" }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+# The aggregate benchmark's output hashes.
+sha2 = "0.10"
 
 # Same vendored mimalloc as the game workspace (see the root Cargo.toml): the registry
 # 0.1.49 build counts bits without POPCNT under MSVC, and `horizon-threads`' heap-owner

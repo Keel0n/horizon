@@ -188,12 +188,14 @@ fn step(key: &str) -> Option<Step> {
             &[("world", "Survival 1"), ("path", "backups/Survival 1.zip")],
         )),
         "plan" => Step::Plan(nm::Plan::Prebuilt, nm::Profile::Optimized),
-        "mods" => Step::PrebuiltMods,
+        "mods" => Step::PrebuiltMods(None),
+        "mods-units" => Step::PrebuiltMods(Some((12, 43))),
         "mod" => Step::Mod {
             id: "fast-ore".into(),
             done: 2,
             total: 3,
         },
+        "finding" => Step::Finding,
         "install" => Step::Install,
         "left-out" => Step::LeftOut(left_out()[0].clone()),
         "done" => Step::Done {
@@ -356,6 +358,7 @@ impl Launcher {
                     _ => (fit::update_summary(BUILD, 3, &[], &[]), Vec::new()),
                 };
                 self.mod_preview.update = Some(nm::UpdateCheck {
+                    retry: false,
                     to,
                     summary,
                     worlds,

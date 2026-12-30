@@ -181,13 +181,25 @@ impl GamePoller {
 pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
     let types: Vec<String> = request
         .param("types")
-        .map(|t| t.split(',').map(str::to_owned).collect())
+        .map(|t| {
+            let named = t.split(',').filter(|t| !t.is_empty());
+            named.map(str::to_owned).collect()
+        })
         .unwrap_or_default();
     let wanted = move |kind: &str| types.is_empty() || types.iter().any(|t| t == kind);
     let since = request
         .param("since")
-        .or_else(|| request.header("last-event-id"))
-        .and_then(|s| s.parse().ok());
+        .or_else(|| request.header("last-event-id").map(str::to_owned))
+        .and_then(|s| s.parse().ok())
+        // The numbers start over with the supervisor: one above the newest is from before a restart, and
+        // everything kept is new to that client.
+        .map(|since: u64| {
+            if since > shared.events.lock().unwrap().last {
+                0
+            } else {
+                since
+            }
+        });
     let streamed = request
         .header("accept")
         .is_some_and(|a| a.contains("text/event-stream"));
@@ -453,7 +465,8 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let served = shared.clone();
-        crate::http::serve(listener, move |request| route(&served, request)).unwrap();
+        let _listener =
+            crate::http::serve(listener, move |request| route(&served, request)).unwrap();
         let mut stream = std::net::TcpStream::connect(address).unwrap();
         write!(
             stream,
@@ -495,6 +508,63 @@ mod tests {
         assert_eq!(polled["next"], 3);
         assert_eq!(polled["events"][0]["line"], "not a join");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The numbers start over with the supervisor, so a client can come back with one this supervisor has
+    /// not given yet.
+    #[test]
+    fn a_number_from_before_a_restart_gets_what_is_kept() {
+        let shared = Shared::with_install(std::path::Path::new("unused"), None);
+        shared.log_line("ready".into());
+        shared.emit("join", json!({ "name": "Alex" }));
+        let request = |query: &str, headers: &[(&str, &str)]| Request {
+            method: "GET".into(),
+            path: "/api/v1/events".into(),
+            query: query.into(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            body: Vec::new(),
+        };
+        for request in [
+            request("since=500", &[]),
+            request("", &[("last-event-id", "500")]),
+        ] {
+            let reply = event_reply(route(&shared, &request));
+            assert_eq!(reply["body"]["next"], 2);
+            assert_eq!(reply["body"]["events"].as_array().unwrap().len(), 2);
+        }
+        // The newest number is this supervisor's own: nothing is new.
+        let reply = event_reply(route(&shared, &request("since=2", &[])));
+        assert_eq!(reply["body"]["events"], json!([]));
+    }
+
+    #[test]
+    fn polled_types_are_read() {
+        let shared = Shared::with_install(std::path::Path::new("unused"), None);
+        shared.log_line("ready".into());
+        shared.emit("join", json!({ "name": "Kim0" }));
+        shared.emit("chat", json!({ "name": "Kim0", "message": "hi" }));
+        let types = |query: &str| -> Vec<String> {
+            let request = Request {
+                method: "GET".into(),
+                path: "/api/v1/events".into(),
+                query: query.into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            let reply: Value = serde_json::from_str(&route(&shared, &request).body).unwrap();
+            assert_eq!(reply["next"], 3, "{query}");
+            let events = reply["events"].as_array().unwrap();
+            let kind = |e: &Value| e["type"].as_str().unwrap().to_owned();
+            events.iter().map(kind).collect()
+        };
+        // How the MCP `events` tool asks without types.
+        assert_eq!(types("since=0&types="), ["log", "join", "chat"]);
+        assert_eq!(types("types=join%2Cchat"), ["join", "chat"]);
+        assert_eq!(types("types=join,"), ["join"]);
+        assert_eq!(types("since=3"), [""; 0]);
     }
 
     #[test]

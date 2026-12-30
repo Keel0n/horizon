@@ -278,6 +278,25 @@ pub(crate) fn survey(path: &Path, links: Links) -> Result<Allocated, Error> {
     Ok(found)
 }
 
+/// `survey` of what can be read: an item the walk refuses is left out and the rest still counts,
+/// each with its identity.
+pub(crate) fn survey_readable(path: &Path) -> Allocated {
+    if let Ok(found) = survey(path, Links::GameMade) {
+        return found;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if linked(&meta) || !meta.is_dir() {
+        return Vec::new();
+    }
+    let mut found: Allocated = allocation(path, &meta).into_iter().collect();
+    for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+        found.extend(survey_readable(&entry.path()));
+    }
+    found
+}
+
 /// The bytes of `items` not already in `seen`: each file once across calls sharing `seen`.
 pub(crate) fn sum_new(items: &[((u64, u64), u64)], seen: &mut HashSet<(u64, u64)>) -> u64 {
     items
@@ -491,11 +510,9 @@ impl crate::backend::Settings {
     /// Nothing changes, in memory or on disk, unless the revoked settings were saved: a failed
     /// save leaves the permission as it was, with Turn off still there to try again.
     pub fn revoke_native_mods(&mut self) -> Result<(), String> {
-        let allowed = self.native_mods_allowed_at.take();
-        let consents = std::mem::take(&mut self.native_mod_consents);
-        self.save().inspect_err(|_| {
-            self.native_mods_allowed_at = allowed;
-            self.native_mod_consents = consents;
+        self.edit_consents(|settings| {
+            settings.native_mods_allowed_at = None;
+            settings.native_mod_consents.clear();
         })
     }
 }

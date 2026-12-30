@@ -70,6 +70,34 @@ class PlanTests(unittest.TestCase):
             self.assertEqual({self.groups[name] for name in harnesses}, {group})
         self.assertEqual(sorted(name for _, harnesses in shards for name in harnesses), sorted(self.names))
 
+    def test_harnesses_without_records_share_few_runners(self):
+        # A hosted run has no dependency lists, so all of them are `other`, and each shard builds the same probes.
+        names = [f"h{index:03}" for index in range(151)]
+        groups = {name: parity_plan.probe_group([]) for name in names}
+        shards = parity_plan.plan(names, groups, parity_plan.shards_needed(names, groups))
+        self.assertEqual(sorted(len(harnesses) for _, harnesses in shards), [75, 76])
+        self.assertEqual(sorted(name for _, harnesses in shards for name in harnesses), names)
+
+    def test_a_new_harness_leaves_the_others_on_their_shards(self):
+        names = [f"h{index:03}" for index in range(735)]
+        more = ["a_new_one", *names]
+        before, after = ({name: index for index, (_, harnesses) in
+                          enumerate(parity_plan.plan(chosen, dict.fromkeys(chosen, "other"), 5)) for name in harnesses}
+                         for chosen in (names, more))
+        self.assertLess(sum(before[name] != after[name] for name in names), 10)
+
+    def test_sharded_harnesses_prefer_distinct_workers_when_capacity_allows(self):
+        names = [f"datafix#{index}" for index in range(1, 7)] + \
+            [f"redstone_catalog#{index}" for index in range(1, 4)] + \
+            [f"world_spawn#{index}" for index in range(1, 5)]
+        groups = dict.fromkeys(names, "other")
+        shards = parity_plan.plan(names, groups, 5)
+        holding = {base: [index for index, (_, harnesses) in enumerate(shards)
+                          if any(name.startswith(base + "#") for name in harnesses)]
+                   for base in ("datafix", "redstone_catalog", "world_spawn")}
+        self.assertEqual(len(set(holding["world_spawn"])), 4)
+        self.assertEqual(sorted(name for _, harnesses in shards for name in harnesses), sorted(names))
+
     def test_a_sharded_harnesss_entries_spread_over_its_groups_shards(self):
         shards = parity_plan.plan(self.names, self.groups, 6)
         holding = [index for index, (_, harnesses) in enumerate(shards) for name in harnesses if name.startswith("spawn")]
@@ -116,8 +144,8 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(shards[1][1], [name for name in self.names if self.groups[name] in ("client", "game")])
 
     def test_extra_shards_are_empty_and_the_same_split_comes_back(self):
-        self.assertEqual(parity_plan.plan(["a", "b"], {"a": "world", "b": "world"}, 3),
-                         [("world", ["a"]), ("world", ["b"]), ("world", [])])
+        shards = parity_plan.plan(["a", "b"], {"a": "world", "b": "world"}, 3)
+        self.assertEqual(sorted(shards), [("world", []), ("world", ["a"]), ("world", ["b"])])
         self.assertEqual(parity_plan.plan([], {}, 2), [("", []), ("", [])])
         self.assertEqual(parity_plan.plan(self.names, self.groups, 6), parity_plan.plan(self.names, self.groups, 6))
 

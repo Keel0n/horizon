@@ -215,7 +215,7 @@ impl Launcher {
                 return;
             }
         };
-        if !self.can_start(&tag) {
+        if self.game_running() || !self.can_start(&tag) {
             return;
         }
         self.starting_pack = Some(work);
@@ -260,7 +260,15 @@ impl Launcher {
     /// The list without a removed pack, and the instance Play starts now ([`instances::remove_pack`]).
     fn pack_removed(&mut self) {
         self.reload_instances();
-        self.settings.instance = backend::Settings::load().instance;
+        // An unsaved choice stays for Retry, unless it is the pack that just went.
+        let gone = (self.settings.instance.as_ref())
+            .is_some_and(|id| !self.instances.list.iter().any(|i| i.id == *id));
+        if gone || self.settings_save_error.is_none() {
+            self.settings.instance = backend::Settings::load().instance;
+            self.settings_baseline
+                .instance
+                .clone_from(&self.settings.instance);
+        }
     }
 
     fn packs_changed(&mut self) {
@@ -531,7 +539,7 @@ impl Launcher {
                     .child(caps(tr(label)).text_color(t.muted)),
             );
         }
-        // Prepared, nothing preparing or running (`play_pack` checks the same).
+        // Prepared and nothing preparing; no game running either (`play_pack` checks the same).
         let can_play = self.can_start_selected();
         let mut buttons = div().flex().flex_wrap().items_center().gap(px(8.));
         let play_label = if p.mods.is_empty() {
@@ -543,7 +551,7 @@ impl Launcher {
             )
         };
         let mut play = button("pack-play", play_label, Kind::Primary, &t);
-        if !p.can_play() || !can_play || self.pack_busy {
+        if !p.can_play() || !can_play || self.game_running() || self.pack_busy {
             play = disabled(play);
         } else {
             let work = p.work.clone();

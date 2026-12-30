@@ -13,14 +13,13 @@ pub(super) mod mesh_shader;
 use std::sync::Arc;
 use winit::window::Window;
 
-/// Video memory the allocator shares out in blocks of 4-16 MiB (Vulkan and DirectX 12); a
-/// buffer or texture larger than a block gets a block of exactly its size, which is freed
-/// with it. With blocks of 8-64 MiB (`MemoryHints::MemoryUsage`) the size grew with each
-/// block opened, and the few small buffers that live all session (section tests, clouds,
-/// the staging belt) each kept a 32 or 64 MiB block from being freed: some 140 of 540 MB
-/// reserved were empty in a loaded world at render distance 12 (#15723).
+/// Vulkan and DirectX 12 share small allocations in 4 MiB blocks. A larger buffer
+/// or texture gets its own block, freed with it. When shared blocks could grow to
+/// 16 MiB, a few small allocations (clouds, HUD, section tests) kept whole blocks
+/// alive after a shader pack's targets were freed (#15723, #29413).
+/// wgpu reads the two endpoints as the initial and maximum block sizes.
 pub(super) const MEMORY_HINTS: wgpu::MemoryHints = wgpu::MemoryHints::Manual {
-    suballocated_device_memory_block_size: 4 << 20..16 << 20,
+    suballocated_device_memory_block_size: 4 << 20..4 << 20,
 };
 
 /// Sets the window surface up on `device`: the swapchain format (`surface_format`), the
@@ -209,12 +208,11 @@ impl super::output::FrameRequest {
 /// offscreen). An adapter the surface offers no format on fails before its device opens.
 pub(super) async fn open_adapter(
     name: &str,
-    window: &Arc<Window>,
-    surface: Option<&wgpu::Surface<'static>>,
+    output: Option<(&wgpu::Surface<'static>, &Arc<Window>)>,
     adapter: &wgpu::Adapter,
     needs: DeviceNeeds,
 ) -> std::result::Result<Adapted, AdapterFailure> {
-    let caps = surface.map(|surface| surface.get_capabilities(adapter));
+    let caps = output.map(|(surface, _)| surface.get_capabilities(adapter));
     if caps.as_ref().is_some_and(|caps| caps.formats.is_empty()) {
         return Err(AdapterFailure::NoFormat);
     }
@@ -231,18 +229,25 @@ pub(super) async fn open_adapter(
     // (`MC_GL_KHR_shader_subgroup_*`); storage buffers in vertex shaders, clearing and
     // atomics on images: their buffers and images. Filtering 32-bit float textures: shader
     // packs' RGBA32F buffers, which GL filters and mipmaps. Atomics on floats: native packs'
-    // `atomic<f32>` buffers. Count draws: GPU culling's (`gpu_culling`).
+    // `atomic<f32>` buffers. Count draws: GPU culling's (`gpu_culling`). Component
+    // swizzles let native packs read a linear world with alpha 1 without a copy.
     let features = timing::GpuTimer::features(adapter)
         | pack_timing::PassTiming::features(adapter)
         | cull::Cull::features(adapter)
         | oit::features(adapter)
         | super::rt::query::features(adapter, needs.rays, needs.rays_forced)
         | mesh_shader::features_for(adapter, needs.mesh_pipeline)
+        // A mod's frame generator writes the window's frames, blue first, from compute.
+        | match crate::render_slots::frame_generation::is_installed() {
+            true => adapter.features() & wgpu::Features::BGRA8UNORM_STORAGE,
+            false => wgpu::Features::empty(),
+        }
         | (adapter.features()
             & (wgpu::Features::INDIRECT_FIRST_INSTANCE
                 | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
                 | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
                 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+                | wgpu::Features::TEXTURE_COMPONENT_SWIZZLE
                 | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
                 | wgpu::Features::RG11B10UFLOAT_RENDERABLE
                 | wgpu::Features::SUBGROUP
@@ -272,7 +277,7 @@ pub(super) async fn open_adapter(
         experimental_features: mesh_shader::experimental(features),
         ..Default::default()
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     let opened = match info.backend {
         wgpu::Backend::Vulkan => {
             let extra = crate::render_slots::vulkan_device::collect_once().device_extensions();
@@ -280,7 +285,7 @@ pub(super) async fn open_adapter(
         }
         _ => None,
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     let opened = None;
     let opened = match opened {
         Some(opened) => opened,
@@ -295,16 +300,12 @@ pub(super) async fn open_adapter(
     }
     let device_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let lost = device_lost.clone();
+    let driver = super::output::window_driver(&info);
     device.set_device_lost_callback(move |reason, message| {
-        // A device destroyed on purpose was not lost.
-        if reason == wgpu::DeviceLostReason::Destroyed {
-            return;
-        }
-        log::warn!("Horizon renderer: the graphics device was lost ({reason:?}: {message})");
-        lost.store(true, std::sync::atomic::Ordering::Relaxed);
+        device_loss(&lost, &driver, reason, &message);
     });
-    let configured = match (surface, caps) {
-        (Some(surface), Some(caps)) => Some(
+    let configured = match (output, caps) {
+        (Some((surface, window)), Some(caps)) => Some(
             set_up_surface(
                 surface,
                 adapter,
@@ -327,6 +328,22 @@ pub(super) async fn open_adapter(
         configured,
     })
 }
+
+fn device_loss(
+    lost: &std::sync::atomic::AtomicBool,
+    driver: &str,
+    reason: wgpu::DeviceLostReason,
+    message: &str,
+) {
+    // A device destroyed on purpose was not lost.
+    if reason == wgpu::DeviceLostReason::Destroyed {
+        return;
+    }
+    crate::crash::record_device_loss(driver, reason, message);
+    log::warn!("Horizon renderer: the graphics device was lost ({reason:?}: {message})");
+    lost.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Logs a sprite split below the CPU's (the GPU's limit), and warns when Metal's arrays grew
 /// past 512 layers (#12155), so a big pack's texture-corruption report ties to it (#8471).
 pub(super) fn log_sprite_split(info: &wgpu::AdapterInfo, split: u32, layers: u32) {
@@ -342,6 +359,58 @@ pub(super) fn log_sprite_split(info: &wgpu::AdapterInfo, split: u32, layers: u32
 #[cfg(test)]
 mod tests {
     use super::{AdapterChoice, pick_adapter};
+
+    #[test]
+    fn crash_report_keeps_the_first_device_loss_across_recovery() {
+        use wgpu::DeviceLostReason::{Destroyed, Unknown};
+        let lost = std::sync::atomic::AtomicBool::new(false);
+        super::device_loss(&lost, "Vulkan GPU", Unknown, "reset\nwhile drawing");
+        super::device_loss(&lost, "Dx12 GPU", Unknown, "removed");
+        super::device_loss(&lost, "Gl GPU", Destroyed, "shutdown");
+        let details = crate::crash::system_details("client");
+        // Recording a loss latches the first loss for the process lifetime; keep the
+        // driver sanitization check in this same sequence rather than a competing test.
+        super::device_loss(
+            &lost,
+            "Vulkan test GPU\nreport injection",
+            Unknown,
+            "driver message",
+        );
+        let sanitized_details = crate::crash::system_details("client");
+        crate::crash::clear_detail("First graphics device loss");
+        crate::crash::clear_detail("Latest graphics device loss");
+        assert!(
+            details
+                .iter()
+                .any(|(key, value)| key == "First graphics device loss"
+                    && value.contains("Vulkan GPU")
+                    && value.contains("Unknown: reset while drawing"))
+        );
+        assert!(
+            details
+                .iter()
+                .any(|(key, value)| key == "Latest graphics device loss"
+                    && value.contains("Dx12 GPU")
+                    && value.contains("Unknown: removed"))
+        );
+        let latest = sanitized_details
+            .iter()
+            .find(|(key, _)| key == "Latest graphics device loss")
+            .and_then(|(_, value)| value.split_once(' ').map(|(_, rest)| rest));
+        assert_eq!(
+            latest,
+            Some("Vulkan test GPU report injection (Unknown: driver message)")
+        );
+        assert_eq!(
+            sanitized_details
+                .iter()
+                .find(|(key, _)| key == "First graphics device loss"),
+            details
+                .iter()
+                .find(|(key, _)| key == "First graphics device loss")
+        );
+    }
+
     /// #13493: a hybrid laptop under Wayland. The NVIDIA GPU can't present to the window,
     /// so the integrated GPU that drives the compositor is next, never the one that failed.
     #[test]

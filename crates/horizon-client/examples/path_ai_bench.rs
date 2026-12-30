@@ -294,15 +294,15 @@ fn build_world(registry: &horizon_world::registry::BlockRegistry, seed_i64: i64)
 // ---------- loaded resources (setup, untimed) ----------
 
 struct Resources {
-    registry: &'static horizon_world::registry::BlockRegistry,
+    registry: horizon_world::registry::BlockRegistry,
     facts: BlockFacts,
     motion: MotionResources,
     data: horizon_client::mobs::MobData,
     types: horizon_client::mobs::MobTypes,
     biomes: Biomes,
     items: Items,
-    collision: Arc<horizon_world::block_collision::BlockCollisionRegistry<'static>>,
-    suffocation: horizon_world::suffocation::SuffocationRegistry<'static>,
+    collision: Arc<horizon_world::block_collision::BlockCollisionRegistry>,
+    suffocation: horizon_world::suffocation::SuffocationRegistry,
     loop_context: &'static horizon_world::native_load_context::LoopContext,
     lid_openers: HashMap<(i32, i32, i32), i32>,
     empty_stands: [(u32, horizon_client::mobs::TargetInfo); 0],
@@ -310,7 +310,7 @@ struct Resources {
 
 fn load_resources(root: &Path) -> Result<Resources, String> {
     let assets = Assets::load(root).map_err(|e| format!("assets: {e:?}"))?;
-    let registry = assets.registry;
+    let registry = &assets.registry;
     let facts = BlockFacts::load(root, registry).map_err(|e| format!("facts: {e:?}"))?;
     let motion = MotionResources::load(root, &assets).map_err(|e| format!("motion: {e:?}"))?;
     let source = horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf());
@@ -330,8 +330,6 @@ fn load_resources(root: &Path) -> Result<Resources, String> {
     .map_err(|e| format!("items: {e:?}"))?;
     let collision =
         Arc::new(collisions::load(root, registry).map_err(|e| format!("collisions: {e:?}"))?);
-    // `load` borrows the registry for 'static (it is leaked by Assets).
-    let collision: Arc<horizon_world::block_collision::BlockCollisionRegistry<'static>> = collision;
     let suffocation =
         horizon_client::mobs::suffocation::bind(collision.clone(), &motion.causes_suffocation)
             .map_err(|e| format!("suffocation bind: {e}"))?;
@@ -347,7 +345,7 @@ fn load_resources(root: &Path) -> Result<Resources, String> {
         load_ctx.loop_context(horizon_world::native_load_context::LoopSide::Server, []),
     ));
     Ok(Resources {
-        registry,
+        registry: assets.registry,
         facts,
         motion,
         data,
@@ -386,6 +384,7 @@ fn player_view() -> PlayerView {
         legs: None,
         feet: None,
         armor_cover: 0.0,
+        mob_visibility: Vec::new(),
         invisible: false,
         spectator: false,
         hidden: false,
@@ -481,6 +480,7 @@ fn world_view<'a>(
         player_selection: None,
         controlling_player_movement: None,
         nearest_player: Some(player.position),
+        fake_despawn_distance_sqr: None,
         others,
         live_mobs: None,
         dragons: Vec::new(),
@@ -496,6 +496,7 @@ fn world_view<'a>(
         species_slots: None,
         others_solid: None,
         solid_entities: &[],
+        vehicles: None,
         daylight: true,
         monsters_burn: false,
         entity_tags: None,
@@ -854,7 +855,7 @@ fn real_main() -> Result<std::process::ExitCode, String> {
 
     // ---- setup (untimed) ----
     let res = load_resources(&config.resources)?;
-    let registry = res.registry;
+    let registry = &res.registry;
     let world = build_world(registry, config.seed);
     let placements = placements(config.seed, config.mobs);
     if placements.len() != config.mobs {

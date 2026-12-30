@@ -14,7 +14,7 @@ on:
       family:
         description: The fuzzer's family
         type: choice
-        options: [commands, items, blockdata, persist, spawn, shulker, retype]
+        options: [commands, items, blockdata, persist, spawn, shulker, retype, player, freeze, ride]
         default: commands
       seed:
         description: The first seed
@@ -149,7 +149,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$FAMILY" in
-            commands|items|blockdata|persist|spawn|shulker|retype) ;;
+            commands|items|blockdata|persist|spawn|shulker|retype|player|freeze|ride) ;;
             *) echo "::error::no such family"; exit 1 ;;
           esac
           [[ "$SHRINK" =~ ^[0-6]$ ]] || { echo "::error::shrink_rounds is not a number from 0 to 6"; exit 1; }

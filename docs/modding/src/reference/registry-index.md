@@ -69,6 +69,8 @@ entry leaves out.
 | `side`, `capabilities` | A mod's, read from its manifest during validation. |
 | `game` | The Minecraft version it is for. |
 | `requires` | A modpack's mods: `{ id, version, sha256 }`, each a version in this index with that hash. |
+| `dependencies` | A mod's required libraries: `{ id, version, sha256: "" }`. `version` is the manifest's semver range, not a file pin. |
+| `optional_dependencies` | A mod's optional libraries in the same format. They need not be published and never trigger installation. Older launchers ignore this field. |
 | `wasm` | Optional object recorded for WebAssembly mods (`.hmod` with `[wasm]`): `denied_calls` (host `Owner::method` imports refused by this Horizon, omitted when empty), `unused_denied_calls` (those of them the mod's `uses.json` doesn't list, which a game that loads mods by what they use tolerates, omitted when empty), `legacy_transport` (true for pre-named-calls binaries importing `horizon::host` without named `Owner::method#<sig>` calls, omitted when false), and `sdk` (`made_for` build id from `uses.json`, when present). Absent for content mods and older index entries. |
 | `file` | A plain name with the kind's extension (`.hmod`, `.hpack`, `.zip`, `.hshader`), an `https://` URL (the registry's release `https://github.com/horizon-rust/horizon-mods/releases/download/<id>-<version>/<name>`, or an asset of the project's own repository, `https://github.com/<owner>/<repo>/releases/download/<tag>/<name>`: the launcher accepts exactly these shapes), the size (at most 64 MiB), the lowercase hex SHA-256, and the `.minisig` text when the project has a key. |
 | `revoked` | Files taken down: one file by `sha256`, or every version of `id` without it. The launcher refuses to install them and turns installed copies off with the reason. |
@@ -80,8 +82,22 @@ changing what one means, makes schema 2.
 
 The registry's CI holds the whole index to these rules. A reader keeps what passes them: a version that breaks one is
 left out with its reason, a project left with no version goes too, a modpack version whose mod was left out goes with
-it, and an id listed twice leaves out every project with that id. The rest of the index still loads; only text that is
-not an index, or a newer schema, fails as a whole.
+it, and an id listed twice leaves out every project with that id. The rest of the index still loads. A project
+can have up to 2,048 versions, 64 authors and 64 owners. A version can list up to 1,024 requirements across all three
+lists. Version names and the fields of each requirement are limited to 256 bytes each.
+
+For content, WebAssembly and native mods, publishing reads both library lists from `[dependencies]` in
+`horizon-mod.toml`. Empty lists and fields absent from older releases mean no declarations were recorded.
+The launcher can still display a release whose provider is unavailable, with the reason it can't install.
+A modpack must include the exact files satisfying its mods' required ranges.
+
+Invalid JSON, unsupported schemas and documents over the following limits fail as a whole.
+
+- The encoded file is at most 16 MiB, including indentation and the final newline. JSON strings are at most
+  64 KiB including escapes. Nesting is limited to 32 levels and the file to 1,048,576 JSON separators (commas).
+- An index can list 4,096 projects, 16,384 revocations, 65,536 versions and 65,536 requirements in total.
+- Checking distinct dependency ranges can consider up to 1,048,576 candidate versions in total. Repeated
+  requests for the same range of the same project share one lookup. Exact modpack pins use direct lookups.
 
 Each version may list `native_binaries`, an array of records with `build` (the
 exact game build ID, at most 128 bytes with no ASCII control characters), `target` (the canonical Rust target triple), and `file`.
@@ -128,10 +144,25 @@ sha256 = "f891bde88f4b841fd35c4f3305bc8904b671ebe9d5ad28d5aecc57e8b23fc3ce"
 on = true                   # optional, default true: turned on in the profile's horizon-mods.txt
 ```
 
-Unknown keys are refused. `overrides/` may hold only `options.txt`, `horizon-graphics.txt`, `horizon-extras.txt`,
-`resourcepacks/<name>.zip` and `horizon-mods/.horizon-mod-data/<a listed mod>/...` (a mod's own saved settings,
-a native mod's saved settings), each at most 64 MiB and 256 MiB in all; anything else refuses the pack. The launcher copies
-them into the profile's game folder.
+Unknown keys are refused. Under `overrides/` you can include:
+
+- `options.txt`, `horizon-graphics.txt`, `horizon-extras.txt` and `resourcepacks/<name>.zip`.
+- `horizon-mods/.horizon-mod-data/<listed mod>/...` for a mod's saved settings.
+- Defaults for a listed mod's [config files](../how-to/mod-settings.md), such as
+  `config/coords_hud/quests/start.json`, `config/coords_hud.json` or `config/coords_hud-common.toml`.
+  Only the exact mod id can name a directory under `config/`. Standalone files start with the id
+  followed by a dot or hyphen. Names are case-sensitive. Use ASCII letters, digits, spaces and
+  `._-+`. No links, leading dots, trailing dots or spaces, or Windows device names.
+
+Anything else refuses the pack. Overrides may expand to 64 MiB each and 256 MiB in total.
+Config defaults also have a 4 MiB limit per file and limits of 32 MiB and 4,096 entries per
+mod in the pack. Each file and directory counts once, including the mod's directory but excluding
+the shared `config/` root. Use consistent capitalization for each directory. A path cannot be
+both a file and a directory.
+
+On install and update the launcher adds missing config defaults, including files the player
+deleted. It keeps all existing config files, even unchanged defaults. Other overrides apply only
+on first install. Older launchers reject packs with config overrides and name the unsupported path.
 
 ## Submitting a project
 
