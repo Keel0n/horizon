@@ -152,7 +152,6 @@ struct TileContext<'a> {
     worker: &'a WorkerContext,
     tints: TileTints<'a>,
 }
-#[derive(Default)]
 pub(super) struct Mesher {
     styles: FxHashMap<(BlockStateId, u8), Styles>,
     pub(super) biome_blend: u8,
@@ -826,7 +825,10 @@ fn mesh_columns_with_ao<L: Look>(
         |_| false,
     )
 }
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the mesher's inputs, AO mode and two material lookups"
+)]
 fn mesh_columns_with_backing<L: Look>(
     key: TileKey,
     columns: &[&[Span]],
@@ -906,7 +908,7 @@ fn mesh_columns_with_backing<L: Look>(
         neighbors,
         stride,
         |x, z| cell_step(x, z) == stride,
-        |span| material(span, Direction::Up, [ox, oz]).is_fluid(),
+        |span| material(span, Direction::Up, [ox, oz]),
     );
     // The tile's own faces sample at cell centres.
     let centre = |i: usize| {
