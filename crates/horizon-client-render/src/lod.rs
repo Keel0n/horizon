@@ -5636,7 +5636,6 @@ impl Lod {
             self.retiring.retain(|column| !full.contains(column));
             self.summary_asks.retain(|column| !full.contains(column));
             self.full = full;
-            self.skip_seam_wait = false;
             // Departures just move from full to retiring, so their disjoint
             // union can only grow here. A returning column was still covered.
             if self.full.len() + self.retiring.len() > self.covered.len() {
@@ -5673,6 +5672,7 @@ impl Lod {
     /// Update the cutout from the columns that crossed its edge. Mesh jobs
     /// keep their old snapshots; the pending cutout is superseded below.
     fn change_coverage(&mut self, added: &[(i32, i32)], released: &[(i32, i32)]) {
+        self.skip_seam_wait = false;
         self.cutout_pending = None;
         let covered = Arc::make_mut(&mut self.covered);
         for column in released {
